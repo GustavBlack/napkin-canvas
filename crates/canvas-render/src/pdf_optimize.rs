@@ -174,34 +174,28 @@ pub(crate) fn optimize_pdf_with_stats(
     };
 
     if mode == PdfCompression::Share {
+        // Share never falls back to the file as it came in, which holds every photo
+        // losslessly and can run to gigabytes: let it go now.
+        drop(pdf);
         // Dedup identical raw streams first so repeated 4K photos are resized/encoded only once.
         dedup_objects(&mut doc, false);
         stats = share_optimize_images(&mut doc, from_skia_lossless);
+        let before_lossless = doc.serialize();
+        lossless_compact(&mut doc);
+        let out = doc.serialize();
+        let smaller = if out.len() > before_lossless.len() {
+            before_lossless
+        } else {
+            out
+        };
+        return (smaller, stats);
     }
 
-    let before_lossless = (mode == PdfCompression::Share).then(|| doc.serialize());
-    let lossless_changed = lossless_compact(&mut doc);
-
-    if mode == PdfCompression::Lossless && !lossless_changed {
+    if !lossless_compact(&mut doc) {
         return (pdf, stats);
     }
-
     let out = doc.serialize();
-    let final_pdf = match mode {
-        PdfCompression::Original => pdf,
-        PdfCompression::Lossless => {
-            if out.len() <= pdf.len() {
-                out
-            } else {
-                pdf
-            }
-        }
-        PdfCompression::Share => match before_lossless {
-            Some(pre) if out.len() > pre.len() => pre,
-            _ => out,
-        },
-    };
-    (final_pdf, stats)
+    (if out.len() <= pdf.len() { out } else { pdf }, stats)
 }
 
 // ---------------------------------------------------------------------------------------------

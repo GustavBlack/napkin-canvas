@@ -316,7 +316,7 @@ pub(crate) fn write_pdf_raw(
         }
         document.close();
     }
-    out
+    crate::pdf_compat::restore_offsets(out)
 }
 
 fn write_pdf(pages: &[(Picture, [u32; 2])], title: String, compression: PdfCompression) -> Vec<u8> {

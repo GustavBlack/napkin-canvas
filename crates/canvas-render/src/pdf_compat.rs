@@ -1,4 +1,11 @@
-//! Two repairs to the PDF Skia writes, made before the file is compacted.
+//! Repairs to the PDF Skia writes, made before the file is compacted.
+//!
+//! **Files past 2 GB.** Skia keeps the position of each object in a 32-bit signed integer, so
+//! in a file that large the cross-reference table holds positions that have wrapped around
+//! (`startxref 18446744071678172926`). A viewer rebuilds the table by reading the whole file,
+//! but nothing here can find the objects, so no other repair and no compaction would run:
+//! `--compression share`, which has Skia store every photo losslessly first, returned that
+//! multi-gigabyte intermediate file as it was. [`restore_offsets`] puts the true positions back.
 //!
 //! **Patterns inside form XObjects.** Skia draws every layer (an element with `opacity`, a
 //! mask, a filter, a blend mode) as a form XObject, and paints gradients and images in it with
@@ -47,8 +54,78 @@ const MAX_CONTENT_BYTES: u64 = 64 * 1024 * 1024;
 /// Forms nested deeper than this are left alone.
 const MAX_DEPTH: usize = 32;
 
-/// Applies both repairs. Returns `pdf` unchanged when there is nothing to repair, or when
-/// the file is not laid out the way Skia writes it.
+/// Rewrites the cross-reference table of a file large enough for Skia's 32-bit positions to
+/// have wrapped. Returns `pdf` unchanged when it is smaller than that, or when an object is
+/// not where a wrapped position says it can be.
+pub(crate) fn restore_offsets(pdf: Vec<u8>) -> Vec<u8> {
+    if pdf.len() <= i32::MAX as usize {
+        return pdf;
+    }
+    match unwrapped_xref(&pdf, 1 << 32) {
+        Some((xref_at, offsets, trailer)) => {
+            let mut out = pdf;
+            out.truncate(xref_at);
+            finish_pdf(&mut out, &offsets, &trailer);
+            out
+        }
+        None => pdf,
+    }
+}
+
+/// Reads a cross-reference table whose positions are only right modulo `modulus`: where the
+/// table starts, where each object starts, and the trailer.
+fn unwrapped_xref(pdf: &[u8], modulus: usize) -> Option<(usize, Vec<Option<usize>>, Vec<u8>)> {
+    // A position that fits in ten digits is all a cross-reference table can hold.
+    if pdf.len() > 9_999_999_999 {
+        return None;
+    }
+    // The one place a wrapped position `stored` can stand for where `found` holds.
+    let unwrap = |stored: usize, found: &dyn Fn(usize) -> bool| {
+        (stored % modulus..pdf.len())
+            .step_by(modulus)
+            .find(|&at| found(at))
+    };
+
+    let tail_from = pdf.len().saturating_sub(128);
+    let keyword = tail_from
+        + pdf[tail_from..]
+            .windows(9)
+            .rposition(|w| w == b"startxref")?;
+    let (stored, _) = parse_ascii_usize(pdf, skip_pdf_ws(pdf, keyword + 9))?;
+    let xref_at = unwrap(stored, &|at| pdf[at..].starts_with(b"xref"))?;
+
+    let (first, after) = parse_ascii_usize(pdf, skip_pdf_ws(pdf, xref_at + 4))?;
+    let (count, after) = parse_ascii_usize(pdf, skip_pdf_ws(pdf, after))?;
+    if first != 0 || !(2..=crate::export::MAX_DEDUP_PDF_OBJECTS).contains(&count) {
+        return None;
+    }
+    let mut pos = skip_pdf_ws(pdf, after);
+    let mut offsets = vec![None; count];
+    for (id, offset) in offsets.iter_mut().enumerate() {
+        let (stored, after) = parse_ascii_usize(pdf, pos)?;
+        let (_, after) = parse_ascii_usize(pdf, skip_pdf_ws(pdf, after))?;
+        let flag = skip_pdf_ws(pdf, after);
+        pos = skip_pdf_ws(pdf, flag + 1);
+        match *pdf.get(flag)? {
+            b'n' => {
+                let header = format!("{id} 0 obj");
+                let at = unwrap(stored, &|at| {
+                    pdf[at..].starts_with(header.as_bytes()) && (at == 0 || is_pdf_ws(pdf[at - 1]))
+                })?;
+                *offset = Some(at);
+            }
+            b'f' => {}
+            _ => return None,
+        }
+    }
+    if !pdf[pos..].starts_with(b"trailer") || pos >= keyword {
+        return None;
+    }
+    Some((xref_at, offsets, pdf[pos..keyword].to_vec()))
+}
+
+/// Applies the repairs to what is drawn and to the text. Returns `pdf` unchanged when there
+/// is nothing to repair, or when the file is not laid out the way Skia writes it.
 pub(crate) fn repair(pdf: Vec<u8>) -> Vec<u8> {
     let repaired = {
         let Some(mut doc) = Doc::parse(&pdf) else {
@@ -1549,6 +1626,41 @@ mod tests {
         let mut doc = Doc::parse(&repaired).unwrap();
         align_form_spaces(&mut doc).unwrap();
         assert!(!doc.changed);
+    }
+
+    /// What Skia's 32-bit positions do past 2 GB, on a small file: every position in the
+    /// table is right only modulo 512 here, and sign-extended the way Skia prints them.
+    #[test]
+    fn positions_that_wrapped_around_are_put_back() {
+        let pdf = raw_pdf(r#"<p style="font:40px Arial">Positions</p>"#);
+        let parts = split_pdf(&pdf).unwrap();
+        assert!(pdf.len() > 3 * 512, "too small to wrap more than once");
+        let wrap = |at: usize| (at % 512) as u64 | 0xFFFF_FFFF_0000_0000;
+
+        let mut at = parts.header.len();
+        let mut wrapped = pdf[..at].to_vec();
+        let mut table = vec!["0000000000 65535 f \n".to_owned(); parts.count];
+        for (id, bytes) in &parts.objects {
+            table[*id] = format!("{:020} 00000 n \n", wrap(at));
+            wrapped.extend_from_slice(bytes);
+            at += bytes.len();
+        }
+        let _ = write!(wrapped, "xref\n0 {}\n{}", parts.count, table.concat());
+        wrapped.extend_from_slice(parts.trailer);
+        let _ = write!(wrapped, "startxref\n{}\n%%EOF\n", wrap(at));
+        assert!(split_pdf(&wrapped).is_none());
+
+        let (xref_at, offsets, trailer) = unwrapped_xref(&wrapped, 512).unwrap();
+        wrapped.truncate(xref_at);
+        finish_pdf(&mut wrapped, &offsets, &trailer);
+        let restored = split_pdf(&wrapped).unwrap();
+        assert_eq!(restored.objects, parts.objects);
+        assert_eq!(restored.count, parts.count);
+        assert_eq!(restored.trailer.trim_ascii(), parts.trailer.trim_ascii());
+
+        // A position no object stands at is not guessed.
+        let broken = String::from_utf8_lossy(&wrapped).replacen("2 0 obj", "2 0 xbj", 1);
+        assert!(unwrapped_xref(broken.as_bytes(), 512).is_none());
     }
 
     #[test]

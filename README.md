@@ -1,0 +1,459 @@
+# Napkin Canvas
+
+**The canvas for people who design by directing agents. You look, point and say what to change; the agents do the drawing.**
+
+Your agents write slides, landing pages, screens and brand boards as plain HTML files. Napkin Canvas lays every one of them out on one board, repaints each the moment its file is saved, and gives you the tools to steer the work: point at an element and tag an agent, fix a word or nudge a box yourself, scribble a note next to a slide.
+
+## Who it is for
+
+You already run a coding agent (Claude Code, Codex, Cursor, T3 Code) and you design with your eye, not your hands. You know what looks right when you see it. You do not want to draw it, and you do not want to open a browser tab per file to judge it.
+
+A design tool such as Paper is built around a designer's hands, with agents as helpers. Napkin Canvas is the reverse: the agents are the hands and you are the eye. If you draw designs yourself, a design tool will suit you better.
+
+It is an early release. Today the app needs an Apple Silicon Mac and a Rust toolchain to build it; there is nothing to download yet. [Limits](#limits) lists what it cannot do.
+
+## How you work with it
+
+1. **Ask.** Tell your agent what to make. It writes `.html` files with its normal file tools, and each file appears on the board as an artboard. Ask for five variants and you see five, side by side.
+2. **Look and point.** Zoom around the whole deck. Double-click a slide, select an element, press `M` and type `@agent make this two lines`: the note is pinned to that element with its `file:line`, and the first agent to pick it up does the work. Agents can also ask what you have selected, so "make this bigger" means what you clicked.
+3. **Fix the small things yourself.** Type over a heading, nudge a box, resize an image. Each change is written back to the file as a minimal diff, so the agent's next edit starts from your version.
+
+Several agents can share one board. Each has a named cursor, and a claim on a slide tells the others to keep off it.
+
+## Fast, because agents make a lot
+
+Agents produce many artboards and look at their work after every change, so the canvas has to stay quick with a full board. Most agent canvases run on a browser engine (Paper Desktop is Electron, so Chromium), and every artboard is a live browser document. Napkin Canvas lays out the same HTML and CSS with [Blitz](https://github.com/DioxusLabs/blitz) (`stylo`, `taffy`, `parley`, `usvg`) and draws it with Skia on Metal. It is one 35 MB binary with no Chromium and no V8 in the process.
+
+| On the same slides | Napkin Canvas | Chromium |
+|---|---:|---:|
+| Pan and zoom, 20 slides | **2.1 ms a frame** | 5.4 ms |
+| Pan and zoom, 200 slides | **2.2 ms a frame** | 9.9 ms |
+| Screenshot, cold start | **97 ms** | 880 ms |
+| Screenshot, warm | **12 ms** | 98 ms |
+| Repaint after an edit | **1.4 ms** | 17.6 ms |
+| 20-slide vector PDF | **0.33 s** | 4.3 s |
+| Memory, 200 slides | **344 MB** | 1,149 MB |
+
+A frame costs the same with 200 slides on the board as with 20, and an agent that looks at its work after every change waits 12 ms, not a browser launch. [Benchmarks](#benchmarks) has the method and the full table.
+
+## What is inside
+
+- **Files on disk are the design.** No proprietary document, no cloud database and no design-to-code handoff. Every artboard is an `.html` file you can diff, review and ship.
+- **Built for agents.** Agents edit the files with their normal tools and see the result immediately. They share one board over MCP or HTTP with live cursors, advisory claims, `@agent` mentions, headless screenshots and vector PDF export.
+- **Lossless round-trip editing.** Click an element and nudge it, resize it, or type over its text, Cyrillic included. The change is written back as an exact byte-range patch, so a text tweak is a one-line git diff and the rest of the file keeps its formatting.
+- **Board tools for marking up.** Notes, stickies, text, pen, marker, shapes, arrows between cards, named areas and an eraser. They are for commenting on the work, not for drawing a design by hand.
+- **Fast with many artboards.** Every artboard compiles to a cached vector display list (`SkPicture`) and keeps a small thumbnail; the ones on screen get a GPU texture sized to how large they are drawn. Those textures are painted on worker threads, so the thread that draws frames only ever blits: a frame is a handful of textured quads, and sharp pixels cost memory by the screen, not by the deck.
+
+---
+
+## Contents
+
+- [Who it is for](#who-it-is-for)
+- [How you work with it](#how-you-work-with-it)
+- [Quickstart](#quickstart)
+- [The `napkin` CLI](#the-napkin-cli)
+- [Using the canvas](#using-the-canvas)
+- [Multi-agent collaboration](#multi-agent-collaboration)
+- [Connecting agents (MCP)](#connecting-agents-mcp)
+- [HTTP API](#http-api)
+- [Self-hosting and the Web UI](#self-hosting-and-the-web-ui)
+- [Limits](#limits)
+- [Architecture](#architecture)
+- [Benchmarks](#benchmarks)
+- [Development](#development)
+
+---
+
+## Quickstart
+
+Requirements: macOS on Apple Silicon (the window uses Metal) and Rust **1.96+**. Every headless command (`serve`, `mcp`, `shot`, `pdf`, `inspect`, `patch`, `api`, `bench`) also runs on Linux.
+
+```bash
+# Build once (the first build fetches Skia and takes a few minutes).
+cargo build --release
+export PATH="$PWD/target/release:$PATH"        # or: cargo install --path crates/canvas-cli
+
+# Open the example deck on the canvas (it embeds the agent server at http://127.0.0.1:4318).
+napkin open examples/demo-deck
+
+# Headless: screenshot one slide, or crop to one element at 2x.
+napkin shot examples/demo-deck/01-cover.html -o /tmp/cover.png
+napkin shot examples/demo-deck/01-cover.html --selector .hero-title --scale 2 -o /tmp/title.png
+
+# Export the whole deck, in natural file order, as one vector PDF with selectable text.
+napkin pdf examples/demo-deck -o /tmp/demo-deck.pdf
+
+# See what the renderer laid out: boxes, selectors, computed styles, text, file:line, byte spans.
+napkin inspect examples/demo-deck/02-overview.html --selector .step-card
+napkin inspect examples/demo-deck/02-overview.html --x 960 --y 540      # what sits at this point?
+
+# Edit one element surgically: a minimal diff, everything else byte-identical.
+napkin patch examples/demo-deck/01-cover.html --selector .hero-title --text "Design with your eye" --dry-run
+napkin patch examples/demo-deck/01-cover.html --selector .hero-title --style color=#ff5a1f --nudge 0,-12
+```
+
+`napkin patch` prints the exact lines it touched:
+
+```
+would patch 01-cover.html:116  bytes 2789..2841 -> 2789..2809
+-  116 |         <h1 class="hero-title">The canvas for people who design by directing agents</h1>
++  116 |         <h1 class="hero-title">Design with your eye</h1>
+
+patched 01-cover.html:116  bytes 2788..2788 -> 2788..2846
+-  116 |         <h1 class="hero-title">The canvas for people who design by directing agents</h1>
++  116 |         <h1 class="hero-title" style="color: #ff5a1f; transform: translate(0px, -12px);">The canvas for people who design by directing agents</h1>
+revision 5f0ca581f713 -> 925ecf4ac472
+```
+
+(The commands above edit the example deck in place; run them on a copy, or use `git checkout examples/` afterwards.)
+
+### Writing artboards
+
+An artboard is a normal HTML file laid out at a fixed viewport: a 1920×1080 slide by default. Declare another size with `<meta name="canvas-viewport" content="1080x1350">`, or with a fixed `width`/`height` on the root element in CSS. Link shared stylesheets, fonts and images by relative path (`./tokens.css`, `./assets/logo.svg`). Editing a shared stylesheet reloads every artboard that uses it.
+
+Artboards are rendered, never executed: **no JavaScript runs**. Build with HTML, modern CSS (flexbox, grid, custom properties, `@font-face`, gradients, shadows) and inline SVG.
+
+---
+
+## The `napkin` CLI
+
+One binary covers everything. `napkin <command> --help` lists every flag.
+
+| Command | What it does |
+|---|---|
+| `napkin open [DIR]` | Opens a folder of artboards in the native app and embeds the collaboration server. Flags: `--project`, `--host`, `--port` (default `4318`), `--data-dir` (default `<DIR>/.canvas-data`), `--light` / `--dark`. |
+| `napkin serve [DIR]` | Runs the headless collaboration server (HTTP + SSE), watching `DIR` if given, and prints the URL and MCP setup lines. Takes the same `--project`, `--host`, `--port` and `--data-dir`. |
+| `napkin mcp` | Stdio MCP bridge to a running server. `--url` (env `NAPKIN_URL`), `--agent` (env `NAPKIN_AGENT`). Stdout carries only JSON-RPC; logs go to stderr. |
+| `napkin shot FILE` | Renders a PNG headlessly. `-o`, `--width`, `--height`, `--scale 0.1–4`, `--selector` (crop to an element), `--json`. |
+| `napkin pdf INPUTS... -o OUT` | Exports `.html` files and folders as one multi-page vector PDF (preserving selectable text, embedded fonts, vectors, clickable `http(s)`/`mailto`/`tel` links, and Quartz-safe soft shadows). Folders expand in natural order (`2` before `10`) at each artboard's declared viewport. Flags: `--width`, `--height`, `--compression original\|lossless\|share`, `--json`. |
+| `napkin inspect FILE` | Prints JSON for every element: tag, selector, box, computed styles, text, 1-based line and byte spans. Filter with `--selector`, hit-test with `--x --y`; `--limit` defaults to 100. |
+| `napkin patch FILE --selector CSS` | Edits one element in place with `--text`, `--style K=V` (repeatable; `K=` removes it), `--nudge DX,DY`, `--resize W,H` (`640,` or `,360` for one axis), `--hide`, `--show` or `--delete`. Add `--dry-run` to preview, `--json` for machine output. |
+| `napkin api OP [JSON]` | Calls `POST {url}/api/{op}?project=…` with the `X-Canvas-Agent` header and pretty-prints the response. Exits non-zero on an API error. The body can be inline JSON, `-` (stdin) or `@file.json`. MCP tool names like `board_get` work too. |
+| `napkin bench` | The built-in engine benchmark (see [Benchmarks](#benchmarks)). |
+
+`shot`, `pdf`, `inspect` and `patch` work on files directly and need no server. Errors print `error: …` to stderr and exit with code 1; usage errors exit with 2.
+
+### PDF Compression Modes
+
+All PDF export entry points share the same vector exporter (`napkin pdf --compression MODE`, `POST /api/export.pdf` `compression`, `GET /export/{project}/{file}.pdf?compression=MODE[&cardIds=...]`, MCP `export_pdf`, the Web UI **PDF** dialog, and the native app **PDF** popover / `Cmd+E`). Every mode preserves selectable text (including Cyrillic), embedded fonts, vectors, page order/geometry, clickable `http(s)`/`mailto`/`tel` links, bookmarks when present, and the macOS Quartz `/SMask` soft-shadow fix:
+
+| Mode | Behavior |
+|---|---|
+| `original` *(default)* | Current full-quality export with no extra lossy encoding or downsampling. |
+| `lossless` | Preserves image data and resolution (never repacks JPEG coefficients to progressive). Re-deflates eligible non-JPEG streams with maximum zlib compression, compacts dictionary whitespace, iteratively deduplicates equivalent resources, drops unreferenced objects, and renumbers objects densely. Renders pixel-identically to `original` on macOS Quartz. |
+| `share` | Opt-in photographic optimization. Downscales oversized opaque RGB photos with Lanczos3 to fit `2880×1620` (75% of 4K, orientation-aware, never upscaling) and encodes them once as optimized baseline JPEG quality 86 (4:2:0). Skips small/already-efficient assets, QR codes, line art, masks, and transparency, keeps smaller originals, and applies lossless compaction. |
+
+---
+
+## Using the canvas
+
+`napkin open DIR` lays the folder's artboards out as cards in deck order and watches the folder. Saving a file from any editor or agent repaints its artboard.
+
+### Navigation
+
+| Input | Action |
+|---|---|
+| Two-finger drag (trackpad), or hold `Space` and drag | Pan |
+| Pinch, or `Cmd` + scroll | Zoom around the cursor |
+| `Shift+1` · `Shift+2` · `Shift+0` | Fit everything · fit the selection · zoom to 100% |
+| `Cmd+=` / `Cmd+-` / `Cmd+0` | Zoom in / zoom out / reset zoom |
+
+### Board tools
+
+| Key | Tool | Key | Tool |
+|---|---|---|---|
+| `V` | Select | `I` | Idea (sticky) |
+| `H` | Hand | `C` | Connect (arrow between cards) |
+| `A` | Area (named region) | `P` | Pen |
+| `N` | Note | `S` | Shape |
+| `M` | Marker (outside Edit mode) | `Delete` | Delete the selection |
+| `T` | Text | `E` | Eraser |
+
+A new note or sticky is ready to type into; double-click one to edit it later. `Enter` starts a new line, and `Esc`, `Cmd+Enter` or a click elsewhere keeps the text (`Shift+Esc` drops it). Text puts bare text on the board where you click, edited the same way; drag a corner to make it bigger or smaller. Pen, Marker, Shape and Text show their choices above the tool bar: five colours, and for Shape the figure (rectangle, ellipse, triangle, diamond, star, line, arrow). Select a drawing, shape or text and the same strip recolours it. The Eraser rubs out drawings, shapes, text, notes and stickies it passes over, never artboards or images; a stroke or an outline has to be touched itself, so rubbing inside an empty frame leaves the frame. Drawings and text laid over a slide are picked before the slide.
+
+Agents read what you put on the board as data: `board_get` returns every note, text, shape and stroke with its position, colour and points. `artboard_shot` renders the slide's HTML file alone, so a mark drawn over a slide is not in the agent's screenshot. To direct an agent at one element, pin a note to it with `M` in Edit mode.
+
+`Cmd+Z` / `Cmd+Shift+Z` undo and redo. `Cmd+A` selects every card. `Cmd+E` exports the deck as a PDF. `Cmd+Shift+L` toggles light and dark. Shortcuts also work on a Russian (ЙЦУКЕН) keyboard layout.
+
+### Artboard Edit mode
+
+Double-click an artboard, or select it and press `Enter`, to work inside it like a browser inspector whose edits land in the source file:
+
+| Input | Action |
+|---|---|
+| Hover | Outlines the element under the cursor, with its tag and size |
+| Click | Selects the element: blue frame, 8 resize handles, spacing guides and a mini-inspector |
+| Drag the element | Moves it, written as `transform: translate(…)` in its inline style |
+| Drag a handle | Resizes it (`width` / `height`) |
+| `←` `↑` `→` `↓` | Nudge 1 px, or 10 px with `Shift` |
+| Double-click text, or `Enter` | Inline text editing with grapheme-safe Latin and Cyrillic input, IME composition, selection and clipboard |
+| `Cmd+Enter` or `Esc` · `Shift+Esc` | Commit the text edit · discard it |
+| `Cmd+B` / `Cmd+I` | Toggle bold or italic on the selected element |
+| `Cmd+Shift+H` · `Delete` | Hide · remove the selected element |
+| `Cmd+Shift+C` | Copy the element's reference as `file:line`, ready to paste into an agent chat |
+| `M` | Drop an `@agent` note pinned to the selected element. The first agent to pick it up holds it |
+| `Esc` | Step out one level: text edit, then element, then Edit mode |
+
+Every edit is a surgical byte-range patch on the `.html` file: the text run, the `style` attribute or the element itself. Untouched markup, attribute order, entities and indentation stay byte-identical. Undo restores the exact original bytes.
+
+---
+
+## Multi-agent collaboration
+
+Several agents (Claude Code, Codex, Cursor, T3 Code, or your own scripts) can work on one local canvas together with the person driving it. The model is **file-first**: agents do the real work by editing files with their usual tools, and use the canvas to see, coordinate and get tagged.
+
+### 1. Edit files directly (no MCP call needed)
+
+The canvas watches the workspace. When an agent writes `03-agents.html` or `tokens.css`, the watcher debounces the change and the affected artboards re-parse, re-layout and re-record their display lists in the background. Every connected agent receives an `artboard_reloaded` event. The canvas's own writes are recognised and not echoed back as external edits. Run `napkin bench` to see the edit-to-picture latency on your machine.
+
+### 2. See the result: headless screenshots in milliseconds
+
+`artboard_shot` (or `napkin shot`) renders the artboard natively, with no browser to launch: about 20 ms for a full 1920×1080 slide including PNG encoding, and less for an element crop or a 0.5× preview. Agents should look after every visual change before saying they are done. `selection_get` with `shot: true` returns a PNG of whatever the person has selected.
+
+### 3. Coordinate
+
+| Tool | Purpose |
+|---|---|
+| `agent_join` | Announce yourself with a note. Your named, colored cursor and avatar appear on the canvas. |
+| `agents_list` | See who is here, what they are on, and every active claim. |
+| `selection_get` | What the person has selected right now: cards, the active artboard, the selected element with `file:line`. "This", "here" and "that heading" usually mean the selection. |
+| `agent_claim` / `agent_release` | Advisory lease on a card, artboard or area (default 300 s; renew by claiming again). The person sees a lock chip with your name. A claim held by someone else fails with the holder. |
+| `agent_cursor` | Show where you are working and what you are doing (`inspecting`, `editing`, `rendering`, …). |
+| `agent_broadcast` | One-line status to every agent and the person's activity feed: "1A hero done, taking 1B". |
+| `events_wait` | Long-poll the live stream (`artboard_reloaded`, `selection`, `presence`, `broadcast`, `board`). Pass `since` from the previous `next`. |
+| `mentions` · `mention_wait` | Notes that tag `@agent` (any agent; the first to pick it up holds it, never two) or `@YourName`. `mention_wait` returns as soon as you are tagged. |
+| `mention_reply` · `mention_done` | Answer a tag with a reply note, or mark it done when the change itself is the answer. |
+
+### A typical session
+
+```text
+Person   opens the deck: napkin open ./deck
+Claude   agent_join {note: "restyling the cover"}           -> cursor "Claude" appears
+Codex    agent_join {note: "copy pass on 02-04"}            -> cursor "Codex" appears
+Claude   agent_claim {targetId: "1A"}                       -> lock chip "Claude" on the cover
+Codex    agent_claim {targetId: "1A"}                       -> 409: held by Claude, picks 1B instead
+Claude   edits 01-cover.html with its own file tools        -> the cover repaints live
+Claude   artboard_shot {cardId: "1A"}                       -> looks at the PNG, fixes spacing
+Claude   agent_broadcast {text: "1A done"} + agent_release  -> lock chip disappears
+Person   selects the cover title, presses M, types "@agent make this two lines"
+Codex    mention_wait                                       -> receives the tag, pinned to h1.hero-title (01-cover.html:116)
+Codex    artboard_patch {cardId: "1A", selector: ".hero-title", text: "…"}  -> a one-line diff
+Codex    mention_done {cardId: "…"}
+```
+
+Ground rules for agents (also sent to every MCP client in the server's `initialize` instructions): pick a unique `agent` name and pass it on every call; claim before you edit and release when done; never edit a file another agent has claimed; if `artboard_patch` reports a changed revision, inspect again before retrying.
+
+---
+
+## Connecting agents (MCP)
+
+Start a server first: either the app (`napkin open DIR`) or the headless `napkin serve DIR`. Then point each agent's MCP client at `napkin mcp`, giving every agent its own `--agent` name.
+
+**Claude Code**
+
+```bash
+claude mcp add napkin -- napkin mcp --agent Claude
+```
+
+or commit a project `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "napkin": {
+      "command": "napkin",
+      "args": ["mcp", "--agent", "Claude"],
+      "env": { "NAPKIN_URL": "http://127.0.0.1:4318" }
+    }
+  }
+}
+```
+
+**Codex**
+
+```bash
+codex mcp add napkin -- napkin mcp --agent Codex
+```
+
+or in `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.napkin]
+command = "napkin"
+args = ["mcp", "--agent", "Codex"]
+env = { NAPKIN_URL = "http://127.0.0.1:4318" }
+```
+
+**Cursor, T3 Code and any other stdio MCP client**
+
+```json
+{
+  "command": "napkin",
+  "args": ["mcp", "--agent", "Cursor"],
+  "env": { "NAPKIN_URL": "http://127.0.0.1:4318", "NAPKIN_PROJECT": "default" }
+}
+```
+
+Use an absolute path to the binary if `napkin` is not on the client's `PATH`. Agent names are 1–24 characters from `A–Z a–z 0–9 _ . -` and start with a letter or digit. `NAPKIN_PROJECT` sets the default board. `mention_wait` and `events_wait` send progress keepalives while they block, so clients with a 60-second tool timeout stay connected.
+
+The bridge exposes every operation as a snake_case tool:
+
+| Group | Tools |
+|---|---|
+| Board | `board_get`, `card_add`, `card_update`, `card_delete`, `connect`, `disconnect`, `board_restore`, `show`, `draw` |
+| Artboards | `artboard_list`, `artboard_open`, `artboard_create`, `artboard_duplicate`, `artboard_inspect`, `artboard_tree`, `artboard_patch`, `artboard_shot`, `export_pdf` |
+| Fonts | `fonts_list`, `font_install` |
+| Projects and files | `projects_list`, `project_create`, `file_read`, `file_write` |
+| Collaboration | `selection_get`, `agents_list`, `agent_join`, `agent_cursor`, `agent_claim`, `agent_release`, `agent_broadcast`, `mentions`, `mention_reply`, `mention_done`, `mention_wait`, `events_wait` |
+
+---
+
+## HTTP API
+
+The same operations are plain HTTP on the local server, which is handy for scripts and for agents without MCP:
+
+```bash
+napkin api board.get
+napkin api artboard.inspect '{"cardId": "1A", "selector": ".hero-title"}' --agent Claude
+napkin api agent.claim '{"targetId": "1B", "note": "copy pass"}' --agent Codex
+napkin api events.wait '{"seconds": 30}'
+echo '{"text": "1A done"}' | napkin api agent.broadcast - --agent Claude
+
+# Without the CLI:
+curl -s -X POST 'http://127.0.0.1:4318/api/board.get?project=default' \
+     -H 'Content-Type: application/json' -H 'X-Canvas-Agent: Claude' -d '{}'
+```
+
+- `POST /api/{op}?project=NAME` with a JSON body. Errors come back as `{"error": "..."}` with a meaningful status: 400, 403, 404, or 409 for a claim conflict or stale revision (with details such as `holder`).
+- `GET /api/events?project=NAME` is a Server-Sent Events stream of board events.
+- `GET /health` reports liveness, and `GET /media/{project}/{file}` serves board media.
+
+The server binds to `127.0.0.1` by default and rejects cross-origin browser requests. Treat `--host 0.0.0.0` as exposing your files to the network.
+
+---
+
+## Self-hosting and the Web UI
+
+The same binary runs headless on a Linux VM, with CPU Skia and no display server. It serves a Web UI at `/` that works on a Mac, a Windows PC, an iPad or a phone, and renders artboards on the server with the engine the native app uses. Remote agents connect with `NAPKIN_URL` and `NAPKIN_TOKEN` and read and write artboards over HTTPS, with no SSH and no shared filesystem.
+
+```bash
+cp deploy/.env.example deploy/.env      # set NAPKIN_TOKEN to the output of: openssl rand -hex 32
+docker compose up -d --build
+```
+
+[deploy/README.md](deploy/README.md) covers Tailscale Serve, Caddy with automatic HTTPS, and a bare systemd unit.
+
+---
+
+## Limits
+
+- **No JavaScript.** Artboards are rendered, never executed. Charts and anything else a script would draw have to be inline SVG or an image.
+- **It is not a browser.** Layout and paint come from [Blitz](https://blitz.is/status/css), which is still in beta. Flexbox, grid, custom properties, gradients, shadows, masks, filters and 2D transforms work. 3D transforms, `position: sticky`, subgrid, CSS counters and CSS styling of SVG do not yet. If a design has to match Chrome pixel for pixel, check it in Chrome.
+- **The native app is macOS on Apple Silicon only.** Linux and Windows get the headless commands and the Web UI.
+- **No installer yet.** You build it from source with Rust, and it assumes you already run a coding agent.
+- **Version 0.1.** The HTTP API, the MCP tool names and `board.json` can still change.
+
+---
+
+## Architecture
+
+| Crate | Responsibility |
+|---|---|
+| [`canvas-model`](crates/canvas-model) | Pure-Rust board model with no GUI dependencies: cards, edges, areas, element pins, presence, claims, mentions. Atomic `board.json` store, auto-placement, card codes (`1A`, `1B`), camera math, lane-routed wires, undo history. |
+| [`canvas-html`](crates/canvas-html) | Lossless source-mapped HTML. `SourceMap` maps every element, text run and `style` attribute to exact UTF-8 byte spans and lines. `ArtboardDoc` wraps a Blitz document with a synchronous `file://` loader. Also native hit-testing and inspection, surgical patch mutators with atomic writes, and the inline text editor. |
+| [`canvas-render`](crates/canvas-render) | Skia painting: the per-artboard `SkPicture` and mip-raster cache, the full infinite-canvas scene (grid, cards, wires, edit overlays, agent cursors and claims, minimap, HUD), PNG screenshots and vector-text PDF export. |
+| [`canvas-watch`](crates/canvas-watch) | Debounced `notify` watcher with self-write suppression, natural-order artboard discovery, viewport hints and invalidation of shared CSS and asset dependencies. |
+| [`canvas-server`](crates/canvas-server) | Local Axum HTTP + SSE server. A dedicated document worker keeps artboards hot. Also the presence hub, claims, mentions, sequenced event ring with long-polls, and workspace mirroring. |
+| [`canvas-mcp`](crates/canvas-mcp) | Small stdio MCP server (JSON-RPC 2.0): strict JSON Schemas, PNG image content, progress keepalives for long-polls. |
+| [`canvas-app`](crates/canvas-app) | The native macOS app: `winit` + Metal + Skia Ganesh at 120 fps, trackpad gestures, Artboard Edit mode, and an embedded server and watcher. |
+| [`canvas-cli`](crates/canvas-cli) | The `napkin` binary. |
+
+How a frame is drawn: each artboard is laid out once by Blitz (stylo → taffy → parley) and recorded into a resolution-independent `SkPicture` in CSS pixels. When zoomed out, mipmapped rasters of that picture are blitted instead. A frame is a camera transform plus picture and image draws, so its cost depends on the number of visible cards, not on DOM size. A file change re-records only the artboards that depend on it. See [ARCHITECTURE.md](ARCHITECTURE.md) for the design principles and ownership rules.
+
+---
+
+## Benchmarks
+
+`napkin bench` measures the engine in-process on a real deck. It tiles the deck's slides in memory to simulate a 20- or 50-slide deck:
+
+```bash
+cargo build --release
+./target/release/napkin bench                                  # examples/demo-deck tiled to 20 slides
+./target/release/napkin bench --deck path/to/deck --slides 50 --json
+```
+
+| # | Metric | How it is measured |
+|---|---|---|
+| 1 | Cold load per slide | parse + stylo + taffy + parley, mean / p50 / p95; the first slide (font database and style-system setup) is reported separately |
+| 2 | Display-list compile | `SkPicture` recording per slide |
+| 3 | Hot reload | surgical text patch → re-parse + re-layout → new `SkPicture` (watcher debounce excluded) |
+| 4 | Pan/zoom frame time | `draw_canvas_scene` on an offscreen Apple Silicon Metal GPU surface (1440×900, per-frame `flush_submit_and_sync_cpu`) |
+| 5 | Hit-test | 1,000 seeded random queries, µs per query |
+| 6 | Headless PNG | 1920×1080 at 1× and 0.5×, mean ms and size |
+| 7 | Vector PDF | all N slides: total ms, ms/page, size |
+| 8 | Peak RSS | `getrusage` (MB) |
+
+Measured on an Apple M2 Pro (32 GB, macOS 26.5.1), release build (one `35 MB` binary), a four-slide example deck (the markup and styles of `examples/demo-deck`, with different text) against **Chromium 159** driven by Playwright on identical generated slides. One run, with both engines drawing on the GPU through Metal:
+
+| Metric | Napkin Canvas | Chromium DOM | Difference |
+|---|---:|---:|---:|
+| Pan/zoom 20 slides (mean · p99) | **2.13 ms · 7.08 ms** | 5.36 ms · 21.6 ms | **2.5× faster** |
+| Pan/zoom 50 slides (mean · p99) | **2.12 ms · 5.38 ms** | 8.16 ms · 24.8 ms | **3.8× faster** |
+| Pan/zoom 100 slides (mean · p99) | **2.17 ms · 4.57 ms** | 7.99 ms · 22.7 ms | **3.7× faster** |
+| Pan/zoom 200 slides (mean · p99) | **2.20 ms · 4.48 ms** | 9.88 ms · 60.1 ms | **4.5× faster** |
+| Cold 1920×1080 PNG (process median) | **97.2 ms** | 880 ms | **9.1× faster** |
+| Warm 1920×1080 PNG (render+encode mean) | **12.2 ms** | 98.3 ms | **8.1× faster** |
+| Single-slide hot reload (median) | **1.42 ms** | 17.6 ms | **12.4× faster** |
+| 20-slide vector PDF (process median) | **334 ms** | 4,283 ms | **12.8× faster** |
+| 20-slide vector PDF size | **973 KB** | 6,200 KB | **6.4× smaller** |
+| Cold load / slide (parse+stylo+taffy+parley p50) | **1.16 ms** | — | — |
+| Native DOM hit-test (p50) | **19.0 µs** | — | — |
+| Peak memory — 20 slides | **106 MB** | 742 MB | **7.0× less RAM** |
+| Peak memory — 50 slides | **158 MB** | 795 MB | **5.0× less RAM** |
+| Peak memory — 100 slides | **212 MB** | 953 MB | **4.5× less RAM** |
+| Peak memory — 200 slides | **344 MB** | 1,149 MB | **3.3× less RAM** |
+
+Two things to know before quoting these. Chromium's pan/zoom figure is the time between animation frames, which does not show tiles that are still blurry mid-zoom; Napkin Canvas is timed with a full GPU flush on every frame; sharper textures are painted on worker threads, and the frame that receives one pays for its upload. And the memory rows come from a later run than the timing rows: each slide costs Napkin Canvas about 1.3 MB against Chromium's 2.3 MB, because sharp pixels are kept for what is on screen and every other slide keeps a quarter-size thumbnail.
+
+Photographs are the exception. A decoded image is held at full resolution for as long as a slide uses it, once per process however many slides share it, so a deck of 4K photos costs what its unique photos decode to: 23 such slides hold about 1.7 GB in the app.
+
+Run benchmarks only on release builds: a debug `napkin bench` prints a warning, and its numbers are not representative.
+
+### Napkin Canvas vs Chromium
+
+[`scripts/bench_vs_chromium.py`](scripts/bench_vs_chromium.py) runs both engines on the same generated slide decks. It compares a cold `napkin shot` with a Chromium launch → screenshot, `napkin pdf` with Chromium `page.pdf`, and `napkin bench` with live Chromium iframes for warm PNG, hot reload, pan/zoom and memory. It needs Node or Bun, and Playwright in `./node_modules`. Chromium is the engine inside Electron canvases such as Paper Desktop. The script measures that engine, not Paper itself, and it prints its own caveats with the results; read them before quoting a number.
+
+```bash
+cargo build --release -p canvas-cli
+npm install playwright && npx playwright install chromium
+python3 scripts/bench_vs_chromium.py --json /tmp/bench_vs_chromium.json
+```
+
+---
+
+## Development
+
+```bash
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo fmt --check && cargo check --workspace && cargo test --workspace
+```
+
+- Keep crate boundaries strict: `canvas-model` must stay free of GUI, Skia and Blitz dependencies.
+- Never weaken lossless write-back. Editing text or an inline style must not reformat unrelated HTML. The `canvas-html` tests and `napkin patch` enforce one-line diffs.
+- Headless smoke tests:
+
+  ```bash
+  cargo run -p canvas-cli -- shot examples/demo-deck/01-cover.html -o /tmp/cover.png
+  cargo run -p canvas-cli -- pdf examples/demo-deck -o /tmp/demo-deck.pdf
+  cargo run -p canvas-cli -- inspect examples/demo-deck/02-overview.html
+  ```
+
+Logs go to stderr. Set `NAPKIN_LOG` (or `RUST_LOG`) to raise the level, for example `NAPKIN_LOG=debug napkin serve .`.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Report security problems privately, as described in [SECURITY.md](SECURITY.md).
+
+## License
+
+[MIT](LICENSE). Dependencies keep their own licences; the CSS engine (Stylo) is MPL-2.0 and Skia is BSD-3-Clause.

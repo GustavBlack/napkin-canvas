@@ -5,9 +5,11 @@
 pub mod artboard;
 pub mod bench;
 pub mod export;
+pub(crate) mod glyph_text;
 pub mod hud;
 pub mod note_text;
 pub mod overlays;
+pub(crate) mod pdf_compat;
 pub(crate) mod pdf_optimize;
 pub mod scene;
 pub mod textures;

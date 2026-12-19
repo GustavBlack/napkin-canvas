@@ -143,6 +143,12 @@ All PDF export entry points share the same vector exporter (`napkin pdf --compre
 | `lossless` | Preserves image data and resolution (never repacks JPEG coefficients to progressive). Re-deflates eligible non-JPEG streams with maximum zlib compression, compacts dictionary whitespace, iteratively deduplicates equivalent resources, drops unreferenced objects, and renumbers objects densely. Renders pixel-identically to `original` on macOS Quartz. |
 | `share` | Opt-in photographic optimization. Downscales oversized opaque RGB photos with Lanczos3 to fit `2880×1620` (75% of 4K, orientation-aware, never upscaling) and encodes them once as optimized baseline JPEG quality 86 (4:2:0). Skips small/already-efficient assets, QR codes, line art, masks, and transparency, keeps smaller originals, and applies lossless compaction. |
 
+Three things are done to every exported PDF, in every mode:
+
+- **Fonts are embedded as subsets.** Only the glyphs the deck uses go into the file. (One full-width space used to pull in a whole 55 MB CJK fallback font.)
+- **Gradients and images under `opacity`, a mask, a filter or a blend mode look the same in every viewer.** Skia draws such a layer as a form with its own coordinates, and Preview, Quick Look and Safari place the patterns inside it relative to the page instead, so a photo under a mask came out upside down at twice the size. The exporter rewrites those forms to use the page's coordinates, which every viewer reads the same way.
+- **Copied text keeps its punctuation.** A font may swap in another glyph by context, the way Inter and San Francisco use a raised colon and hyphen between digits, and such a glyph is not in the font's character map; `10-20` used to copy out of the PDF as `10 20`. The exporter works out what those glyphs stand for from the font's substitution tables. Fonts that do this with Apple's `morx` tables instead of OpenType `GSUB` (Zapfino, Hoefler Text) are not covered.
+
 ---
 
 ## Using the canvas

@@ -180,7 +180,8 @@ fn paint_doc_with_cache(
     // Artboards are pages: nothing (overflowing box-shadows, transforms) bleeds outside.
     canvas.clip_rect(SkRect::from_wh(width as f32, height as f32), None, true);
     {
-        let mut painter = SkiaScenePainter::new(canvas, scene_cache);
+        let mut painter =
+            crate::glyph_text::NotingFonts(SkiaScenePainter::new(canvas, scene_cache));
         blitz_paint::paint_scene(&mut painter, doc.base_doc_mut(), scale, width, height, 0, 0);
     }
     canvas.restore_to_count(save_count);

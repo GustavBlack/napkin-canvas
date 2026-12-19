@@ -284,7 +284,11 @@ pub fn render_artboard_png(
     render_picture_png(&picture, doc.viewport, scale, crop)
 }
 
-fn write_pdf_raw(pages: &[(Picture, [u32; 2])], title: &str, encoding_quality: i32) -> Vec<u8> {
+pub(crate) fn write_pdf_raw(
+    pages: &[(Picture, [u32; 2])],
+    title: &str,
+    encoding_quality: i32,
+) -> Vec<u8> {
     let metadata = pdf::Metadata {
         title: title.to_owned(),
         creator: "napkin-canvas".to_owned(),
@@ -320,7 +324,11 @@ fn write_pdf(pages: &[(Picture, [u32; 2])], title: String, compression: PdfCompr
         PdfCompression::Original | PdfCompression::Lossless => PDF_ENCODING_QUALITY,
         PdfCompression::Share => PDF_ENCODING_QUALITY_LOSSLESS,
     };
-    let normalized = postprocess_pdf(write_pdf_raw(pages, &title, encoding_quality));
+    let normalized = postprocess_pdf(crate::pdf_compat::repair(write_pdf_raw(
+        pages,
+        &title,
+        encoding_quality,
+    )));
     let (out, stats) = crate::pdf_optimize::optimize_pdf_with_stats(
         normalized,
         compression,
@@ -334,7 +342,11 @@ fn write_pdf(pages: &[(Picture, [u32; 2])], title: String, compression: PdfCompr
         && stats.kept_skia_flate_rgb_bytes >= 4096
         && stats.kept_skia_flate_rgb_bytes.saturating_mul(16) > stats.resized_photo_pixels
     {
-        let baseline = postprocess_pdf(write_pdf_raw(pages, &title, PDF_ENCODING_QUALITY));
+        let baseline = postprocess_pdf(crate::pdf_compat::repair(write_pdf_raw(
+            pages,
+            &title,
+            PDF_ENCODING_QUALITY,
+        )));
         let (baseline_opt, _) =
             crate::pdf_optimize::optimize_pdf_with_stats(baseline, PdfCompression::Lossless, false);
         if baseline_opt.len() < out.len() {
@@ -1101,7 +1113,21 @@ fn dedup_pdf_streams(pdf: Vec<u8>) -> Vec<u8> {
     postprocess_pdf(pdf)
 }
 
-fn try_postprocess_pdf(pdf: &[u8]) -> Option<Vec<u8>> {
+/// A PDF with one classic cross-reference table, cut into its parts.
+pub(crate) struct PdfParts<'a> {
+    /// Everything before the first object.
+    pub header: &'a [u8],
+    /// Each live object in file order: its number, and its bytes from `<id> 0 obj` up to the
+    /// next object.
+    pub objects: Vec<(usize, &'a [u8])>,
+    /// From `trailer` up to `startxref`.
+    pub trailer: &'a [u8],
+    /// The size of the cross-reference table (one more than the highest object number).
+    pub count: usize,
+}
+
+/// Cuts `pdf` into its objects. `None` for anything but the plain layout Skia writes.
+pub(crate) fn split_pdf(pdf: &[u8]) -> Option<PdfParts<'_>> {
     // 1. Locate `startxref <offset> %%EOF`.
     let trimmed = pdf.trim_ascii_end();
     let before_eof = trimmed.strip_suffix(b"%%EOF")?.trim_ascii_end();
@@ -1167,6 +1193,60 @@ fn try_postprocess_pdf(pdf: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let header = &pdf[..live[0].1];
+    let mut objects = Vec::with_capacity(live.len());
+    for (idx, &(id, off)) in live.iter().enumerate() {
+        let end = live.get(idx + 1).map_or(xref_offset, |&(_, next)| next);
+        objects.push((id, &pdf[off..end]));
+    }
+    Some(PdfParts {
+        header,
+        objects,
+        trailer,
+        count,
+    })
+}
+
+/// Writes the cross-reference table, trailer and `startxref` after the objects in `out`.
+/// `offsets[id]` is where object `id` starts, or `None` when there is no such object.
+pub(crate) fn finish_pdf(out: &mut Vec<u8>, offsets: &[Option<usize>], trailer: &[u8]) {
+    if !out.ends_with(b"\n") {
+        out.push(b'\n');
+    }
+    let count = offsets.len();
+    let xref_offset = out.len();
+    // PDF 32000-1 §7.5.4: free entries form a singly linked list starting at object 0.
+    let free_ids: Vec<usize> = (0..count).filter(|&i| offsets[i].is_none()).collect();
+    let mut next_free = vec![0usize; count];
+    for pair in free_ids.windows(2) {
+        next_free[pair[0]] = pair[1];
+    }
+    let _ = writeln!(out, "xref");
+    let _ = writeln!(out, "0 {count}");
+    for id in 0..count {
+        match offsets[id] {
+            Some(off) => {
+                let _ = write!(out, "{off:010} 00000 n \n");
+            }
+            None => {
+                let _ = write!(out, "{:010} 65535 f \n", next_free[id]);
+            }
+        }
+    }
+    out.extend_from_slice(trailer);
+    if !out.ends_with(b"\n") {
+        out.push(b'\n');
+    }
+    let _ = write!(out, "startxref\n{xref_offset}\n%%EOF\n");
+}
+
+fn try_postprocess_pdf(pdf: &[u8]) -> Option<Vec<u8>> {
+    // 1-3. Cut the file into its objects.
+    let PdfParts {
+        header,
+        objects: live,
+        trailer,
+        count,
+    } = split_pdf(pdf)?;
 
     struct Obj<'a> {
         id: usize,
@@ -1176,9 +1256,7 @@ fn try_postprocess_pdf(pdf: &[u8]) -> Option<Vec<u8>> {
     }
 
     let mut objs = Vec::with_capacity(live.len());
-    for (idx, &(id, off)) in live.iter().enumerate() {
-        let end = live.get(idx + 1).map_or(xref_offset, |&(_, next)| next);
-        let raw = &pdf[off..end];
+    for &(id, raw) in &live {
         let (hdr_id, a) = parse_ascii_usize(raw, 0)?;
         let b = skip_pdf_ws(raw, a);
         let (hdr_gen, c) = parse_ascii_usize(raw, b)?;
@@ -1271,35 +1349,10 @@ fn try_postprocess_pdf(pdf: &[u8]) -> Option<Vec<u8>> {
             rewrite_pdf_refs(obj.raw, &remap, &mut out);
         }
     }
-    if !out.ends_with(b"\n") {
-        out.push(b'\n');
-    }
-    let new_xref_offset = out.len();
-
-    // PDF 32000-1 §7.5.4: free entries form a singly linked list starting at object 0.
-    let free_ids: Vec<usize> = (0..count).filter(|&i| new_offsets[i].is_none()).collect();
-    let mut next_free = vec![0usize; count];
-    for pair in free_ids.windows(2) {
-        next_free[pair[0]] = pair[1];
-    }
-
-    let _ = writeln!(out, "xref");
-    let _ = writeln!(out, "0 {count}");
-    for id in 0..count {
-        match new_offsets[id] {
-            Some(off) => {
-                let _ = write!(out, "{off:010} 00000 n \n");
-            }
-            None => {
-                let _ = write!(out, "{:010} 65535 f \n", next_free[id]);
-            }
-        }
-    }
-    rewrite_pdf_refs(trailer, &remap, &mut out);
-    if !out.ends_with(b"\n") {
-        out.push(b'\n');
-    }
-    let _ = write!(out, "startxref\n{new_xref_offset}\n%%EOF\n");
+    // The trailer's references may point at objects that were merged away.
+    let mut new_trailer = Vec::with_capacity(trailer.len());
+    rewrite_pdf_refs(trailer, &remap, &mut new_trailer);
+    finish_pdf(&mut out, &new_offsets, &new_trailer);
     Some(out)
 }
 
@@ -1719,6 +1772,22 @@ mod tests {
                 (shot.width, shot.height)
             );
         }
+    }
+
+    /// Without the subsetter Skia embeds the whole font file: 430 KB for one line of Arial,
+    /// 28 MB when a wide space falls back to a CJK font.
+    #[test]
+    fn an_embedded_font_holds_only_the_glyphs_the_page_uses() {
+        let html = "<!doctype html><html><head><meta charset=\"utf-8\"><style>html,body{margin:0;\
+                    width:1920px;height:1080px}</style></head><body><p style=\"font:40px Arial,\
+                    'Liberation Sans','DejaVu Sans',sans-serif\">Home Plans Contact</p></body></html>";
+        let mut doc = ArtboardDoc::from_html(html.to_owned(), None, [1920, 1080], 1.0).unwrap();
+        let pdf = export_deck_pdf_bytes(&mut [&mut doc]).unwrap();
+        assert!(
+            pdf.len() < 150_000,
+            "one line of text made a {} byte PDF: is the font embedded whole?",
+            pdf.len()
+        );
     }
 
     #[test]

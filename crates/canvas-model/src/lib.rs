@@ -23,7 +23,10 @@ pub use presence::{
     AGENT_PALETTE, DEFAULT_CLAIM_TTL_MS, MESSAGE_CAPACITY, PresenceHub, agent_color, now_ms,
     sanitize_agent_name,
 };
-pub use store::{AREA_INSET, AREA_TAB, Store, find_area, find_card, safe_name};
+pub use store::{
+    AREA_INSET, AREA_TAB, SNAPSHOT_AFTER_LOSING, SNAPSHOTS_KEPT, Store, find_area, find_card,
+    safe_name,
+};
 pub use types::*;
 
 #[cfg(test)]
@@ -688,6 +691,78 @@ mod tests {
             assert!(text.contains("\"htmlPath\": \"slides/01.html\""));
             let media = store.media_dir("deck").unwrap();
             assert!(media.is_dir() && media.ends_with("projects/deck/media"));
+        }
+
+        #[test]
+        fn a_save_that_loses_many_cards_keeps_the_board_it_replaces() {
+            let root = TempRoot::new();
+            let store = root.store();
+            let mut board = Board::default();
+            for i in 0..5 {
+                board.cards.push(card(
+                    CardKind::Note,
+                    f64::from(i) * 300.0,
+                    0.0,
+                    260.0,
+                    140.0,
+                ));
+            }
+            store.save("deck", &board).unwrap();
+            assert!(store.snapshots("deck").unwrap().is_empty());
+
+            // Losing one card of five is an ordinary edit: no snapshot.
+            let first = board.cards[0].id.clone();
+            store.delete_cards("deck", &[first], None).unwrap();
+            assert!(store.snapshots("deck").unwrap().is_empty());
+
+            // Losing the other four at once keeps the board as it was just before.
+            let four_left = store.get("deck").unwrap();
+            store
+                .delete_cards("deck", &[], Some(CardKind::Note))
+                .unwrap();
+            assert!(store.get("deck").unwrap().cards.is_empty());
+            let snapshots = store.snapshots("deck").unwrap();
+            assert_eq!(snapshots.len(), 1);
+            let kept: Board =
+                serde_json::from_str(&fs::read_to_string(&snapshots[0]).unwrap()).unwrap();
+            assert_eq!(kept, four_left);
+
+            // The snapshot is what board.restore needs to put everything back.
+            store
+                .restore("deck", kept.cards, kept.edges, false, &[])
+                .unwrap();
+            assert_eq!(store.get("deck").unwrap().cards.len(), 4);
+
+            // Only the newest snapshots are kept.
+            for _ in 0..(SNAPSHOTS_KEPT + 3) {
+                store.save("deck", &four_left).unwrap();
+                store.save("deck", &Board::default()).unwrap();
+            }
+            assert_eq!(store.snapshots("deck").unwrap().len(), SNAPSHOTS_KEPT);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn an_unreadable_board_names_the_file() {
+            use std::os::unix::fs::PermissionsExt;
+            let root = TempRoot::new();
+            let store = root.store();
+            store.save("deck", &Board::default()).unwrap();
+            let file = store.board_path("deck").unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::read_to_string(&file).is_ok() {
+                return; // running as root: nothing is unreadable
+            }
+            let error = store.get("deck").unwrap_err();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+            match &error {
+                ModelError::IoAt { path, source } => {
+                    assert_eq!(path, &file);
+                    assert_eq!(source.kind(), std::io::ErrorKind::PermissionDenied);
+                }
+                other => panic!("expected IoAt, got {other:?}"),
+            }
+            assert!(error.to_string().contains("board.json"));
         }
 
         #[test]

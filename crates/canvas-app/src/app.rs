@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -121,36 +121,82 @@ enum SaveJob {
     ArtboardWritten { path: PathBuf, revision: String },
 }
 
-fn spawn_saver(state: Arc<AppState>, project: String, root: PathBuf) -> Sender<SaveJob> {
+/// Why the board is not on disk right now (`None` when the last save went through). Written
+/// by the saver thread, read by the app, which keeps it on screen until a save succeeds.
+pub type SaveHealth = Arc<Mutex<Option<String>>>;
+
+/// How long the saver waits before trying a failed save again.
+const SAVE_RETRY: Duration = Duration::from_secs(5);
+
+fn spawn_saver(
+    state: Arc<AppState>,
+    project: String,
+    root: PathBuf,
+    health: SaveHealth,
+    wake: impl Fn() + Send + 'static,
+) -> Sender<SaveJob> {
     let (tx, rx) = mpsc::channel::<SaveJob>();
     let spawned = std::thread::Builder::new()
         .name("canvas-board-saver".into())
         .spawn(move || {
-            while let Ok(first) = rx.recv() {
-                let mut jobs: Vec<SaveJob> = vec![first];
+            // A board save that failed: kept and tried again until it goes through, so an edit
+            // made while the disk refused us is not lost when access comes back.
+            let mut failed: Option<(Board, Board)> = None;
+            loop {
+                let first = if failed.is_some() {
+                    match rx.recv_timeout(SAVE_RETRY) {
+                        Ok(job) => Some(job),
+                        Err(RecvTimeoutError::Timeout) => None,
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                } else {
+                    match rx.recv() {
+                        Ok(job) => Some(job),
+                        Err(_) => break,
+                    }
+                };
+                let mut jobs: Vec<SaveJob> = first.into_iter().collect();
                 jobs.extend(rx.try_iter());
                 // Coalesce queued board saves using the oldest queued `base` and newest queued
                 // `local` so rapid back-to-back edits (e.g. delete then immediate Cmd+Z before
-                // the disk echo returns) keep the exact net diff against disk.
-                let oldest_base = jobs.iter().find_map(|job| match job {
-                    SaveJob::Board { base, .. } => Some(base.clone()),
-                    SaveJob::ArtboardWritten { .. } => None,
+                // the disk echo returns) keep the exact net diff against disk. A save that
+                // failed earlier has the oldest base of all.
+                let mut retry = failed.take();
+                let oldest_base = retry.as_ref().map(|(base, _)| base.clone()).or_else(|| {
+                    jobs.iter().find_map(|job| match job {
+                        SaveJob::Board { base, .. } => Some(base.clone()),
+                        SaveJob::ArtboardWritten { .. } => None,
+                    })
                 });
                 let newest_board = jobs
                     .iter()
                     .rposition(|job| matches!(job, SaveJob::Board { .. }));
+                let save = |base: Board, local: Board| -> Option<(Board, Board)> {
+                    let result = persist_board(&state, &project, &base, &local);
+                    let error = result.as_ref().err().map(ToString::to_string);
+                    let mut slot = health.lock().unwrap_or_else(PoisonError::into_inner);
+                    if *slot != error {
+                        *slot = error;
+                        drop(slot);
+                        wake();
+                    }
+                    result.is_err().then_some((base, local))
+                };
                 for (i, job) in jobs.into_iter().enumerate() {
                     match job {
                         SaveJob::Board { base, local } => {
                             if Some(i) == newest_board {
-                                let effective_base = oldest_base.as_ref().unwrap_or(&base);
-                                persist_board(&state, &project, effective_base, &local);
+                                retry = None; // this newer board holds everything it held
+                                failed = save(oldest_base.clone().unwrap_or(base), local);
                             }
                         }
                         SaveJob::ArtboardWritten { path, revision } => {
                             announce_artboard_write(&state, &project, &root, &path, &revision);
                         }
                     }
+                }
+                if let Some((base, local)) = retry {
+                    failed = save(base, local);
                 }
             }
         });
@@ -160,15 +206,21 @@ fn spawn_saver(state: Arc<AppState>, project: String, root: PathBuf) -> Sender<S
     tx
 }
 
-fn persist_board(state: &AppState, project: &str, base: &Board, local: &Board) {
+fn persist_board(
+    state: &AppState,
+    project: &str,
+    base: &Board,
+    local: &Board,
+) -> Result<(), canvas_model::ModelError> {
     let result = state.store.transact(project, |disk| {
         let merged = merge_board(base, local, disk);
         *disk = merged;
         Ok(())
     });
-    if let Err(error) = result {
+    if let Err(error) = &result {
         tracing::error!(%error, "saving the board failed");
     }
+    result
 }
 
 fn announce_artboard_write(
@@ -478,6 +530,10 @@ pub struct CanvasApp {
     workspace: PathBuf,
     events: Receiver<BoardEvent>,
     saver: Sender<SaveJob>,
+    /// Shared with the saver thread: why the board is not on disk, if it is not.
+    save_health: SaveHealth,
+    /// The failure currently shown; stays up until a save goes through.
+    save_error: Option<String>,
     fatal: Arc<Mutex<Option<AppError>>>,
 
     window: Option<Box<dyn Window>>,
@@ -581,6 +637,11 @@ impl CanvasApp {
             let proxy = proxy.clone();
             move || proxy.wake_up()
         });
+        let save_health: SaveHealth = Arc::new(Mutex::new(None));
+        let wake_for_saver = {
+            let proxy = proxy.clone();
+            move || proxy.wake_up()
+        };
         spawn_event_bridge(
             &runtime,
             Arc::clone(&state),
@@ -597,6 +658,8 @@ impl CanvasApp {
             Arc::clone(&state),
             config.project.clone(),
             workspace.clone(),
+            Arc::clone(&save_health),
+            wake_for_saver,
         );
         tracing::info!(
             url = %server_url,
@@ -616,6 +679,8 @@ impl CanvasApp {
             workspace,
             events,
             saver,
+            save_health,
+            save_error: None,
             fatal: Arc::new(Mutex::new(None)),
             window: None,
             metal: None,
@@ -728,6 +793,44 @@ impl CanvasApp {
     fn sync_manager(&mut self) {
         if std::mem::take(&mut self.board_dirty) {
             self.manager.sync_board_cards(&self.board, &self.workspace);
+        }
+    }
+
+    /// Picks up what the saver thread reports. A failed save stays on screen until one goes
+    /// through; the saver keeps retrying, so nothing typed or moved meanwhile is lost.
+    fn sync_save_health(&mut self) {
+        let now = self
+            .save_health
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if now == self.save_error {
+            return;
+        }
+        let recovered = self.save_error.is_some() && now.is_none();
+        self.save_error = now;
+        if recovered {
+            self.toast("Board saved");
+            self.retry_failed_loads();
+        }
+        self.request_redraw();
+    }
+
+    /// Tries again every artboard and image that could not be read (after access to the
+    /// folder came back, or the window was brought to the front again).
+    fn retry_failed_loads(&mut self) {
+        if self.manager.forget_failures() {
+            self.board_dirty = true;
+            self.request_redraw();
+        }
+    }
+
+    /// The status pill: a passing toast, or the save failure for as long as it lasts.
+    fn status_text(&self) -> Option<String> {
+        match (&self.toast, &self.save_error) {
+            (Some((text, _)), _) => Some(text.clone()),
+            (None, Some(error)) => Some(format!("Not saved, retrying: {error}")),
+            (None, None) => None,
         }
     }
 
@@ -2382,6 +2485,7 @@ impl CanvasApp {
             .card_editor
             .as_ref()
             .map(|open| (open, open.editor.display_text()));
+        let status_text = self.status_text();
         let scene = SceneState {
             board: &self.board,
             camera: self.interaction.camera,
@@ -2418,7 +2522,7 @@ impl CanvasApp {
             card_images: self.manager.card_images(),
             project_name: &self.config.project,
             fps: self.fps,
-            status_toast: self.toast.as_ref().map(|(text, _)| text.as_str()),
+            status_toast: status_text.as_deref(),
             fast_camera,
             pdf_menu_open: self.pdf_menu_open,
             pdf_selected_only: self.pdf_selected_only,
@@ -2825,6 +2929,7 @@ impl CanvasApp {
             "agents": self.agents,
             "claims": self.claims,
             "toast": self.toast.as_ref().map(|(t, _)| t),
+            "save_error": self.save_error,
             "cards": cards,
             "hud_targets": hud_targets,
         })
@@ -2942,6 +3047,7 @@ impl ApplicationHandler for CanvasApp {
         if self.raster_pool.has_results() {
             self.request_redraw();
         }
+        self.sync_save_health();
         self.drain_events();
         self.drain_qa(event_loop);
     }
@@ -3046,6 +3152,10 @@ impl ApplicationHandler for CanvasApp {
             }
             WindowEvent::KeyboardInput { event, .. } => self.on_key(event),
             WindowEvent::Ime(ime) => self.on_ime(ime),
+            WindowEvent::Focused(true) => {
+                // Coming back from System Settings after giving access back: try again.
+                self.retry_failed_loads();
+            }
             WindowEvent::Focused(false) => {
                 self.modifiers = ModifiersState::empty();
                 self.interaction.set_modifiers(false, false, false);
@@ -3254,7 +3364,7 @@ mod tests {
                 Some("codex"),
             )
             .unwrap();
-        persist_board(&state, "saver", &base, &local);
+        persist_board(&state, "saver", &base, &local).unwrap();
         let saved = state.store.get("saver").unwrap();
         let texts: Vec<Option<&str>> = saved.cards.iter().map(|c| c.text.as_deref()).collect();
         assert_eq!(saved.cards.len(), 3, "{texts:?}");
@@ -3281,6 +3391,67 @@ mod tests {
         }
         assert!(reloaded, "agents were told about the write");
 
+        drop(state);
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saver_keeps_an_edit_through_a_refused_save_and_writes_it_when_access_returns() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("canvas-app-retry-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let server = canvas_server::CanvasServer::new(ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            data_dir: dir.join(".canvas-data"),
+            workspace_dir: None,
+            default_project: "retry".into(),
+            ..ServerConfig::default()
+        })
+        .unwrap();
+        let state = server.state();
+        state.store.save("retry", &Board::default()).unwrap();
+        let file = state.store.board_path("retry").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_to_string(&file).is_ok() {
+            return; // running as root: nothing is unreadable
+        }
+
+        let health: SaveHealth = Arc::new(Mutex::new(None));
+        let (woke_tx, woke) = mpsc::channel::<()>();
+        let saver = spawn_saver(
+            Arc::clone(&state),
+            "retry".into(),
+            dir.clone(),
+            Arc::clone(&health),
+            move || {
+                let _ = woke_tx.send(());
+            },
+        );
+        let base = Board::default();
+        let mut local = base.clone();
+        local
+            .add_card(CardAddInput::new(CardKind::Note).with_text("kept"), None)
+            .unwrap();
+        saver.send(SaveJob::Board { base, local }).unwrap();
+
+        // The save is refused: the app is told why, with the file named.
+        woke.recv_timeout(Duration::from_secs(10)).unwrap();
+        let error = health.lock().unwrap().clone().expect("a save error");
+        assert!(error.contains("board.json"), "{error}");
+
+        // Access comes back: the saver writes the same edit without being asked again.
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        woke.recv_timeout(SAVE_RETRY + Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(*health.lock().unwrap(), None);
+        let saved = state.store.get("retry").unwrap();
+        assert_eq!(saved.cards.len(), 1);
+        assert_eq!(saved.cards[0].text.as_deref(), Some("kept"));
+
+        drop(saver);
         drop(state);
         drop(server);
         let _ = std::fs::remove_dir_all(&dir);

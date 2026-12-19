@@ -534,6 +534,13 @@ pub enum ModelError {
     },
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    /// An I/O error on a known file or folder, so the message can name it.
+    #[error("I/O error at {}: {source}", path.display())]
+    IoAt {
+        path: std::path::PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("Invalid board JSON: {0}")]
     Json(#[from] serde_json::Error),
 }

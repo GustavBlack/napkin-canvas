@@ -385,6 +385,92 @@ async fn health_errors_and_local_only_guard() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_a_whole_kind_has_to_be_asked_for() {
+    let h = Harness::start().await;
+    for text in ["one", "two", "three"] {
+        h.ok("card.add", None, json!({ "kind": "note", "text": text }))
+            .await;
+    }
+    let cards = |board: &Value| board["cards"].as_array().unwrap().len();
+    let before = cards(&h.ok("board.get", None, json!({})).await);
+
+    // No card named: neither an empty list nor a bare kind may take the whole kind with it.
+    for body in [
+        json!({ "kind": "note" }),
+        json!({ "ids": [], "kind": "note" }),
+        json!({ "ids": [], "kind": "artboard" }),
+    ] {
+        let (status, error) = h.call("card.delete", None, body.clone()).await;
+        assert_eq!(status, 400, "{body}: {error}");
+        assert!(error["error"].as_str().unwrap().contains("all"), "{error}");
+    }
+    let board = h.ok("board.get", None, json!({})).await;
+    assert_eq!(cards(&board), before);
+    let disk: Value = serde_json::from_str(
+        &std::fs::read_to_string(h.root.join("data/projects/deck/board.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        disk.get("excludedArtboards")
+            .is_none_or(|list| list == &json!([])),
+        "no artboard was excluded: {disk}"
+    );
+
+    // Asked for in so many words, it works, and the board it replaced is kept as a snapshot.
+    let deleted = h
+        .ok("card.delete", None, json!({ "kind": "note", "all": true }))
+        .await;
+    assert_eq!(deleted["ids"].as_array().unwrap().len(), 3);
+    assert_eq!(cards(&h.ok("board.get", None, json!({})).await), before - 3);
+    let snapshots: Vec<_> = std::fs::read_dir(h.root.join("data/projects/deck/backups"))
+        .unwrap()
+        .collect();
+    assert_eq!(snapshots.len(), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_board_the_system_will_not_let_us_read_says_which_file_and_why() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = Harness::start().await;
+    h.ok("card.add", None, json!({ "kind": "note", "text": "kept" }))
+        .await;
+    let file = h.root.join("data/projects/deck/board.json");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_to_string(&file).is_ok() {
+        return; // running as root: nothing is unreadable
+    }
+    let (status, error) = h.call("board.get", None, json!({})).await;
+    let (update_status, update_error) = h
+        .call("card.add", None, json!({ "kind": "note", "text": "lost?" }))
+        .await;
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    assert_eq!(status, 500, "{error}");
+    assert_eq!(error["code"], "permission_denied");
+    assert!(error["path"].as_str().unwrap().ends_with("board.json"));
+    assert!(error["error"].as_str().unwrap().contains("board.json"));
+    assert!(
+        error["hint"]
+            .as_str()
+            .unwrap()
+            .contains("Privacy & Security")
+    );
+    assert_eq!(update_status, 500);
+    assert_eq!(update_error["code"], "permission_denied");
+
+    // Once access is back the board is as it was.
+    let board = h.ok("board.get", None, json!({})).await;
+    assert!(
+        board["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|card| card["text"] == "kept")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn board_cards_edges_restore_and_draw() {
     let h = Harness::start().await;
     let board = h.board().await;

@@ -1417,6 +1417,9 @@ struct DeleteInput {
     #[serde(default)]
     ids: Vec<String>,
     kind: Option<CardKind>,
+    /// Must be true to delete every card of `kind` (no `id`/`ids` given).
+    #[serde(default)]
+    all: bool,
 }
 
 async fn card_delete(ctx: &Ctx, input: DeleteInput) -> Result<Value, ServerError> {
@@ -1430,13 +1433,34 @@ async fn card_delete(ctx: &Ctx, input: DeleteInput) -> Result<Value, ServerError
             "Pass at least one of id, ids or kind",
         ));
     }
-    ctx.store(move |store, project, _| {
+    // A request that names no card would otherwise take every card of the kind with it. An
+    // empty `ids` is easy to send by accident (a lost selection, a retry after a reconnect),
+    // so wiping a whole kind has to be asked for in so many words.
+    if ids.is_empty() && !input.all {
+        return Err(ServerError::bad_request(
+            "This would delete every card of that kind. Pass ids to delete specific cards, or \
+             \"all\": true to delete them all",
+        ));
+    }
+    ctx.store(move |store, project, agent| {
         store.transact(project, |board| {
             let before = board.clone();
             let gone = board.delete_cards(&ids, kind);
             if gone.is_empty() && !ids.is_empty() && kind.is_none() {
                 return Err(ModelError::CardNotFound(ids.join(", ")));
             }
+            tracing::info!(
+                project,
+                agent = agent.unwrap_or("-"),
+                asked = ?ids,
+                kind = ?kind,
+                deleted = gone.len(),
+                cards_before = before.cards.len(),
+                cards_after = board.cards.len(),
+                excluded_before = before.excluded_artboards.len(),
+                excluded_after = board.excluded_artboards.len(),
+                "card.delete"
+            );
             let cards: Vec<Card> = before
                 .cards
                 .into_iter()
@@ -1493,7 +1517,16 @@ struct RestoreInput {
 
 async fn board_restore(ctx: &Ctx, input: RestoreInput) -> Result<Value, ServerError> {
     let restored = ctx
-        .store(move |store, project, _| {
+        .store(move |store, project, agent| {
+            tracing::info!(
+                project,
+                agent = agent.unwrap_or("-"),
+                cards = input.cards.len(),
+                edges = input.edges.len(),
+                replace = input.replace,
+                unlink = input.unlink.len(),
+                "board.restore"
+            );
             store.restore(
                 project,
                 input.cards,

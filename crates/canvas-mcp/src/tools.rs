@@ -451,11 +451,12 @@ fn describe(name: &str) -> Spec {
         ),
         "card_delete" => spec(
             "Delete cards",
-            "Delete cards and the arrows attached to them: one id (or code), several ids, or every card of one kind. Pass at least one of id, ids or kind. Files on disk are never touched. Removing an artboard card excludes its file from workspace auto-resync until you explicitly put it back with artboard_open, card_add, or board_restore. Keep the returned cards and edges if you may want board_restore.",
+            "Delete cards and the arrows attached to them: one id (or code), several ids, or, with all:true, every card of one kind. Pass id or ids; kind alone deletes nothing unless all is true. Files on disk are never touched. Removing an artboard card excludes its file from workspace auto-resync until you explicitly put it back with artboard_open, card_add, or board_restore. Keep the returned cards and edges if you may want board_restore.",
             vec![
                 ("id", id(CARD_REF)),
                 ("ids", list(id(CARD_REF), 1, 500, "Several card ids or codes.")),
-                ("kind", one_of(KINDS, "Delete every card of this kind.")),
+                ("kind", one_of(KINDS, "Only delete cards of this kind. With no id/ids it means every card of this kind, and then all must be true.")),
+                ("all", boolean("Required to delete every card of a kind (kind given, no id/ids).")),
             ],
             &[],
         )

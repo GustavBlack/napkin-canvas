@@ -47,6 +47,18 @@
 
   const STORAGE_THEME = "napkin_canvas_theme";
   const STORAGE_AGENT = "napkin_canvas_agent_name";
+  const STORAGE_UNSAVED = "napkin_canvas_unsaved_";
+  // Requests that only read, or that change nothing on disk: a failure here is not a lost save.
+  const READ_OPS = new Set([
+    "board.get",
+    "artboard.inspect",
+    "artboard.tree",
+    "projects.list",
+    "selection.set",
+    "selection.get",
+  ]);
+  const SAVE_RETRY_MS = 15000;
+  const RENDER_RETRY_MS = 5000;
   const MIN_ZOOM = 0.08;
   const MAX_ZOOM = 4.0;
   const SVG_NS = "http://www.w3.org/2000/svg";
@@ -102,6 +114,13 @@
     deletingIds: new Set(),
     cardDom: new Map(),
     cursorDom: new Map(),
+    // Save health. `unsaved` holds card positions that are on screen but not on disk.
+    sseStatus: "reconnecting",
+    unsaved: new Map(), // cardId -> { id, patch, at }
+    saveError: null, // why the last save failed: { message, path, hint }
+    loadError: null, // why the board could not be loaded
+    retryingSaves: false,
+    saveRetryTimer: null,
   };
 
   // =========================================================================
@@ -149,6 +168,12 @@
     toastDot: document.getElementById("toast-dot"),
     toastAgent: document.getElementById("toast-agent"),
     toastText: document.getElementById("toast-text"),
+    saveBanner: document.getElementById("save-banner"),
+    saveBannerTitle: document.getElementById("save-banner-title"),
+    saveBannerDetail: document.getElementById("save-banner-detail"),
+    saveBannerRetry: document.getElementById("save-banner-retry"),
+    saveBannerCopy: document.getElementById("save-banner-copy"),
+    saveBannerDiscard: document.getElementById("save-banner-discard"),
 
     toolButtons: Array.from(document.querySelectorAll(".tool-btn")),
     btnZoomOut: document.getElementById("btn-zoom-out"),
@@ -488,8 +513,22 @@
   }
 
   function setConnStatus(status) {
-    dom.connStatus.classList.remove("is-reconnecting", "is-offline");
-    if (status === "live") {
+    state.sseStatus = status;
+    renderConnStatus();
+  }
+
+  // The pill says "live" only when the event stream is up AND nothing is waiting to be saved:
+  // a healthy connection must not hide a save that failed.
+  function renderConnStatus() {
+    const status = state.sseStatus;
+    dom.connStatus.classList.remove("is-reconnecting", "is-offline", "is-unsaved");
+    if (state.loadError) {
+      dom.connStatus.classList.add("is-offline");
+      dom.connLabel.textContent = "board not loaded";
+    } else if (state.unsaved.size > 0 || state.saveError) {
+      dom.connStatus.classList.add("is-unsaved");
+      dom.connLabel.textContent = "not saved";
+    } else if (status === "live") {
       dom.connLabel.textContent = "live";
     } else if (status === "reconnecting") {
       dom.connStatus.classList.add("is-reconnecting");
@@ -564,13 +603,278 @@
   async function apiPost(op, body, projectOverride) {
     const proj = projectOverride !== undefined ? projectOverride : state.project;
     const qs = proj ? `?project=${encodeURIComponent(proj)}` : "";
-    const res = await fetch(`/api/${op}${qs}`, {
+    const writes = !READ_OPS.has(op);
+    try {
+      const res = await fetch(`/api/${op}${qs}`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: buildHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify(body || {}),
+      });
+      const data = await parseResponse(res);
+      if (writes) noteSaveSucceeded();
+      return data;
+    } catch (err) {
+      // A rejected request (4xx) is an answer; a 5xx or no answer at all is a save that did
+      // not happen, and that must stay visible.
+      if (writes && !(err instanceof ApiError && err.status < 500)) {
+        noteSaveFailed(err);
+      }
+      throw err;
+    }
+  }
+
+  // =========================================================================
+  // Save health: failed saves stay visible, survive a reload, and can be retried
+  // =========================================================================
+
+  function errorInfo(err) {
+    const body = err && err.body && typeof err.body === "object" ? err.body : {};
+    const reached = err instanceof ApiError;
+    return {
+      message: reached
+        ? err.message || "The server could not complete the request."
+        : "The server could not be reached.",
+      path: typeof body.path === "string" ? body.path : null,
+      hint: typeof body.hint === "string" ? body.hint : null,
+    };
+  }
+
+  function errorDetail(info) {
+    if (!info) return "";
+    const lines = [info.message];
+    if (info.path && !info.message.includes(info.path)) lines.push(info.path);
+    if (info.hint) lines.push(info.hint);
+    return lines.join("\n");
+  }
+
+  function noteSaveFailed(err) {
+    state.saveError = errorInfo(err);
+    renderSaveHealth();
+  }
+
+  function noteSaveSucceeded() {
+    if (!state.saveError) return;
+    if (state.unsaved.size === 0) {
+      state.saveError = null;
+      renderSaveHealth();
+    } else {
+      // Saving works again: send what was held back.
+      retryUnsaved();
+    }
+  }
+
+  function unsavedKey(project) {
+    return STORAGE_UNSAVED + project;
+  }
+
+  function persistUnsaved() {
+    try {
+      const key = unsavedKey(state.project);
+      if (state.unsaved.size === 0) {
+        localStorage.removeItem(key);
+      } else {
+        localStorage.setItem(key, JSON.stringify(Array.from(state.unsaved.values())));
+      }
+    } catch (_) {
+      // storage unavailable: the edits still live in this tab
+    }
+  }
+
+  // Unsaved positions from an earlier visit to this project (a reload, a crashed tab).
+  function loadStoredUnsaved() {
+    state.unsaved = new Map();
+    try {
+      const list = safeJsonParse(localStorage.getItem(unsavedKey(state.project)) || "");
+      if (!Array.isArray(list)) return;
+      for (const entry of list) {
+        if (entry && typeof entry.id === "string" && entry.patch && typeof entry.patch === "object") {
+          state.unsaved.set(entry.id, { id: entry.id, patch: entry.patch, at: entry.at || 0 });
+        }
+      }
+    } catch (_) {
+      // ignore storage errors
+    }
+  }
+
+  // Lays unsaved positions over a board that just came from the server, so a reload or a live
+  // update never silently puts a card back where the disk still has it.
+  function applyUnsavedTo(cards) {
+    if (state.unsaved.size === 0) return;
+    const byId = new Map(cards.map((card) => [card.id, card]));
+    let dropped = false;
+    for (const [id, entry] of Array.from(state.unsaved.entries())) {
+      const card = byId.get(id);
+      if (card) {
+        Object.assign(card, entry.patch);
+      } else {
+        // The card is gone on the server; there is nothing left to save.
+        state.unsaved.delete(id);
+        dropped = true;
+      }
+    }
+    if (dropped) persistUnsaved();
+  }
+
+  // Sends a card's new position; a failure keeps it queued, marked and stored.
+  function saveCardLayout(id, patch) {
+    const held = state.unsaved.get(id);
+    const merged = Object.assign({}, held ? held.patch : null, patch);
+    const entry = { id, patch: merged, at: Date.now() };
+    return apiPost("card.update", Object.assign({ id }, merged))
+      .then(() => {
+        if (state.unsaved.get(id) === entry || state.unsaved.get(id) === held) {
+          state.unsaved.delete(id);
+          persistUnsaved();
+        }
+        if (state.unsaved.size === 0) state.saveError = null;
+        renderSaveHealth();
+      })
+      .catch((err) => {
+        if (err instanceof ApiError && err.status < 500) {
+          // The server answered and said no (card deleted, bad value): nothing to retry.
+          state.unsaved.delete(id);
+          persistUnsaved();
+          renderSaveHealth();
+          showToast(err.message || "Could not move card", { color: "var(--danger)" });
+          return;
+        }
+        state.unsaved.set(id, entry);
+        persistUnsaved();
+        renderSaveHealth();
+        scheduleSaveRetry();
+      });
+  }
+
+  function scheduleSaveRetry() {
+    if (state.saveRetryTimer || state.unsaved.size === 0) return;
+    state.saveRetryTimer = setTimeout(() => {
+      state.saveRetryTimer = null;
+      retryUnsaved();
+    }, SAVE_RETRY_MS);
+  }
+
+  async function retryUnsaved() {
+    if (state.retryingSaves || state.unsaved.size === 0) return;
+    state.retryingSaves = true;
+    renderSaveHealth();
+    const project = state.project;
+    try {
+      for (const entry of Array.from(state.unsaved.values())) {
+        if (state.project !== project) return;
+        if (state.unsaved.get(entry.id) !== entry) continue;
+        try {
+          await fetchSave(entry);
+          if (state.unsaved.get(entry.id) === entry) state.unsaved.delete(entry.id);
+        } catch (err) {
+          if (err instanceof ApiError && err.status < 500) {
+            state.unsaved.delete(entry.id);
+          } else {
+            state.saveError = errorInfo(err);
+            break; // the same failure would hit every other card
+          }
+        }
+      }
+    } finally {
+      state.retryingSaves = false;
+      if (state.project === project) {
+        persistUnsaved();
+        if (state.unsaved.size === 0) {
+          state.saveError = null;
+          showToast("All changes saved");
+          retryFailedArtboards();
+        } else {
+          scheduleSaveRetry();
+        }
+        renderSaveHealth();
+      }
+    }
+  }
+
+  // One queued save, without going through the save-health hooks in apiPost (retryUnsaved
+  // does its own bookkeeping).
+  async function fetchSave(entry) {
+    const qs = `?project=${encodeURIComponent(state.project)}`;
+    const res = await fetch(`/api/card.update${qs}`, {
       method: "POST",
       credentials: "same-origin",
       headers: buildHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify(body || {}),
+      body: JSON.stringify(Object.assign({ id: entry.id }, entry.patch)),
     });
     return parseResponse(res);
+  }
+
+  function unsavedLayoutText() {
+    const rows = Array.from(state.unsaved.values()).map((entry) => {
+      const card = getCard(entry.id);
+      return Object.assign(
+        { id: entry.id, code: (card && card.code) || null, title: card ? cardLabel(card) : null },
+        entry.patch
+      );
+    });
+    return JSON.stringify({ project: state.project, unsaved: rows }, null, 2);
+  }
+
+  async function copyUnsavedLayout() {
+    const text = unsavedLayoutText();
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast("Copied the unsaved layout");
+    } catch (_) {
+      window.prompt("Copy the unsaved layout:", text);
+    }
+  }
+
+  function dismissSaveHealth() {
+    if (state.unsaved.size > 0) {
+      const n = state.unsaved.size;
+      const ok = window.confirm(
+        `Discard ${n} unsaved ${n === 1 ? "change" : "changes"}? The cards go back to where they were last saved.`
+      );
+      if (!ok) return;
+      state.unsaved.clear();
+      persistUnsaved();
+      state.saveError = null;
+      renderSaveHealth();
+      loadBoard({ fit: false });
+      return;
+    }
+    state.saveError = null;
+    renderSaveHealth();
+  }
+
+  function renderSaveHealth() {
+    const n = state.unsaved.size;
+    const load = state.loadError;
+    const visible = Boolean(load) || n > 0 || Boolean(state.saveError);
+    dom.saveBanner.classList.toggle("is-hidden", !visible);
+    dom.saveBanner.classList.toggle("is-error", Boolean(load));
+    if (load) {
+      dom.saveBannerTitle.textContent =
+        state.cards.length > 0
+          ? "Could not reload the board. Showing the last version that loaded."
+          : "Could not load the board.";
+      dom.saveBannerDetail.textContent = errorDetail(load);
+    } else if (n > 0) {
+      dom.saveBannerTitle.textContent =
+        n === 1 ? "1 change is not saved" : `${n} changes are not saved`;
+      dom.saveBannerDetail.textContent =
+        errorDetail(state.saveError) ||
+        "These positions were not saved earlier. Retry to save them, or discard them.";
+    } else if (state.saveError) {
+      dom.saveBannerTitle.textContent = "The last change was not saved";
+      dom.saveBannerDetail.textContent = errorDetail(state.saveError);
+    }
+    dom.saveBannerRetry.classList.toggle("is-hidden", !load && n === 0);
+    dom.saveBannerRetry.disabled = state.retryingSaves;
+    dom.saveBannerRetry.textContent = state.retryingSaves ? "Retrying..." : "Retry";
+    dom.saveBannerCopy.classList.toggle("is-hidden", n === 0);
+    dom.saveBannerDiscard.classList.toggle("is-hidden", Boolean(load) && n === 0);
+    dom.saveBannerDiscard.textContent = n > 0 ? "Discard" : "Dismiss";
+    for (const [id, node] of state.cardDom.entries()) {
+      node.classList.toggle("is-unsaved", state.unsaved.has(id));
+    }
+    renderConnStatus();
   }
 
   async function apiAuthPost(path, body) {
@@ -760,11 +1064,12 @@
   async function switchProject(projectName, opts = {}) {
     if (!projectName) return;
     exitArtboardEdit({ silent: true });
+    const sameProject = state.project === projectName && state.cardDom.size > 0;
     state.selectedIds.clear();
     state.deleteUndoStack = [];
     state.deletingIds.clear();
     state.project = projectName;
-    state.hasFittedProject = false;
+    state.hasFittedProject = sameProject && state.hasFittedProject;
     renderProjectSelect();
     updatePdfLink();
 
@@ -776,33 +1081,55 @@
       // ignore
     }
 
-    // Clear existing DOM cards & cursors for clean project swap
-    for (const node of state.cardDom.values()) node.remove();
-    state.cardDom.clear();
-    for (const node of state.cursorDom.values()) node.remove();
-    state.cursorDom.clear();
-    dom.edgesGroup.textContent = "";
-    dom.pinLeaderGroup.textContent = "";
+    if (!sameProject) {
+      // Another project's cards cannot stand in for this one: clear them. Reloading the same
+      // project keeps what is on screen until the new board has actually arrived.
+      for (const node of state.cardDom.values()) node.remove();
+      state.cardDom.clear();
+      for (const node of state.cursorDom.values()) node.remove();
+      state.cursorDom.clear();
+      dom.edgesGroup.textContent = "";
+      dom.pinLeaderGroup.textContent = "";
+      state.cards = [];
+      state.edges = [];
+      state.areas = [];
+      state.saveError = null;
+      loadStoredUnsaved();
+    }
 
+    await loadBoard(opts);
+    connectSse();
+  }
+
+  // Fetches the board. On failure the last board that loaded stays on screen, with the reason
+  // and a Retry in the banner.
+  async function loadBoard(opts = {}) {
+    const project = state.project;
     try {
       const data = await apiPost("board.get", {});
+      if (state.project !== project) return;
+      state.loadError = null;
       state.cards = Array.isArray(data.cards) ? data.cards : [];
       state.edges = Array.isArray(data.edges) ? data.edges : [];
       state.areas = Array.isArray(data.areas) ? data.areas : [];
       state.agents = Array.isArray(data.agents) ? data.agents : [];
       state.claims = Array.isArray(data.claims) ? data.claims : [];
       if (data.selection) state.selection = data.selection;
+      applyUnsavedTo(state.cards);
       renderBoard();
       renderPresence();
       if (opts.fit !== false) {
         fitAll(false);
         state.hasFittedProject = true;
       }
+      retryFailedArtboards();
+      if (state.unsaved.size > 0) scheduleSaveRetry();
+      if (state.sse && state.sse.readyState === EventSource.CLOSED) connectSse();
     } catch (err) {
-      showToast(err.message || "Failed to load board", { color: "var(--danger)" });
+      if (state.project !== project) return;
+      state.loadError = errorInfo(err);
     }
-
-    connectSse();
+    renderSaveHealth();
   }
 
   // =========================================================================
@@ -834,6 +1161,14 @@
     es.addEventListener("error", () => {
       if (state.sse !== es) return;
       setConnStatus("reconnecting");
+      // The browser retries a dropped stream by itself, but gives up for good when the server
+      // answers with an error (for example while the board cannot be read). Try again then.
+      if (es.readyState === EventSource.CLOSED && !state.sseReconnectTimer) {
+        state.sseReconnectTimer = setTimeout(() => {
+          state.sseReconnectTimer = null;
+          if (state.sse === es) connectSse();
+        }, 5000);
+      }
       // Check if session expired when auth is enabled
       if (state.auth.authRequired) {
         apiGet("/api/auth/me")
@@ -861,6 +1196,11 @@
       state.cards = Array.isArray(payload.board.cards) ? payload.board.cards : [];
       state.edges = Array.isArray(payload.board.edges) ? payload.board.edges : [];
       state.areas = Array.isArray(payload.areas) ? payload.areas : [];
+      // A snapshot is the board as saved: positions still waiting to be saved go back on top.
+      applyUnsavedTo(state.cards);
+      if (state.loadError) {
+        state.loadError = null;
+      }
 
       // Prune deleted IDs from selection
       const validIds = new Set(state.cards.map((c) => c.id));
@@ -1139,20 +1479,39 @@
     if (!forceReload && img.dataset.pendingUrl === nextUrl) {
       return;
     }
+    // A render that just failed is not asked for again on every repaint.
+    if (
+      !forceReload &&
+      img.dataset.failedUrl === nextUrl &&
+      Date.now() - Number(img.dataset.failedAt || 0) < RENDER_RETRY_MS
+    ) {
+      return;
+    }
     img.dataset.pendingUrl = nextUrl;
     img.dataset.bucket = String(bucket);
 
+    const loaded = () => {
+      if (img.dataset.pendingUrl !== nextUrl) return;
+      img.dataset.currentUrl = nextUrl;
+      delete img.dataset.pendingUrl;
+      delete img.dataset.failedUrl;
+      frame.classList.remove("is-loading");
+      clearArtboardError(frame);
+    };
+    const failed = () => {
+      if (img.dataset.pendingUrl !== nextUrl) return;
+      // Forget the pending URL, or the same request would be skipped forever.
+      delete img.dataset.pendingUrl;
+      img.dataset.failedUrl = nextUrl;
+      img.dataset.failedAt = String(Date.now());
+      frame.classList.remove("is-loading");
+      showArtboardError(img, frame, card.id, nextUrl);
+    };
+
     if (!img.dataset.currentUrl) {
       frame.classList.add("is-loading");
-      img.onload = () => {
-        if (img.dataset.pendingUrl === nextUrl) {
-          img.dataset.currentUrl = nextUrl;
-          frame.classList.remove("is-loading");
-        }
-      };
-      img.onerror = () => {
-        frame.classList.remove("is-loading");
-      };
+      img.onload = loaded;
+      img.onerror = failed;
       img.src = nextUrl;
       return;
     }
@@ -1162,12 +1521,77 @@
     pre.decoding = "async";
     pre.onload = () => {
       if (img.dataset.pendingUrl === nextUrl) {
+        img.onload = null;
+        img.onerror = null;
         img.src = nextUrl;
-        img.dataset.currentUrl = nextUrl;
-        frame.classList.remove("is-loading");
+        loaded();
       }
     };
+    pre.onerror = failed;
     pre.src = nextUrl;
+  }
+
+  // An artboard that could not be rendered says so on the card, with the server's reason and a
+  // Retry. If an older picture is on screen it stays, under a note that it is out of date.
+  function showArtboardError(img, frame, cardId, url) {
+    let box = frame.querySelector(".artboard-error");
+    if (!box) {
+      box = document.createElement("div");
+      box.className = "artboard-error";
+      const title = document.createElement("div");
+      title.className = "artboard-error-title";
+      const detail = document.createElement("div");
+      detail.className = "artboard-error-detail";
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.className = "artboard-retry";
+      retry.textContent = "Retry";
+      retry.addEventListener("pointerdown", (e) => e.stopPropagation());
+      retry.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const card = getCard(cardId);
+        if (card) updateArtboardImage(img, frame, card, true);
+      });
+      box.append(title, detail, retry);
+      frame.appendChild(box);
+    }
+    frame.classList.add("is-failed");
+    box.querySelector(".artboard-error-title").textContent = img.dataset.currentUrl
+      ? "Could not refresh this artboard"
+      : "Could not render this artboard";
+    const detail = box.querySelector(".artboard-error-detail");
+    detail.textContent = "";
+    // An <img> cannot say why it failed; ask the same URL for the server's reason.
+    fetch(url, { credentials: "same-origin", headers: buildHeaders() })
+      .then((res) => (res.ok ? null : res.json().catch(() => null)))
+      .then((body) => {
+        if (!box.isConnected || img.dataset.failedUrl !== url) return;
+        if (body && body.error) {
+          detail.textContent = body.code === "permission_denied"
+            ? `${body.error} Access to the file was refused.`
+            : body.error;
+        }
+      })
+      .catch(() => {
+        if (box.isConnected && img.dataset.failedUrl === url) {
+          detail.textContent = "The server could not be reached.";
+        }
+      });
+  }
+
+  function clearArtboardError(frame) {
+    frame.classList.remove("is-failed");
+    const box = frame.querySelector(".artboard-error");
+    if (box) box.remove();
+  }
+
+  function retryFailedArtboards() {
+    for (const [id, node] of state.cardDom.entries()) {
+      const frame = node.querySelector(".artboard-frame.is-failed");
+      const img = node.querySelector(".artboard-img");
+      const card = getCard(id);
+      if (frame && img && card) updateArtboardImage(img, frame, card, true);
+    }
   }
 
   // =========================================================================
@@ -3068,9 +3492,7 @@
           card.y = ny;
           renderBoard();
         }
-        apiPost("card.update", { id: g.cardId, x: nx, y: ny }).catch((err) => {
-          showToast(err.message || "Could not move card", { color: "var(--danger)" });
-        });
+        saveCardLayout(g.cardId, { x: nx, y: ny });
       } else {
         handleCardTapOrDoubleTap(g.cardId, e.clientX, e.clientY);
       }
@@ -3402,6 +3824,23 @@
       updateViewportCursor();
     });
     window.addEventListener("resize", () => applyCamera());
+
+    // Save health
+    dom.saveBannerRetry.addEventListener("click", () => {
+      if (state.loadError) {
+        loadBoard({ fit: !state.hasFittedProject });
+      } else {
+        retryUnsaved();
+      }
+    });
+    dom.saveBannerCopy.addEventListener("click", copyUnsavedLayout);
+    dom.saveBannerDiscard.addEventListener("click", dismissSaveHealth);
+    window.addEventListener("beforeunload", (e) => {
+      if (state.unsaved.size === 0) return;
+      // Positions are kept in localStorage too, but leaving should still be a choice.
+      e.preventDefault();
+      e.returnValue = "";
+    });
   }
 
   function init() {

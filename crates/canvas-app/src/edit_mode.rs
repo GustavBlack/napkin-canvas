@@ -688,6 +688,14 @@ impl ArtboardManager {
         self.cache.invalidate(card_id);
     }
 
+    /// Forgets every remembered load failure so the next board sync tries those files again.
+    /// Returns whether there was anything to forget.
+    pub fn forget_failures(&mut self) -> bool {
+        let any = !self.failures.is_empty();
+        self.failures.clear();
+        any
+    }
+
     fn forget_card(&mut self, card_id: &str) {
         self.drop_artboard(card_id);
         self.card_images.remove(card_id);

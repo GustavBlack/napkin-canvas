@@ -746,11 +746,83 @@ impl Board {
 
 type Listener = Box<dyn Fn(&str, &Board) + Send + Sync>;
 
+fn io_at(path: &Path, source: std::io::Error) -> ModelError {
+    ModelError::IoAt {
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+/// True when saving `after` over `before` drops enough cards to be worth a snapshot.
+fn loses_many_cards(before: &Board, after: &Board) -> bool {
+    let kept: HashSet<&str> = after.cards.iter().map(|card| card.id.as_str()).collect();
+    let lost = before
+        .cards
+        .iter()
+        .filter(|card| !kept.contains(card.id.as_str()))
+        .count();
+    lost >= SNAPSHOT_AFTER_LOSING || (lost > 0 && after.cards.is_empty())
+}
+
+/// Keeps the current `board.json` under `backups/` before it is replaced. Best effort: a
+/// snapshot that cannot be made never stops the save.
+fn keep_snapshot(dir: &Path, file: &Path) {
+    let backups = dir.join("backups");
+    if !file.is_file() || fs::create_dir_all(&backups).is_err() {
+        return;
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis());
+    let mut target = backups.join(format!("board-{stamp:013}.json"));
+    let mut again = 1;
+    while target.exists() {
+        target = backups.join(format!("board-{stamp:013}-{again}.json"));
+        again += 1;
+    }
+    if fs::hard_link(file, &target).is_err() && fs::copy(file, &target).is_err() {
+        return;
+    }
+    let files = snapshot_files(&backups);
+    for old in files
+        .iter()
+        .take(files.len().saturating_sub(SNAPSHOTS_KEPT))
+    {
+        let _ = fs::remove_file(old);
+    }
+}
+
+fn snapshot_files(backups: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = fs::read_dir(backups)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("board-") && name.ends_with(".json"))
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// A save that removes at least this many cards keeps the board it replaces as a snapshot.
+pub const SNAPSHOT_AFTER_LOSING: usize = 3;
+/// How many snapshots each project keeps; the oldest go first.
+pub const SNAPSHOTS_KEPT: usize = 20;
+
 /// Projects on disk: `<root>/projects/<project>/board.json` plus a `media/` folder.
 ///
 /// Writes are atomic (a uniquely named `.tmp` file, flushed, then renamed over `board.json`)
-/// and every read-modify-write operation holds one in-process lock, so parallel requests from
-/// many agents never lose each other's edits.
+/// and every read-modify-write operation holds one in-process lock and an advisory file lock
+/// (`<root>/locks/<project>.lock`), so parallel requests from many agents, and from a second
+/// process opened on the same data folder, never lose each other's edits.
+///
+/// A save that removes [`SNAPSHOT_AFTER_LOSING`] cards or more, or the last card, first keeps
+/// the board it replaces in `<project>/backups/board-<unix ms>.json`, so a mass delete nobody
+/// meant can be put back (`board.restore` takes the cards and edges from that file).
 pub struct Store {
     root: PathBuf,
     lock: Mutex<()>,
@@ -808,14 +880,37 @@ impl Store {
         match fs::read_to_string(&file) {
             Ok(text) => Ok(serde_json::from_str(&text)?),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Board::default()),
-            Err(error) => Err(error.into()),
+            Err(error) => Err(io_at(&file, error)),
         }
     }
 
     /// Atomically replaces the project's `board.json`.
     pub fn save(&self, project: &str, board: &Board) -> Result<(), ModelError> {
         let _guard = self.guard();
-        self.write(project, board)
+        let _file_lock = self.file_lock(project);
+        let before = self.get(project).ok();
+        self.write(project, board, before.as_ref())
+    }
+
+    /// The snapshots kept for the project, oldest first. See [`Store`].
+    pub fn snapshots(&self, project: &str) -> Result<Vec<PathBuf>, ModelError> {
+        Ok(snapshot_files(&self.project_dir(project)?.join("backups")))
+    }
+
+    /// Holds other processes that share this data folder out of a read-modify-write cycle.
+    /// Best effort: a folder where the lock file cannot be made is used without one.
+    fn file_lock(&self, project: &str) -> Option<fs::File> {
+        let name = safe_name(project).ok()?;
+        let dir = self.root.join("locks");
+        fs::create_dir_all(&dir).ok()?;
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(format!("{name}.lock")))
+            .ok()?;
+        file.lock().ok()?;
+        Some(file)
     }
 
     fn guard(&self) -> MutexGuard<'_, ()> {
@@ -824,17 +919,26 @@ impl Store {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn write(&self, project: &str, board: &Board) -> Result<(), ModelError> {
+    fn write(
+        &self,
+        project: &str,
+        board: &Board,
+        before: Option<&Board>,
+    ) -> Result<(), ModelError> {
         let dir = self.project_dir(project)?;
-        fs::create_dir_all(&dir)?;
+        fs::create_dir_all(&dir).map_err(|error| io_at(&dir, error))?;
         let file = dir.join("board.json");
+        if before.is_some_and(|before| loses_many_cards(before, board)) {
+            keep_snapshot(&dir, &file);
+        }
         let tmp = dir.join(format!("board.json.{}.tmp", uuid::Uuid::new_v4().simple()));
         let written = (|| -> Result<(), ModelError> {
-            let mut out = fs::File::create(&tmp)?;
+            let mut out = fs::File::create(&tmp).map_err(|error| io_at(&tmp, error))?;
             serde_json::to_writer_pretty(&mut out, board)?;
-            out.write_all(b"\n")?;
-            out.sync_all()?;
-            fs::rename(&tmp, &file)?;
+            out.write_all(b"\n")
+                .and_then(|()| out.sync_all())
+                .map_err(|error| io_at(&tmp, error))?;
+            fs::rename(&tmp, &file).map_err(|error| io_at(&file, error))?;
             Ok(())
         })();
         if written.is_err() {
@@ -855,11 +959,12 @@ impl Store {
         change: impl FnOnce(&mut Board) -> Result<T, ModelError>,
     ) -> Result<T, ModelError> {
         let _guard = self.guard();
+        let _file_lock = self.file_lock(project);
         let before = self.get(project)?;
         let mut board = before.clone();
         let out = change(&mut board)?;
         if board != before {
-            self.write(project, &board)?;
+            self.write(project, &board, Some(&before))?;
         }
         Ok(out)
     }

@@ -60,7 +60,22 @@ pub enum ServerError {
     /// 500: something broke on our side.
     #[error("{0}")]
     Internal(String),
+    /// 500: a file or folder the server needs could not be read or written. The JSON error
+    /// body names the `path` when it is known and, when the operating system refused access,
+    /// carries `"code": "permission_denied"` and a `hint` on how to give it back.
+    #[error("{message}")]
+    Storage {
+        message: String,
+        path: Option<String>,
+        permission_denied: bool,
+    },
 }
+
+/// What to tell someone whose files the operating system will not let the server touch.
+pub const PERMISSION_HINT: &str = "The operating system refused access to this file or folder. \
+    On macOS, check System Settings > Privacy & Security > Files and Folders (or Full Disk \
+    Access) for the app that started napkin, then retry. Nothing was lost: unsaved changes \
+    stay in this window until they are saved.";
 
 impl ServerError {
     pub fn bad_request(message: impl Into<String>) -> Self {
@@ -93,7 +108,20 @@ impl ServerError {
             Self::Forbidden(_) => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::Conflict { .. } => StatusCode::CONFLICT,
-            Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::Internal(_) | Self::Storage { .. } => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+
+    /// An I/O failure, naming the file or folder when it is known.
+    pub fn storage(
+        message: impl Into<String>,
+        path: Option<&std::path::Path>,
+        source: &std::io::Error,
+    ) -> Self {
+        Self::Storage {
+            message: message.into(),
+            path: path.map(|path| path.display().to_string()),
+            permission_denied: source.kind() == std::io::ErrorKind::PermissionDenied,
         }
     }
 
@@ -110,6 +138,20 @@ impl ServerError {
         if matches!(self, Self::Unauthorized(_)) {
             body.insert("authRequired".into(), Value::Bool(true));
         }
+        if let Self::Storage {
+            path,
+            permission_denied,
+            ..
+        } = self
+        {
+            if let Some(path) = path {
+                body.insert("path".into(), Value::String(path.clone()));
+            }
+            if *permission_denied {
+                body.insert("code".into(), Value::String("permission_denied".into()));
+                body.insert("hint".into(), Value::String(PERMISSION_HINT.into()));
+            }
+        }
         body.insert("error".into(), Value::String(self.to_string()));
         Value::Object(body)
     }
@@ -117,7 +159,7 @@ impl ServerError {
 
 impl IntoResponse for ServerError {
     fn into_response(self) -> Response {
-        if matches!(self, Self::Internal(_)) {
+        if matches!(self, Self::Internal(_) | Self::Storage { .. }) {
             tracing::error!(error = %self, "request failed");
         }
         (self.status(), Json(self.body())).into_response()
@@ -150,7 +192,11 @@ impl From<ModelError> for ServerError {
             | ModelError::InvalidInput(_)
             | ModelError::Mention(_)
             | ModelError::Json(_) => Self::BadRequest(error.to_string()),
-            ModelError::Io(_) => Self::Internal(error.to_string()),
+            ModelError::Io(ref source) => Self::storage(error.to_string(), None, source),
+            ModelError::IoAt {
+                ref path,
+                ref source,
+            } => Self::storage(error.to_string(), Some(path), source),
         }
     }
 }
@@ -164,6 +210,7 @@ impl From<HtmlError> for ServerError {
             HtmlError::NotUtf8(_) | HtmlError::InvalidViewport { .. } | HtmlError::NoPath => {
                 Self::BadRequest(error.to_string())
             }
+            HtmlError::Io { path, source } => Self::storage(error.to_string(), Some(path), source),
             _ => Self::Internal(error.to_string()),
         }
     }
@@ -174,7 +221,7 @@ impl From<PatchError> for ServerError {
         match &error {
             PatchError::ElementNotFound(_) => Self::NotFound(error.to_string()),
             PatchError::StaleElement(_) => Self::conflict(error.to_string(), json!({})),
-            PatchError::Io(_) => Self::Internal(error.to_string()),
+            PatchError::Io(source) => Self::storage(error.to_string(), None, source),
             _ => Self::BadRequest(error.to_string()),
         }
     }

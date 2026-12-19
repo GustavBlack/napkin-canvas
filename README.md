@@ -173,6 +173,14 @@ A new note or sticky is ready to type into; double-click one to edit it later. `
 
 Agents read what you put on the board as data: `board_get` returns every note, text, shape and stroke with its position, colour and points. `artboard_shot` renders the slide's HTML file alone, so a mark drawn over a slide is not in the agent's screenshot. To direct an agent at one element, pin a note to it with `M` in Edit mode.
 
+### When a save fails
+
+A change that cannot be written to disk is never dropped quietly.
+
+- **Web UI.** A card you moved stays where you put it, gets a dashed outline, and a banner says how many changes are not saved, with the file that failed and why. The status pill reads "not saved" instead of "live". The positions are kept in the browser, so they survive a reload and an update from another client; **Retry** saves them, **Copy layout** puts them on the clipboard as JSON, **Discard** goes back to the saved board. If the board itself cannot be loaded, the last board that loaded stays on screen. An artboard that cannot be rendered says so on its card, with the reason and a Retry.
+- **Native app.** The status pill shows "Not saved, retrying" with the reason until the save goes through; the app keeps trying every few seconds, and tries unreadable files again when the window comes back to the front.
+- **Snapshots.** A save that removes three or more cards at once, or the last card, first keeps the board it replaces in `.canvas-data/projects/<project>/backups/` (the newest 20 are kept). To put a board back, pass the `cards` and `edges` from a snapshot to `board_restore`.
+
 `Cmd+Z` / `Cmd+Shift+Z` undo and redo. `Cmd+A` selects every card. `Cmd+E` exports the deck as a PDF. `Cmd+Shift+L` toggles light and dark. Shortcuts also work on a Russian (ЙЦУКЕН) keyboard layout.
 
 ### Artboard Edit mode
@@ -325,6 +333,8 @@ curl -s -X POST 'http://127.0.0.1:4318/api/board.get?project=default' \
 ```
 
 - `POST /api/{op}?project=NAME` with a JSON body. Errors come back as `{"error": "..."}` with a meaningful status: 400, 403, 404, or 409 for a claim conflict or stale revision (with details such as `holder`).
+- A file or folder the server cannot read or write is a 500 whose body names it: `{"error": "...", "path": "..."}`. When the operating system refused access (macOS withdrawing a folder permission, for example) the body also has `"code": "permission_denied"` and a `hint` on how to give access back.
+- `card.delete` with a `kind` and no `id`/`ids` would remove every card of that kind, so it has to be asked for with `"all": true`.
 - `GET /api/events?project=NAME` is a Server-Sent Events stream of board events.
 - `GET /health` reports liveness, and `GET /media/{project}/{file}` serves board media.
 

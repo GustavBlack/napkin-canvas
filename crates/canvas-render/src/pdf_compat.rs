@@ -8,11 +8,27 @@
 //! page instead, as if the form had not been entered, so a photo under a mask comes out
 //! upside down at twice the size and a gradient under `opacity` is stretched and shifted.
 //!
+//! Checked on hand-written files, Quartz gets this wrong in two places: in a form drawn as a
+//! transparency group, and in the cell of a tiling pattern too large to be cached as a tile
+//! (Skia writes a gradient with transparency as such a cell, the size of the layer, holding a
+//! soft mask and a gradient). Patterns in a soft mask's group, and in a small cell, it places
+//! correctly.
+//!
 //! No pattern matrix suits both readings unless the two spaces are the same, so that is what
-//! [`align_form_spaces`] arranges: each form that uses a pattern is rewritten to be drawn with
-//! the page's own coordinates (its content wrapped in the transform it used to be drawn with,
-//! the `Do` that draws it preceded by the inverse), and its patterns are moved into that space.
-//! Nothing about the page changes for a viewer that already drew it right.
+//! [`align_form_spaces`] arranges, the way Skia itself writes a page without layers: each
+//! form that uses a pattern is rewritten to be drawn with the page's own coordinates (its
+//! content wrapped in the transform it used to be drawn with, the `Do` that draws it preceded
+//! by the inverse), each such cell is rewritten with no matrix of its own, and their patterns
+//! are moved into that space. Nothing about the page changes for a viewer that already drew
+//! it right.
+//!
+//! **Soft masks larger than the page.** Quartz clips a soft mask's `/BBox` against the page's
+//! `/MediaBox` without transforming it first, so a mask written in Skia's 150 dpi layer space
+//! loses everything past the page's width and height in points. `export` already shrinks such
+//! a mask into the unit square and scales it back with `/Matrix`, but only when the mask
+//! holds no pattern, because a pattern has to move with it. A gradient with transparency
+//! inside a layer is exactly a mask holding a pattern; those are shrunk here, with their
+//! patterns, by [`Aligner::shrink_masks`].
 //!
 //! **Text for glyphs the character map leaves out.** See [`crate::glyph_text`]; the gaps in
 //! each font's `ToUnicode` table are filled by [`fill_tounicode_gaps`].
@@ -455,11 +471,13 @@ impl<'a> Doc<'a> {
 // Patterns inside form XObjects
 // ---------------------------------------------------------------------------------------------
 
-/// What a content stream can name: the forms it draws and the patterns it paints with.
+/// What a content stream can name: the forms it draws, the patterns it paints with and the
+/// graphics states it sets.
 #[derive(Default)]
 struct Resources {
     xobjects: HashMap<Vec<u8>, usize>,
     patterns: HashMap<Vec<u8>, usize>,
+    gstates: HashMap<Vec<u8>, usize>,
 }
 
 /// The `/Resources` of `dict`. `None` when they are not written inline.
@@ -479,6 +497,7 @@ fn resources(dict: &[u8]) -> Option<Resources> {
     Some(Resources {
         xobjects: sub(b"XObject")?,
         patterns: sub(b"Pattern")?,
+        gstates: sub(b"ExtGState")?,
     })
 }
 
@@ -631,6 +650,34 @@ impl<'a> Aligner<'_, 'a> {
             .is_some_and(|o| o.stream.is_some() && name_is(&o.dict, b"Subtype", b"/Form"))
     }
 
+    /// Whether `id` is the cell of a tiling pattern that itself paints with a pattern, sets
+    /// a soft mask or draws a form that paints with one: a cell whose own space matters.
+    fn is_composite_cell(&mut self, id: usize, depth: usize) -> bool {
+        let Some(obj) = self.original.get(&id) else {
+            return false;
+        };
+        if obj.stream.is_none() || !name_is(&obj.dict, b"PatternType", b"1") {
+            return false;
+        }
+        let Some(res) = resources(&obj.dict) else {
+            return false;
+        };
+        let masks = res.gstates.values().any(|g| {
+            self.original
+                .get(g)
+                .and_then(|g| {
+                    entry(&g.dict, 0, b"SMask").map(|e| g.dict[e.start..].starts_with(b"<<"))
+                })
+                .unwrap_or(false)
+        });
+        let forms: Vec<usize> = res.xobjects.values().copied().collect();
+        !res.patterns.is_empty()
+            || masks
+            || forms
+                .into_iter()
+                .any(|form| self.is_form(form) && self.uses_patterns(form, depth + 1))
+    }
+
     fn uses_patterns(&mut self, id: usize, depth: usize) -> bool {
         if let Some(&known) = self.uses_patterns.get(&id) {
             return known;
@@ -663,6 +710,7 @@ impl<'a> Aligner<'_, 'a> {
         res: &Resources,
         to_base: Affine,
         depth: usize,
+        forms: bool,
     ) -> Option<(Vec<u8>, Vec<Added>)> {
         if depth > MAX_DEPTH {
             return None;
@@ -696,7 +744,8 @@ impl<'a> Aligner<'_, 'a> {
                         b"Do" => {
                             let (ns, ne) = name?;
                             let child = res.xobjects.get(&content[ns + 1..ne]).copied();
-                            if let Some(child) = child.filter(|&c| self.is_form(c))
+                            if forms
+                                && let Some(child) = child.filter(|&c| self.is_form(c))
                                 && self.uses_patterns(child, depth)
                             {
                                 let site = mul(ctm, to_base);
@@ -721,20 +770,35 @@ impl<'a> Aligner<'_, 'a> {
                         b"scn" | b"SCN" => {
                             if let Some((ns, ne)) = name
                                 && let Some(&pattern) = res.patterns.get(&content[ns + 1..ne])
-                                && !is_identity(to_base)
-                                && self
+                                && let Some(own) = self
                                     .original
                                     .get(&pattern)
-                                    .is_some_and(|o| entry(&o.dict, 0, b"PatternType").is_some())
+                                    .filter(|o| entry(&o.dict, 0, b"PatternType").is_some())
+                                    .and_then(|o| matrix_of(&o.dict))
                             {
-                                let new = self.move_pattern(pattern, to_base);
-                                let new_name = format!("NK{new}");
-                                edits.push(Edit {
-                                    start: ns,
-                                    end: ne,
-                                    text: format!("/{new_name}").into_bytes(),
-                                });
-                                added.push((Kind::Pattern, new_name, new));
+                                let placement = mul(own, to_base);
+                                // A cell that paints with patterns of its own must have no
+                                // matrix at all; anything else only has to be moved.
+                                let new = if forms && self.is_composite_cell(pattern, depth) {
+                                    if is_identity(placement) && is_identity(own) {
+                                        None // a root: rewritten where it stands
+                                    } else {
+                                        Some(self.place_form(pattern, placement, depth + 1)?)
+                                    }
+                                } else if is_identity(to_base) {
+                                    None
+                                } else {
+                                    Some(self.move_pattern(pattern, to_base))
+                                };
+                                if let Some(new) = new {
+                                    let new_name = format!("NK{new}");
+                                    edits.push(Edit {
+                                        start: ns,
+                                        end: ne,
+                                        text: format!("/{new_name}").into_bytes(),
+                                    });
+                                    added.push((Kind::Pattern, new_name, new));
+                                }
                             }
                         }
                         _ => {}
@@ -760,7 +824,7 @@ impl<'a> Aligner<'_, 'a> {
         let holder_dict = self.original.get(&holder)?.dict.to_vec();
         let content = obj.content()?;
         let res = resources(&holder_dict)?;
-        let (new_content, added) = self.rewrite(&content, &res, IDENTITY, depth)?;
+        let (new_content, added) = self.rewrite(&content, &res, IDENTITY, depth, true)?;
         if new_content == content && added.is_empty() {
             return Some(());
         }
@@ -784,8 +848,9 @@ impl<'a> Aligner<'_, 'a> {
         self.rewrite_stream(id, id, depth)
     }
 
-    /// A copy of form `id` whose own coordinates are those of the space patterns are placed
-    /// in: what used to be drawn through `placement` is drawn through the identity instead.
+    /// A copy of form or tiling cell `id` whose own coordinates are those of the space
+    /// patterns are placed in: what used to be drawn through `placement` is drawn through the
+    /// identity instead.
     fn place_form(&mut self, id: usize, placement: Affine, depth: usize) -> Option<usize> {
         let key = (id, quantize(placement));
         if let Some(&new) = self.placed.get(&key) {
@@ -802,7 +867,7 @@ impl<'a> Aligner<'_, 'a> {
         let bbox: [f64; 4] = number_array(&dict[bbox_entry.start..bbox_entry.end])?
             .try_into()
             .ok()?;
-        let (body, added) = self.rewrite(&content, &res, placement, depth)?;
+        let (body, added) = self.rewrite(&content, &res, placement, depth, true)?;
 
         let [x0, y0, x1, y1] = bbox;
         let corners = [[x0, y0], [x1, y0], [x0, y1], [x1, y1]].map(|[x, y]| {
@@ -852,6 +917,32 @@ impl<'a> Aligner<'_, 'a> {
                 text: Vec::new(),
             });
         }
+        // A cell repeats every `XStep` by `YStep`. The cells that reach here are drawn once
+        // (Skia makes them a tile larger than what they paint), and that is kept; a real
+        // repeat keeps its rhythm as long as the placement does not turn it.
+        let upright = placement[1].abs() < 1e-9 && placement[2].abs() < 1e-9;
+        for (key, scale, size) in [
+            (&b"XStep"[..], placement[0].abs(), bounds[2] - bounds[0]),
+            (&b"YStep"[..], placement[3].abs(), bounds[3] - bounds[1]),
+        ] {
+            let Some(step) = entry(&dict, 0, key) else {
+                continue;
+            };
+            let old: f64 = std::str::from_utf8(&dict[step.start..step.end])
+                .ok()?
+                .parse()
+                .ok()?;
+            let new_step = if upright {
+                (old.abs() * scale).max(1e-3)
+            } else {
+                size + 2.0
+            };
+            edits.push(Edit {
+                start: step.start,
+                end: step.end,
+                text: num(new_step).into_bytes(),
+            });
+        }
         let placed = obj.with_content(apply_edits(&dict, edits), &wrapped)?;
         self.doc.put(new, placed);
         Some(new)
@@ -868,6 +959,68 @@ impl<'a> Aligner<'_, 'a> {
         self.moved_patterns.insert(key, new);
         self.pattern_copies.push((new, pattern, to_base));
         new
+    }
+
+    /// Shrinks every soft-mask group that paints with a pattern and reaches past `page`
+    /// (the smallest page's width and height) into the unit square, scaling it back with
+    /// `/Matrix`, and moves its patterns with it.
+    fn shrink_masks(&mut self, masks: &[usize], page: [f64; 2]) -> Option<()> {
+        for &mask in masks {
+            // As it stands now: forms it draws may already have been given new names.
+            let Some(obj) = self.doc.objs.get(&mask).cloned() else {
+                continue;
+            };
+            let dict = obj.dict.to_vec();
+            let Some(res) = resources(&dict) else {
+                continue;
+            };
+            if res.patterns.is_empty() || entry(&dict, 0, b"Matrix").is_some() {
+                continue;
+            }
+            // Moving such a cell would give it a matrix again.
+            let patterns: Vec<usize> = res.patterns.values().copied().collect();
+            if patterns.into_iter().any(|p| self.is_composite_cell(p, 0)) {
+                continue;
+            }
+            let Some(bbox_entry) = entry(&dict, 0, b"BBox") else {
+                continue;
+            };
+            let Some([x0, y0, x1, y1]) = number_array(&dict[bbox_entry.start..bbox_entry.end])
+                .and_then(|v| <[f64; 4]>::try_from(v).ok())
+            else {
+                continue;
+            };
+            let (w, h) = (x1 - x0, y1 - y0);
+            if !w.is_finite() || !h.is_finite() || w < 1e-3 || h < 1e-3 || w.max(h) > 1_048_576.0 {
+                continue;
+            }
+            if x0 >= 0.0 && y0 >= 0.0 && x1 <= page[0] && y1 <= page[1] {
+                continue; // Quartz's clip takes nothing away
+            }
+            // A power of two keeps the scale and its inverse exact.
+            let scale = 2.0_f64.powi(w.max(h).log2().ceil().max(0.0) as i32);
+            let shrink = [1.0 / scale, 0.0, 0.0, 1.0 / scale, -x0 / scale, -y0 / scale];
+            let content = obj.content()?;
+            let (body, added) = self.rewrite(&content, &res, shrink, 0, false)?;
+            let mut wrapped = Vec::with_capacity(body.len() + 96);
+            let _ = writeln!(wrapped, "q\n{} cm", nums(&shrink));
+            wrapped.extend_from_slice(&body);
+            wrapped.extend_from_slice(b"\nQ\n");
+            let mut edits = resource_edits(&dict, &added)?;
+            edits.push(Edit {
+                start: bbox_entry.start,
+                end: bbox_entry.end,
+                text: format!(
+                    "[0 0 {}] /Matrix [{}]",
+                    nums(&[w / scale, h / scale]),
+                    nums(&[scale, 0.0, 0.0, scale, x0, y0])
+                )
+                .into_bytes(),
+            });
+            let shrunk = obj.with_content(apply_edits(&dict, edits), &wrapped)?;
+            self.doc.put(mask, shrunk);
+        }
+        Some(())
     }
 
     fn copy_patterns(&mut self) -> Option<()> {
@@ -934,6 +1087,15 @@ fn align_form_spaces(doc: &mut Doc<'_>) -> Option<()> {
     }
     let mut masks: Vec<usize> = masks.into_iter().collect();
     masks.sort_unstable();
+    let mut smallest_page = [f64::INFINITY; 2];
+    for (page, _) in &pages {
+        let dict = &doc.objs[page].dict;
+        let media = entry(dict, 0, b"MediaBox")
+            .and_then(|e| number_array(&dict[e.start..e.end]))
+            .and_then(|v| <[f64; 4]>::try_from(v).ok())?;
+        smallest_page[0] = smallest_page[0].min(media[2] - media[0]);
+        smallest_page[1] = smallest_page[1].min(media[3] - media[1]);
+    }
 
     let original = doc.objs.clone();
     let mut aligner = Aligner {
@@ -953,7 +1115,7 @@ fn align_form_spaces(doc: &mut Doc<'_>) -> Option<()> {
     for cell in cells {
         aligner.rewrite_in_place(cell, 0)?;
     }
-    for mask in masks {
+    for &mask in &masks {
         let Some(obj) = aligner.original.get(&mask) else {
             continue;
         };
@@ -961,6 +1123,7 @@ fn align_form_spaces(doc: &mut Doc<'_>) -> Option<()> {
             aligner.rewrite_in_place(mask, 0)?;
         }
     }
+    aligner.shrink_masks(&masks, smallest_page)?;
     aligner.copy_patterns()
 }
 
@@ -1311,6 +1474,75 @@ mod tests {
                 is_identity(*placement),
                 "form {id} still has a space of its own: {placement:?}"
             );
+        }
+
+        // Repairing the repaired file finds nothing left to do.
+        let mut doc = Doc::parse(&repaired).unwrap();
+        align_form_spaces(&mut doc).unwrap();
+        assert!(!doc.changed);
+    }
+
+    /// Soft-mask groups that paint with a pattern and reach past a 960×540 pt page.
+    fn oversized_pattern_masks(pdf: &[u8]) -> Vec<usize> {
+        let doc = Doc::parse(pdf).unwrap();
+        let mut masks = HashSet::new();
+        for obj in doc.objs.values() {
+            collect_smask_form_ids(&obj.dict, &mut masks);
+        }
+        let mut out: Vec<usize> = masks
+            .into_iter()
+            .filter(|id| {
+                let dict = &doc.objs[id].dict;
+                let bbox = entry(dict, 0, b"BBox").unwrap();
+                let b = number_array(&dict[bbox.start..bbox.end]).unwrap();
+                let fits = b[0] >= 0.0 && b[1] >= 0.0 && b[2] <= 960.0 && b[3] <= 540.0;
+                !resources(dict).unwrap().patterns.is_empty() && !fits
+            })
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// A gradient with transparency inside a layer: Skia writes it as a tiling cell that sets
+    /// a soft mask holding a gradient, in the layer's 150 dpi space.
+    #[test]
+    fn a_soft_mask_that_paints_with_a_pattern_fits_the_page() {
+        let raw = raw_pdf(
+            r##"<svg width="1920" height="1080" viewBox="0 0 1920 1080"
+                     style="position:absolute;left:0;top:0;opacity:.9">
+                  <defs><radialGradient id="glass">
+                    <stop offset=".89" stop-color="#101419" stop-opacity="0"/>
+                    <stop offset="1" stop-color="#fff" stop-opacity=".29"/>
+                  </radialGradient></defs>
+                  <circle cx="1615" cy="545" r="300" fill="url(#glass)"/>
+                </svg>"##,
+        );
+        assert!(
+            !oversized_pattern_masks(&raw).is_empty(),
+            "Skia no longer writes this as a mask in the layer's own space"
+        );
+        let repaired = repair(raw);
+        assert_eq!(oversized_pattern_masks(&repaired), Vec::<usize>::new());
+
+        // The cell that holds the mask and the gradient has no matrix of its own: Quartz
+        // places what is inside a cell this large as if the matrix were not there.
+        let doc = Doc::parse(&repaired).unwrap();
+        let mut cells = 0;
+        for (id, obj) in &doc.objs {
+            let composite = obj.stream.is_some()
+                && name_is(&obj.dict, b"PatternType", b"1")
+                && resources(&obj.dict).is_some_and(|r| !r.patterns.is_empty());
+            if composite {
+                cells += 1;
+                assert!(
+                    matrix_of(&obj.dict).is_some_and(is_identity),
+                    "cell {id} has a matrix"
+                );
+            }
+        }
+        assert!(cells > 0);
+        for (id, placement) in pattern_form_placements(&repaired) {
+            assert!(is_identity(placement), "form {id}: {placement:?}");
         }
 
         // Repairing the repaired file finds nothing left to do.

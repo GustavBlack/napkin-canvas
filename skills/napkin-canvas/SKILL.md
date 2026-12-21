@@ -106,6 +106,7 @@ Every core operation works directly from the shell via the `napkin` binary:
 ```bash
 napkin open [DIR]                                        # Native app + embedded HTTP/SSE server
 napkin serve [DIR]                                       # Headless server for scripts/MCP
+napkin boards [--json] [--scan [DIR]]                    # Boards opened on this machine and their folders
 napkin shot FILE [-o out.png] [--selector CSS] [--scale 2]
 napkin pdf INPUTS... -o out.pdf [--compression original|lossless|share]
 napkin inspect FILE [--selector CSS] [--x N --y N]       # Layout, spans, overflows, netFailures

@@ -27,7 +27,8 @@ use canvas_render::hud::{
     HUD_INSPECTOR_FONT_SMALLER, HUD_INSPECTOR_HIDE, HUD_INSPECTOR_PIN_AGENT,
 };
 use canvas_render::{
-    ActiveTool, CARET_BLINK_MS, HUD_AGENT_PREFIX, HUD_EXIT_EDIT, HUD_EXPORT_PDF, HUD_INSPECTOR,
+    ActiveTool, CARET_BLINK_MS, HUD_AGENT_PREFIX, HUD_BOARDS, HUD_BOARDS_COPY, HUD_BOARDS_MENU,
+    HUD_BOARDS_OPEN_PREFIX, HUD_BOARDS_REVEAL, HUD_EXIT_EDIT, HUD_EXPORT_PDF, HUD_INSPECTOR,
     HUD_MINIMAP, HUD_PDF_MENU, HUD_PDF_MODE_LOSSLESS, HUD_PDF_MODE_ORIGINAL, HUD_PDF_MODE_SHARE,
     HUD_PDF_SCOPE_ALL, HUD_PDF_SCOPE_SELECTED, HUD_THEME_TOGGLE, HUD_TOAST, HUD_ZOOM_FIT,
     HUD_ZOOM_IN, HUD_ZOOM_OUT, HUD_ZOOM_RESET, HudHitTarget, NoteEdit, NoteTextLayout,
@@ -49,6 +50,7 @@ use winit::window::{
     WindowId,
 };
 
+use crate::boards_menu::{self, OpenMenu};
 use crate::edit_mode::{ArtboardManager, resolve_source_path, stepped_font_size};
 use crate::input::{
     AppCommand, CanvasInteraction, CursorHint, DragAction, KEY_ZOOM_STEP, ResizeHandle, ToolMode,
@@ -56,6 +58,17 @@ use crate::input::{
 use crate::metal::{MetalError, MetalSurface};
 use crate::qa::QaDriver;
 use crate::{AppConfig, AppError};
+
+/// Waits for a program started from the menu on a thread of its own, so that it leaves no
+/// finished process behind however long this window stays open.
+fn reap(mut child: std::process::Child) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("canvas-child".into())
+        .spawn(move || {
+            let _ = child.wait();
+        })
+        .map(|_| ())
+}
 
 /// Initial window size in logical points.
 pub const WINDOW_SIZE: (f64, f64) = (1440.0, 900.0);
@@ -573,6 +586,10 @@ pub struct CanvasApp {
     toast: Option<(String, Instant)>,
     pdf_menu_open: bool,
     pdf_selected_only: bool,
+    /// What the window calls its board (see [`boards_menu::board_name`]).
+    board_name: String,
+    /// The board menu under the board's name, while it is open.
+    boards_menu: Option<OpenMenu>,
 
     cursor: Point,
     modifiers: ModifiersState,
@@ -671,6 +688,8 @@ impl CanvasApp {
 
         Ok(Self {
             theme: Theme::for_mode(config.theme),
+            board_name: boards_menu::board_name(&workspace, &config.project),
+            boards_menu: None,
             config,
             runtime: Some(runtime),
             server: Some(server),
@@ -1686,6 +1705,71 @@ impl CanvasApp {
         }
     }
 
+    // -- board menu ------------------------------------------------------------------------------
+
+    /// Closes whichever menu is open. Returns whether one was.
+    fn close_menus(&mut self) -> bool {
+        let was_open = self.pdf_menu_open || self.boards_menu.is_some();
+        self.pdf_menu_open = false;
+        self.boards_menu = None;
+        if was_open {
+            self.request_redraw();
+        }
+        was_open
+    }
+
+    fn toggle_boards_menu(&mut self) {
+        self.boards_menu = match self.boards_menu {
+            Some(_) => None,
+            // Read when it opens, so a board opened a moment ago in another window is there.
+            None => Some(boards_menu::load(
+                &self.workspace,
+                &self.server_url,
+                canvas_model::BoardList::for_user().as_ref(),
+                now_ms(),
+            )),
+        };
+    }
+
+    fn reveal_board_folder(&mut self) {
+        self.boards_menu = None;
+        if let Err(error) = boards_menu::reveal_command(&self.workspace)
+            .spawn()
+            .and_then(reap)
+        {
+            self.toast(format!("Could not show the folder: {error}"));
+        }
+    }
+
+    fn copy_board_folder(&mut self) {
+        self.boards_menu = None;
+        let path = self.workspace.display().to_string();
+        match self.set_clipboard(path.clone()) {
+            Ok(()) => self.toast(format!("Copied {path}")),
+            Err(error) => self.toast(format!("Copy failed: {error}")),
+        }
+    }
+
+    /// Opens the board in row `index` of the board menu in a window of its own.
+    fn open_other_board(&mut self, index: usize) {
+        let Some(menu) = self.boards_menu.take() else {
+            return;
+        };
+        let Some(board) = menu.others.get(index) else {
+            return;
+        };
+        let name = board.name();
+        let opened = std::env::current_exe().and_then(|exe| {
+            boards_menu::open_command(&exe, board, self.theme.mode)
+                .spawn()
+                .and_then(reap)
+        });
+        match opened {
+            Ok(()) => self.toast(format!("Opening {name} in a new window")),
+            Err(error) => self.toast(format!("Could not open {name}: {error}")),
+        }
+    }
+
     // -- HUD -------------------------------------------------------------------------------------
 
     fn on_hud_click(&mut self, id: &str, pt: Point) {
@@ -1694,7 +1778,15 @@ impl CanvasApp {
             self.pdf_menu_open = false;
             self.request_redraw();
         }
+        if self.boards_menu.is_some() && !id.starts_with(HUD_BOARDS) {
+            self.boards_menu = None;
+            self.request_redraw();
+        }
         match id {
+            HUD_BOARDS => self.toggle_boards_menu(),
+            HUD_BOARDS_MENU => {}
+            HUD_BOARDS_REVEAL => self.reveal_board_folder(),
+            HUD_BOARDS_COPY => self.copy_board_folder(),
             HUD_EXPORT_PDF => self.execute(vec![AppCommand::ExportPdf], None, None),
             HUD_PDF_MENU => {}
             HUD_PDF_SCOPE_ALL => {
@@ -1760,7 +1852,11 @@ impl CanvasApp {
                 self.broadcasts_dismissed_ms = now_ms();
             }
             _ => {
-                if let Some(name) = id.strip_prefix(HUD_AGENT_PREFIX) {
+                if let Some(index) = id.strip_prefix(HUD_BOARDS_OPEN_PREFIX) {
+                    if let Ok(index) = index.parse() {
+                        self.open_other_board(index);
+                    }
+                } else if let Some(name) = id.strip_prefix(HUD_AGENT_PREFIX) {
                     self.focus_agent(name);
                 } else if let Some(color) = hud_ink_color(id) {
                     if self.interaction.tool == ToolMode::Select {
@@ -1899,10 +1995,7 @@ impl CanvasApp {
             self.on_hud_click(&id, pt);
             return;
         }
-        if self.pdf_menu_open {
-            self.pdf_menu_open = false;
-            self.request_redraw();
-        }
+        self.close_menus();
         self.dispatch(|i, board, history| i.on_pointer_down(pt, board, history));
     }
 
@@ -1959,9 +2052,7 @@ impl CanvasApp {
             return;
         }
         let key = shortcut_key(&event);
-        if self.pdf_menu_open && key == "Escape" {
-            self.pdf_menu_open = false;
-            self.request_redraw();
+        if key == "Escape" && self.close_menus() {
             return;
         }
         if key.is_empty() {
@@ -2520,12 +2611,13 @@ impl CanvasApp {
             artboard_images: &artboard_images,
             artboard_details: Some(self.details.images()),
             card_images: self.manager.card_images(),
-            project_name: &self.config.project,
+            project_name: &self.board_name,
             fps: self.fps,
             status_toast: status_text.as_deref(),
             fast_camera,
             pdf_menu_open: self.pdf_menu_open,
             pdf_selected_only: self.pdf_selected_only,
+            boards_menu: self.boards_menu.as_ref().map(|open| &open.menu),
         };
         let Some(metal) = self.metal.as_mut() else {
             return;
@@ -2911,6 +3003,13 @@ impl CanvasApp {
             "viewport": [vw, vh],
             "scale_factor": self.scale_factor(),
             "theme": if self.theme.is_dark() { "dark" } else { "light" },
+            "board_name": self.board_name,
+            "boards_menu": self.boards_menu.as_ref().map(|open| serde_json::json!({
+                "folder": open.menu.folder,
+                "server": open.menu.server,
+                "others": open.others.iter().map(|b| &b.folder).collect::<Vec<_>>(),
+                "more": open.menu.more,
+            })),
             "camera": { "x": cam.x, "y": cam.y, "z": cam.z },
             "tool": format!("{:?}", self.interaction.tool),
             "fps": self.fps,
@@ -3009,7 +3108,7 @@ impl ApplicationHandler for CanvasApp {
             return;
         }
         let attributes = WindowAttributes::default()
-            .with_title(format!("Napkin Canvas — {}", self.config.project))
+            .with_title(format!("Napkin Canvas — {}", self.board_name))
             .with_surface_size(LogicalSize::new(WINDOW_SIZE.0, WINDOW_SIZE.1))
             .with_resizable(true);
         let window = match event_loop.create_window(attributes) {
@@ -3098,10 +3197,7 @@ impl ApplicationHandler for CanvasApp {
                         ElementState::Pressed => {
                             self.middle_pan = true;
                             self.interaction.set_space_held(true);
-                            if self.pdf_menu_open {
-                                self.pdf_menu_open = false;
-                                self.request_redraw();
-                            }
+                            self.close_menus();
                             self.dispatch(|i, board, history| {
                                 i.on_pointer_down(pt, board, history)
                             });

@@ -28,8 +28,9 @@ pub use export::{
     write_bytes_atomic,
 };
 pub use hud::{
-    HUD_AGENT_PREFIX, HUD_EXIT_EDIT, HUD_EXPORT_PDF, HUD_INSPECTOR, HUD_MARGIN, HUD_MINIMAP,
-    HUD_PDF_MENU, HUD_PDF_MODE_LOSSLESS, HUD_PDF_MODE_ORIGINAL, HUD_PDF_MODE_SHARE,
+    HUD_AGENT_PREFIX, HUD_BOARDS, HUD_BOARDS_COPY, HUD_BOARDS_MENU, HUD_BOARDS_OPEN_PREFIX,
+    HUD_BOARDS_REVEAL, HUD_BOARDS_ROWS, HUD_EXIT_EDIT, HUD_EXPORT_PDF, HUD_INSPECTOR, HUD_MARGIN,
+    HUD_MINIMAP, HUD_PDF_MENU, HUD_PDF_MODE_LOSSLESS, HUD_PDF_MODE_ORIGINAL, HUD_PDF_MODE_SHARE,
     HUD_PDF_SCOPE_ALL, HUD_PDF_SCOPE_SELECTED, HUD_THEME_TOGGLE, HUD_TOAST, HUD_TOOL_OPTIONS,
     HUD_ZOOM_FIT, HUD_ZOOM_IN, HUD_ZOOM_OUT, HUD_ZOOM_RESET, HudHitTarget, MinimapProjection,
     draw_hud, hud_figure, hud_hit_test, hud_ink_color, hud_layout, minimap_projection,
@@ -42,8 +43,9 @@ pub use overlays::{
     reset_caret_blink,
 };
 pub use scene::{
-    ActiveTool, GRID_STEP, SceneState, WIRE_GAP, artboard_title, draw_canvas_scene, status_label,
-    visible_world_rect, warm_up_artboard_blits, world_to_screen, world_to_screen_rect,
+    ActiveTool, BoardsMenu, BoardsMenuRow, GRID_STEP, SceneState, WIRE_GAP, artboard_title,
+    draw_canvas_scene, status_label, visible_world_rect, warm_up_artboard_blits, world_to_screen,
+    world_to_screen_rect,
 };
 #[cfg(target_os = "macos")]
 pub use textures::upload_texture;

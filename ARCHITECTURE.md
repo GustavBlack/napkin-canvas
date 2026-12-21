@@ -15,6 +15,7 @@ A native 120fps Rust + Metal/Skia infinite HTML/CSS/SVG design canvas built for 
   - `Card` (`Artboard`, `Image`, `Note`, `Idea`, `Shape`, `Ink`, `Text`, `Area`), `Edge`, `Board`, `AreaInfo`, `ElementPin`, `AgentPresence`, `Claim`, `HumanSelection`, `Mention`, `BoardEvent`.
   - Board algorithms:
     - Atomic `board.json` persistence (`Store`)
+    - The list of boards this machine has opened and where each is saved (`boards`: `~/.napkin/boards.json`, read by `napkin boards` and the app's board menu)
     - Non-overlapping auto-placement (`placement`), Area auto-grow + neighbor push (`room`), `beside`, sheet grouping, card codes (`1A`, `1B`, `2A`)
     - `@agent` / `@Name` mention extraction, single-claim locking, `mention.reply`, `mention.done`, `about` linking + element-pin metadata
     - Camera math (`Camera`, `to_world`, `zoom_at`, `fit`, `nudged`, `widened`, `intersects`, `bounds`), orthogonal lane-routed `wire` & `arrow` geometry, undo/redo history stack

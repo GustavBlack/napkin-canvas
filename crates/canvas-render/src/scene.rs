@@ -149,6 +149,29 @@ impl ActiveTool {
     }
 }
 
+/// What the menu under the board's name shows: where the open board is saved, and the other
+/// boards this machine has opened.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BoardsMenu {
+    /// The open board's folder, written the way a person would (`~/Documents/deck`).
+    pub folder: String,
+    /// Where agents reach this window (`http://127.0.0.1:4318`).
+    pub server: String,
+    /// The other boards, the most recently opened first.
+    pub others: Vec<BoardsMenuRow>,
+    /// How many more boards there are than `others` lists.
+    pub more: usize,
+}
+
+/// One of the other boards in a [`BoardsMenu`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BoardsMenuRow {
+    pub name: String,
+    pub folder: String,
+    /// `58 artboards · opened 2 hours ago`.
+    pub detail: String,
+}
+
 /// Everything one frame needs, borrowed from the app. Building it is free; drawing it is pure.
 pub struct SceneState<'a> {
     pub board: &'a Board,
@@ -207,6 +230,8 @@ pub struct SceneState<'a> {
     /// When `pdf_menu_open` and a subset of artboards is selected (or one is being edited),
     /// exports only the selected artboard(s) instead of the entire deck.
     pub pdf_selected_only: bool,
+    /// The board menu under the project pill, while it is open.
+    pub boards_menu: Option<&'a BoardsMenu>,
 }
 
 impl<'a> SceneState<'a> {
@@ -2474,6 +2499,7 @@ pub(crate) mod tests {
                 fast_camera: false,
                 pdf_menu_open: false,
                 pdf_selected_only: false,
+                boards_menu: None,
             }
         }
     }
@@ -2515,6 +2541,7 @@ pub(crate) mod tests {
             fast_camera: false,
             pdf_menu_open: false,
             pdf_selected_only: false,
+            boards_menu: None,
         }
     }
 

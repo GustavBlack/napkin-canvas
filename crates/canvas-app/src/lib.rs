@@ -6,10 +6,12 @@
 //! - [`edit_mode`]: live artboard documents, display-list cache and lossless source editing
 //!   ([`edit_mode::ArtboardManager`]).
 //! - [`app`]: the `winit` application tying it together with the embedded `canvas-server`.
+//! - `boards_menu`: the menu under the board's name: where it is saved, and the other boards.
 //!
 //! Entry point: [`run_app`].
 
 pub mod app;
+mod boards_menu;
 pub mod edit_mode;
 pub mod input;
 pub mod metal;

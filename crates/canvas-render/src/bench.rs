@@ -185,6 +185,7 @@ pub fn bench_pan_zoom_frames(
                 fps: 120.0,
                 status_toast: None,
                 fast_camera: true,
+                boards_menu: None,
                 pdf_menu_open: false,
                 pdf_selected_only: false,
             };
@@ -249,6 +250,7 @@ pub fn bench_pan_zoom_frames(
             fps: 120.0,
             status_toast: None,
             fast_camera: true,
+            boards_menu: None,
             pdf_menu_open: false,
             pdf_selected_only: false,
         };

@@ -121,8 +121,9 @@ One binary covers everything. `napkin <command> --help` lists every flag.
 
 | Command | What it does |
 |---|---|
-| `napkin open [DIR]` | Opens a folder of artboards in the native app and embeds the collaboration server. Flags: `--project`, `--host`, `--port` (default `4318`), `--data-dir` (default `<DIR>/.canvas-data`), `--light` / `--dark`. |
+| `napkin open [DIR]` | Opens a folder of artboards in the native app and embeds the collaboration server. `DIR` can also be the name of a board on `napkin boards`. Flags: `--project`, `--host`, `--port` (default `4318`), `--data-dir` (default `<DIR>/.canvas-data`), `--light` / `--dark`. |
 | `napkin serve [DIR]` | Runs the headless collaboration server (HTTP + SSE), watching `DIR` if given, and prints the URL and MCP setup lines. Takes the same `--project`, `--host`, `--port` and `--data-dir`. |
+| `napkin boards` | Lists the boards you have opened, the most recent first, with the folder each one is saved in. `--scan [DIR]` finds boards already on disk (your home folder by default), `--forget FOLDER` and `--prune` take boards off the list without touching their folders, `--json`. |
 | `napkin mcp` | Stdio MCP bridge to a running server. `--url` (env `NAPKIN_URL`), `--agent` (env `NAPKIN_AGENT`). Stdout carries only JSON-RPC; logs go to stderr. |
 | `napkin shot FILE` | Renders a PNG headlessly. `-o`, `--width`, `--height`, `--scale 0.1–4`, `--selector` (crop to an element), `--json`. |
 | `napkin pdf INPUTS... -o OUT` | Exports `.html` files and folders as one multi-page vector PDF (preserving selectable text, embedded fonts, vectors, clickable `http(s)`/`mailto`/`tel` links, and Quartz-safe soft shadows). Folders expand in natural order (`2` before `10`) at each artboard's declared viewport. Flags: `--width`, `--height`, `--compression original\|lossless\|share`, `--json`. |
@@ -155,6 +156,30 @@ Four things are done to every exported PDF, in every mode:
 ## Using the canvas
 
 `napkin open DIR` lays the folder's artboards out as cards in deck order and watches the folder. Saving a file from any editor or agent repaints its artboard.
+
+### Where your boards are
+
+A board is saved where its artboards are: the folder you opened holds the `.html` files, and a hidden `.canvas-data` folder inside it holds the board itself (where each card sits, notes, drawings, images). Moving or copying the folder moves the whole board.
+
+Napkin remembers every folder you open, so you do not have to:
+
+- **In the app**, click the board's name at the top left. The menu shows the folder this board is saved in, with **Show in Finder** and **Copy path**, and lists your other boards. Clicking one opens it in a window of its own.
+- **In a terminal**, `napkin boards` prints the same list, and `napkin open NAME` opens a board by its folder's name from anywhere.
+
+```text
+$ napkin boards
+2 boards, most recently opened first
+
+  pitch-deck   12 artboards · opened 2 hours ago
+  ~/Documents/acme/pitch-deck
+
+  roadmap      4 artboards · opened yesterday
+  ~/work/roadmap
+```
+
+Boards made before the list existed are found with `napkin boards --scan`. The list is one small file, `~/.napkin/boards.json` (`NAPKIN_HOME` moves it), and it only points at folders: taking a board off it never deletes anything.
+
+A window opened from the menu runs its own agent server on a free port (the first window keeps `4318`). The menu shows the address under the folder, for pointing an agent at that board.
 
 ### Navigation
 

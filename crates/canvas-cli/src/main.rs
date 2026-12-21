@@ -1,5 +1,6 @@
 //! `napkin`: one binary for the native canvas app, the local multi-agent server, the stdio MCP
-//! bridge, and headless tools (`shot`, `pdf`, `inspect`, `patch`, `api`, `bench`).
+//! bridge, the list of boards (`boards`), and headless tools (`shot`, `pdf`, `inspect`, `patch`,
+//! `api`, `bench`).
 //!
 //! Every headless command renders in-process through the same engine the app uses (Blitz:
 //! `stylo` + `taffy` + `parley`, painted by Skia), so a screenshot or PDF made here matches the
@@ -17,6 +18,7 @@ use canvas_html::{
     diagnose_overflows, find_element_by_selector, hit_test, hit_test_stack, inspect_elements,
     write_atomic,
 };
+use canvas_model::boards::{self, BoardList, BoardRecord, BoardSummary};
 use canvas_model::{ByteSpan, ElementHit, Rect};
 use canvas_render::ThemeMode;
 use clap::{ArgGroup, Args, Parser, Subcommand};
@@ -59,6 +61,8 @@ enum Command {
     Open(OpenArgs),
     /// Run the headless collaboration server (HTTP + SSE) for agents
     Serve(ServeArgs),
+    /// List the boards you have opened and where each one is saved
+    Boards(BoardsArgs),
     /// Bridge MCP (JSON-RPC over stdin/stdout) to a running canvas server
     Mcp(McpArgs),
     /// Screenshot an artboard (or one element of it) to PNG
@@ -77,7 +81,7 @@ enum Command {
 
 #[derive(Debug, Args)]
 struct OpenArgs {
-    /// Folder of .html artboards to open
+    /// Folder of .html artboards to open, or the name of a board on `napkin boards`
     #[arg(default_value = ".")]
     dir: PathBuf,
     /// Board (project) the folder's artboards are mirrored onto
@@ -149,6 +153,22 @@ struct ServeArgs {
     /// Public URL where this server is reachable (shown in the startup banner)
     #[arg(long, env = "NAPKIN_PUBLIC_URL", value_name = "URL")]
     public_url: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct BoardsArgs {
+    /// Look under DIR for boards and add the ones found [default: your home folder]
+    #[arg(long, value_name = "DIR", num_args = 0..=1, default_missing_value = "~")]
+    scan: Option<PathBuf>,
+    /// Take a board off the list (its folder is not touched)
+    #[arg(long, value_name = "FOLDER")]
+    forget: Option<PathBuf>,
+    /// Take every board whose folder is gone off the list
+    #[arg(long)]
+    prune: bool,
+    /// Print the list as JSON
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -436,6 +456,7 @@ fn main() -> ExitCode {
     let result = match cli.command {
         Command::Open(args) => run_open(args),
         Command::Serve(args) => run_serve(args),
+        Command::Boards(args) => run_boards(args),
         Command::Mcp(args) => run_mcp(args),
         Command::Shot(args) => run_shot(args),
         Command::Pdf(args) => run_pdf(args),
@@ -559,11 +580,34 @@ fn run_open(args: OpenArgs) -> CliResult {
     #[cfg(feature = "gui")]
     {
         init_tracing("warn,canvas_app=info,canvas_server=info", true);
-        let workspace = existing_dir(&args.dir)?;
-        let data_dir = args
-            .data_dir
-            .clone()
-            .unwrap_or_else(|| workspace.join(".canvas-data"));
+        let mut args = args;
+        // `napkin open deck` opens ./deck when there is one, else the board called deck.
+        let workspace = match existing_dir(&args.dir) {
+            Ok(workspace) => workspace,
+            Err(not_a_folder) => {
+                let known = BoardList::for_user().map_or_else(Vec::new, |list| list.records());
+                let Some(board) = board_named(&known, &args.dir)? else {
+                    let Failure(reason) = not_a_folder;
+                    return Err(fail(format!(
+                        "{reason}\nIt is not the name of a board either. `napkin boards` lists yours."
+                    )));
+                };
+                if args.data_dir.is_none() && board.has_custom_data_dir() {
+                    args.data_dir = Some(board.data_dir);
+                }
+                if args.project == "default" {
+                    args.project = board.project;
+                }
+                board.folder
+            }
+        };
+        let data_dir = absolute(
+            &args
+                .data_dir
+                .clone()
+                .unwrap_or_else(|| workspace.join(boards::DATA_DIR_NAME)),
+        );
+        remember_board(&workspace, &data_dir, &args.project);
         eprintln!(
             "canvas: opening {} (project {}, server http://{}:{})",
             workspace.display(),
@@ -623,6 +667,9 @@ fn run_serve(args: ServeArgs) -> CliResult {
             .await
             .map_err(|e| fail(format!("cannot start the server: {e}")))?;
         let url = handle.url();
+        let data_dir = absolute(&config.data_dir);
+        let folder = handle.state.workspace.clone().unwrap_or(data_dir.clone());
+        remember_board(&folder, &data_dir, &config.default_project);
         let artboards = config
             .workspace_dir
             .as_ref()
@@ -734,6 +781,213 @@ fn serve_banner(
     }
     let _ = write!(out, "Ctrl+C to stop.");
     out
+}
+
+// =================================================================================================
+// boards
+// =================================================================================================
+
+/// How many folders down `napkin boards --scan` looks.
+const SCAN_DEPTH: usize = 8;
+
+fn absolute(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Puts a board that was just opened on the list. The board works the same without it, so a
+/// list that cannot be written is only logged.
+fn remember_board(folder: &Path, data_dir: &Path, project: &str) {
+    let Some(list) = BoardList::for_user() else {
+        return;
+    };
+    if let Err(error) = list.note_opened(folder, data_dir, project) {
+        tracing::debug!(%error, file = %list.file().display(), "board not added to the list");
+    }
+}
+
+/// The board on the list that `name` means: a bare name (no folders in it) matching one
+/// board's folder name, whatever the case. `None` when no board has that name.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+fn board_named(known: &[BoardRecord], name: &Path) -> CliResult<Option<BoardRecord>> {
+    let mut parts = name.components();
+    let (Some(std::path::Component::Normal(wanted)), None) = (parts.next(), parts.next()) else {
+        return Ok(None);
+    };
+    let wanted = wanted.to_string_lossy().to_lowercase();
+    let mut matches = known
+        .iter()
+        .filter(|board| board.name().to_lowercase() == wanted && board.folder.is_dir());
+    let Some(first) = matches.next() else {
+        return Ok(None);
+    };
+    let others: Vec<&BoardRecord> = matches.collect();
+    if others.is_empty() {
+        return Ok(Some(first.clone()));
+    }
+    let mut message = format!(
+        "{} boards are called {}; open one by its folder:",
+        others.len() + 1,
+        name.display()
+    );
+    for board in std::iter::once(first).chain(others) {
+        let _ = write!(
+            message,
+            "\n  napkin open {:?}",
+            boards::display_path(&board.folder)
+        );
+    }
+    Err(fail(message))
+}
+
+fn board_json(board: &BoardSummary) -> Value {
+    json!({
+        "name": board.name,
+        "folder": board.record.folder,
+        "dataDir": board.record.data_dir,
+        "project": board.record.project,
+        "projects": board.projects,
+        "exists": board.exists,
+        "artboards": board.artboards,
+        "cards": board.cards,
+        "openedMs": board.record.opened_ms,
+        "opens": board.record.opens,
+        "changedMs": board.changed_ms,
+    })
+}
+
+/// What `napkin boards` prints: each board's name, what is in it and when it was opened,
+/// with its folder on the line below.
+fn boards_report(boards: &[BoardSummary], list_file: &Path, now_ms: u64) -> String {
+    let mut out = String::new();
+    if boards.is_empty() {
+        let _ = writeln!(out, "No boards yet.");
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "Open a folder of .html artboards:  napkin open <folder>"
+        );
+        let _ = writeln!(
+            out,
+            "Find boards you already have:      napkin boards --scan"
+        );
+        return out;
+    }
+    let plural = if boards.len() == 1 { "" } else { "s" };
+    let _ = writeln!(
+        out,
+        "{} board{plural}, most recently opened first",
+        boards.len()
+    );
+    let width = boards
+        .iter()
+        .map(|b| b.name.chars().count())
+        .max()
+        .unwrap_or(0)
+        .min(40);
+    for board in boards {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "  {:<width$}   {}", board.name, board.detail(now_ms));
+        let _ = writeln!(out, "  {}", boards::display_path(&board.record.folder));
+        if board.record.has_custom_data_dir() {
+            let _ = writeln!(
+                out,
+                "  data in {}",
+                boards::display_path(&board.record.data_dir)
+            );
+        }
+        if board.projects.len() > 1 {
+            let _ = writeln!(out, "  projects: {}", board.projects.join(", "));
+        }
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "Open one:   napkin open <folder>   (or by name: napkin open {:?})",
+        boards[0].name
+    );
+    if boards.iter().any(|b| !b.exists) {
+        let _ = writeln!(
+            out,
+            "Tidy up:    napkin boards --prune   (drops the ones whose folder is gone)"
+        );
+    }
+    let _ = writeln!(out, "This list:  {}", boards::display_path(list_file));
+    out
+}
+
+fn run_boards(args: BoardsArgs) -> CliResult {
+    let list = BoardList::for_user().ok_or_else(|| {
+        fail("there is no home folder to keep the list of boards in; set NAPKIN_HOME")
+    })?;
+    let cannot_write =
+        |e: std::io::Error| fail(format!("cannot write {}: {e}", list.file().display()));
+    // What was done to the list, said before it (on stderr, so `--json` stays pure JSON).
+    let mut done = Vec::new();
+
+    if let Some(folder) = &args.forget {
+        // The folder may be gone, so it cannot be made canonical: try it both ways.
+        let as_given = absolute(folder);
+        let canonical = std::fs::canonicalize(folder).unwrap_or_else(|_| as_given.clone());
+        let forgotten = list.forget(&canonical).map_err(cannot_write)?
+            || list.forget(&as_given).map_err(cannot_write)?;
+        if !forgotten {
+            return Err(fail(format!("{} is not on the list", folder.display())));
+        }
+        done.push(format!(
+            "Took {} off the list. The folder was not touched.",
+            boards::display_path(&as_given)
+        ));
+    }
+    if args.prune {
+        let gone = list.forget_missing().map_err(cannot_write)?;
+        done.push(match gone.len() {
+            0 => "Every board's folder is still there.".to_owned(),
+            1 => "Took 1 board whose folder is gone off the list.".to_owned(),
+            n => format!("Took {n} boards whose folders are gone off the list."),
+        });
+    }
+    if let Some(root) = &args.scan {
+        let root = if root == Path::new("~") {
+            boards::home_dir().ok_or_else(|| {
+                fail("there is no home folder to look in; pass a folder to --scan")
+            })?
+        } else {
+            existing_dir(root)?
+        };
+        let found = boards::find_boards(&root, SCAN_DEPTH);
+        let mut new = 0;
+        for folder in &found {
+            // The list holds folders the way the system names them, as `napkin open` does.
+            let folder = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.clone());
+            new += usize::from(list.add_found(&folder).map_err(cannot_write)?);
+        }
+        let plural = if found.len() == 1 { "" } else { "s" };
+        done.push(format!(
+            "Found {} board{plural} under {} ({new} new).",
+            found.len(),
+            boards::display_path(&root)
+        ));
+    }
+    for line in &done {
+        eprintln!("{line}");
+    }
+    if !done.is_empty() && !args.json {
+        eprintln!();
+    }
+
+    let summaries: Vec<BoardSummary> = list.records().into_iter().map(boards::summarize).collect();
+    if args.json {
+        print_json(&json!({
+            "file": list.file(),
+            "boards": summaries.iter().map(board_json).collect::<Vec<_>>(),
+        }));
+    } else {
+        print!(
+            "{}",
+            boards_report(&summaries, list.file(), canvas_model::now_ms())
+        );
+    }
+    Ok(())
 }
 
 fn run_mcp(args: McpArgs) -> CliResult {
@@ -1914,6 +2168,110 @@ mod tests {
             parse_err(&[]),
             clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
         );
+    }
+
+    fn listed(folder: &str, opens: u32) -> BoardRecord {
+        BoardRecord {
+            folder: PathBuf::from(folder),
+            data_dir: PathBuf::from(folder).join(".canvas-data"),
+            project: "default".into(),
+            opened_ms: 1_000_000,
+            opens,
+        }
+    }
+
+    #[test]
+    fn boards_flags() {
+        let Command::Boards(args) = parse(&["boards"]) else {
+            panic!("expected boards");
+        };
+        assert_eq!(
+            (args.scan, args.forget, args.prune, args.json),
+            (None, None, false, false)
+        );
+
+        // `--scan` alone means the home folder; with a value, that folder.
+        let Command::Boards(args) = parse(&["boards", "--scan", "--json"]) else {
+            panic!("expected boards");
+        };
+        assert_eq!((args.scan, args.json), (Some(PathBuf::from("~")), true));
+        let Command::Boards(args) = parse(&["boards", "--scan", "work", "--prune"]) else {
+            panic!("expected boards");
+        };
+        assert_eq!((args.scan, args.prune), (Some(PathBuf::from("work")), true));
+    }
+
+    #[test]
+    fn a_board_is_opened_by_name_only_when_one_board_has_it() {
+        let here = std::env::current_dir().unwrap();
+        let folder = here.to_str().unwrap();
+        let name = here.file_name().unwrap().to_str().unwrap().to_uppercase();
+        let known = [listed(folder, 1), listed("/nowhere/deck", 1)];
+
+        let found = board_named(&known, Path::new(&name)).unwrap();
+        assert_eq!(found.map(|b| b.folder), Some(here.clone()));
+        // A board whose folder is gone, a name nobody has and a path are not names.
+        for other in ["deck", "no-such-board", "some/deck", "../deck", "/deck"] {
+            assert_eq!(
+                board_named(&known, Path::new(other)).unwrap(),
+                None,
+                "{other}"
+            );
+        }
+
+        // Two boards with one name: neither is guessed.
+        let parent = here.parent().unwrap();
+        let twin = [
+            listed(parent.to_str().unwrap(), 1),
+            listed(parent.to_str().unwrap(), 1),
+        ];
+        let twin_name = parent.file_name().unwrap();
+        let Failure(message) = board_named(&twin, Path::new(twin_name)).unwrap_err();
+        assert!(message.starts_with("2 boards are called"), "{message}");
+        assert_eq!(message.matches("napkin open").count(), 2);
+    }
+
+    #[test]
+    fn the_list_of_boards_says_where_each_one_is() {
+        let now = 1_000_000 + 2 * 3_600_000;
+        let here = std::env::current_dir().unwrap();
+        let mut open = boards::summarize(listed(here.to_str().unwrap(), 4));
+        (open.artboards, open.cards) = (12, 15);
+        open.projects = vec!["default".into(), "demo".into()];
+        let mut gone = boards::summarize(listed("/nowhere/old-pitch", 0));
+        gone.record.data_dir = PathBuf::from("/elsewhere/data");
+
+        let report = boards_report(
+            &[open.clone(), gone],
+            Path::new("/home/.napkin/boards.json"),
+            now,
+        );
+        let lines: Vec<&str> = report.lines().collect();
+        assert_eq!(lines[0], "2 boards, most recently opened first");
+        let name = here.file_name().unwrap().to_str().unwrap();
+        let width = name.len().max("old-pitch".len());
+        assert_eq!(
+            lines[2],
+            format!("  {name:<width$}   12 artboards · opened 2 hours ago")
+        );
+        assert_eq!(lines[3], format!("  {}", boards::display_path(&here)));
+        assert_eq!(lines[4], "  projects: default, demo");
+        assert_eq!(
+            lines[6],
+            format!("  {:<width$}   folder is gone", "old-pitch")
+        );
+        assert_eq!(lines[7], "  /nowhere/old-pitch");
+        assert_eq!(lines[8], "  data in /elsewhere/data");
+        assert!(report.contains("napkin boards --prune"));
+        assert!(report.ends_with("This list:  /home/.napkin/boards.json\n"));
+
+        let alone = boards_report(&[open], Path::new("/b.json"), now);
+        assert!(alone.starts_with("1 board, most recently opened first"));
+        assert!(!alone.contains("--prune"));
+
+        let empty = boards_report(&[], Path::new("/b.json"), now);
+        assert!(empty.starts_with("No boards yet."));
+        assert!(empty.contains("napkin boards --scan"));
     }
 
     #[test]

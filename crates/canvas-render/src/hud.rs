@@ -1,4 +1,4 @@
-//! Screen-space HUD chrome: project pill, live agent strip with PDF / theme / FPS, the floating
+//! Screen-space HUD chrome: project pill and the board menu under it, live agent strip with PDF / theme / FPS, the floating
 //! tool bar, zoom pill + minimap, the element inspector in Artboard Edit mode, and the
 //! toast / latest-broadcast pill.
 //!
@@ -16,9 +16,9 @@ use skia_safe::{BlurStyle, Canvas, ClipOp, Color4f, MaskFilter, PathBuilder, Pat
 
 use crate::overlays::element_label;
 use crate::scene::{
-    ActiveTool, SceneState, SkRect, Weight, c4, centered_baseline, css_color, draw_avatar,
-    draw_pill, ellipsize, fill, initials, ink_color, is_dark, mono_font, shape_path, stroke,
-    text_width, ui_font, visible_world_rect, with_alpha,
+    ActiveTool, BoardsMenu, SceneState, SkRect, Weight, c4, centered_baseline, css_color,
+    draw_avatar, draw_pill, ellipsize, fill, initials, ink_color, is_dark, mono_font, shape_path,
+    stroke, text_width, ui_font, visible_world_rect, with_alpha,
 };
 use crate::theme::Theme;
 
@@ -32,6 +32,16 @@ pub const HUD_PDF_SCOPE_SELECTED: &str = "pdf-menu:scope-selected";
 pub const HUD_PDF_MODE_ORIGINAL: &str = "pdf-menu:original";
 pub const HUD_PDF_MODE_LOSSLESS: &str = "pdf-menu:lossless";
 pub const HUD_PDF_MODE_SHARE: &str = "pdf-menu:share";
+/// The project pill; clicking it opens the board menu.
+pub const HUD_BOARDS: &str = "boards";
+/// The board menu's background (swallows clicks that miss its buttons).
+pub const HUD_BOARDS_MENU: &str = "boards-menu";
+pub const HUD_BOARDS_REVEAL: &str = "boards-menu:reveal";
+pub const HUD_BOARDS_COPY: &str = "boards-menu:copy";
+/// Prefix of another board's row in the board menu (`boards-menu:open:2`).
+pub const HUD_BOARDS_OPEN_PREFIX: &str = "boards-menu:open:";
+/// Most other boards the board menu lists.
+pub const HUD_BOARDS_ROWS: usize = 6;
 pub const HUD_THEME_TOGGLE: &str = "theme-toggle";
 pub const HUD_ZOOM_OUT: &str = "zoom-out";
 /// The zoom percentage label; clicking it resets to 100%.
@@ -225,6 +235,9 @@ pub fn draw_hud(canvas: &Canvas, state: &SceneState<'_>) -> Vec<HudHitTarget> {
     }
     if state.pdf_menu_open {
         hud.draw_pdf_menu(&mut targets);
+    }
+    if let Some(menu) = state.boards_menu {
+        hud.draw_boards_menu(menu, &mut targets);
     }
     targets
 }
@@ -420,8 +433,16 @@ impl Hud<'_, '_> {
         let max_w = (self.layout.export_pdf.left() - m - 24.0 - 200.0)
             .max(160.0)
             .min(vw - m * 2.0);
-        let fixed =
-            10.0 + 18.0 + 8.0 + 10.0 + text_width(&small, &count_text) + 10.0 + mode_w + 4.0;
+        let chevron_w = 14.0;
+        let fixed = 10.0
+            + 18.0
+            + 8.0
+            + chevron_w
+            + 10.0
+            + text_width(&small, &count_text)
+            + 10.0
+            + mode_w
+            + 4.0;
         let name = if self.state.project_name.trim().is_empty() {
             "Untitled board"
         } else {
@@ -431,6 +452,7 @@ impl Hud<'_, '_> {
         let width = fixed + text_width(&bold, &name);
         let r = SkRect::from_xywh(m, m, width, BAR_H);
         self.panel(r, BAR_H / 2.0);
+        targets.push(HudHitTarget::new(HUD_BOARDS, r));
         let cy = r.center_y();
 
         // Logo mark.
@@ -452,7 +474,20 @@ impl Hud<'_, '_> {
             &bold,
             &fill(c4(theme.text)),
         );
-        x += text_width(&bold, &name) + 10.0;
+        x += text_width(&bold, &name);
+        // A chevron: the name opens the board menu, and points up while it is open.
+        let (tip, open) = (x + 8.0, self.state.boards_menu.is_some());
+        let rise = if open { -2.0 } else { 2.0 };
+        let mut chevron = PathBuilder::new();
+        chevron
+            .move_to((tip - 3.5, cy - rise + 0.5))
+            .line_to((tip, cy + rise + 0.5))
+            .line_to((tip + 3.5, cy - rise + 0.5));
+        let mut line = stroke(c4(theme.text_muted), 1.5);
+        line.set_stroke_cap(Cap::Round);
+        line.set_stroke_join(Join::Round);
+        self.canvas.draw_path(&chevron.detach(), &line);
+        x += chevron_w + 10.0;
         self.canvas.draw_str(
             &count_text,
             (x, centered_baseline(&small, cy)),
@@ -1125,6 +1160,162 @@ impl Hud<'_, '_> {
         }
     }
 
+    // -- board menu ----------------------------------------------------------------------
+
+    fn draw_boards_menu(&self, menu: &BoardsMenu, targets: &mut Vec<HudHitTarget>) {
+        let theme = self.theme;
+        let canvas = self.canvas;
+        let (vw, vh) = self.layout.viewport;
+        let pad = 12.0_f32;
+        let w = 380.0_f32.min(vw - HUD_MARGIN * 2.0).max(220.0);
+        let inner_w = w - pad * 2.0;
+        let (row_h, row_gap) = (46.0_f32, 4.0_f32);
+        let x0 = HUD_MARGIN;
+        let y0 = HUD_MARGIN + BAR_H + 8.0;
+        // Everything but the rows, then as many rows as the window has room for.
+        let here_h = 20.0 + 18.0 + 18.0 + 8.0 + 26.0;
+        let fixed_h = pad + here_h + 12.0 + 10.0 + 22.0 + 18.0 + pad - 4.0;
+        let room = vh - HUD_MARGIN - y0;
+        let fit = ((room - fixed_h) / (row_h + row_gap)).floor().max(0.0) as usize;
+        let rows = menu.others.len().min(HUD_BOARDS_ROWS).min(fit);
+        let h = (fixed_h + (row_h + row_gap) * rows as f32).min(room.max(0.0));
+
+        let panel = SkRect::from_xywh(x0, y0, w, h);
+        self.panel(panel, 12.0);
+        targets.push(HudHitTarget::new(HUD_BOARDS_MENU, panel));
+        canvas.save();
+        canvas.clip_rrect(
+            RRect::new_rect_xy(panel, 12.0, 12.0),
+            ClipOp::Intersect,
+            true,
+        );
+
+        let text = c4(theme.text);
+        let muted = c4(theme.text_muted);
+        let border = c4(theme.hud_border);
+        let label_font = ui_font(11.0, Weight::Medium);
+        let path_font = ui_font(12.0, Weight::Regular);
+        let small = ui_font(10.5, Weight::Regular);
+        let title_font = ui_font(12.0, Weight::Medium);
+        let x = x0 + pad;
+        let mut y = y0 + pad;
+
+        // Where this board is saved.
+        canvas.draw_str(
+            "THIS BOARD IS SAVED IN",
+            (x, centered_baseline(&label_font, y + 8.0)),
+            &label_font,
+            &fill(muted),
+        );
+        y += 20.0;
+        canvas.draw_str(
+            ellipsize_start(&path_font, &menu.folder, inner_w),
+            (x, centered_baseline(&path_font, y + 8.0)),
+            &path_font,
+            &fill(text),
+        );
+        y += 18.0;
+        let agents = format!("Agents connect to {}", menu.server);
+        canvas.draw_str(
+            ellipsize(&small, &agents, inner_w),
+            (x, centered_baseline(&small, y + 8.0)),
+            &small,
+            &fill(muted),
+        );
+        y += 18.0 + 8.0;
+        let reveal_label = if cfg!(target_os = "macos") {
+            "Show in Finder"
+        } else {
+            "Show folder"
+        };
+        let mut bx = x;
+        for (label, id) in [
+            (reveal_label, HUD_BOARDS_REVEAL),
+            ("Copy path", HUD_BOARDS_COPY),
+        ] {
+            let bw = text_width(&label_font, label) + 22.0;
+            let rect = SkRect::from_xywh(bx, y, bw, 26.0);
+            canvas.draw_rrect(
+                RRect::new_rect_xy(rect, 7.0, 7.0),
+                &fill(with_alpha(border, 0.25)),
+            );
+            canvas.draw_rrect(RRect::new_rect_xy(rect, 7.0, 7.0), &stroke(border, 1.0));
+            canvas.draw_str(
+                label,
+                (
+                    rect.left() + 11.0,
+                    centered_baseline(&label_font, rect.center_y()),
+                ),
+                &label_font,
+                &fill(text),
+            );
+            targets.push(HudHitTarget::new(id, rect));
+            bx += bw + 6.0;
+        }
+        y += 26.0 + 12.0;
+        canvas.draw_line((x, y), (x + inner_w, y), &stroke(border, 1.0));
+        y += 10.0;
+
+        // The other boards.
+        canvas.draw_str(
+            "OTHER BOARDS",
+            (x, centered_baseline(&label_font, y + 8.0)),
+            &label_font,
+            &fill(muted),
+        );
+        y += 22.0;
+        for (idx, row) in menu.others.iter().take(rows).enumerate() {
+            let rect = SkRect::from_xywh(x, y, inner_w, row_h);
+            canvas.draw_rrect(
+                RRect::new_rect_xy(rect, 8.0, 8.0),
+                &fill(with_alpha(border, 0.18)),
+            );
+            canvas.draw_rrect(RRect::new_rect_xy(rect, 8.0, 8.0), &stroke(border, 1.0));
+            let tx = rect.left() + 10.0;
+            let detail = ellipsize(&small, &row.detail, inner_w * 0.6);
+            let detail_w = text_width(&small, &detail);
+            canvas.draw_str(
+                &detail,
+                (rect.right() - 10.0 - detail_w, rect.top() + 18.0),
+                &small,
+                &fill(muted),
+            );
+            canvas.draw_str(
+                ellipsize(&title_font, &row.name, inner_w - 32.0 - detail_w),
+                (tx, rect.top() + 18.0),
+                &title_font,
+                &fill(text),
+            );
+            canvas.draw_str(
+                ellipsize_start(&small, &row.folder, inner_w - 20.0),
+                (tx, rect.top() + 35.0),
+                &small,
+                &fill(muted),
+            );
+            targets.push(HudHitTarget::new(
+                format!("{HUD_BOARDS_OPEN_PREFIX}{idx}"),
+                rect,
+            ));
+            y += row_h + row_gap;
+        }
+        let hidden = menu.more + menu.others.len() - rows;
+        let footer = match (rows, hidden) {
+            (0, 0) => "Other folders you open will be listed here.".to_owned(),
+            (0, more) => format!("{more} other boards. In a terminal: napkin boards"),
+            (_, 0) => "Click a board to open it in a new window.".to_owned(),
+            (_, more) => {
+                format!("Click a board to open it. {more} more in a terminal: napkin boards")
+            }
+        };
+        canvas.draw_str(
+            ellipsize(&small, &footer, inner_w),
+            (x, centered_baseline(&small, y + 7.0)),
+            &small,
+            &fill(muted),
+        );
+        canvas.restore();
+    }
+
     fn draw_inspector(&self, hit: &ElementHit, targets: &mut Vec<HudHitTarget>) {
         let theme = self.theme;
         let canvas = self.canvas;
@@ -1388,6 +1579,22 @@ fn draw_figure_icon(canvas: &Canvas, figure: Figure, r: SkRect, color: Color4f) 
     }
 }
 
+/// `text` cut at the start to fit `max_width`: the end of a path is the part that tells
+/// folders apart.
+fn ellipsize_start(font: &skia_safe::Font, text: &str, max_width: f32) -> String {
+    if text_width(font, text) <= max_width {
+        return text.to_owned();
+    }
+    let mut starts: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    starts.push(text.len());
+    // The shortest cut that fits; what is left only gets narrower as more is cut.
+    let fits = |from: usize| text_width(font, &format!("…{}", &text[from..])) <= max_width;
+    let at = starts.partition_point(|&from| !fits(from));
+    starts
+        .get(at)
+        .map_or_else(|| "…".to_owned(), |&from| format!("…{}", &text[from..]))
+}
+
 fn draw_tool_icon(canvas: &Canvas, tool: ActiveTool, cx: f32, cy: f32, color: Color4f) {
     let line = icon_stroke(color, 1.6);
     match tool {
@@ -1604,6 +1811,116 @@ mod tests {
                 assert!(targets.iter().any(|t| t.id == tool.hit_id()));
             }
         }
+    }
+
+    fn boards_menu(others: usize, more: usize) -> BoardsMenu {
+        BoardsMenu {
+            folder: "~/Documents/clients/Северное сияние/2026 pitch/Canvas".into(),
+            server: "http://127.0.0.1:4318".into(),
+            others: (0..others)
+                .map(|i| crate::scene::BoardsMenuRow {
+                    name: format!("deck-{i}"),
+                    folder: format!(
+                        "~/work/a rather long folder name/client {i}/presentations/deck-{i}"
+                    ),
+                    detail: format!("{} artboards · opened {} days ago", 3 + i, 2 + i),
+                })
+                .collect(),
+            more,
+        }
+    }
+
+    #[test]
+    fn the_board_menu_opens_under_the_board_s_name() {
+        let fx = Fixture::new();
+        for theme in [Theme::DARK, Theme::LIGHT] {
+            for (viewport, others) in [
+                ((1440.0, 900.0), 3),
+                ((1440.0, 900.0), 0),
+                ((700.0, 500.0), 9),
+            ] {
+                let menu = boards_menu(others, 2);
+                let mut state = fx.state(&theme, Camera::default(), viewport);
+                let closed = {
+                    let mut surface = skia_safe::surfaces::raster_n32_premul((
+                        viewport.0 as i32,
+                        viewport.1 as i32,
+                    ))
+                    .unwrap();
+                    draw_canvas_scene(surface.canvas(), &state)
+                };
+                // The name is the way in, and nothing of the menu is there until it is opened.
+                let pill = closed.iter().find(|t| t.id == HUD_BOARDS).unwrap().rect;
+                assert_eq!(
+                    hud_hit_test(&closed, Point::new(pill.x + 40.0, pill.center().y))
+                        .unwrap()
+                        .id,
+                    HUD_BOARDS
+                );
+                assert!(!closed.iter().any(|t| t.id.starts_with(HUD_BOARDS_MENU)));
+
+                state.boards_menu = Some(&menu);
+                let mut surface =
+                    skia_safe::surfaces::raster_n32_premul((viewport.0 as i32, viewport.1 as i32))
+                        .unwrap();
+                let open = draw_canvas_scene(surface.canvas(), &state);
+                let panel = open.iter().find(|t| t.id == HUD_BOARDS_MENU).unwrap().rect;
+                assert!(panel.y >= pill.bottom(), "{viewport:?}");
+                assert!(
+                    panel.right() <= f64::from(viewport.0)
+                        && panel.bottom() <= f64::from(viewport.1)
+                );
+
+                // A window too short for six rows shows the ones that fit.
+                let shown = if viewport.1 < 600.0 {
+                    5
+                } else {
+                    others.min(HUD_BOARDS_ROWS)
+                };
+                let rows: Vec<&HudHitTarget> = open
+                    .iter()
+                    .filter(|t| t.id.starts_with(HUD_BOARDS_OPEN_PREFIX))
+                    .collect();
+                assert_eq!(rows.len(), shown, "{viewport:?}");
+                for (i, row) in rows.iter().enumerate() {
+                    assert_eq!(row.id, format!("{HUD_BOARDS_OPEN_PREFIX}{i}"));
+                }
+                for t in open.iter().filter(|t| t.id.starts_with("boards-menu:")) {
+                    assert!(
+                        t.rect.x >= panel.x && t.rect.right() <= panel.right(),
+                        "{}",
+                        t.id
+                    );
+                    assert!(
+                        t.rect.y >= panel.y && t.rect.bottom() <= panel.bottom(),
+                        "{}",
+                        t.id
+                    );
+                    assert_eq!(hud_hit_test(&open, t.rect.center()).unwrap().id, t.id);
+                }
+                for id in [HUD_BOARDS_REVEAL, HUD_BOARDS_COPY] {
+                    assert!(open.iter().any(|t| t.id == id), "{id} at {viewport:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_path_too_long_to_show_keeps_its_end() {
+        let font = ui_font(12.0, Weight::Regular);
+        let path = "~/Documents/clients/Северное сияние/2026 pitch/Canvas";
+        assert_eq!(ellipsize_start(&font, path, 10_000.0), path);
+        let cut = ellipsize_start(&font, path, 180.0);
+        assert!(
+            cut.starts_with('…') && cut.ends_with("pitch/Canvas"),
+            "{cut}"
+        );
+        assert!(text_width(&font, &cut) <= 180.0);
+        // One character more would not have fit.
+        let kept = cut.chars().count() - 1;
+        let longer: String = path.chars().skip(path.chars().count() - kept - 1).collect();
+        assert!(text_width(&font, &format!("…{longer}")) > 180.0);
+        assert_eq!(ellipsize_start(&font, path, 1.0), "…");
     }
 
     #[test]

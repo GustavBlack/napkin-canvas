@@ -1,6 +1,7 @@
 //! Core board model, spatial placement, areas, mentions, camera/wire geometry, presence,
 //! undo/redo history and atomic store for `napkin-canvas`. Pure Rust: no GUI, Skia or Blitz.
 
+pub mod boards;
 pub mod geometry;
 pub mod history;
 pub mod mentions;
@@ -9,6 +10,7 @@ pub mod presence;
 pub mod store;
 pub mod types;
 
+pub use boards::{BoardList, BoardRecord, BoardSummary, find_boards, summarize};
 pub use geometry::{
     MAX_ZOOM, MIN_ZOOM, WirePath, WireSegment, areas, arrow, arrow_to_point, bounds, clamp_zoom,
     fit, intersects, nudged, to_screen, to_world, widened, wire, zoom_at,

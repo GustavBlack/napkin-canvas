@@ -14,7 +14,7 @@ table-row-group table-header-group table-footer-group table-row table-cell table
 static relative absolute fixed sticky -webkit-sticky
 clip scroll overlay collapse
 row row-reverse column column-reverse nowrap wrap wrap-reverse balance pretty stable
-flex-start flex-end self-start self-end space-between space-around space-evenly anchor-center legacy
+flex-start flex-end flow-start flow-end self-start self-end space-between space-around space-evenly anchor-center legacy
 min-content max-content fit-content -webkit-fit-content -webkit-max-content -webkit-min-content -webkit-fill-available -moz-available
 content-box border-box padding-box margin-box fill-box stroke-box view-box half-border-box no-clip border-area text -webkit-text
 subgrid masonry auto-fill auto-fit dense span
@@ -93,8 +93,7 @@ safe-area-inset-top safe-area-inset-right safe-area-inset-bottom safe-area-inset
 plaintext isolate-override embed bidi-override
 bounding-box visiblepainted visiblefill visiblestroke painted
 aria-hidden on off each-line hanging inline-start inline-end block-start block-end small-caption alternate alternate-reverse
-last-baseline symbolic visiblestroke box fixed-position weight none-font
-loose over auto-phrase manual from-font under filled dot double-circle triangle sesame trim-start trim-end trim-both cap ex ideographic-ink cap-height ch-width ic-width ic-height ex-height light dark drop raise clone slice no-autospace space-all space-first inter-word inter-character distribute full-size-kana math-auto stylistic styleset character-variant swash ornaments annotation base-palette override-colors unicode
+last-baseline symbolic visiblestroke box fixed-position weight none-font loose over auto-phrase manual from-font under filled dot double-circle triangle sesame trim-start trim-end trim-both cap ex ideographic-ink cap-height ch-width ic-width ic-height ex-height light dark drop raise clone slice no-autospace space-all space-first inter-word inter-character distribute full-size-kana math-auto stylistic styleset character-variant swash ornaments annotation base-palette override-colors unicode balance-reverse
 intersection around between overlap-join row-over-column column-over-row avoid avoid-column avoid-page avoid-region recto verso always
 geometricprecision datetime-local textfield searchfield menulist menulist-button listbox progress-bar push-button square-button slider-horizontal base-select antialiased subpixel-antialiased scroll-state anchored block-size min-block-size max-block-size max-inline-size min-inline-size crispedges align clear wrap start text x-start x-end y-start y-end auto-flow border padding content separate ellipsis important infinite bgcolor face cellpadding cellspacing valign hspace vspace nowrap noshade rows cols bordercolor compact marginwidth marginheight frameborder value reversed checkbox radio submit reset range file summary tel email number password date month week time
 """.split()
@@ -124,7 +123,7 @@ border-top-color border-right-color border-bottom-color border-left-color border
 border-top-left-radius border-top-right-radius border-bottom-right-radius border-bottom-left-radius
 border-start-start-radius border-start-end-radius border-end-end-radius border-end-start-radius
 overflow-x overflow-y text-overflow -webkit-line-clamp vertical-align
-flex-direction flex-wrap flex-grow flex-shrink flex-basis order
+flex-direction flex-wrap flex-line-count flex-grow flex-shrink flex-basis order
 align-items align-self align-content justify-items justify-self justify-content row-gap column-gap
 grid-template-columns grid-template-rows grid-template-areas grid-auto-columns grid-auto-rows grid-auto-flow
 grid-row-start grid-column-start grid-row-end grid-column-end table-layout

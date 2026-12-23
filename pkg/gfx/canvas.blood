@@ -1,0 +1,362 @@
+/// Records what is drawn. The calls are those of `sk.Canvas` and mean the same, but a canvas here is a
+/// value that needs nothing from outside, matrices are `Matrix` and rects of images are `Rect`:
+///
+///     let c = Canvas.new(Rect.xywh(0.0, 0.0, 800.0, 600.0))
+///     c.draw_rect(10.0, 10.0, 80.0, 40.0, Paint.fill(BLACK))
+///     let p = c.finish()
+///
+/// Text comes as glyphs: a string has none until somebody who has the font looks them up.
+namespace gfx
+
+pub struct Canvas {
+    priv p: Picture
+    priv now: State
+    /// What `restore` goes back to.
+    priv saved: Vec<State>
+    /// Text for the next `draw_glyphs`.
+    priv note: str
+    priv note_at: Vec<u32>
+}
+@derive(Copy)
+priv struct State {
+    m: Matrix
+    /// Around what the clips let through, in the picture's units.
+    clip: Rect
+    /// There is perspective in the matrix, which `m` does not know.
+    deep: bool
+    /// What has been drawn since the save.
+    drawn: Rect
+    /// The operation that opened it.
+    op: u32
+    /// The layer changes what is around the things in it.
+    spills: bool
+    /// Inside a layer with a filter, which can bring to light what is drawn out of sight: `clip` is then
+    /// what can be seen of the layer, for everything in it.
+    moved: bool
+}
+
+/// `bounds` is a promise that nothing outside of it matters.
+pub fn Canvas.new(bounds: Rect) -> Canvas {
+    let now = State { m: IDENTITY, clip: bounds, deep: false, drawn: NO_RECT, op: 0, spills: false, moved: false }
+    Canvas { p: Picture { ops: Vec.with_capacity(64), reach: Vec.with_capacity(64), bounds: NO_RECT }, now, saved: [], note: "", note_at: [] }
+}
+/// The picture. What is still open is closed.
+pub fn Canvas.finish(move c: Canvas) -> Picture {
+    c.restore_to(1)
+    c.p.bounds = c.now.drawn
+    let Canvas { p, .. } = move c
+    p
+}
+
+// ---- what has been recorded
+
+@inline
+priv fn act(mut c: Canvas, o: Op) {
+    c.p.ops.push(o)
+    c.p.reach.push(NO_RECT)
+}
+/// `r` is how far it reaches, already in the picture's units.
+@inline
+priv fn mark(mut c: Canvas, o: Op, r: Rect) {
+    c.p.ops.push(o)
+    c.p.reach.push(r)
+    c.now.drawn = around(c.now.drawn, r)
+}
+@inline
+priv fn around(a: Rect, b: Rect) -> Rect {
+    if b.is_empty() { return a }
+    if a.is_empty() { return b }
+    Rect { l: fmin(a.l, b.l), t: fmin(a.t, b.t), r: fmax(a.r, b.r), b: fmax(a.b, b.b) }
+}
+/// A few paints often take turns.
+priv fn paint_at(mut c: Canvas, p: Paint) -> u32 {
+    let n = c.p.paints.len()
+    let i = n
+    while i > 0 && i + 8 > n {
+        i -= 1
+        if c.p.paints[i] == p { return i.to_u32() }
+    }
+    c.p.paints.push(p.clone())
+    n.to_u32()
+}
+/// How far `r` reaches when it is drawn with `p`, in the picture's units.
+priv fn reach_of(c: Canvas, r: Rect, p: Paint) -> Rect {
+    if c.now.deep || c.now.moved || !p.filter.is_none() { return c.now.clip }
+    let more: f32 = 0.0
+    if p.style != FILL {
+        // Corners of a line stick out by as much as its miter, ends by half the diagonal.
+        more = p.width * 0.5 * (if p.join == JOIN_MITER { fmax(p.miter, 1.4143) } else { 1.4143 })
+    }
+    if p.blur > 0.0 { more += p.blur * 3.0 }
+    seen(c, if more > 0.0 { r.outset(more, more) } else { r })
+}
+/// The part of it that the clip lets through. Something without a width still has a hair's.
+@inline
+priv fn seen(c: Canvas, r: Rect) -> Rect {
+    if c.now.moved { return c.now.clip }
+    let m = c.now.m
+    let q = if m.is_scale_translate() {
+        let (x0, x1, y0, y1) = (r.l * m.sx + m.tx, r.r * m.sx + m.tx, r.t * m.sy + m.ty, r.b * m.sy + m.ty)
+        Rect { l: fmin(x0, x1), t: fmin(y0, y1), r: fmax(x0, x1), b: fmax(y0, y1) }
+    } else { m.map_rect(r) }
+    if !q.is_finite() { return c.now.clip }
+    let k = c.now.clip
+    let o = Rect { l: fmax(q.l - 0.01, k.l), t: fmax(q.t - 0.01, k.t), r: fmin(q.r + 0.01, k.r), b: fmin(q.b + 0.01, k.b) }
+    if o.is_empty() { NO_RECT } else { o }
+}
+
+// ---- state
+
+pub fn Canvas.save_count(c: Canvas) -> i32 { c.saved.len().to_i32() + 1 }
+pub fn Canvas.save(mut c: Canvas) -> i32 { open(mut c, .Save { end: 0 }, false) }
+priv fn open(mut c: Canvas, o: Op, spills: bool) -> i32 {
+    let n = c.save_count()
+    let op = c.p.ops.len().to_u32()
+    act(mut c, o)
+    c.saved.push(c.now)
+    c.now.drawn = NO_RECT
+    c.now.op = op
+    c.now.spills = spills
+    n
+}
+pub fn Canvas.restore(mut c: Canvas) {
+    let last = std.Vec.pop(mut c.saved) catch { _ => return }
+    let end = c.p.ops.len().to_u32()
+    let k = c.now.op.to_u64()
+    let drawn = if c.now.spills { last.clip } else { c.now.drawn }
+    match c.p.ops[k] {
+        .Save { .. } => c.p.ops[k] = .Save { end }
+        .Layer { layer, .. } => c.p.ops[k] = .Layer { layer, end }
+        _ => {}
+    }
+    c.p.reach[k] = drawn
+    act(mut c, .Restore)
+    c.now = last
+    c.now.drawn = around(last.drawn, drawn)
+}
+pub fn Canvas.restore_to(mut c: Canvas, n: i32) { while c.saved.len() > 0 && c.save_count() > n { c.restore() } }
+/// A layer: what is drawn until `restore` is put together first, and `paint`'s opacity, blend mode and
+/// filters go for it as a whole.
+pub fn Canvas.save_layer(mut c: Canvas, paint: Paint) -> i32 { layer(mut c, .None, paint, NO_FILTER) }
+/// The bounds are a promise that nothing outside of them matters, not a clip: a player may still draw
+/// there, and Skia does under a `backdrop`. With one the layer begins with what is under it, filtered.
+pub fn Canvas.save_layer_in(mut c: Canvas, x: f32, y: f32, w: f32, h: f32, paint: Paint, backdrop: Filter) -> i32 {
+    layer(mut c, .Some(Rect.xywh(x, y, w, h)), paint, backdrop)
+}
+priv fn layer(mut c: Canvas, bounds: Option<Rect>, paint: Paint, backdrop: Filter) -> i32 {
+    let b = paint.blend
+    // These rub out what is under the empty parts of the layer.
+    let wipes = b == CLEAR || b == SRC || b == SRC_IN || b == DST_IN || b == SRC_OUT || b == DST_ATOP || b == MODULATE
+    let spills = wipes || !paint.filter.is_none() || !paint.color_filter.is_none() || !backdrop.is_none()
+    let k = c.p.layers.len().to_u32()
+    c.p.layers.push(LayerOp { paint: paint_at(mut c, paint), bounds, backdrop: backdrop.clone() })
+    let n = open(mut c, .Layer { layer: k, end: 0 }, spills)
+    if !paint.filter.is_none() || !backdrop.is_none() { c.now.moved = true }
+    n
+}
+
+pub fn Canvas.translate(mut c: Canvas, x: f32, y: f32) { c.concat(Matrix.translate(x, y)) }
+pub fn Canvas.scale(mut c: Canvas, x: f32, y: f32) { c.concat(Matrix.scale(x, y)) }
+pub fn Canvas.rotate(mut c: Canvas, degrees: f32) { c.concat(Matrix.rotate(degrees)) }
+pub fn Canvas.concat(mut c: Canvas, m: Matrix) {
+    if m.is_identity() { return }
+    act(mut c, .Concat(m))
+    c.now.m = c.now.m.concat(m)
+}
+/// The nine numbers of a matrix with perspective, row by row.
+pub fn Canvas.concat_9(mut c: Canvas, m: [f32; 9]) {
+    if m[6] == 0.0 && m[7] == 0.0 && m[8] == 1.0 { return c.concat(Matrix { sx: m[0], kx: m[1], tx: m[2], ky: m[3], sy: m[4], ty: m[5] }) }
+    let k = c.p.matrices.len().to_u32()
+    c.p.matrices.push(m)
+    act(mut c, .Concat9(k))
+    c.now.deep = true
+}
+pub fn Canvas.set_matrix(mut c: Canvas, m: Matrix) {
+    act(mut c, .SetMatrix(m))
+    c.now.m = m
+    c.now.deep = false
+}
+/// Without perspective, if there is any.
+pub fn Canvas.matrix(c: Canvas) -> Matrix { c.now.m }
+/// What can still be seen, in the units drawn in; empty when nothing can.
+pub fn Canvas.clip_bounds(c: Canvas) -> Rect {
+    if c.now.clip.is_empty() { return NO_RECT }
+    let .Some(back) = c.now.m.invert() else { return NO_RECT }
+    back.map_rect(c.now.clip)
+}
+
+pub fn Canvas.clip_rect(mut c: Canvas, x: f32, y: f32, w: f32, h: f32) {
+    let r = Rect.xywh(x, y, w, h)
+    act(mut c, .ClipRect { r, out: false })
+    narrow(mut c, r)
+}
+pub fn Canvas.clip_out_rect(mut c: Canvas, x: f32, y: f32, w: f32, h: f32) { act(mut c, .ClipRect { r: Rect.xywh(x, y, w, h), out: true }) }
+/// Twelve numbers, as `sk.rrect`.
+pub fn Canvas.clip_rrect(mut c: Canvas, r: [f32]) {
+    let k = rrect_at(mut c, r)
+    act(mut c, .ClipRRect { rrect: k, out: false })
+    narrow(mut c, c.p.rrects[k.to_u64()].rect)
+}
+pub fn Canvas.clip_out_rrect(mut c: Canvas, r: [f32]) {
+    let k = rrect_at(mut c, r)
+    act(mut c, .ClipRRect { rrect: k, out: true })
+}
+pub fn Canvas.clip_path(mut c: Canvas, p: Path) { clip_to(mut c, p, false, true) }
+/// Without soft edges.
+pub fn Canvas.clip_path_hard(mut c: Canvas, p: Path) { clip_to(mut c, p, false, false) }
+pub fn Canvas.clip_out_path(mut c: Canvas, p: Path) { clip_to(mut c, p, true, true) }
+priv fn clip_to(mut c: Canvas, p: Path, out: bool, aa: bool) {
+    let k = path_at(mut c, p)
+    act(mut c, .ClipPath { path: k, out, aa })
+    if !out { narrow(mut c, p.bounds()) }
+}
+priv fn narrow(mut c: Canvas, r: Rect) { if !c.now.deep { c.now.clip = seen(c, r.sorted()) } }
+priv fn rrect_at(mut c: Canvas, r: [f32]) -> u32 {
+    c.p.rrects.push(RRect.of(r))
+    (c.p.rrects.len() - 1).to_u32()
+}
+/// A path that is clipped to and then drawn is there once.
+priv fn path_at(mut c: Canvas, p: Path) -> u32 {
+    let n = c.p.paths.len()
+    if n > 0 && c.p.paths[n - 1] == p { return (n - 1).to_u32() }
+    c.p.paths.push(p.clone())
+    n.to_u32()
+}
+
+// ---- drawing
+
+pub fn Canvas.clear(mut c: Canvas, color: Color) { mark(mut c, .Clear(color), c.now.clip) }
+pub fn Canvas.draw_paint(mut c: Canvas, p: Paint) {
+    let paint = paint_at(mut c, p)
+    mark(mut c, .Paint(paint), c.now.clip)
+}
+pub fn Canvas.draw_rect(mut c: Canvas, x: f32, y: f32, w: f32, h: f32, p: Paint) {
+    let r = Rect.xywh(x, y, w, h).sorted()
+    let paint = paint_at(mut c, p)
+    mark(mut c, .Rect { r, paint }, reach_of(c, r, p))
+}
+/// Twelve numbers, as `sk.rrect`.
+pub fn Canvas.draw_rrect(mut c: Canvas, r: [f32], p: Paint) {
+    let k = rrect_at(mut c, r)
+    let paint = paint_at(mut c, p)
+    mark(mut c, .RRect { rrect: k, paint }, reach_of(c, c.p.rrects[k.to_u64()].rect, p))
+}
+pub fn Canvas.draw_round_rect(mut c: Canvas, x: f32, y: f32, w: f32, h: f32, radius: f32, p: Paint) {
+    c.draw_rrect([x, y, w, h, radius, radius, radius, radius, radius, radius, radius, radius], p)
+}
+/// What is between two rounded rects, `inner` inside `outer`.
+pub fn Canvas.draw_drrect(mut c: Canvas, outer: [f32], inner: [f32], p: Paint) {
+    let k = rrect_at(mut c, outer)
+    let _ = rrect_at(mut c, inner)
+    let paint = paint_at(mut c, p)
+    mark(mut c, .Between { outer: k, paint }, reach_of(c, c.p.rrects[k.to_u64()].rect, p))
+}
+pub fn Canvas.draw_oval(mut c: Canvas, x: f32, y: f32, w: f32, h: f32, p: Paint) {
+    oval(mut c, Rect.xywh(x, y, w, h).sorted(), p)
+}
+priv fn oval(mut c: Canvas, r: Rect, p: Paint) {
+    let paint = paint_at(mut c, p)
+    mark(mut c, .Oval { r, paint }, reach_of(c, r, p))
+}
+pub fn Canvas.draw_circle(mut c: Canvas, x: f32, y: f32, r: f32, p: Paint) {
+    let k = fmax(r, 0.0)
+    oval(mut c, Rect { l: x - k, t: y - k, r: x + k, b: y + k }, p)
+}
+pub fn Canvas.draw_line(mut c: Canvas, x0: f32, y0: f32, x1: f32, y1: f32, p: Paint) {
+    let paint = paint_at(mut c, p)
+    let r = Rect { l: fmin(x0, x1), t: fmin(y0, y1), r: fmax(x0, x1), b: fmax(y0, y1) }
+    mark(mut c, .Line { a: pt(x0, y0), b: pt(x1, y1), paint }, reach_of(c, r, stroked(p)))
+}
+/// Dots as large as the pen: `x, y, x, y, ..`
+pub fn Canvas.draw_points(mut c: Canvas, xy: [f32], p: Paint) {
+    let from = c.p.at.len()
+    push_points(mut c.p.at, xy)
+    let r = bounds_of(c.p.at[from..]) ?? NO_RECT
+    let paint = paint_at(mut c, p)
+    mark(mut c, .Points { from: from.to_u32(), to: c.p.at.len().to_u32(), paint }, reach_of(c, r, stroked(p)))
+}
+/// Lines and dots are drawn with the pen whatever the paint says.
+priv fn stroked(p: Paint) -> Paint { if p.style == FILL { Paint { style: STROKE, ..p.clone() } } else { p.clone() } }
+priv fn push_points(mut o: Vec<Point>, xy: [f32]) {
+    let i: u64 = 0
+    while i + 1 < xy.len() {
+        o.push(pt(xy[i], xy[i + 1]))
+        i += 2
+    }
+}
+pub fn Canvas.draw_path(mut c: Canvas, path: Path, p: Paint) {
+    let k = path_at(mut c, path)
+    let paint = paint_at(mut c, p)
+    mark(mut c, .Path { path: k, paint }, reach_of(c, path.bounds(), p))
+}
+/// Plays a picture as part of this one, with the matrix and clip there are now.
+pub fn Canvas.draw_picture(mut c: Canvas, p: Picture) {
+    if p.is_none() { return }
+    let k: u64 = 0
+    while k < c.p.pictures.len() && !(c.p.pictures[k].ops.len() == p.ops.len() && c.p.pictures[k] == p) { k += 1 }
+    if k == c.p.pictures.len() { c.p.pictures.push(p.clone()) }
+    mark(mut c, .Picture(k.to_u32()), if c.now.deep { c.now.clip } else { seen(c, p.bounds) })
+}
+/// `src` of an image into `dst`. Pixels beside `src` may shine in at the edges.
+pub fn Canvas.draw_image(mut c: Canvas, i: Image, src: Rect, dst: Rect, sampling: i32, p: Paint) {
+    image(mut c, ImageOp { image: i, src, dst, sampling, strict: false, nine: [0; 4] }, p)
+}
+/// The same without the pixels beside `src`: for parts of a sheet.
+pub fn Canvas.draw_image_part(mut c: Canvas, i: Image, src: Rect, dst: Rect, sampling: i32, p: Paint) {
+    image(mut c, ImageOp { image: i, src, dst, sampling, strict: true, nine: [0; 4] }, p)
+}
+/// Stretches the middle; the corners outside `l, t, r, b` keep their size.
+pub fn Canvas.draw_image_nine(mut c: Canvas, i: Image, l: i32, t: i32, r: i32, b: i32, dst: Rect, p: Paint) {
+    image(mut c, ImageOp { image: i, src: Rect.xywh(0.0, 0.0, i.w.to_f32(), i.h.to_f32()), dst, sampling: LINEAR, strict: false, nine: [l, t, r, b] }, p)
+}
+priv fn image(mut c: Canvas, o: ImageOp, p: Paint) {
+    if o.image.is_none() { return }
+    let k = c.p.images.len().to_u32()
+    c.p.images.push(o)
+    let paint = paint_at(mut c, p)
+    mark(mut c, .Image { image: k, paint }, reach_of(c, o.dst.sorted(), p))
+}
+/// Says which characters the next `draw_glyphs` stands for, for players whose text can be copied: `at`
+/// is the byte of `text` each glyph begins at.
+pub fn Canvas.glyph_text(mut c: Canvas, text: view str, at: [u32]) {
+    c.note.clear()
+    c.note.push(text)
+    c.note_at.clear()
+    for v in at { c.note_at.push(v) }
+}
+/// `xy` holds the origin of every glyph, relative to `x, y`.
+pub fn Canvas.draw_glyphs(mut c: Canvas, ids: [u16], xy: [f32], x: f32, y: f32, f: Font, p: Paint) {
+    let n = ids.len()
+    let noted = c.note_at.len() == n && !c.note.is_empty()
+    if n > 0 && xy.len() >= n * 2 {
+        let from = c.p.ids.len().to_u32()
+        let first = c.p.at.len()
+        for id in ids { c.p.ids.push(id) }
+        push_points(mut c.p.at, xy[0..n * 2])
+        let text_from = c.p.text.len().to_u32()
+        let begins = c.p.begins.len().to_u32()
+        if noted {
+            c.p.text.push(c.note)
+            for v in c.note_at { c.p.begins.push(v) }
+        }
+        let k = c.p.runs.len().to_u32()
+        c.p.runs.push(RunOp { font: f, from, to: from + n.to_u32(), at: first.to_u32(), x, y, text_from, text_to: c.p.text.len().to_u32(), begins })
+        let paint = paint_at(mut c, p)
+        // Nobody here knows how large the glyphs are. Few reach further than this; some of one Arabic
+        // sentence each go far to the right.
+        let em = f.size * fmax(1.0, f.scale_x)
+        let b = bounds_of(c.p.at[first..]) ?? NO_RECT
+        let r = Rect { l: b.l + x - em * 3.0, t: b.t + y - f.size * 4.0, r: b.r + x + em * 12.0, b: b.b + y + f.size * 4.0 }
+        mark(mut c, .Glyphs { run: k, paint }, reach_of(c, r, p))
+    }
+    c.note.clear()
+    c.note_at.clear()
+}
+pub fn Canvas.annotate_url(mut c: Canvas, x: f32, y: f32, w: f32, h: f32, url: str) {
+    let r = Rect.xywh(x, y, w, h)
+    let from = c.p.text.len().to_u32()
+    c.p.text.push(url)
+    let k = c.p.links.len().to_u32()
+    c.p.links.push(LinkOp { r, from, to: c.p.text.len().to_u32() })
+    mark(mut c, .Link(k), seen(c, r.sorted()))
+}

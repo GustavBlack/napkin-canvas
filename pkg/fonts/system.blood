@@ -1,0 +1,336 @@
+/// The list of the system's fonts, and the faces opened from it.
+namespace fonts
+
+/// One style of a family: a font of a file, or a named place in the design space of one.
+pub struct Entry {
+    /// Index into `System.families`.
+    family: u32
+    /// Index into the files, and which font of that file.
+    priv file: u32
+    priv index: u32
+    /// 100 to 900 and more; 400 is regular. On macOS what CoreText makes of the font.
+    weight: i32
+    /// The weight the font itself states, by which browsers choose among the styles of a family.
+    stated: i32
+    /// 1 to 9; 5 is normal, less is narrower.
+    width: i32
+    italic: bool
+    fixed: bool
+    /// Where on its axes a named style of a variable font is.
+    place: Vec<(u32, f32)>
+    axes: Vec<ot.Axis>
+    full: str
+    postscript: str
+}
+pub struct Family {
+    name: str
+    /// False for families the system keeps out of its font lists, though it finds them by name.
+    listed: bool
+    /// Indices into `System.entries`.
+    entries: Vec<u32>
+}
+/// What `System.pick` and its like answer: an entry of the list and where to set its axes.
+pub struct Pick {
+    entry: u32
+    place: Vec<(u32, f32)>
+}
+
+/// The fonts of this system. Making one reads the names of every font; a font is opened when
+/// `face` asks for it, and which characters it has is found out when a fallback asks.
+pub struct System {
+    families: Vec<Family>
+    entries: Vec<Entry>
+    priv files: Vec<str>
+    /// Entries by the names a family goes by, in lower case.
+    priv named: Map<str, Vec<u32>>
+    /// Opened files, by number.
+    priv maps: Map<u32, ot.File>
+    /// Opened faces, by file and font.
+    priv faces: Vec<ot.Face>
+    priv face_of: Map<u64, u32>
+    priv covers: Vec<ot.Cover>
+    priv cover_of: Map<u64, u32>
+    priv f: Falls
+}
+
+/// Reads the list of fonts from the folders this system keeps them in.
+pub fn System.open() -> System needs { std.sys.Fs, std.sys.Env } { System.of_dirs(font_dirs()) }
+/// Reads the list of fonts in some folders and the folders in them.
+pub fn System.of_dirs(dirs: Vec<str>) -> System needs { std.sys.Fs } {
+    let s = System { families: [], entries: [], files: [], named: Map.new(), maps: Map.new(), faces: [], face_of: Map.new(), covers: [], cover_of: Map.new(), f: Falls.new() }
+    let paths: Vec<str> = []
+    for d in dirs { collect(d, 0, mut paths) }
+    let seen: Map<str, u32> = Map.new()
+    for p in paths { s.add_file(p, mut seen) }
+    s.settle()
+    s
+}
+
+/// The folders fonts are in, those that win over others of the same name first.
+pub fn font_dirs() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if std.os.target() is .MacOs {
+        return [
+            "/System/Library/Fonts", "/System/Library/PrivateFrameworks/FontServices.framework/Resources/Reserved",
+            "/Library/Fonts", "/Network/Library/Fonts", std.path.join(home, "Library/Fonts"),
+        ]
+    }
+    let data = std.sys.Env.var("XDG_DATA_HOME") ?? std.path.join(home, ".local/share")
+    let out: Vec<str> = ["/usr/share/fonts", "/usr/local/share/fonts", std.path.join(data, "fonts"), std.path.join(home, ".fonts")]
+    let conf = std.sys.Env.var("FONTCONFIG_FILE") ?? "/etc/fonts/fonts.conf"
+    configured(conf, home, data, 0, mut out)
+    out
+}
+/// Adds the folders a fontconfig file names in `<dir>`, and those of the files it includes.
+fn configured(path: str, home: str, data: str, depth: u32, mut out: Vec<str>) needs { std.sys.Fs, std.sys.Env } {
+    if depth > 4 { return }
+    let text = std.sys.Fs.read_text(path) catch { _ => {
+        for e in std.sys.Fs.list(path) catch { _ => [] } { if e.name.ends_with(".conf") { configured(std.path.join(path, e.name), home, data, depth + 1, mut out) } }
+        return
+    } }
+    for (tag, prefix, value) in elements(text) {
+        let base = match prefix {
+            "xdg" => if tag == "dir" { data.clone() } else { std.sys.Env.var("XDG_CONFIG_HOME") ?? std.path.join(home, ".config") }
+            "relative" => folder(path)
+            _ => ""
+        }
+        let at = if value.starts_with("~/") { std.path.join(home, value[2..].clone()) } else if value.starts_with("/") { value.clone() } else if base.is_empty() { std.path.join(folder(path), value) } else { std.path.join(base, value) }
+        if tag == "dir" { if !out.contains(at) { out.push(at) } } else { configured(at, home, data, depth + 1, mut out) }
+    }
+}
+fn folder(path: str) -> str { std.path.parent(path) ?? "" }
+/// The `<dir>` and `<include>` elements of a fontconfig file: name, `prefix`, text.
+fn elements(text: str) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    let at: u64 = 0
+    while true {
+        at += text[at..].find("<") catch { NotFound => return out }
+        if text[at..].starts_with("<!--") { at += text[at..].find("-->") catch { NotFound => return out }; continue }
+        let close = at + (text[at..].find(">") catch { NotFound => return out })
+        let head = text[at + 1..close].clone()
+        at = close + 1
+        let tag = if head == "dir" || head.starts_with("dir ") { "dir" } else if head == "include" || head.starts_with("include ") { "include" } else { continue }
+        let end = at + (text[at..].find("</") catch { NotFound => return out })
+        let prefix = ""
+        let p = head.find("prefix=\"") ?? head.len()
+        if p < head.len() {
+            let v = head[p + 8..].clone()
+            prefix = v[..v.find("\"") ?? v.len()].clone()
+        }
+        out.push((tag, prefix, text[at..end].trim().clone()))
+        at = end
+    }
+    out
+}
+
+priv fn collect(dir: str, depth: u32, mut out: Vec<str>) needs { std.sys.Fs } {
+    let all = std.sys.Fs.list(dir) catch { _ => return }
+    for e in all {
+        let path = std.path.join(dir, e.name)
+        if e.kind is .File { out.push(path); continue }
+        if e.kind is .Dir { if depth < 8 { collect(path, depth + 1, mut out) } } else if depth < 8 {
+            // A link, to a file or a folder.
+            let before = out.len()
+            collect(path, depth + 1, mut out)
+            if out.len() == before { out.push(path) }
+        }
+    }
+}
+
+/// Adds the fonts of a file; one with the PostScript name of an earlier font is left out.
+priv fn System.add_file(mut s: System, path: str, mut seen: Map<str, u32>) needs { std.sys.Fs } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { _ => return }
+    let found: Vec<(u32, ot.About)> = []
+    {
+        let d = map.view_of()
+        for i in 0..ot.face_count(d) { match ot.about(d, i) { .Some(a) => found.push((i, a)), .None => {} } }
+    }
+    let _ = try std.ReadMap.close(move map)
+    if found.is_empty() { return }
+    let file = s.files.len().to_u32()
+    s.files.push(path.clone())
+    for (index, a) in found {
+        if !a.postscript.is_empty() {
+            if seen.lookup_str(a.postscript) is .Some(_) { continue }
+            seen.insert(a.postscript.clone(), file)
+        }
+        let first = s.entries.len()
+        let hidden = is_hidden(a.family)
+        if a.named.is_empty() || hidden {
+            s.entries.push(Entry { family: 0, file, index, weight: a.style.weight, stated: a.style.weight, width: a.style.width, italic: a.style.italic, fixed: a.style.fixed, place: [], axes: a.axes.clone(), full: a.full.clone(), postscript: a.postscript.clone() })
+        } else {
+            for n in a.named { s.entries.push(named_entry(a, n, file, index)) }
+        }
+        let names: Vec<str> = [a.family.clone()]
+        for n in a.aliases { names.push(n.clone()) }
+        for i in 0..names.len() {
+            let key = std.text.lower(names[i])
+            let all = match s.named.lookup_str(key) { .Some(v) => v.clone(), .None => [] }
+            for e in first..s.entries.len() { if !all.contains(e.to_u32()) { all.push(e.to_u32()) } }
+            s.named.insert(key, all)
+        }
+        for e in first..s.entries.len() { s.entries[e].family = NOT_YET }
+        s.join_family(a.family, first)
+    }
+}
+priv const NOT_YET: u32 = 0xffff_ffff
+/// Whether the system keeps a family for itself.
+priv fn is_hidden(family: str) -> bool { family.starts_with(".") || family == "System Font" }
+
+priv fn System.join_family(mut s: System, name: str, first: u64) {
+    let k = s.families.len()
+    match s.f.family_at.lookup_str(name) {
+        .Some(i) => { k = i.to_u64() },
+        .None => {
+            s.f.family_at.insert(name.clone(), k.to_u32())
+            s.families.push(Family { name: name.clone(), listed: !is_hidden(name), entries: [] })
+        },
+    }
+    for e in first..s.entries.len() {
+        s.entries[e].family = k.to_u32()
+        s.families[k].entries.push(e.to_u32())
+    }
+}
+
+priv const WGHT: u32 = 0x77676874
+priv const WDTH: u32 = 0x77647468
+priv const SLNT: u32 = 0x736c6e74
+priv const ITAL: u32 = 0x6974616c
+priv const OPSZ: u32 = 0x6f70737a
+
+/// The entry of a named place in a variable font.
+priv fn named_entry(a: ot.About, n: ot.Named, file: u32, index: u32) -> Entry {
+    let place: Vec<(u32, f32)> = []
+    let e = Entry { family: 0, file, index, weight: a.style.weight, stated: a.style.weight, width: a.style.width, italic: a.style.italic, fixed: a.style.fixed, place: [], axes: a.axes.clone(), full: a.full.clone(), postscript: a.postscript.clone() }
+    let moved = false
+    for i in 0..std.num.min(a.axes.len(), n.at.len()) {
+        let x = a.axes[i]
+        let v = n.at[i]
+        if v != x.def { moved = true; place.push((x.tag, v)) }
+        // Old Apple fonts count their axes from 1.0.
+        let old = x.max < 20.0
+        if x.tag == WGHT { e.weight = if old { weight_word(n.name) } else { v.round().to_i32() }; e.stated = e.weight }
+        if x.tag == WDTH { e.width = width_class(if old { v * 100.0 } else { v }) }
+        if (x.tag == SLNT && v != 0.0) || (x.tag == ITAL && v >= 0.5) { e.italic = true }
+    }
+    e.place = place
+    if moved && !n.name.is_empty() { e.full = "${a.family} ${n.name}"; e.postscript = postscript_of(a.postscript, n.name) }
+    e
+}
+/// `Kefa-Regular` and "Extra Bold" make `Kefa-ExtraBold`.
+fn postscript_of(name: str, style: str) -> str {
+    let dash = name.find("-") ?? name.len()
+    "${name[..dash]}-${style.replace(" ", "")}"
+}
+priv fn weight_word(name: str) -> i32 {
+    let n = std.text.lower(name)
+    if n.contains("ultralight") || n.contains("thin") { 100 } else if n.contains("light") { 300 } else if n.contains("black") || n.contains("heavy") { 900 } else if n.contains("semibold") || n.contains("demi") { 600 } else if n.contains("bold") { 700 } else if n.contains("medium") { 500 } else { 400 }
+}
+/// The width class nearest to a percentage of the normal width.
+pub fn width_class(percent: f32) -> i32 {
+    let edges: [f32; 8] = [56.25, 68.75, 81.25, 93.75, 106.25, 118.75, 137.5, 175.0]
+    let k: i32 = 1
+    for e in edges { if percent >= e { k += 1 } }
+    k
+}
+
+/// Puts the families in order and says which are listed.
+priv fn System.settle(mut s: System) {
+    if std.os.target() is .MacOs {
+        let at: Map<str, u64> = Map.new()
+        for i in 0..s.entries.len() { if !s.entries[i].postscript.is_empty() { at.insert(s.entries[i].postscript.clone(), i) } }
+        for x in STYLES.split("|") {
+            let eq = x.find("=") ?? x.len()
+            let i = match at.lookup_str(x[..eq]) { .Some(i) => i, .None => continue }
+            let k: u64 = 0
+            for v in x[eq + 1..].clone().split("/") {
+                let n = (v.parse_u64() ?? 0).to_i32()
+                if k == 0 { s.entries[i].weight = n } else if k == 1 { s.entries[i].width = n } else { s.entries[i].italic = n != 0 }
+                k += 1
+            }
+        }
+        for n in UNLISTED.split("|") { if s.f.family_at.lookup_str(n) is .Some(i) { s.families[i.to_u64()].listed = false } }
+    }
+    for i in 0..s.families.len() {
+        let e = s.families[i].entries.clone()
+        e.sort_by_key({ k: u32 => let x = s.entries[k.to_u64()]; (x.width * 4096 + x.weight) * 2 + (if x.italic { 1 } else { 0 }) })
+        s.families[i].entries = e
+    }
+}
+
+/// The names of the listed families, in alphabetical order.
+pub fn System.names(s: System) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in s.families { if f.listed { out.push(f.name.clone()) } }
+    out.sort_by_key({ n: str => std.text.lower(n) })
+    out
+}
+/// The styles that go by a family name, whatever its case: indices into `entries`. The name may be
+/// in any language the font has it in, or one of the system's own, such as `.AppleSystemUIFont`.
+pub fn System.styles(s: System, family: str) -> Vec<u32> {
+    let key = std.text.lower(family)
+    for (a, b) in OWN_NAMES { if key == a { key = b.clone() } }
+    match s.named.lookup_str(key) { .Some(v) => v.clone(), .None => [] }
+}
+/// Names of the system's fonts that no file has, in lower case.
+priv const OWN_NAMES: [(str, str); 5] = [
+    (".applesystemuifont", "system font"), (".sf ns", "system font"), (".applesystemuifontmonospaced", ".sf ns mono"),
+    (".applesystemuifontrounded", ".sf ns rounded"), (".applesystemuifontserif", ".new york"),
+]
+
+/// The entry with a full or PostScript name, for `local()`; hidden fonts have none.
+pub fn System.by_name(mut s: System, name: str) -> Option<u32> {
+    if name.is_empty() || name.starts_with(".") { return .None }
+    if s.f.by_name.is_empty() {
+        for i in 0..s.entries.len() {
+            if is_hidden(s.families[s.entries[i].family.to_u64()].name) { continue }
+            for n in [std.text.lower(s.entries[i].postscript), std.text.lower(s.entries[i].full)] {
+                if !n.is_empty() && s.f.by_name.lookup_str(n) is .None { s.f.by_name.insert(n.clone(), i.to_u32()) }
+            }
+        }
+    }
+    s.f.by_name.lookup_str(std.text.lower(name))
+}
+
+/// The file of an entry and the number of the font in it.
+pub fn System.source(s: System, entry: u32) -> (str, u32) {
+    let e = s.entries[entry.to_u64()]
+    (s.files[e.file.to_u64()].clone(), e.index)
+}
+
+/// Opens the font of an entry: an index for `System.at`, the same for all entries of one font.
+/// `.None` when the file has gone or is damaged.
+pub fn System.face(mut s: System, entry: u32) -> Option<u32> needs { std.sys.Fs } {
+    let (file, index) = (s.entries[entry.to_u64()].file, s.entries[entry.to_u64()].index)
+    let key = (file.to_u64() << 32) | index.to_u64()
+    if s.face_of.lookup(key) is .Some(i) { return if i == NOT_YET { .None } else { .Some(i) } }
+    let got = NOT_YET
+    if s.file(file) is .Some(m) {
+        match ot.Face.from_file(m, index) { .Some(f) => { got = s.faces.len().to_u32(); s.faces.push(f) }, .None => {} }
+    }
+    s.face_of.insert(key, got)
+    if got == NOT_YET { .None } else { .Some(got) }
+}
+/// An opened face.
+pub fn System.at(s: System, face: u32) -> view ot.Face { s.faces[face.to_u64()] }
+
+priv fn System.file(mut s: System, file: u32) -> Option<ot.File> needs { std.sys.Fs } {
+    if s.maps.lookup(file) is .Some(m) { return .Some(m) }
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(s.files[file.to_u64()])) catch { _ => return .None }
+    match ot.File.of(move map) { .Some(m) => { s.maps.insert(file, m); .Some(m) }, .None => .None }
+}
+
+/// Whether the font of an entry has a character.
+pub fn System.has(mut s: System, entry: u32, c: u32) -> bool needs { std.sys.Fs } {
+    let (file, index) = (s.entries[entry.to_u64()].file, s.entries[entry.to_u64()].index)
+    let key = (file.to_u64() << 32) | index.to_u64()
+    if s.cover_of.lookup(key) is .Some(i) { return s.covers[i.to_u64()].has(c) }
+    // A mapping of its own, closed at once: most fonts a fallback looks at are never used.
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(s.files[file.to_u64()])) catch { _ => std.ReadMap.empty() }
+    let v = ot.cover(map.view_of(), index)
+    let _ = try std.ReadMap.close(move map)
+    let has = v.has(c)
+    s.cover_of.insert(key, s.covers.len().to_u32())
+    s.covers.push(v)
+    has
+}

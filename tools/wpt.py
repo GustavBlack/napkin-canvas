@@ -39,6 +39,19 @@ def as_html(s):
     return "".join(out) + s[at:]
 
 
+def without_xml(s):
+    """Prefixes of SVG elements, and comments, entities and CDATA in style sheets, which HTML does not know."""
+    for prefix in re.findall(r"""xmlns:(\w+)\s*=\s*["']http://www\.w3\.org/2000/svg["']""", s):
+        s = re.sub(rf"(</?){prefix}:", r"\1", s)
+
+    def sheet(m):
+        inner = re.sub(r"<!--.*?-->", "", m[2], flags=re.S)
+        inner = re.sub(r"<!\[CDATA\[|\]\]>", "", inner)
+        return m[1] + inner.replace("&gt;", ">").replace("&lt;", "<").replace("&quot;", '"').replace("&amp;", "&") + m[3]
+
+    return re.sub(r"(<style\b[^>]*>)(.*?)(</style>)", sheet, s, flags=re.S)
+
+
 def prepare(folder):
     done = folder / ".prepared"
     if done.exists():
@@ -56,7 +69,7 @@ def prepare(folder):
         up = "../" * (len(f.relative_to(folder).parts) - 1)
         t = absolute.sub(lambda m: m[1] + up, s)
         if f.suffix in (".xht", ".xhtml"):
-            t = as_html(t)
+            t = as_html(without_xml(t))
         if t != s:
             f.write_bytes(t.encode("utf-8", "surrogateescape"))
             n += 1

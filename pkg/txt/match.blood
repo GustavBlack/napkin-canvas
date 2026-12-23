@@ -33,6 +33,8 @@ pub struct FaceSet {
     want: Want
     variations: Vec<css.Setting>
     lang: str
+    palette: css.Palette = .Normal
+    palettes: Vec<css.PaletteValues> = []
     insts: Vec<u32> = []
     /// Instances for characters that no family has.
     others: Map<u32, u32> = Map.new()
@@ -50,6 +52,8 @@ pub struct Want {
     /// What may be synthesized.
     fake_bold: bool
     fake_italic: bool
+    /// `font-size-adjust`
+    adjust: css.SizeAdjust = .None
 }
 
 priv struct SystemFamily {
@@ -224,7 +228,7 @@ priv fn add_inst(mut c: FaceCache, i: Inst, ranges: Vec<(u32, u32)>) -> u32 need
 
 /// The document's faces of one family that fit best, the last declared first: several when they
 /// split the characters between them by `unicode-range`.
-priv fn web_faces(mut f: Fonts, family: str, w: Want, variations: Vec<css.Setting>) -> Vec<u32> needs { sk.Lib } {
+priv fn web_faces(mut f: Fonts, family: str, w: Want, variations: Vec<css.Setting>, palette: css.Palette, palettes: Vec<css.PaletteValues>) -> Vec<u32> needs { sk.Lib } {
     let best: f64 = 1.0e30
     for i in 0..f.web.len() { if !f.web[i].ranged && std.text.eq_fold(f.web[i].rule.family, family) { find_ranges(mut f, i) } }
     for x in f.web {
@@ -239,7 +243,8 @@ priv fn web_faces(mut f: Fonts, family: str, w: Want, variations: Vec<css.Settin
         let weight = std.f32.max(r.weight_min, std.f32.min(w.weight, r.weight_max))
         let stretch = std.f32.max(r.stretch_min, std.f32.min(w.stretch, r.stretch_max))
         let slope = std.f32.max(r.slope_min, std.f32.min(w.slope, r.slope_max))
-        let face = move_axes(mut f.cache, clean_face(mut f.cache, f.web[i]), weight, stretch, .Some(slope), w, r.variations, variations)
+        let clean = clean_face(mut f.cache, f.web[i])
+        let face = move_axes(mut f.cache, in_palette(mut f.cache, clean, family, palette, palettes), weight, stretch, .Some(slope), w, r.variations, variations)
         out.push(add_inst(mut f.cache, Inst {
             face,
             // What an axis of its own gives, `auto` leaves at that.
@@ -484,6 +489,12 @@ priv fn generic_name(g: css.Generic, a: Area) -> str {
 /// Appends the faces of the next family of a set that the system or the document has. False when
 /// the list is used up.
 priv fn grow(mut f: Fonts, set: u32) -> bool needs { sk.Lib } {
+    let from = f.cache.sets[set.to_u64()].insts.len()
+    let more = grow_list(mut f, set)
+    for i in from..f.cache.sets[set.to_u64()].insts.len() { fit_inst(mut f, set, f.cache.sets[set.to_u64()].insts[i]) }
+    more
+}
+priv fn grow_list(mut f: Fonts, set: u32) -> bool needs { sk.Lib } {
     let si = set.to_u64()
     let area = area_of(f.cache.sets[si].lang)
     while f.cache.sets[si].next <= f.cache.sets[si].families.len() {
@@ -510,7 +521,7 @@ priv fn grow(mut f: Fonts, set: u32) -> bool needs { sk.Lib } {
         }
         if name.is_empty() { continue }
         if f.cache.sets[si].families[i] is .Name(_) {
-            let web = web_faces(mut f, name, w, variations)
+            let web = web_faces(mut f, name, w, variations, f.cache.sets[si].palette.clone(), f.cache.sets[si].palettes.clone())
             if !web.is_empty() {
                 for k in web { f.cache.sets[si].insts.push(k) }
                 return true
@@ -543,14 +554,26 @@ priv fn face_set(mut f: Fonts, t: css.TextStyle) -> u32 needs { sk.Lib } {
         }
     }
     for v in t.variations { h = mix_f(mix(h, v.tag.to_u64()), v.value) }
+    h = match t.size_adjust {
+        .None => h
+        .Number { of, value } => mix_f(mix(h, metric_number(of)), value)
+    }
+    h = match t.palette {
+        .Normal => h
+        .Light => mix(h, 1)
+        .Dark => mix(h, 2)
+        .Named(_) => palette_hash(t.palettes, h)
+    }
     h = std.hash.wyhash(t.lang, h)
     if f.cache.set_of.lookup(h) is .Some(i) { return i }
     let k = f.cache.sets.len().to_u32()
     f.cache.sets.push(FaceSet {
         families: t.families.clone(),
-        want: Want { weight: t.weight, stretch: t.stretch, slant: t.slant, slope, size: t.size, optical: t.optical_sizing, fake_bold: t.fake_bold, fake_italic: t.fake_italic },
+        want: Want { weight: t.weight, stretch: t.stretch, slant: t.slant, slope, size: t.size, optical: t.optical_sizing, fake_bold: t.fake_bold, fake_italic: t.fake_italic, adjust: t.size_adjust },
         variations: t.variations.clone(),
         lang: t.lang.clone(),
+        palette: t.palette.clone(),
+        palettes: t.palettes.clone(),
     })
     f.cache.set_of.insert(h, k)
     let _ = grow(mut f, k)
@@ -643,6 +666,8 @@ priv fn system_pick(mut f: Fonts, set: u32, cp: u32) -> u32 needs { sk.Lib } {
 priv fn other_inst(mut f: Fonts, set: u32, face: sk.Face) -> u32 needs { sk.Lib } {
     let si = set.to_u64()
     let w = f.cache.sets[si].want
+    let scale: f32 = if w.adjust is .Number { of: _, value: _ } { first_scale(mut f, set) } else { 1.0 }
+    w.size *= scale
     // The system has already set the weight, on axes with numbers of their own.
     let at: Vec<css.Setting> = []
     for p in face.position() { if p.0 != T_OPSZ { at.push(css.Setting { tag: p.0, value: p.1 }) } }
@@ -655,6 +680,7 @@ priv fn other_inst(mut f: Fonts, set: u32, face: sk.Face) -> u32 needs { sk.Lib 
         let o = f.cache.insts[k.to_u64()]
         if o.face == i.face && o.web == NONE && o.bold == i.bold && o.skew == i.skew { return k }
     }
+    i.scale = scale
     add_inst(mut f.cache, i, [])
 }
 /// Kept under a key that is no character.
@@ -667,7 +693,7 @@ priv fn emoji_inst(mut f: Fonts, set: u32) -> u32 needs { sk.Lib } {
     let k = NONE
     if fam != NONE {
         let face = sk.Face.find(name, 400, 5, 0)
-        if !face.is_none() { k = add_inst(mut f.cache, Inst { face }, []) }
+        if !face.is_none() { k = add_inst(mut f.cache, Inst { face, scale: if f.cache.sets[si].want.adjust is .Number { of: _, value: _ } { first_scale(mut f, set) } else { 1.0 } }, []) }
     }
     f.cache.sets[si].others.insert(EMOJI_KEY, k)
     k
@@ -677,6 +703,14 @@ priv fn metrics_at(mut c: FaceCache, face: sk.Face, size: f32) -> sk.Metrics nee
     let key = mix_f(face.key(), size)
     if c.metrics.lookup(key) is .Some(m) { return m }
     let m = sk.Font { face, size }.metrics()
+    // The height of the letter, as in Chrome: what fonts say about it is often something else.
+    let x = face.glyph(0x78)
+    if x > 0 {
+        let mark = sk.pool_begin()
+        let up = 0.0 - (sk.Font { face, size, subpixel: 1 }).glyph_path(x.to_u16()).bounds().y
+        sk.pool_end(mark)
+        if up > 0.0 { m.x_height = up }
+    }
     c.metrics.insert(key, m)
     m
 }

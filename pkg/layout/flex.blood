@@ -25,6 +25,10 @@ priv struct FlexItem {
     stretch: bool = false
     align: css.Align = .Stretch
     first: f32 = std.f32.NAN
+    last: f32 = std.f32.NAN
+    /// The flex base size does not depend on the content.
+    sure: bool = false
+    safe: bool = false
     main_at: f32 = 0.0
     cross_at: f32 = 0.0
 }
@@ -34,6 +38,8 @@ priv struct FlexLine {
     from: u64
     to: u64
     cross: f32 = 0.0
+    /// Room below the shared last baseline.
+    base_last: f32 = 0.0
     at: f32 = 0.0
     /// Highest baseline of the items aligned by it.
     base: f32 = 0.0
@@ -73,6 +79,22 @@ priv fn ordered_items(e: Eng, id: u64) -> Vec<u64> {
     out
 }
 
+/// Widest an item gets by its content. A column of 100% in a table makes that endless: the room is
+/// what Chrome takes then.
+priv fn flex_max(mut e: Eng, s: css.Styles, c: u64, hb: f32, room: f32) -> f32 {
+    let hi = content_max(mut e, s, c, hb) + pads_x(e, c)
+    if hi >= 1_000_000.0 { max(content_min(mut e, s, c, hb) + pads_x(e, c), room) } else { hi }
+}
+
+/// Whether an item that overflows its place goes to the start instead.
+priv fn is_safe(e: Eng, c: u64, up: u64, block: bool) -> bool {
+    if block {
+        if e.st[c].align_self is .Auto { e.st[up].safe & css.SAFE_ALIGN_ITEMS != 0 } else { e.st[c].safe & css.SAFE_ALIGN_SELF != 0 }
+    } else {
+        if e.st[c].justify_self is .Auto { e.st[up].safe & css.SAFE_JUSTIFY_ITEMS != 0 } else { e.st[c].safe & css.SAFE_JUSTIFY_SELF != 0 }
+    }
+}
+
 /// `align-self` against the container's `align-items`, with `normal` read as `stretch`.
 priv fn item_align(own: css.Align, items: css.Align) -> css.Align {
     let a = if own is .Auto { items } else { own }
@@ -84,6 +106,7 @@ priv fn measure_flex(mut e: Eng, s: css.Styles, id: u64, hb: f32) -> (f32, f32) 
     let wraps = !(e.st[id].wrap is .NoWrap)
     let inner = inner_basis(e, s, id, hb)
     let items = ordered_items(e, id)
+    for c in items { set_cross_h(mut e, c, if row && !wraps { stretched_h(e, s, c, inner, e.st[id].align_items) } else { std.f32.NAN }) }
     let lo: f32 = 0.0
     let hi: f32 = 0.0
     if row {
@@ -111,7 +134,8 @@ priv fn measure_flex(mut e: Eng, s: css.Styles, id: u64, hb: f32) -> (f32, f32) 
             continue
         }
         let w = max(0.0, b - px0(s, e.st[c].margin[1], 0.0) - px0(s, e.st[c].margin[3], 0.0))
-        let h = layout(mut e, s, c, Space { w, h: inner, fw: w, perform: false }).h + px0(s, e.st[c].margin[0], 0.0) + px0(s, e.st[c].margin[2], 0.0)
+        let it = flex_item(mut e, s, c, false, w, inner, inner, e.st[id].align_items, true)
+        let h = it.hypo + it.mb + it.ma
         if held > 0 && used + gap + h > limit + 0.01 {
             hi += col_hi + cross_gap
             col_hi = 0.0
@@ -123,6 +147,13 @@ priv fn measure_flex(mut e: Eng, s: css.Styles, id: u64, hb: f32) -> (f32, f32) 
         col_hi = max(col_hi, b)
     }
     (lo, max(hi, hi + col_hi))
+}
+
+/// Height of an item that a row of height `ch` stretches, or NaN.
+priv fn stretched_h(e: Eng, s: css.Styles, c: u64, ch: f32, how: css.Align) -> f32 {
+    let free = item_align(e.st[c].align_self, how) is .Stretch && !is_auto(e.st[c].margin[0]) && !is_auto(e.st[c].margin[2])
+    if ch.is_nan() || !free || !is_auto(e.st[c].height) { return std.f32.NAN }
+    clamp_h(e, s, c, max(0.0, ch - px0(s, e.st[c].margin[0], 0.0) - px0(s, e.st[c].margin[2], 0.0)), ch)
 }
 
 /// Content contribution of a row item, bounded by a flex base size it cannot grow or shrink from.
@@ -216,20 +247,27 @@ priv fn layout_flex(mut e: Eng, s: css.Styles, id: u64, sp: Space) -> Out {
     for k in 0..lines.len() {
         let l = lines[k]
         let size: f32 = 0.0
-        let up: f32 = 0.0
-        let down: f32 = 0.0
+        let up: f32 = std.f32.NEG_INFINITY
+        let down: f32 = std.f32.NEG_INFINITY
+        let up_last: f32 = std.f32.NEG_INFINITY
+        let down_last: f32 = std.f32.NEG_INFINITY
         for i in l.from..l.to {
             let outer = items[i].cross + items[i].cb + items[i].ca
             if row && items[i].align is .Baseline && !items[i].auto_cb && !items[i].auto_ca {
                 let b = or(items[i].first, items[i].cross) + items[i].cb
                 up = max(up, b)
                 down = max(down, outer - b)
+            } else if row && items[i].align is .LastBaseline && !items[i].auto_cb && !items[i].auto_ca {
+                let b = or(items[i].last, items[i].cross) + items[i].cb
+                up_last = max(up_last, b)
+                down_last = max(down_last, outer - b)
             } else {
                 size = max(size, outer)
             }
         }
         lines[k].base = up
-        lines[k].cross = max(size, up + down)
+        lines[k].base_last = down_last
+        lines[k].cross = max(size, max(up + down, up_last + down_last))
         total += lines[k].cross + if k > 0 { cross_gap } else { 0.0 }
     }
     let inner_cross = cross
@@ -250,6 +288,7 @@ priv fn layout_flex(mut e: Eng, s: css.Styles, id: u64, sp: Space) -> Out {
         }
         spare = 0.0
     }
+    if spare < 0.0 && e.st[id].safe & css.SAFE_ALIGN_CONTENT != 0 { ac = .Start }
     let (lead, between) = distribute(if wraps { ac } else { .Start }, spare, lines.len(), e.st[id].wrap is .WrapReverse)
     let at = lead
     for k in 0..lines.len() {
@@ -262,7 +301,7 @@ priv fn layout_flex(mut e: Eng, s: css.Styles, id: u64, sp: Space) -> Out {
     let left = left_of(e, id)
     let top = top_of(e, id)
     for l in lines {
-        flex_main(e, mut items, l, main, gap, e.st[id].justify_content, dir is .RowReverse | .ColumnReverse, row, rtl)
+        flex_main(e, mut items, l, main, gap, e.st[id].justify_content, dir is .RowReverse | .ColumnReverse, row, rtl, e.st[id].safe & css.SAFE_JUSTIFY_CONTENT != 0)
         for i in l.from..l.to {
             let c = items[i].id
             if items[i].stretch {
@@ -273,9 +312,9 @@ priv fn layout_flex(mut e: Eng, s: css.Styles, id: u64, sp: Space) -> Out {
             let it = items[i]
             if sp.perform {
                 let size = if row { it.size } else { it.cross }
-                let own = height_len(e, s, c, e.st[c].height, pct)
                 let fh = if row { if it.stretch { it.cross } else { std.f32.NAN } } else { it.size }
-                let o = layout(mut e, s, c, Space { w: cw, h: pct, fw: size, fh, fh_def: row || definite || !own.is_nan(), perform: true })
+                fh -= e.nd[c].cap_top + e.nd[c].cap_bottom
+                let o = layout(mut e, s, c, Space { w: cw, h: pct, fw: size, fh, fh_def: row || definite || it.sure, perform: true })
                 items[i].first = o.first
             }
             let mx = if flip_main { main - it.main_at - it.size } else { it.main_at }
@@ -333,6 +372,7 @@ priv fn flex_item(mut e: Eng, s: css.Styles, c: u64, row: bool, cw: f32, ch: f32
     it.auto_cb = a[sides[2]]
     it.auto_ca = a[sides[3]]
     it.align = item_align(e.st[c].align_self, align_items)
+    it.safe = is_safe(e, c, e.boxes[c].parent.to_u64(), true)
     let free = it.align is .Stretch && !it.auto_cb && !it.auto_ca
     let p = if row { pads_x(e, c) } else { pads_y(e, c) }
     if row {
@@ -341,6 +381,7 @@ priv fn flex_item(mut e: Eng, s: css.Styles, c: u64, row: bool, cw: f32, ch: f32
         if it.stretch && !wraps && !pct.is_nan() {
             cross = clamp_h(e, s, c, max(0.0, pct - it.cb - it.ca), pct)
         }
+        set_cross_h(mut e, c, cross)
         let basis = if is_auto(e.st[c].basis) { e.st[c].width } else { e.st[c].basis }
         let base = if e.st[c].basis_content { std.f32.NAN } else { width_len(mut e, s, c, basis, cw, cw - it.mb - it.ma, pct) }
         let ratio = if e.nd[c].replaced { used_ratio(e, c) } else { e.st[c].aspect }
@@ -351,17 +392,25 @@ priv fn flex_item(mut e: Eng, s: css.Styles, c: u64, row: bool, cw: f32, ch: f32
             own_h = clamp_h(e, s, c, own_h, pct)
         }
         if base.is_nan() && !ratio.is_nan() && !own_h.is_nan() {
-            base = max(0.0, own_h - pads_y(e, c)) * ratio + p
+            base = if e.nd[c].replaced { max(0.0, own_h - pads_y(e, c)) * ratio + p } else { by_ratio(mut e, s, c, own_h, pct) }
         }
         if base.is_nan() {
-            base = if e.nd[c].replaced { replaced_size(mut e, s, c, Space { w: cw, h: pct }).0 } else { content_max(mut e, s, c, pct) + p }
+            base = if e.nd[c].replaced {
+                let (lo, hi) = (e.st[c].min_w, e.st[c].max_w)
+                e.st[c].min_w = .Auto
+                e.st[c].max_w = .Auto
+                let w = replaced_size(mut e, s, c, Space { w: cw, h: pct }).0
+                e.st[c].min_w = lo
+                e.st[c].max_w = hi
+                w
+            } else { flex_max(mut e, s, c, pct, cw - it.mb - it.ma) }
         }
         it.base = max(base, p)
         it.hi = or(width_len(mut e, s, c, e.st[c].max_w, cw, cw, pct), std.f32.INFINITY)
         if is_auto(e.st[c].min_w) {
             if !scrolls(e.st[c].over_x) {
                 let spec = width_len(mut e, s, c, e.st[c].width, cw, cw, pct)
-                let content = if e.nd[c].replaced { min(replaced_len(mut e, s, c, .MinContent, cw, ratio), if own_h.is_nan() || ratio.is_nan() { std.f32.INFINITY } else { max(0.0, own_h - pads_y(e, c)) * ratio + p }) } else if !ratio.is_nan() && !own_h.is_nan() { ratio_w(e, c, own_h) } else { content_min(mut e, s, c, pct) + p }
+                let content = if e.nd[c].replaced { min(replaced_len(mut e, s, c, .MinContent, cw, ratio), if own_h.is_nan() || ratio.is_nan() { std.f32.INFINITY } else { max(0.0, own_h - pads_y(e, c)) * ratio + p }) } else { max(content_min(mut e, s, c, pct) + p, if ratio.is_nan() || own_h.is_nan() { 0.0 } else { ratio_w(e, c, own_h) }) }
                 it.lo = min(or(min(spec, content), content), it.hi)
             }
         } else {
@@ -377,30 +426,47 @@ priv fn flex_item(mut e: Eng, s: css.Styles, c: u64, row: bool, cw: f32, ch: f32
         let base = if e.st[c].basis_content { std.f32.NAN } else { height_len(e, s, c, basis, pct) }
         it.hi = or(height_len(e, s, c, e.st[c].max_h, pct), std.f32.INFINITY)
         let spec = height_len(e, s, c, e.st[c].height, pct)
-        let auto_min = is_auto(e.st[c].min_h) && !scrolls(e.st[c].over_y)
+        let named = is_keyword(e.st[c].min_h)
+        let auto_min = is_auto(e.st[c].min_h) && !scrolls(e.st[c].over_y) || named
         let raw = std.f32.NAN
-        if base.is_nan() || auto_min {
+        it.sure = !base.is_nan() || !e.st[c].aspect.is_nan()
+        if base.is_nan() || auto_min || e.nd[c].disp == .Table {
             let keep = e.st[c].height
             let look = !spec.is_nan()
             if look {
                 e.st[c].height = .Auto
                 forget(mut e, c)
             }
-            raw = layout(mut e, s, c, Space { w: cw, h: pct, fw: it.cross, perform: false }).raw
+            if e.nd[c].replaced {
+                let (lo, hi) = (e.st[c].min_h, e.st[c].max_h)
+                e.st[c].min_h = .Auto
+                e.st[c].max_h = .Auto
+                raw = replaced_size(mut e, s, c, Space { w: cw, h: pct, fw: if it.stretch || !is_auto(e.st[c].width) { it.cross } else { std.f32.NAN } }).1
+                e.st[c].min_h = lo
+                e.st[c].max_h = hi
+            } else {
+                raw = layout(mut e, s, c, Space { w: cw, h: pct, fw: it.cross, perform: false }).raw
+            }
+            if !e.st[c].aspect.is_nan() && !e.nd[c].replaced { raw = max(raw, ratio_h(e, c, it.cross)) }
             if look {
                 e.st[c].height = keep
                 forget(mut e, c)
             }
         }
         if base.is_nan() {
-            base = if e.st[c].aspect.is_nan() || e.nd[c].replaced { raw } else { ratio_h(e, c, it.cross) }
+            base = raw
         }
         it.base = max(base, p)
         if auto_min {
-            it.lo = min(or(min(spec, raw), raw), it.hi)
+            it.lo = min(if named { raw } else { or(min(spec, raw), raw) }, it.hi)
         } else {
             it.lo = or(height_len(e, s, c, e.st[c].min_h, pct), 0.0)
         }
+        // Captions are outside of what the height of a table is about.
+        let caps = e.nd[c].cap_top + e.nd[c].cap_bottom
+        it.base += caps
+        it.lo += caps
+        it.hi += caps
     }
     it.lo = max(it.lo, p)
     it.hypo = max(min(it.base, it.hi), it.lo)
@@ -507,9 +573,12 @@ priv fn flex_cross(mut e: Eng, s: css.Styles, mut it: FlexItem, row: bool, cw: f
     if !row {
         return
     }
-    let o = layout(mut e, s, c, Space { w: cw, h: pct, fw: it.size, perform: false })
+    let own = e.nd[c].cross_h
+    let fh = if e.st[c].aspect.is_nan() || !is_auto(e.st[c].height) { std.f32.NAN } else { own }
+    let o = layout(mut e, s, c, Space { w: cw, h: pct, fw: it.size, fh, perform: false })
     it.cross = o.h + e.nd[c].cap_top + e.nd[c].cap_bottom
     it.first = o.first
+    it.last = o.last
 }
 
 /// Leading space and extra space between, for a share of `spare`.
@@ -528,7 +597,7 @@ priv fn distribute(a: css.Align, spare: f32, n: u64, reversed: bool) -> (f32, f3
 }
 
 /// Main positions in one line, from main-start.
-priv fn flex_main(e: Eng, mut items: Vec<FlexItem>, l: FlexLine, main: f32, gap: f32, justify: css.Align, reversed: bool, row: bool, rtl: bool) {
+priv fn flex_main(e: Eng, mut items: Vec<FlexItem>, l: FlexLine, main: f32, gap: f32, justify: css.Align, reversed: bool, row: bool, rtl: bool, safe: bool) {
     let n = l.to - l.from
     let how = justify
     let spare = main - gap * (n - 1).to_f32()
@@ -551,6 +620,7 @@ priv fn flex_main(e: Eng, mut items: Vec<FlexItem>, l: FlexLine, main: f32, gap:
             how = .FlexEnd
         }
     }
+    if spare < 0.0 && safe { how = .Start }
     let (lead, between) = distribute(how, spare, n, reversed)
     let at = lead
     for i in l.from..l.to {
@@ -569,10 +639,11 @@ priv fn cross_offset(it: FlexItem, l: FlexLine, reversed: bool, _: bool, row: bo
         }
         return if it.auto_cb && it.auto_ca { spare / 2.0 } else if it.auto_cb { spare } else { it.cb }
     }
-    it.cb + match it.align {
+    it.cb + match if it.safe && spare < 0.0 { css.Align.Start } else { it.align } {
         .Center => spare / 2.0
         .FlexEnd => spare
-        .End | .LastBaseline => if reversed { 0.0 } else { spare }
+        .LastBaseline => if row { l.cross - l.base_last - or(it.last, it.cross) - it.cb } else if reversed { 0.0 } else { spare }
+        .End => if reversed { 0.0 } else { spare }
         .Start => if reversed { spare } else { 0.0 }
         .Baseline => if row { if reversed { spare - (l.base - or(it.first, it.cross) - it.cb) } else { l.base - or(it.first, it.cross) - it.cb } } else { 0.0 }
         _ => 0.0

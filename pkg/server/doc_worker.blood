@@ -28,7 +28,7 @@ priv struct CachedShot {
     last_used: u64
 }
 
-priv struct DocWorker {
+struct DocWorker {
     docs: Vec<CachedDoc>
     shots: Vec<CachedShot>
     cache: render.ArtboardCache
@@ -36,23 +36,39 @@ priv struct DocWorker {
     max_docs: u64
 }
 
+/// The longest one [[server.DocWorker.turn]] waits for a job.
+priv const TURN_NS: u64 = 100_000_000
+
 /// Runs worker `index` on the calling task until [[server.DocWorkers.shutdown]]. `guard` learns
 /// of every file a patch writes.
-pub fn run_doc_worker(w: DocWorkers, index: u64, guard: watcher.SelfWriteGuard) needs { sk.Lib, std.sys.Fs, std.sys.Clock } {
-    let me = DocWorker {
-        docs: [],
-        shots: [],
-        cache: render.ArtboardCache.new(),
-        clock: 0,
-        max_docs: std.num.max(MAX_CACHED_DOCS / w.queues.len(), 12),
+pub fn run_doc_worker(w: DocWorkers, index: u64, guard: watcher.SelfWriteGuard) needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let me = DocWorker.new(w)
+    while me.turn(w, index, guard) {}
+    me.finish()
+}
+
+fn DocWorker.new(w: DocWorkers) -> DocWorker needs { sk.Lib } {
+    DocWorker { docs: [], shots: [], cache: render.ArtboardCache.new(), clock: 0, max_docs: std.num.max(MAX_CACHED_DOCS / w.queues.len(), 12) }
+}
+
+/// Does one job, if one comes soon; false once there will be no more.
+fn DocWorker.turn(mut me: DocWorker, w: DocWorkers, index: u64, guard: watcher.SelfWriteGuard) -> bool needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match move w.queues[index].recv_timeout(TURN_NS) {
+        .Ok(job) => {
+            me.take(move job, guard)
+            true
+        }
+        .Err(why) => !(why is .Closed)
     }
-    while move (try w.queues[index].recv()) is .Ok(job) { me.take(move job, guard) }
+}
+
+fn DocWorker.finish(move me: DocWorker) needs { sk.Lib } {
     me.invalidate_all()
     let DocWorker { cache, .. } = move me
     cache.free()
 }
 
-fn DocWorker.take(mut me: DocWorker, move job: Job, guard: watcher.SelfWriteGuard) needs { sk.Lib, std.sys.Fs, std.sys.Clock } {
+fn DocWorker.take(mut me: DocWorker, move job: Job, guard: watcher.SelfWriteGuard) needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     match move job {
         .Told(work) => { let _ = me.perform(work, guard) }
         .Asked { work, reply } => {
@@ -67,7 +83,7 @@ fn DocWorker.take(mut me: DocWorker, move job: Job, guard: watcher.SelfWriteGuar
     }
 }
 
-fn DocWorker.perform(mut me: DocWorker, work: Work, guard: watcher.SelfWriteGuard) -> Outcome needs { sk.Lib, std.sys.Fs, std.sys.Clock } {
+fn DocWorker.perform(mut me: DocWorker, work: Work, guard: watcher.SelfWriteGuard) -> Outcome needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let done: Result<Outcome, ServerError> = try me.attempt(work, guard)
     match move done {
         .Ok(outcome) => outcome
@@ -76,9 +92,10 @@ fn DocWorker.perform(mut me: DocWorker, work: Work, guard: watcher.SelfWriteGuar
 }
 
 fn DocWorker.attempt(mut me: DocWorker, work: Work, guard: watcher.SelfWriteGuard) -> Outcome
-needs { sk.Lib, std.sys.Fs, std.sys.Clock } fails { ServerError } {
+needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { ServerError } {
     match work {
         .Inspect { page, selector, point, limit } => .Inspected(me.inspect(page, filled(selector), point, limit)?)
+        .Fonts { dir, query } => .Listed(doc.list_fonts(.Some(dir.clone()), query))
         .Tree { page, max_depth } => .Outlined(me.tree(page, max_depth)?)
         .Element { page, selector } => {
             let at = me.load(page.path, page.viewport)?
@@ -301,7 +318,7 @@ fn DocWorker.retext(mut me: DocWorker, file: str, viewport: [u32; 2], patch: src
 fn DocWorker.shot(mut me: DocWorker, asked: Page, selector: Option<str>, scale: f32) -> ShotOutput
 needs { sk.Lib, std.sys.Fs, std.sys.Clock } fails { ServerError } {
     if !(scale >= MIN_SHOT_SCALE && scale <= MAX_SHOT_SCALE) {
-        fail ServerError.bad_request("scale must be between $MIN_SHOT_SCALE and $MAX_SHOT_SCALE")
+        fail ServerError.bad_request("scale must be between 0.1 and 4")
     }
     let at = me.load(asked.path, asked.viewport)?
     let page = me.docs[at].page

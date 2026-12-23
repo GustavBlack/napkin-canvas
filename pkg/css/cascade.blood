@@ -60,12 +60,13 @@ priv fn index_rules(d: Db) -> Index {
 priv struct Match {
     key: u64
     rule: u32
+    only: Only = .All
 }
 
 priv struct Walk {
     index: Index
     /// By pseudo-element.
-    hits: [Vec<Match>; 7] = [[], [], [], [], [], [], []]
+    hits: [Vec<Match>; 9] = [[], [], [], [], [], [], [], [], []]
     /// Declarations of the user agent's blocks, parsed when first needed.
     ua: Vec<(u32, u32)>
     /// Declarations of `style` attributes and presentational attributes by their text.
@@ -79,6 +80,7 @@ priv struct Walk {
     near: Vec<u32> = []
     /// The container above a container.
     above: Vec<u32> = []
+    ups: Vec<u32> = []
     sizes: Map<u32, (f32, f32)> = Map.new()
     /// Answers by query and container.
     answers: Map<u64, bool> = Map.new()
@@ -98,7 +100,7 @@ priv struct Shared {
 }
 
 priv fn collect(mut g: Eng, t: dom.Tree, doc: Doc, mut w: Walk, e: u32) {
-    for i in 0..7 {
+    for i in 0..9 {
         w.hits[i].clear()
     }
     let el = doc.elems[e.to_u64()]
@@ -119,7 +121,7 @@ priv fn collect(mut g: Eng, t: dom.Tree, doc: Doc, mut w: Walk, e: u32) {
         chain(mut g, t, doc, mut w, w.index.heads[(el.tag * 3 + 2).to_u64()], e)
     }
     chain(mut g, t, doc, mut w, w.index.rest, e)
-    for i in 0..7 {
+    for i in 0..9 {
         sort_matches(mut w.hits[i])
     }
 }
@@ -131,24 +133,54 @@ priv fn chain(mut g: Eng, t: dom.Tree, doc: Doc, mut w: Walk, head: u32, e: u32)
         if matches(g.d, t, doc, s, e, NONE) {
             let r = g.d.rules[l.rule.to_u64()]
             // A pseudo-element may ask its own element, which has no style yet: `pseudo_style` does.
-            if r.query != NONE && s.pseudo == .None && !answer(mut g, mut w, r.query, near_above(doc, w, e)) {
+            if r.query != NONE && s.pseudo == .None && !answer(mut g, mut w, r.query, near_above(doc, w, e), doc.elems[e.to_u64()].parent) {
                 at = l.next
                 continue
             }
             let rank = g.d.layers[r.layer.to_u64()].rank
             let key = (rank.to_u64() << 52) | (s.spec.to_u64() << 22) | l.rule.to_u64()
-            let slot = pseudo_slot(s.pseudo)
-            w.hits[slot].push(Match { key, rule: l.rule })
+            let slot = pseudo_slot(s.pseudo, s.of)
+            w.hits[slot].push(Match { key, rule: l.rule, only: if g.d.any_visited { only_of(g.d, t, s, e) } else { Only.All } })
         }
         at = l.next
     }
 }
-priv fn pseudo_slot(p: Pseudo) -> u64 {
+/// What a selector may set that asks whether a link was visited.
+priv fn only_of(d: Db, t: dom.Tree, s: Sel, e: u32) -> Only {
+    let bits = link_bits(d, s, 0)
+    if bits == 1 {
+        .Colors
+    } else if bits == 2 && is_visited(t, e) {
+        .Others
+    } else {
+        .All
+    }
+}
+/// 1 for `:visited` in a selector, 2 for `:link`.
+priv fn link_bits(d: Db, s: Sel, depth: u32) -> u32 {
+    let bits: u32 = 0
+    for k in s.at..s.at + s.n {
+        match d.simples[k.to_u64()] {
+            .State(.Visited) => { bits |= 1 }
+            .State(.Link) => { bits |= 2 }
+            .Is(l) => if depth < 20 {
+                let list = d.sel_lists[l.to_u64()]
+                for i in list.at..list.at + list.n {
+                    bits |= link_bits(d, d.sels[i.to_u64()], depth + 1)
+                }
+            }
+            _ => {}
+        }
+    }
+    bits
+}
+/// `of` is whose marker it is.
+priv fn pseudo_slot(p: Pseudo, of: Pseudo) -> u64 {
     match p {
         .None => 0
         .Before => 1
         .After => 2
-        .Marker => 3
+        .Marker => match of { .Before => 7, .After => 8, _ => 3 }
         .Placeholder => 4
         .FirstLine => 5
         .FirstLetter => 6
@@ -189,7 +221,7 @@ priv fn author_runs(d: Db, w: Walk, slot: u64, attr: (u32, u32), mut runs: Vec<R
     let important = false
     for m in w.hits[slot] {
         let r = d.rules[m.rule.to_u64()]
-        runs.push(Run { from: r.decls, to: r.decl_end, level: 2 + d.layers[r.layer.to_u64()].rank, important: false })
+        runs.push(Run { from: r.decls, to: r.decl_end, level: 2 + d.layers[r.layer.to_u64()].rank, important: false, only: m.only })
         important = important || r.important
     }
     let last = 3 + w.unlayered
@@ -200,7 +232,7 @@ priv fn author_runs(d: Db, w: Walk, slot: u64, attr: (u32, u32), mut runs: Vec<R
         for m in w.hits[slot] {
             let r = d.rules[m.rule.to_u64()]
             if r.important {
-                runs.push(Run { from: r.decls, to: r.decl_end, level: 2 + d.layers[r.layer.to_u64()].rank, important: true })
+                runs.push(Run { from: r.decls, to: r.decl_end, level: 2 + d.layers[r.layer.to_u64()].rank, important: true, only: m.only })
             }
         }
         // Lowest layers win among important ones: turn the blocks of layers around.
@@ -252,14 +284,17 @@ priv fn style_for(mut e: Eng, mut w: Walk, runs: Vec<Run>, t: Target) -> u32 {
     let key: Vec<u32> = Vec.with_capacity(runs.len() + 3)
     key.push(t.parent)
     key.push(t.lang)
-    key.push(if t.kind == .Plain { 0 } else if t.kind == .Button { 1 } else if t.kind == .Control { 2 } else { 3 })
+    key.push(if t.kind == .Plain { 0 } else if t.kind == .Button { 1 } else if t.kind == .Control { 2 } else if t.kind == .Area { 4 } else { 3 })
     if e.d.any_cq {
         key.push(std.f32.to_bits(e.cq[0]))
         key.push(std.f32.to_bits(e.cq[1]))
     }
-    key.push((if t.svg { 1 } else { 0 }) | (if t.outer { 2 } else { 0 }) | (pseudo_slot(t.pseudo).to_u32() << 2))
+    key.push((if t.svg { 1 } else { 0 }) | (if t.outer { 2 } else { 0 }) | (pseudo_slot(t.pseudo, .None).to_u32() << 2))
     for r in runs {
-        key.push((r.from << 1) | (if r.important { 1 } else { 0 }))
+        key.push((r.from << 3) | (if r.important { 1 } else { 0 }) | (match r.only { .All => 0, .Colors => 2, .Others => 3 << 1 }))
+    }
+    if e.attr_key != 0 {
+        key.push(e.attr_key)
     }
     let h = hash_key(key)
     let first = w.shared.get_cloned(h) ?? NONE
@@ -291,7 +326,7 @@ priv fn svg_runs(mut d: Db, t: dom.Tree, mut w: Walk, e: u32, outer: bool, mut r
     let i = e.to_u64()
     for k in 0..t.nodes[i].attrs.len() {
         let p = prop_of(t.nodes[i].attrs[k].name)
-        if p == P_NONE || !(is_svg_attribute(p) || (outer && (p == P_WIDTH || p == P_HEIGHT))) {
+        if p == P_NONE || !(is_svg_attribute(p) || (outer && (p == P_WIDTH || p == P_HEIGHT)) || (is_geometry(p, t.nodes[i].tag) && t.nodes[i].attrs[k].value.contains("("))) {
             continue
         }
         let key: str = "$p ${t.nodes[i].attrs[k].value}"
@@ -311,8 +346,10 @@ priv fn svg_runs(mut d: Db, t: dom.Tree, mut w: Walk, e: u32, outer: bool, mut r
 priv fn tag_kind(tag: str, svg: bool) -> TagKind {
     match tag {
         "button" => .Button
-        "input" | "select" | "textarea" | "meter" | "progress" => .Control
+        "textarea" => .Area
+        "input" | "select" | "meter" | "progress" => .Control
         "img" | "canvas" | "video" | "audio" | "iframe" | "embed" | "object" | "br" | "wbr" => .Replaced
+        "body" => .Body
         _ => if svg { .Replaced } else { .Plain }
     }
 }
@@ -344,15 +381,17 @@ priv fn page_scheme(mut d: Db, t: dom.Tree, doc: Doc) -> W {
 /// Cascades the user agent sheet, `input.sheets` and `style` attributes over the document.
 pub fn compute(t: dom.Tree, input: Input) -> Styles {
     let d = Db { env: input.env, quirks: t.quirks, bases: [input.base.clone()], layers: [LayerNode { name: "", parent: NONE, rank: 0 }] }
+    if !input.target.is_empty() { d.target = intern(mut d, input.target) }
     for s in input.sheets {
         read_sheet(mut d, s, input.imports)
     }
     rank_layers(mut d)
     settle_counters(mut d)
     let doc = scan(d, t)
+    d.any_cq = d.any_cq || doc.cq
     let index = index_rules(d)
     let entry = Entry {}
-    let out = Styles { entries: Vec.filled(t.nodes.len(), entry), all: [], svg: [], calcs: [], matrices: [], urls: [] }
+    let out = Styles { entries: Vec.filled(t.nodes.len(), entry), all: [], svg: [], calcs: [], matrices: [], urls: [], asks_target: d.asks_target }
     let nothing: (u32, u32) = (NONE, NONE)
     let w = Walk { index, ua: Vec.filled(UA_COUNT, nothing), unlayered: d.layers[0].rank }
     let f = Flow { list_item: intern(mut d, "list-item") }
@@ -361,6 +400,10 @@ pub fn compute(t: dom.Tree, input: Input) -> Styles {
     if e.d.queries.len() > 0 || e.d.any_cq {
         w.near = Vec.filled(t.nodes.len(), NONE)
         w.above = Vec.filled(t.nodes.len(), NONE)
+        w.ups = Vec.with_capacity(t.nodes.len())
+        for x in doc.elems {
+            w.ups.push(x.parent)
+        }
         for c in input.containers {
             w.sizes.insert(c.node, (c.width, c.height))
         }
@@ -400,7 +443,9 @@ priv fn walk(mut e: Eng, t: dom.Tree, doc: Doc, mut w: Walk, mut f: Flow) {
         }
         if t.nodes[i].first_child != dom.NONE {
             at = t.nodes[i].first_child
-            depth += 1
+            if !is_through(e, t, i) {
+                depth += 1
+            }
             continue
         }
         loop {
@@ -417,12 +462,20 @@ priv fn walk(mut e: Eng, t: dom.Tree, doc: Doc, mut w: Walk, mut f: Flow) {
                 break
             }
             at = t.nodes[k].parent
-            depth -= 1
             if at == dom.NONE || at == 0 {
                 return
             }
+            if !is_through(e, t, at.to_u64()) {
+                depth -= 1
+            }
         }
     }
+}
+
+/// `display: contents`: for counters its children are where it is.
+priv fn is_through(e: Eng, t: dom.Tree, i: u64) -> bool {
+    let s = e.out.entries[i].style
+    t.nodes[i].kind == .Element && s != NONE && e.out.all[s.to_u64()].outside == .Contents
 }
 
 /// The nearest query container above an element.
@@ -463,23 +516,30 @@ priv fn enter_container(mut e: Eng, mut w: Walk, near: u32) {
     }
 }
 
-/// Whether a `@container` and those around it hold below the container `near`.
-priv fn answer(mut e: Eng, mut w: Walk, query: u32, near: u32) -> bool {
+/// Whether a `@container` and those around it hold below the container `near`, or below the element
+/// `up` where any element will do.
+priv fn answer(mut e: Eng, mut w: Walk, query: u32, near: u32, up: u32) -> bool {
     let k = query
     while k != NONE {
-        let q = e.d.queries[k.to_u64()]
-        let at = near
-        while at != NONE {
-            let style = e.out.entries[at.to_u64()].style.to_u64()
-            if (!q.tall || e.out.all[style].container == .Size) && (q.name == NONE || has_name(e.d, e.aux[style].names, q.name)) {
-                break
+        let ok = false
+        let one = k
+        while one != NONE && !ok {
+            let q = e.d.queries[one.to_u64()]
+            let at = if q.sized { near } else { up }
+            while at != NONE {
+                let style = e.out.entries[at.to_u64()].style.to_u64()
+                if (!q.tall || e.out.all[style].container == .Size) && (q.name == NONE || has_name(e.d, e.aux[style].names, q.name)) {
+                    break
+                }
+                at = if q.sized { w.above[at.to_u64()] } else { w.ups[at.to_u64()] }
             }
-            at = w.above[at.to_u64()]
+            ok = at != NONE && ask(mut e, mut w, one, q, at)
+            one = q.other
         }
-        if at == NONE || !ask(mut e, mut w, k, q, at) {
+        if !ok {
             return false
         }
-        k = q.outer
+        k = e.d.queries[k.to_u64()].outer
     }
     true
 }
@@ -497,14 +557,20 @@ priv fn ask(mut e: Eng, mut w: Walk, k: u32, q: Query, at: u32) -> bool {
     if w.answers.get_cloned(key) is .Some(b) {
         return b
     }
-    let ok = false
-    if size_of(mut e, w, at) is .Some(s) {
-        let em = e.out.all[e.out.entries[at.to_u64()].style.to_u64()].text.size
+    let ok = q.from == q.to
+    let size = if q.sized { size_of(mut e, w, at) } else { Option<(f32, f32)>.Some((0.0, 0.0)) }
+    if size is .Some(s) && !ok {
+        let own = e.out.entries[at.to_u64()].style
+        let em = e.out.all[own.to_u64()].text.size
         let rem = if e.root == NONE { em } else { e.out.all[e.root.to_u64()].text.size }
+        if q.styled {
+            let stack: Vec<u32> = []
+            answer_styles(mut e, e.aux[own.to_u64()].env, own, q.from, q.to, mut stack)
+        }
         e.d.asked = .Some(Asked { w: s.0, h: s.1, em, rem })
         e.d.at = q.from
         e.d.end = q.to
-        ok = done(e.d) || (condition(mut e.d, false) == .Yes && done(e.d))
+        ok = condition(mut e.d, false) == .Yes && done(e.d)
         e.d.asked = .None
     }
     w.answers.insert(key, ok)
@@ -520,7 +586,7 @@ priv fn open(mut e: Eng, t: dom.Tree, doc: Doc, mut w: Walk, at: u32) {
     let up = doc.elems[i].parent
     let parent = if up == NONE { NONE } else { e.out.entries[up.to_u64()].style }
     let svg = t.nodes[i].ns == .Svg
-    let outer = svg && (up == NONE || t.nodes[up.to_u64()].ns != .Svg)
+    let outer = svg && (up == NONE || t.nodes[up.to_u64()].ns != .Svg || (t.nodes[i].tag == "svg" && t.nodes[up.to_u64()].tag == "foreignObject"))
     let runs: Vec<Run> = Vec.with_capacity(12)
     let blocks: Vec<u32> = []
     ua_blocks(e.d, t, at, if parent == NONE { .Start } else { e.out.all[parent.to_u64()].text.align }, parent != NONE && e.out.all[parent.to_u64()].text.align_blocks, mut blocks)
@@ -531,7 +597,7 @@ priv fn open(mut e: Eng, t: dom.Tree, doc: Doc, mut w: Walk, at: u32) {
         }
     }
     let attr: (u32, u32) = (0, 0)
-    let cell = !svg && (t.nodes[i].tag == "td" || t.nodes[i].tag == "th" || t.nodes[i].tag == "bdi")
+    let cell = !svg && t.nodes[i].tag is "td" | "th" | "bdi" | "thead" | "tbody" | "tfoot" | "colgroup"
     if t.nodes[i].attrs.len() > 0 || cell {
         if svg {
             svg_runs(mut e.d, t, mut w, at, outer, mut runs)
@@ -554,6 +620,7 @@ priv fn open(mut e: Eng, t: dom.Tree, doc: Doc, mut w: Walk, at: u32) {
             runs.push(Run { from: r.0, to: r.1, level: 0, important: true })
         }
     }
+    see_attrs(mut e, t, at, doc.elems[i].place)
     let lang = lang_of(mut e.d, t, at)
     let target = Target { parent, svg, outer, lang, kind: tag_kind(t.nodes[i].tag, outer) }
     let still = style_for(mut e, mut w, runs, target)
@@ -571,30 +638,40 @@ priv fn open(mut e: Eng, t: dom.Tree, doc: Doc, mut w: Walk, at: u32) {
         w.near[i] = if e.out.all[style.to_u64()].container == .None { above } else { at }
         enter_container(mut e, mut w, w.near[i])
     }
-    if w.hits[1].len() > 0 || t.nodes[i].tag == "q" {
-        entry.before = pseudo_style(mut e, mut w, at, style, .Before, if t.nodes[i].tag == "q" { UA_OPEN_QUOTE } else { 0 })
+    let block: u64 = if t.nodes[i].tag == "q" { UA_OPEN_QUOTE } else if t.nodes[i].tag == "optgroup" && is_list(t, select_of(t, at).0) { UA_GROUP_LABEL } else { 0 }
+    if w.hits[1].len() > 0 || block > 0 {
+        entry.before = pseudo_style(mut e, mut w, at, style, .Before, .None, block)
     }
     if w.hits[2].len() > 0 || t.nodes[i].tag == "q" {
-        entry.after = pseudo_style(mut e, mut w, at, style, .After, if t.nodes[i].tag == "q" { UA_CLOSE_QUOTE } else { 0 })
+        entry.after = pseudo_style(mut e, mut w, at, style, .After, .None, if t.nodes[i].tag == "q" { UA_CLOSE_QUOTE } else { 0 })
     }
+    nested_marker(mut e, mut w, at, entry.before, .Before)
+    nested_marker(mut e, mut w, at, entry.after, .After)
     if e.out.all[style.to_u64()].outside == .ListItem {
-        entry.marker = pseudo_style(mut e, mut w, at, style, .Marker, UA_MARKER)
+        entry.marker = pseudo_style(mut e, mut w, at, style, .Marker, .None, UA_MARKER)
     }
     if (t.nodes[i].tag == "input" || t.nodes[i].tag == "textarea") && has_attr(t, at, "placeholder") {
-        entry.placeholder = pseudo_style(mut e, mut w, at, style, .Placeholder, UA_PLACEHOLDER)
+        entry.placeholder = pseudo_style(mut e, mut w, at, style, .Placeholder, .None, UA_PLACEHOLDER)
     }
     e.out.entries[i] = entry
     if w.hits[5].len() > 0 || w.hits[6].len() > 0 {
         let o = Owner { node: at, line: [], letter: [] }
-        o.line = pseudo_runs(mut e, mut w, at, .FirstLine, 0)
-        o.letter = pseudo_runs(mut e, mut w, at, .FirstLetter, 0)
+        o.line = pseudo_runs(mut e, mut w, at, 5, 0)
+        o.letter = pseudo_runs(mut e, mut w, at, 6, 0)
         if o.line.len() > 0 || o.letter.len() > 0 {
             w.owners.push(o)
         }
     }
 }
-priv fn pseudo_style(mut e: Eng, mut w: Walk, el: u32, parent: u32, which: Pseudo, block: u64) -> u32 {
-    let runs = pseudo_runs(mut e, mut w, el, which, block)
+/// The marker of a `::before` or `::after` that is a list item.
+priv fn nested_marker(mut e: Eng, mut w: Walk, at: u32, style: u32, of: Pseudo) {
+    if style != NONE && e.out.all[style.to_u64()].outside == .ListItem {
+        let m = pseudo_style(mut e, mut w, at, style, .Marker, of, UA_MARKER)
+        e.out.markers.insert(item_key(at, of), m)
+    }
+}
+priv fn pseudo_style(mut e: Eng, mut w: Walk, el: u32, parent: u32, which: Pseudo, of: Pseudo, block: u64) -> u32 {
+    let runs = pseudo_runs(mut e, mut w, el, pseudo_slot(which, of), block)
     let target = Target { parent, pseudo: which }
     let still = style_for(mut e, mut w, runs, target)
     let s = animated(mut e, mut w, runs, target, still)
@@ -606,14 +683,13 @@ priv fn pseudo_style(mut e: Eng, mut w: Walk, el: u32, parent: u32, which: Pseud
     }
     s
 }
-priv fn pseudo_runs(mut e: Eng, mut w: Walk, el: u32, which: Pseudo, block: u64) -> Vec<Run> {
+priv fn pseudo_runs(mut e: Eng, mut w: Walk, el: u32, slot: u64, block: u64) -> Vec<Run> {
     if e.d.queries.len() > 0 {
         let kept: Vec<Match> = []
-        let slot = pseudo_slot(which)
         for i in 0..w.hits[slot].len() {
             let m = w.hits[slot][i]
             let q = e.d.rules[m.rule.to_u64()].query
-            if q == NONE || answer(mut e, mut w, q, w.near[el.to_u64()]) {
+            if q == NONE || answer(mut e, mut w, q, w.near[el.to_u64()], el) {
                 kept.push(m)
             }
         }
@@ -624,7 +700,7 @@ priv fn pseudo_runs(mut e: Eng, mut w: Walk, el: u32, which: Pseudo, block: u64)
         let r = ua_run(mut e.d, mut w, block.to_u32())
         runs.push(Run { from: r.0, to: r.1, level: 0, important: false })
     }
-    author_runs(e.d, w, pseudo_slot(which), (0, 0), mut runs)
+    author_runs(e.d, w, slot, (0, 0), mut runs)
     runs
 }
 
@@ -633,8 +709,11 @@ priv fn start(mut e: Eng, t: dom.Tree, mut f: Flow, at: u32, depth: u32) {
     let i = at.to_u64()
     let en = e.out.entries[i]
     let s = en.style.to_u64()
-    let item = enter_counters(e.d, t, mut f, at, e.out.all[s], e.aux[s], depth)
-    e.out.entries[i].item = item
+    // Without a box there is nothing to count.
+    if e.out.all[s].outside != .Contents {
+        let item = enter_counters(e.d, t, mut f, at, e.out.all[s], e.aux[s], depth)
+        e.out.entries[i].item = item
+    }
     if e.out.all[s].contain & CONTAIN_STYLE != 0 {
         f.walls.push((f.wall, f.quotes))
         f.wall = f.counters.len()
@@ -650,13 +729,13 @@ priv fn start(mut e: Eng, t: dom.Tree, mut f: Flow, at: u32, depth: u32) {
         e.out.entries[i].marker = fill_marker(mut e, t, mut f, en.marker, at)
     }
     if en.before != NONE {
-        e.out.entries[i].before = generate(mut e, t, mut f, en.before, at, depth + 1)
+        e.out.entries[i].before = generate(mut e, t, mut f, en.before, at, .Before, depth + 1)
     }
 }
 priv fn finish(mut e: Eng, t: dom.Tree, mut f: Flow, at: u32, depth: u32) {
     let en = e.out.entries[at.to_u64()]
     if en.after != NONE {
-        e.out.entries[at.to_u64()].after = generate(mut e, t, mut f, en.after, at, depth + 1)
+        e.out.entries[at.to_u64()].after = generate(mut e, t, mut f, en.after, at, .After, depth + 1)
     }
     if e.out.all[en.style.to_u64()].contain & CONTAIN_STYLE != 0 && f.walls.len() > 0 {
         let old = f.walls[f.walls.len() - 1]
@@ -668,11 +747,24 @@ priv fn finish(mut e: Eng, t: dom.Tree, mut f: Flow, at: u32, depth: u32) {
 }
 /// Runs the counters of a pseudo-element and gives it its content; a style of its own when that
 /// depends on the place.
-priv fn generate(mut e: Eng, t: dom.Tree, mut f: Flow, style: u32, el: u32, depth: u32) -> u32 {
+priv fn generate(mut e: Eng, t: dom.Tree, mut f: Flow, style: u32, el: u32, which: Pseudo, depth: u32) -> u32 {
     let s = style.to_u64()
     let x = e.aux[s]
+    let is_item = e.out.all[s].outside == .ListItem
     for how in 0..3 {
+        if how == 1 && is_item && !names_counter(e.d, x.increment, f.list_item) {
+            let k = counter_at(mut f, f.list_item, depth)
+            f.counters[k].value = stepped_by(f.counters[k].value, 1)
+        }
         counter_ops(e.d, mut f, x, depth, how.to_u32())
+    }
+    if is_item {
+        let k = counter_at(mut f, f.list_item, depth)
+        e.out.items.insert(item_key(el, which), f.counters[k].value)
+        if e.out.markers.get_cloned(item_key(el, which)) is .Some(m) {
+            let filled = fill_marker(mut e, t, mut f, m, el)
+            e.out.markers.insert(item_key(el, which), filled)
+        }
     }
     if is_static(e.d, x.content) && e.out.all[s].content is .Some(_) {
         return style

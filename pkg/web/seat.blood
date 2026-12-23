@@ -16,6 +16,10 @@ enum Stage {
     Busy,
 }
 
+/// A client busy with one request after another is not idle in between: closing on it would lose the
+/// request already on its way.
+priv const IDLE_GRACE_MS: u64 = 250
+
 /// A request sent at once gets this long to arrive before its connection counts as slow.
 priv const HEAD_GRACE_MS: u64 = 250
 
@@ -28,16 +32,41 @@ priv const TAKEN: u64 = 7
 /// `0` while busy, [[web.TAKEN]], or the stage in the low three bits and the time in ms above.
 struct Seat {
     priv cell: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv crowd: Crowd,
 }
 
-fn Seat.new() -> Seat { Seat { cell: std.sync.Shared.new_atomic<u64>(0) } }
+fn Seat.new(crowd: Crowd) -> Seat { Seat { cell: std.sync.Shared.new_atomic<u64>(0), crowd: crowd.share() } }
 
-fn Seat.share(s: Seat) -> Seat { Seat { cell: s.cell.share() } }
+fn Seat.share(s: Seat) -> Seat { Seat { cell: s.cell.share(), crowd: s.crowd.share() } }
 
 fn Seat.release(move s: Seat) {
-    let Seat { cell } = move s
+    let Seat { cell, crowd } = move s
     std.sync.Shared.release_atomic(move cell)
+    crowd.release()
 }
+
+/// How long after a connection had to wait for a place the server counts as crowded.
+priv const CROWDED_MS: u64 = 1000
+
+/// Whether connections are waiting for a place. Replies then ask the client to connect again, so
+/// that places change hands without a request being lost.
+struct Crowd {
+    /// Until when, in ms.
+    priv until: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+fn Crowd.new() -> Crowd { Crowd { until: std.sync.Shared.new_atomic<u64>(0) } }
+
+priv fn Crowd.share(c: Crowd) -> Crowd { Crowd { until: c.until.share() } }
+
+fn Crowd.release(move c: Crowd) {
+    let Crowd { until } = move c
+    std.sync.Shared.release_atomic(move until)
+}
+
+fn Crowd.gather(c: Crowd, now_ms: u64) { std.sync.Shared.with(c.until, { a => a.store(now_ms + CROWDED_MS, std.sync.Ordering.SeqCst) }) }
+
+fn Seat.is_crowded(s: Seat, now_ms: u64) -> bool { std.sync.Shared.with(s.crowd.until, { a => a.load(std.sync.Ordering.SeqCst) }) > now_ms }
 
 priv fn Seat.value(s: Seat) -> u64 { std.sync.Shared.with(s.cell, { a => a.load(std.sync.Ordering.SeqCst) }) }
 
@@ -96,7 +125,7 @@ fn make_room(seats: Vec<Seat>, now_ms: u64) -> Room {
         let kind: u64 = value % 8
         let since: u64 = value / 8
         let waited: u64 = now_ms.saturating_sub(since)
-        if (kind == 2 && waited < HEAD_GRACE_MS) || (kind == 3 && waited < BODY_GRACE_MS) {
+        if (kind == 1 && waited < IDLE_GRACE_MS) || (kind == 2 && waited < HEAD_GRACE_MS) || (kind == 3 && waited < BODY_GRACE_MS) {
             soon = true
             continue
         }

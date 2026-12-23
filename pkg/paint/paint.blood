@@ -11,13 +11,130 @@ pub struct Options {
     height: f32
 }
 
+/// What every part of the painter reads.
+priv struct Cx {
+    t: view dom.Tree
+    s: view css.Styles
+    l: view layout.Layout
+    assets: view vg.Assets
+    plan: view Plan
+    o: Options
+}
+
 /// Draws the document with its top left corner at the canvas origin, in CSS px.
-pub fn draw(c: sk.Canvas, t: dom.Tree, s: css.Styles, l: layout.Layout, mut fonts: txt.Fonts, assets: vg.Assets, o: Options) needs { sk.Lib } {}
+pub fn draw(c: sk.Canvas, t: dom.Tree, s: css.Styles, l: layout.Layout, mut fonts: txt.Fonts, assets: vg.Assets, o: Options) needs { sk.Lib } {
+    if l.boxes.is_empty() { return }
+    let p = plan(s, l, o.pdf)
+    let cx = Cx { t, s, l, assets, plan: p, o }
+    let depth = c.save()
+    run(cx, c, mut fonts, 0, p.steps.len())
+    c.restore_to(depth)
+}
 
-/// Boxes under a point, topmost first, in paint order and through transforms, clips,
-/// `pointer-events` and `visibility`.
-pub fn hit(s: css.Styles, l: layout.Layout, x: f32, y: f32) -> Vec<u32> { [] }
+priv fn vg_target(cx: Cx) -> vg.Target { vg.Target { scale: cx.o.scale, pdf: cx.o.pdf } }
 
-/// A box's border box after its own and its ancestors' transforms: top left, top right, bottom
-/// right, bottom left.
-pub fn quad(s: css.Styles, l: layout.Layout, id: u32) -> [f32; 8] { [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }
+priv fn box_of(cx: Cx, id: u32) -> view layout.Box from cx { cx.l.boxes[id.to_u64()] }
+priv fn css_of(cx: Cx, id: u32) -> view css.Style from cx { cx.s.all[cx.l.boxes[id.to_u64()].style.to_u64()] }
+
+priv fn run(cx: Cx, c: sk.Canvas, mut fonts: txt.Fonts, from: u64, to: u64) needs { sk.Lib } {
+    let i = from
+    while i < to {
+        let step = cx.plan.steps[i]
+        match step.op {
+            .ClipIn => {
+                let _ = c.save()
+                clip_overflow(cx, c, step.id)
+            }
+            .ClipOut => c.restore()
+            .GroupIn => {
+                group(cx, c, mut fonts, step.id, i + 1, step.more.to_u64())
+                i = step.more.to_u64()
+            }
+            .GroupOut => {}
+            .Decor => {
+                let mark = sk.pool_begin()
+                decorate(cx, c, mut fonts, step.id)
+                sk.pool_end(mark)
+            }
+            .Lines => {
+                let mark = sk.pool_begin()
+                draw_lines(cx, c, mut fonts, step.id, step.more)
+                sk.pool_end(mark)
+            }
+            .Inside => {
+                let mark = sk.pool_begin()
+                draw_inside(cx, c, mut fonts, step.id)
+                sk.pool_end(mark)
+            }
+            .Outline => {
+                let mark = sk.pool_begin()
+                draw_outline(cx, c, step.id)
+                sk.pool_end(mark)
+            }
+        }
+        i += 1
+    }
+}
+
+/// Shadows, backgrounds and borders of a block box.
+priv fn decorate(cx: Cx, c: sk.Canvas, mut fonts: txt.Fonts, id: u32) needs { sk.Lib } {
+    let source = canvas_source(cx)
+    if id == 0 { draw_canvas(cx, c, mut fonts, source) }
+    let b = box_of(cx, id)
+    if b.anonymous { return }
+    let st = css_of(cx, id)
+    if st.text.visibility != .Visible { return }
+    let f = box_frame(cx.s, b)
+    outer_shadows(c, st, f, ALL_SIDES)
+    if draw_native(cx, c, id, st, f) { return }
+    if id != source {
+        if is_row(st) {
+            row_background(cx, c, mut fonts, id, id)
+        } else {
+            backgrounds(cx, c, mut fonts, id, st, f, f)
+        }
+    }
+    inner_shadows(c, st, f)
+    if b.kind != .TableRow { borders(cx, c, st.border, f) }
+    if is_menu(cx, id) { draw_arrow(cx, c, st, f) }
+    if cx.o.pdf { link(cx, c, id, f.x, f.y, f.w, f.h) }
+}
+
+priv fn is_row(st: css.Style) -> bool {
+    match st.outside {
+        .TableRow | .TableRowGroup | .TableHeaderGroup | .TableFooterGroup => true
+        _ => false
+    }
+}
+
+/// Backgrounds of rows and row groups show behind their cells only.
+priv fn row_background(cx: Cx, c: sk.Canvas, mut fonts: txt.Fonts, id: u32, under: u32) needs { sk.Lib } {
+    let st = css_of(cx, id)
+    if !(st.background.a > 0.0) && st.backgrounds.is_empty() { return }
+    for k in box_of(cx, under).children {
+        let kid = box_of(cx, k)
+        if kid.kind == .TableCell {
+            let cell = box_frame(cx.s, kid)
+            let all = box_frame(cx.s, box_of(cx, id))
+            backgrounds(cx, c, mut fonts, id, st, all, Frame { border: NO_SIDES, padding: NO_SIDES, radii: NO_RADII, ..cell })
+        } else {
+            row_background_in(cx, c, mut fonts, id, k)
+        }
+    }
+}
+priv fn row_background_in(cx: Cx, c: sk.Canvas, mut fonts: txt.Fonts, id: u32, under: u32) needs { sk.Lib } {
+    if box_of(cx, under).kind == .TableRow { row_background(cx, c, mut fonts, id, under) }
+}
+
+/// Makes a rect a link when its element is an `<a href>`.
+priv fn link(cx: Cx, c: sk.Canvas, id: u32, x: f32, y: f32, w: f32, h: f32) needs { sk.Lib } {
+    let node = box_of(cx, id).node
+    if node == dom.NONE || !cx.t.is_element(node, "a") || !(w > 0.0 && h > 0.0) { return }
+    match cx.t.attr(node, "href") {
+        .Some(url) => {
+            let u = url.trim()
+            if !u.is_empty() && !u.starts_with("#") && !u.starts_with("javascript:") { c.annotate_url(x, y, w, h, u) }
+        }
+        .None => {}
+    }
+}

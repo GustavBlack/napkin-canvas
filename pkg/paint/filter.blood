@@ -1,0 +1,109 @@
+/// `filter` and `backdrop-filter` as Skia image filters.
+namespace paint
+
+
+/// Colour matrices of the filter functions, row by row.
+priv fn scale_matrix(k: f32, plus: f32) -> [f32; 20] {
+    [
+        k, 0.0, 0.0, 0.0, plus,
+        0.0, k, 0.0, 0.0, plus,
+        0.0, 0.0, k, 0.0, plus,
+        0.0, 0.0, 0.0, 1.0, 0.0,
+    ]
+}
+
+/// Between the identity and a 3x3 matrix; `t` is 1 for the matrix itself.
+priv fn toward(m: [f32; 9], t: f32) -> [f32; 20] {
+    let u = 1.0 - t
+    [
+        u + m[0] * t, m[1] * t, m[2] * t, 0.0, 0.0,
+        m[3] * t, u + m[4] * t, m[5] * t, 0.0, 0.0,
+        m[6] * t, m[7] * t, u + m[8] * t, 0.0, 0.0,
+        0.0, 0.0, 0.0, 1.0, 0.0,
+    ]
+}
+
+priv const GRAY: [f32; 9] = [0.2126, 0.7152, 0.0722, 0.2126, 0.7152, 0.0722, 0.2126, 0.7152, 0.0722]
+priv const SEPIA: [f32; 9] = [0.393, 0.769, 0.189, 0.349, 0.686, 0.168, 0.272, 0.534, 0.131]
+priv const LUMA: [f32; 9] = [0.213, 0.715, 0.072, 0.213, 0.715, 0.072, 0.213, 0.715, 0.072]
+
+priv fn color_matrix(op: css.FilterOp) -> Option<[f32; 20]> {
+    match op {
+        .Brightness(k) => .Some(scale_matrix(std.f32.max(0.0, k), 0.0))
+        .Contrast(k) => .Some(scale_matrix(std.f32.max(0.0, k), 0.5 - 0.5 * std.f32.max(0.0, k)))
+        .Invert(k) => {
+            let a = std.f32.clamp(k, 0.0, 1.0)
+            .Some(scale_matrix(1.0 - 2.0 * a, a))
+        }
+        .Grayscale(k) => .Some(toward(GRAY, std.f32.clamp(k, 0.0, 1.0)))
+        .Sepia(k) => .Some(toward(SEPIA, std.f32.clamp(k, 0.0, 1.0)))
+        .Saturate(k) => .Some(toward(LUMA, 1.0 - std.f32.max(0.0, k)))
+        .Opacity(k) => {
+            let m = scale_matrix(1.0, 0.0)
+            m[18] = std.f32.clamp(k, 0.0, 1.0)
+            .Some(m)
+        }
+        .HueRotate(deg) => {
+            let (s, c) = turn(deg)
+            .Some([
+                0.213 + c * 0.787 - s * 0.213, 0.715 - c * 0.715 - s * 0.715, 0.072 - c * 0.072 + s * 0.928, 0.0, 0.0,
+                0.213 - c * 0.213 + s * 0.143, 0.715 + c * 0.285 + s * 0.140, 0.072 - c * 0.072 - s * 0.283, 0.0, 0.0,
+                0.213 - c * 0.213 - s * 0.787, 0.715 - c * 0.715 + s * 0.715, 0.072 + c * 0.928 + s * 0.072, 0.0, 0.0,
+                0.0, 0.0, 0.0, 1.0, 0.0,
+            ])
+        }
+        _ => .None
+    }
+}
+
+/// A list of filter functions as one filter. `mirror` is the rect a backdrop is taken from: blurs
+/// reflect at its edges, where those of `filter` fade out.
+priv fn filter_chain(cx: Cx, mut fonts: txt.Fonts, id: u32, ops: Vec<css.FilterOp>, mirror: Option<layout.Rect>) -> sk.Filter needs { sk.Lib } {
+    let acc = sk.NO_FILTER
+    let colors = sk.NO_COLOR_FILTER
+    let tinted = false
+    for op in ops {
+        if color_matrix(op) is .Some(m) {
+            let next = sk.ColorFilter.matrix(m)
+            colors = if tinted { next.after(colors) } else { next }
+            tinted = true
+            continue
+        }
+        if tinted {
+            acc = sk.Filter.color(colors, acc, [])
+            tinted = false
+        }
+        match op {
+            .Blur(sd) => if sd > 0.0 {
+                acc = match mirror {
+                    .Some(r) => sk.Filter.blur(sd, sd, sk.TILE_MIRROR, acc, [r.x, r.y, r.w, r.h])
+                    .None => sk.Filter.blur(sd, sd, sk.TILE_DECAL, acc, [])
+                }
+            }
+            .DropShadow(sh) => acc = sk.Filter.drop_shadow(sh.dx, sh.dy, sh.blur / 2.0, sh.blur / 2.0, sk_color(sh.color), acc, [])
+            .Url(i) => {
+                let url = cx.s.urls[i.to_u64()]
+                let name = if url.starts_with("#") { url[1..].clone() } else { url.clone() }
+                let b = box_of(cx, id).border
+                let made = vg.filter_with(cx.t, cx.s, name, b.x, b.y, b.w, b.h, acc, mut fonts, cx.assets, vg_target(cx))
+                if !made.is_none() { acc = made }
+            }
+            _ => {}
+        }
+    }
+    if tinted { sk.Filter.color(colors, acc, []) } else { acc }
+}
+
+/// How far a filter list spreads what it is given.
+priv fn filter_reach(cx: Cx, ops: Vec<css.FilterOp>) -> f32 {
+    let r: f32 = 0.0
+    for op in ops {
+        match op {
+            .Blur(sd) => r += sd * 3.0
+            .DropShadow(sh) => r += std.f32.max(std.f32.abs(sh.dx), std.f32.abs(sh.dy)) + sh.blur * 1.5
+            .Url(_) => r += std.f32.max(cx.o.width, cx.o.height)
+            _ => {}
+        }
+    }
+    r
+}

@@ -10,48 +10,70 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  CARGO_TERM_COLOR: always
+  # `blood test` otherwise keeps an old copy of a rebuilt native library.
+  BLOOD_DEV_JIT: 0
 
 jobs:
-  fmt:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
-      - run: cargo fmt --all --check
-
-  macos:
-    name: macOS (native app + headless)
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace
-      - name: Headless smoke test
-        run: |
-          cargo run -p canvas-cli -- shot examples/demo-deck/01-cover.html -o "$RUNNER_TEMP/cover.png"
-          cargo run -p canvas-cli -- pdf examples/demo-deck -o "$RUNNER_TEMP/deck.pdf"
-          cargo run -p canvas-cli -- inspect examples/demo-deck/02-overview.html > /dev/null
-
-  linux:
-    name: Linux (headless)
-    runs-on: ubuntu-latest
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macOS, os: macos-latest }
+          - { name: Linux, os: ubuntu-latest }
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - name: System libraries and fonts
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang pkg-config python3 libfontconfig1-dev libfreetype6-dev libssl-dev \
+            clang libfontconfig1-dev libfreetype6-dev \
             fontconfig fonts-dejavu-core fonts-liberation fonts-noto-core
           sudo fc-cache -f
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build -p canvas-cli --no-default-features
-      - name: Headless smoke test
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/napkin-build
+          key: skia-${{ runner.os }}-${{ hashFiles('pkg/sk/native/build.sh') }}
+      - name: Blood
         run: |
-          cargo run -p canvas-cli --no-default-features -- shot examples/demo-deck/01-cover.html -o "$RUNNER_TEMP/cover.png"
-          cargo run -p canvas-cli --no-default-features -- pdf examples/demo-deck -o "$RUNNER_TEMP/deck.pdf"
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh --version "$(sed -n 's/.*toolchain: "\(.*\)"/\1/p' workspace.blood)"
+          rm install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
+      - run: pkg/sk/native/build.sh
+      - run: blood check
+      - run: scripts/test.sh
+      - run: scripts/build.sh
+      - name: Smoke test
+        run: |
+          target/release/napkin shot examples/demo-deck/01-cover.html -o "$RUNNER_TEMP/cover.png"
+          target/release/napkin pdf examples/demo-deck -o "$RUNNER_TEMP/deck.pdf"
+          target/release/napkin inspect examples/demo-deck/02-overview.html > /dev/null
+          target/release/napkin shot examples/tideline/01-brand.html -o "$RUNNER_TEMP/brand.png"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: shots-${{ matrix.name }}
+          path: ${{ runner.temp }}/*.p*
+          if-no-files-found: ignore
+
+  docker:
+    name: Docker image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -t napkin .
+      - name: It starts, is healthy and draws
+        run: |
+          docker run -d --name napkin -p 4318:4318 -e NAPKIN_TOKEN=ci-token-ci-token-ci-token-ci-token napkin
+          for i in $(seq 30); do curl -fsS http://127.0.0.1:4318/health && break; sleep 1; done
+          call() { curl -fsS -X POST -H 'Authorization: Bearer ci-token-ci-token-ci-token-ci-token' -H 'Content-Type: application/json' -d "$2" "http://127.0.0.1:4318/api/$1"; }
+          call artboard.create '{"title":"Hello","body":"<h1>Hello from Docker</h1>"}'
+          call artboard.shot '{"cardId":"1A","scale":0.5}' | head -c 300
+          docker stop napkin && docker logs napkin
+          test "$(docker inspect -f '{{.State.ExitCode}}' napkin)" = 0

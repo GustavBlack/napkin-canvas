@@ -3,7 +3,7 @@
 
 Compares, on the *same generated HTML slide files*:
 
-  1. napkin-canvas  -- `target/release/napkin` (Rust + Skia + Blitz, no browser engine)
+  1. napkin-canvas  -- `target/release/napkin` (its own engine + Skia, no browser)
   2. Chromium DOM -- live HTML/CSS documents in Chromium (the engine Paper's
      Electron shell embeds), driven by Playwright through a throwaway Bun/Node
      script. Playwright is borrowed read-only from an existing node_modules
@@ -28,7 +28,7 @@ Metrics (median / mean / percentiles as labelled in the output):
                                   summed RSS of the Chromium process tree
 
 Usage:
-    cargo build --release -p canvas-cli
+    scripts/build.sh
     python3 scripts/bench_vs_chromium.py --json /tmp/bench_vs_chromium.json
 
 Run `python3 scripts/bench_vs_chromium.py --help` for all options.
@@ -1305,7 +1305,7 @@ def main(argv: list[str] | None = None) -> int:
     binary = Path(args.canvas_bin).expanduser().resolve()
     if not args.skip_canvas and not binary.exists():
         print(f"error: napkin-canvas binary not found at {binary}\n"
-              f"       build it first:  cd {REPO_ROOT} && cargo build --release -p canvas-cli\n"
+              f"       build it first:  cd {REPO_ROOT} && scripts/build.sh\n"
               f"       (or pass --canvas-bin PATH, or --skip-canvas)", file=sys.stderr)
         return 2
     deck_src = Path(args.deck).expanduser().resolve()

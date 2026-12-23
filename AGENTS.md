@@ -48,7 +48,8 @@ downloads Skia and HarfBuzz and compiles the wrapper.
 | `dom`, `css`, `txt`, `layout`, `vg`, `paint` | The engine: HTML, styles, text, boxes, SVG, painting | `types.blood` and `api.blood` of each |
 | `doc` | One loaded artboard: its files and fonts, inspect, hit testing, the overflow report | `document.blood`, `inspect.blood` |
 | `render` | Caches, PNG and PDF export, and everything drawn around artboards: the board, the toolbar and panels, the home screen | `scene.blood`, `hud.blood`, `home.blood`, `export.blood` |
-| `pdf` | Repairing and shrinking the PDF that Skia writes | `postprocess.blood`, `repair.blood` |
+| `pdfw` | Writing PDF from drawing calls, with embedded font subsets | `canvas.blood`, `draw.blood`, `font.blood` |
+| `pdf` | Shrinking a finished PDF (`lossless`, `share`), and repairing Skia's | `optimize.blood`, `share.blood` |
 | `watcher` | The debounced file watcher, and telling the app's own writes from outside edits | `lib.blood` |
 | `web`, `server` | HTTP and SSE, and every operation agents call | `routes.blood`, `collab.blood` |
 | `mcp` | The stdio MCP bridge: tool names, schemas, descriptions, the `initialize` instructions | `tools.blood`, `server.blood` |

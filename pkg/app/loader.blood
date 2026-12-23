@@ -1,0 +1,91 @@
+/// Looks at the folders of the boards on the home screen. A slow disk, or macOS asking for
+/// permission to read Documents, must not hold up the window, so only the task in `Loader.run`
+/// reads them.
+namespace app
+
+pub enum Ask {
+    /// Count what is in these boards. Replaces what was asked before.
+    Look(Vec<model.BoardRecord>)
+    /// Get pictures of these boards; `true` for one that already has a picture on screen and only
+    /// needs it checked.
+    Pictures(Vec<(model.BoardRecord, bool)>)
+}
+
+pub enum Found {
+    Summary(model.BoardSummary)
+    /// The folder, and its picture, which the receiver owns.
+    Picture(str, Picture)
+}
+
+/// Both ends of the loader; ends in `release`.
+pub struct Loader {
+    priv asks: std.sync.Channel<Ask>
+    priv found: std.sync.Channel<Found>
+}
+
+pub fn Loader.new() -> Loader { Loader { asks: std.sync.Channel.unbounded<Ask>(), found: std.sync.Channel.unbounded<Found>() } }
+
+pub fn Loader.ask(l: Loader, move ask: Ask) { let _ = l.asks.send(move ask) }
+
+pub fn Loader.try_recv(l: Loader) -> Option<Found> { l.found.try_recv().ok() }
+
+/// Ends `run`.
+pub fn Loader.close(l: Loader) { l.asks.close() }
+
+pub fn Loader.release(move l: Loader) needs { sk.Lib } {
+    while l.try_recv() is .Some(left) { if left is .Picture(_, .Ready(image)) { image.free() } }
+    let Loader { asks, found } = move l
+    std.sync.Channel.release(move asks)
+    std.sync.Channel.release(move found)
+}
+
+/// Answers until `close`. `notify` is called after each answer. Without `previews` nothing is drawn.
+pub fn Loader.run(l: Loader, previews: Option<Previews>, notify: || -> ()) needs { sk.Lib, std.sys.Clock, std.sys.Fs } {
+    let cache = render.ArtboardCache.new()
+    defer cache.free()
+    // Each is worked through from the front.
+    let load: std.VecDeque<model.BoardRecord> = std.VecDeque.new()
+    let look: std.VecDeque<model.BoardRecord> = std.VecDeque.new()
+    let check: std.VecDeque<model.BoardRecord> = std.VecDeque.new()
+    let tidied = false
+    loop {
+        let idle = look.is_empty() && load.is_empty() && check.is_empty()
+        match l.asks.recv_timeout(if idle { std.u64.MAX } else { 0 }) {
+            .Ok(.Look(records)) => {
+                if !tidied && previews is .Some(p) { p.tidy(records) }
+                tidied = true
+                look.clear()
+                for record in records { look.push_back(record.clone()) }
+                continue
+            }
+            .Ok(.Pictures(records)) => {
+                load.clear()
+                check.clear()
+                for (record, shown) in records {
+                    if !shown { load.push_back(record.clone()) }
+                    check.push_back(record.clone())
+                }
+                continue
+            }
+            .Err(why) => if why is .Closed { return }
+        }
+        // Quick things first: the kept pictures, then the counts, then drawing.
+        let answer: Option<Found> = .None
+        if load.pop_front() is .Some(record) {
+            if previews is .Some(p) && p.cached(record) is .Some(image) { answer = .Some(.Picture(record.folder.clone(), .Ready(image))) }
+        } else if look.pop_front() is .Some(record) {
+            answer = .Some(.Summary(model.summarize(record)))
+        } else if check.pop_front() is .Some(record) && previews is .Some(p) {
+            let update = p.update(mut cache, record) catch { _ => .Same }
+            match update {
+                .Same => {}
+                .Blank => answer = .Some(.Picture(record.folder.clone(), .Blank))
+                .New(image) => answer = .Some(.Picture(record.folder.clone(), .Ready(image)))
+            }
+        }
+        if answer.take() is .Some(found) {
+            let _ = l.found.send(move found)
+            notify()
+        }
+    }
+}

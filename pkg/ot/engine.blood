@@ -41,7 +41,14 @@ struct Look { of: u32, reverse: bool, props: u32, first: u32, n: u32, digest: Di
 
 /// One subtable, found through any extension: where it and its coverage are.
 @derive(Copy)
-struct Sub { kind: u32, at: u64, cov: u64, digest: Digest }
+struct Sub {
+    kind: u32
+    at: u64
+    cov: u64
+    digest: Digest
+    /// Its class tables, or for ligatures the digest of all second glyphs.
+    classes: [u64; 3]
+}
 
 priv const M_ANY: u32 = 0
 priv const M_NONE: u32 = 1
@@ -98,12 +105,23 @@ struct Eng {
     /// Glyphs and advances looked up lately: the key above, the answer below.
     chars: Vec<u64>
     advances: Vec<u64>
+    /// Bounds looked up lately, by the low bits of the glyph, and what outlines are read into for them.
+    boxes: Vec<(u32, Option<Extents>)>
+    pen: Outline
     ptem: f32
+    /// Class tables written out, a byte for each of `spread_n` glyphs, and where each comes from.
+    spread: Vec<u8>
+    spread_n: u64
+    spread_of: Vec<u64>
+    covers_of: Vec<Kept>
+    /// How much may still be read to prepare lookups; a damaged font can name the same large list many times over.
+    work: u64
     /// For the subtables of `morx`, and of `kerx` or `kern`.
     chains: Vec<Option<AatSub>>
     kerns: Vec<Option<AatSub>>
     /// The glyphs that have been in the run, kept when there are `many`.
     met: Vec<u32>
+    met_digest: Digest
     many: bool
 }
 
@@ -145,10 +163,51 @@ priv fn may_skip(x: Cx, mark_cov: u64, it: Iter, i: Info) -> u32 {
     SKIP_NO
 }
 
+/// Where a coverage table lists a glyph; answers about long tables are kept.
+@inline
+@overflow(wrap)
+fn Eng.covers(mut e: Eng, x: Cx, at: u64, g: u32) -> u32 {
+    if r16(x.t, at + 2) <= 8 { return covered(x.t, at, g) }
+    let key = (at << 24) | (x.which.to_u64() << 23) | g.to_u64()
+    let slot = (key * 0x9e37_79b9_7f4a_7c15) >> 52
+    let k = e.covers_of[slot]
+    if k.key == key { return k.index }
+    let i = covered(x.t, at, g)
+    e.covers_of[slot] = Kept { key, index: i }
+    i
+}
+@derive(Copy)
+struct Kept { key: u64, index: u32 }
+
+/// The class of a glyph; `at` is from `Eng.spread_class`.
 @inline(always)
 @overflow(wrap)
-priv fn equals(t: [u8], how: u32, data: u64, g: u32, value: u32) -> bool {
-    if how == M_GLYPH { g == value } else if how == M_CLASS { class_of(t, data, g) == value } else if how == M_COVERAGE { value != 0 && covered(t, data + value.to_u64(), g) != NONE } else { true }
+fn Eng.class(e: Eng, t: [u8], at: u64, g: u32) -> u32 {
+    let k = at >> SPREAD_SHIFT
+    if k != 0 && g.to_u64() < e.spread_n { e.spread[(k - 1) * e.spread_n + g.to_u64()].to_u32() } else { class_of(t, at & ((1 << SPREAD_SHIFT) - 1), g) }
+}
+priv const SPREAD_SHIFT: u64 = 50
+priv const SPREAD_BYTES: u64 = 1 << 20
+/// Writes a class table out, unless there is no room or it has too many classes. Gives where the table
+/// is, with the number of its copy above that.
+@overflow(wrap)
+fn Eng.spread_class(mut e: Eng, x: Cx, at: u64) -> u64 {
+    if at >= x.t.len() || e.spread_n == 0 { return at }
+    let key = (x.which.to_u64() << SPREAD_SHIFT) | at
+    for i in 0..e.spread_of.len() { if e.spread_of[i] == key { return at | (i + 1) << SPREAD_SHIFT } }
+    if e.spread.len() + e.spread_n > SPREAD_BYTES { return at }
+    let w = Vec.filled(e.spread_n, 0u16)
+    spread_classes(x.t, at, mut w)
+    for c in w { if c > 255 { return at } }
+    for c in w { e.spread.push(c.to_u8()) }
+    e.spread_of.push(key)
+    at | e.spread_of.len() << SPREAD_SHIFT
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn equals(e: Eng, t: [u8], how: u32, data: u64, g: u32, value: u32) -> bool {
+    if how == M_GLYPH { g == value } else if how == M_CLASS { e.class(t, data, g) == value } else if how == M_COVERAGE { value != 0 && covered(t, data + value.to_u64(), g) != NONE } else { true }
 }
 
 priv const HIT: u32 = 0
@@ -157,10 +216,10 @@ priv const SKIP: u32 = 2
 
 @inline(always)
 @overflow(wrap)
-priv fn try_match(x: Cx, mark_cov: u64, it: Iter, i: Info) -> u32 {
-    let skip = may_skip(x, mark_cov, it, i)
+priv fn try_match(x: Cx, e: Eng, it: Iter, i: Info) -> u32 {
+    let skip = may_skip(x, e.mark_cov, it, i)
     if skip == SKIP_YES { return SKIP }
-    let hit = if (i.mask & it.mask) == 0 || (it.per_syllable && it.syl != 0 && it.syl != i.syl) { false } else if it.how == M_NONE { skip == SKIP_NO } else { equals(x.t, it.how, it.data, i.id, r16(x.t, it.arr)) }
+    let hit = if (i.mask & it.mask) == 0 || (it.per_syllable && it.syl != 0 && it.syl != i.syl) { false } else if it.how == M_NONE { skip == SKIP_NO } else { equals(e, x.t, it.how, it.data, i.id, r16(x.t, it.arr)) }
     if hit { HIT } else if skip == SKIP_NO { MISS } else { SKIP }
 }
 
@@ -169,7 +228,7 @@ priv fn try_match(x: Cx, mark_cov: u64, it: Iter, i: Info) -> u32 {
 fn Iter.next(mut it: Iter, x: Cx, e: Eng) -> bool {
     while it.idx + 1 < it.end {
         it.idx += 1
-        let r = try_match(x, e.mark_cov, it, e.b.info[it.idx])
+        let r = try_match(x, e, it, e.b.info[it.idx])
         if r == HIT { it.arr += 2; return true }
         if r == MISS { it.stop = it.idx + 1; return false }
     }
@@ -181,7 +240,7 @@ fn Iter.next(mut it: Iter, x: Cx, e: Eng) -> bool {
 fn Iter.prev(mut it: Iter, x: Cx, e: Eng) -> bool {
     while it.idx > 0 {
         it.idx -= 1
-        let r = try_match(x, e.mark_cov, it, e.b.out_at(it.idx))
+        let r = try_match(x, e, it, e.b.out_at(it.idx))
         if r == HIT { it.arr += 2; return true }
         if r == MISS { it.stop = std.num.max(1u64, it.idx) - 1; return false }
     }
@@ -260,10 +319,16 @@ fn Eng.find(mut e: Eng, x: Cx, index: u32) -> Look {
         let kind = x.which * 0x100 + ty * 16 + format
         let cov = sub_coverage(t, kind, s)
         let d = EMPTY_DIGEST
-        coverage_digest(t, cov, mut d)
+        let n = r16l(t, cov + 2) + 1
+        if n > e.work { d = FULL_DIGEST } else { e.work -= n; coverage_digest(t, cov, mut d) }
         if kind == 0x81 { look.reverse = true }
         look.digest.join(d)
-        e.subs.push(Sub { kind, at: s, cov, digest: d })
+        let classes: [u64; 3] = [0; 3]
+        if kind == 0x52 || kind == 0x172 { classes[0] = e.spread_class(x, o16(t, s, s + 4)) }
+        if kind == 0x62 || kind == 0x182 { for k in 0..3u64 { classes[k] = e.spread_class(x, o16(t, s, s + 4 + k * 2)) } }
+        if kind == 0x122 { for k in 0..2u64 { classes[k] = e.spread_class(x, o16(t, s, s + 8 + k * 2)) } }
+        if kind == 0x41 { let d = second_glyphs(t, s, mut e.work); classes = [d.a, d.b, d.c] }
+        e.subs.push(Sub { kind, at: s, cov, digest: d, classes })
         look.n += 1
     }
     e.looks[slot] = look
@@ -548,7 +613,7 @@ priv fn rule_set(x: Cx, mut e: Eng, set: u64, how: u32, data: u64) -> bool {
     if n == 0 { return false }
     let p = if n <= 4 { Peek { state: PEEK_SLOW, first: 0, second: 0, stop1: 0, stop2: 0 } } else { peek(x, e) }
     if p.state == PEEK_FIRST {
-        if how == M_CLASS && !may_go_on(x.t, set, false, class_of(x.t, data, p.first)) { e.b.unsafe_to_concat(e.b.idx, p.stop1); return false }
+        if how == M_CLASS && !may_go_on(x.t, set, false, e.class(x.t, data, p.first)) { e.b.unsafe_to_concat(e.b.idx, p.stop1); return false }
         p.state = PEEK_SLOW
     }
     if p.state == PEEK_SLOW {
@@ -562,8 +627,8 @@ priv fn rule_set(x: Cx, mut e: Eng, set: u64, how: u32, data: u64) -> bool {
     let stop: u64 = 0
     let last_value = NONE
     let last_ok = false
-    let v1 = if how == M_CLASS && p.state >= PEEK_ONE { class_of(x.t, data, p.first) } else { p.first }
-    let v2 = if how == M_CLASS && p.state == PEEK_TWO { class_of(x.t, data, p.second) } else { p.second }
+    let v1 = if how == M_CLASS && p.state >= PEEK_ONE { e.class(x.t, data, p.first) } else { p.first }
+    let v2 = if how == M_CLASS && p.state == PEEK_TWO { e.class(x.t, data, p.second) } else { p.second }
     for i in 0..n {
         let r = o16(x.t, set, set + 2 + i * 2)
         if r >= x.t.len() { continue }
@@ -600,17 +665,17 @@ priv fn chain_set(x: Cx, mut e: Eng, set: u64, how: u32, back_data: u64, data: u
     if n == 0 { return false }
     let p = if n <= 4 { Peek { state: PEEK_SLOW, first: 0, second: 0, stop1: 0, stop2: 0 } } else { peek(x, e) }
     if p.state == PEEK_FIRST {
-        if how == M_CLASS && !may_go_on(x.t, set, true, class_of(x.t, data, p.first)) { e.b.unsafe_to_concat(e.b.idx, p.stop1); return false }
+        if how == M_CLASS && !may_go_on(x.t, set, true, e.class(x.t, data, p.first)) { e.b.unsafe_to_concat(e.b.idx, p.stop1); return false }
         p.state = PEEK_SLOW
     }
     let concat = false
     let stop: u64 = 0
     let classes = how == M_CLASS && p.state >= PEEK_ONE
-    let i1 = if classes { class_of(x.t, data, p.first) } else { p.first }
-    let a1 = if classes { class_of(x.t, ahead_data, p.first) } else { p.first }
+    let i1 = if classes { e.class(x.t, data, p.first) } else { p.first }
+    let a1 = if classes { e.class(x.t, ahead_data, p.first) } else { p.first }
     let two = how == M_CLASS && p.state == PEEK_TWO
-    let i2 = if two { class_of(x.t, data, p.second) } else { p.second }
-    let a2 = if two { class_of(x.t, ahead_data, p.second) } else { p.second }
+    let i2 = if two { e.class(x.t, data, p.second) } else { p.second }
+    let a2 = if two { e.class(x.t, ahead_data, p.second) } else { p.second }
     for i in 0..n {
         let r = o16(x.t, set, set + 2 + i * 2)
         if r >= x.t.len() { continue }
@@ -638,15 +703,15 @@ priv fn chain_set(x: Cx, mut e: Eng, set: u64, how: u32, back_data: u64, data: u
 @overflow(wrap)
 priv fn apply_context(x: Cx, mut e: Eng, s: Sub, format: u32) -> bool {
     let g = e.b.cur().id
-    let i = covered(x.t, s.cov, g)
+    let i = e.covers(x, s.cov, g)
     if i == NONE { return false }
     if format == 1 {
         if i >= r16(x.t, s.at + 4) { return false }
         return rule_set(x, mut e, o16(x.t, s.at, s.at + 6 + i.to_u64() * 2), M_GLYPH, 0)
     }
     if format == 2 {
-        let classes = o16(x.t, s.at, s.at + 4)
-        let k = class_of(x.t, classes, g)
+        let classes = s.classes[0]
+        let k = e.class(x.t, classes, g)
         if k >= r16(x.t, s.at + 6) { return false }
         return rule_set(x, mut e, o16(x.t, s.at, s.at + 8 + k.to_u64() * 2), M_CLASS, classes)
     }
@@ -656,17 +721,17 @@ priv fn apply_context(x: Cx, mut e: Eng, s: Sub, format: u32) -> bool {
 @overflow(wrap)
 priv fn apply_chained(x: Cx, mut e: Eng, s: Sub, format: u32) -> bool {
     let g = e.b.cur().id
-    let i = covered(x.t, s.cov, g)
+    let i = e.covers(x, s.cov, g)
     if i == NONE { return false }
     if format == 1 {
         if i >= r16(x.t, s.at + 4) { return false }
         return chain_set(x, mut e, o16(x.t, s.at, s.at + 6 + i.to_u64() * 2), M_GLYPH, 0, 0, 0)
     }
     if format == 2 {
-        let back = o16(x.t, s.at, s.at + 4)
-        let input = o16(x.t, s.at, s.at + 6)
-        let ahead = o16(x.t, s.at, s.at + 8)
-        let k = class_of(x.t, input, g)
+        let back = s.classes[0]
+        let input = s.classes[1]
+        let ahead = s.classes[2]
+        let k = e.class(x.t, input, g)
         if k >= r16(x.t, s.at + 10) { return false }
         return chain_set(x, mut e, o16(x.t, s.at, s.at + 12 + k.to_u64() * 2), M_CLASS, back, input, ahead)
     }

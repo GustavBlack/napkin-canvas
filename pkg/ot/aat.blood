@@ -7,7 +7,7 @@ namespace ot
 struct AatChange { chain: u32, flags: u32, first: u32, last: u32 }
 
 /// A set of glyphs, cut to the span it covers.
-struct Bits { from: u64, words: Vec<u64> }
+struct Bits { from: u64, words: Vec<u64>, digest: Digest }
 @inline(always)
 @overflow(wrap)
 fn Bits.has(b: Bits, g: u32) -> bool {
@@ -20,7 +20,7 @@ fn Bits.add_range(mut b: Bits, first: u32, last: u32) { if first <= last { for g
 fn Bits.new() -> Bits {
     let words: Vec<u64> = []
     for _ in 0..1024 { words.push(0) }
-    Bits { from: 0, words }
+    Bits { from: 0, words, digest: EMPTY_DIGEST }
 }
 fn Bits.trimmed(b: Bits) -> Bits {
     let a: u64 = 0
@@ -28,8 +28,13 @@ fn Bits.trimmed(b: Bits) -> Bits {
     while a < z && b.words[a] == 0 { a += 1 }
     while z > a && b.words[z - 1] == 0 { z -= 1 }
     let words: Vec<u64> = []
-    for i in a..z { words.push(b.words[i]) }
-    Bits { from: a, words }
+    let digest = EMPTY_DIGEST
+    for i in a..z {
+        let w = b.words[i]
+        words.push(w)
+        for k in 0..64u32 { if (w >> k) & 1 != 0 { digest.add(i.to_u32() * 64 + k) } }
+    }
+    Bits { from: a, words, digest }
 }
 
 /// What is kept about a subtable: the glyphs it does something for and the classes looked up lately.
@@ -182,13 +187,17 @@ priv fn word(t: [u8], at: u64, wide: bool) -> u64 { if wide { r32l(t, at) } else
 @overflow(wrap)
 fn States.more(m: States, i: u64) -> u64 { m.at + (if m.wide { r32l(m.t, m.at + 16 + i * 4) } else { r16l(m.t, m.at + 8 + i * 2) }) }
 
-@inline
+@inline(always)
 @overflow(wrap)
 fn States.class(m: States, g: u32, mut cache: Vec<u32>) -> u32 {
-    if g == 0xffff { return 2 }
     let slot = ((g ^ (g >> 8)) & 255).to_u64()
     let c = cache[slot]
-    if c >> 16 == g { return c & 0xffff }
+    if c >> 16 == g && g != 0xffff { c & 0xffff } else { m.find_class(g, mut cache) }
+}
+@overflow(wrap)
+fn States.find_class(m: States, g: u32, mut cache: Vec<u32>) -> u32 {
+    if g == 0xffff { return 2 }
+    let slot = ((g ^ (g >> 8)) & 255).to_u64()
     let k = if m.wide {
         let p = aat_lookup(m.t, m.classes, g, 2, m.glyphs)
         if p == NIL { 1 } else { r16(m.t, p) }
@@ -199,18 +208,19 @@ fn States.class(m: States, g: u32, mut cache: Vec<u32>) -> u32 {
     if g < 0xffff { cache[slot] = (g << 16) | k }
     k
 }
-@inline
+@inline(always)
 @overflow(wrap)
 fn States.entry(m: States, state: i32, class: u32) -> Entry {
     let k = if class >= m.n { 1 } else { class }
     let i = state.to_i64() * m.n.to_i64() + k.to_i64()
     let e = if m.wide { r16l(m.t, (m.states.to_i64() + i * 2).to_u64()) } else { r8(m.t, (m.states.to_i64() + i).to_u64()).to_u64() }
     let p = m.entries + e * m.entry_size
-    let next = r16(m.t, p).to_i32()
+    let v = if p < m.t.len() && m.t.len() - p >= 8 { std.bytes.load_u64_be(m.t, p) } else { (r32l(m.t, p) << 32) | (r16l(m.t, p + 4) << 16) | r16l(m.t, p + 6) }
+    let next = (v >> 48).to_i32()
     if !m.wide { next = (next - (m.states - m.at).to_i32()) / std.num.max(m.n, 1u32).to_i32() }
-    Entry { next, flags: r16(m.t, p + 2), a: r16(m.t, p + 4), b: r16(m.t, p + 6) }
+    Entry { next, flags: (v >> 32 & 0xffff).to_u32(), a: (v >> 16 & 0xffff).to_u32(), b: (v & 0xffff).to_u32() }
 }
-@inline
+@inline(always)
 fn States.acts(m: States, e: Entry) -> bool {
     match m.kind {
         A_REARRANGE => (e.flags & 15) != 0,
@@ -228,7 +238,7 @@ fn States.starters(m: States, mut out: Bits) {
     if m.n > 512 { filter.clear() } else {
         for k in 0..m.n {
             let e = m.entry(0, k)
-            if e.next == 0 && (e.flags & 0x8000) == 0 && !m.acts(e) { continue }
+            if e.next == 0 && (e.flags & 0xe000) == 0 && !m.acts(e) { continue }
             filter[(k >> 6).to_u64()] |= 1u64 << (k & 63)
         }
         if passes(filter, 2) { out.add(0xffff) }
@@ -266,15 +276,27 @@ fn Memo.new(ranges: [AatChange]) -> Memo {
 }
 
 @overflow(wrap)
-priv fn drive(f: Face, m: States, mut e: Eng, mut classes: Vec<u32>, mut w: Memo) {
+priv fn drive(f: Face, m: States, mut e: Eng, first: Bits, mut classes: Vec<u32>, mut w: Memo) {
     let in_place = m.kind != A_LIGATE && m.kind != A_INSERT
     if !in_place { e.b.clear_output() }
     let state: i32 = 0
     let range: u64 = 0
     let ranged = w.ranges.len() > 1
     let quiet_end = !m.acts(m.entry(0, 0))
+    // Whether the text may end in `ending` without anything being done.
+    let ending: i32 = 0
+    let quiet = quiet_end
+    // `first` has the glyphs of the class table that lead out of the first state; all others are of class 1.
+    let other = m.entry(0, 1)
+    let skips = quiet_end && !ranged && other.next == 0 && (other.flags & 0xe000) == 0 && !m.acts(other)
     e.b.idx = 0
     while e.b.ok {
+        if skips && state == 0 {
+            // Glyphs that leave the machine where it starts are passed over together.
+            let j = e.b.idx
+            while j < e.b.len && !first.has(e.b.info[j].id) { j += 1 }
+            if j > e.b.idx && !e.b.next_n(j - e.b.idx) { break }
+        }
         let k = if e.b.idx < e.b.len { m.class(e.b.info[e.b.idx].id, mut classes) } else { 0 }
         let x = m.entry(state, k)
         if ranged {
@@ -293,7 +315,11 @@ priv fn drive(f: Face, m: States, mut e: Eng, mut classes: Vec<u32>, mut w: Memo
         let stay = (x.flags & 0x4000) != 0
         let acts = m.acts(x)
         if acts || state != 0 || !quiet_end {
-            let safe = !acts && (state == 0 || (stay && x.next == 0) || same_from_start(m, x, k, stay)) && !m.acts(m.entry(state, 0))
+            let safe = !acts && (state == 0 || (stay && x.next == 0) || same_from_start(m, x, k, stay))
+            if safe {
+                if state != ending { ending = state; quiet = !m.acts(m.entry(state, 0)) }
+                safe = quiet
+            }
             if !safe && e.b.idx < e.b.len {
                 let n = e.b.back_len()
                 if n > 0 { e.b.unsafe_to_break_out(n - 1, e.b.idx + 1) }
@@ -353,7 +379,7 @@ fn Eng.put_glyph(mut e: Eng, i: u64, g: u32) {
 fn Eng.dress(mut e: Eng, mut c: Info, g: u32) {
     if g == 0xffff { mark_deleted(mut c); e.b.scratch |= S_AAT_DELETED }
     if e.classes { c.props = if g.to_u64() < e.props.len() { e.props[g.to_u64()] } else { 0 } }
-    e.met.push(g)
+    e.meet_one(g)
 }
 priv fn mark_deleted(mut c: Info) { c.uni = set_general(c.uni, GC_CF) | U_AAT_DELETED | U_HIDDEN }
 
@@ -475,11 +501,11 @@ fn Eng.insert(mut e: Eng, t: [u8], at: u64, mut n: u64, before: bool) -> bool {
             e.b.output_glyph(g)
             if !e.b.ok || e.b.out_len == 0 { return false }
             let c = e.b.out_at(e.b.out_len - 1)
-            if g == 0xffff { mark_deleted(mut c); e.b.scratch |= S_AAT_DELETED; e.met.push(g) } else { e.dress(mut c, g) }
+            if g == 0xffff { mark_deleted(mut c); e.b.scratch |= S_AAT_DELETED; e.meet_one(g) } else { e.dress(mut c, g) }
             e.b.set_out(e.b.out_len - 1, c)
         } else {
             let c = e.b.info[e.b.idx]
-            if g == 0xffff { mark_deleted(mut c); e.b.scratch |= S_AAT_DELETED; e.met.push(g) } else { e.dress(mut c, g) }
+            if g == 0xffff { mark_deleted(mut c); e.b.scratch |= S_AAT_DELETED; e.meet_one(g) } else { e.dress(mut c, g) }
             e.b.info[e.b.idx] = c
             e.b.output_glyph(g)
             if !e.b.ok { return false }
@@ -491,19 +517,28 @@ fn Eng.insert(mut e: Eng, t: [u8], at: u64, mut n: u64, before: bool) -> bool {
 
 // ---- morx and mort
 
+/// Whether subtable `i` is known to have nothing for any glyph of the run.
+@inline
+fn Eng.spares(e: Eng, list: Vec<Option<AatSub>>, i: u64) -> bool {
+    if i >= list.len() { return false }
+    match list[i] { .Some(p) => !e.cares(p.first), .None => false }
+}
 /// Whether the run has a glyph the subtable cares for.
 fn Eng.cares(e: Eng, set: Bits) -> bool {
     if e.many {
+        if !set.digest.meets(e.met_digest) { return false }
         for g in e.met { if set.has(g) { return true } }
         return false
     }
     for i in 0..e.b.len { if set.has(e.b.info[i].id) { return true } }
     false
 }
+fn Eng.meet_one(mut e: Eng, g: u32) { e.met.push(g); e.met_digest.add(g) }
 fn Eng.meet(mut e: Eng) {
     e.met.clear()
+    e.met_digest = EMPTY_DIGEST
     e.many = e.b.len >= 4
-    if e.many { for i in 0..e.b.len { e.met.push(e.b.info[i].id) } }
+    if e.many { for i in 0..e.b.len { e.meet_one(e.b.info[i].id) } }
 }
 priv fn new_classes() -> Vec<u32> {
     let c: Vec<u32> = []
@@ -561,14 +596,14 @@ priv fn run_chains(f: Face, mut e: Eng, changes: [AatChange]) {
     }
 }
 priv fn run_chain_part(f: Face, t: [u8], at: u64, kind: u32, wide: bool, mut e: Eng, slot: u64, ranges: [AatChange], flags: u32, turn: bool, mut reversed: bool) {
-    if kind > A_INSERT || kind == 3 { return }
+    if kind > A_INSERT || kind == 3 || e.spares(e.chains, slot) { return }
     let m = open_machine(t, at, if kind == A_NONE { A_REARRANGE } else { kind }, wide, f.glyph_count)
     let part = match take_part(mut e.chains, slot) {
         .Some(v) => v,
         .None => {
             let set = Bits.new()
             if kind == A_NONE { lookup_glyphs(t, at, 2, f.glyph_count, [], mut set) } else { m.starters(mut set) }
-            AatSub { first: set.trimmed(), second: Bits { from: 0, words: [] }, classes: new_classes() }
+            AatSub { first: set.trimmed(), second: Bits { from: 0, words: [], digest: EMPTY_DIGEST }, classes: new_classes() }
         },
     }
     if e.cares(part.first) {
@@ -578,7 +613,7 @@ priv fn run_chain_part(f: Face, t: [u8], at: u64, kind: u32, wide: bool, mut e: 
         } else {
             let w = Memo.new(ranges)
             w.flags = flags
-            drive(f, m, mut e, mut part.classes, mut w)
+            drive(f, m, mut e, part.first, mut part.classes, mut w)
         }
     }
     e.chains[slot] = .Some(part)
@@ -829,7 +864,7 @@ priv fn run_kerning(f: Face, at: Instance, d: [u8], style: u32, n: u32, first: u
         here += k.len
         // The last subtable may be longer than its 16-bit length can say.
         let t = if i + 1 < n && here <= d.len() { d[0..here] } else { d }
-        if (style == KX || (k.bits & K_VARIES) == 0) && horizontal(e.b.dir) != ((k.bits & K_VERTICAL) != 0) {
+        if (style == KX || (k.bits & K_VARIES) == 0) && horizontal(e.b.dir) != ((k.bits & K_VERTICAL) != 0) && !e.spares(e.kerns, i.to_u64()) {
             let part = match take_part(mut e.kerns, i.to_u64()) { .Some(v) => v, .None => kern_glyphs(f, t, k) }
             if e.cares(part.first) {
                 let turn = ((k.bits & K_BACKWARDS) != 0) != backward(e.b.dir)
@@ -867,7 +902,7 @@ priv fn kern_glyphs(f: Face, t: [u8], k: KernPart) -> AatSub {
     let w: u64 = if wide { 4 } else { 2 }
     if is_machine(k) {
         kern_machine(f, t, k).starters(mut a)
-        return AatSub { first: a.trimmed(), second: Bits { from: 0, words: [] }, classes: new_classes() }
+        return AatSub { first: a.trimmed(), second: Bits { from: 0, words: [], digest: EMPTY_DIGEST }, classes: new_classes() }
     }
     if k.format == 0 {
         for i in 0..word(t, h, wide) {
@@ -906,7 +941,7 @@ priv fn kern_part_run(f: Face, at: Instance, t: [u8], k: KernPart, p: Plan, mut 
         w.cross = cross
         if k.style == KX { w.tuples = std.num.max(1u64, r32l(t, k.at + 8)) }
         if part.classes.is_empty() { part.classes = new_classes() }
-        drive(f, kern_machine(f, t, k), mut e, mut part.classes, mut w)
+        drive(f, kern_machine(f, t, k), mut e, part.first, mut part.classes, mut w)
         return
     }
     if !p.requested_kerning || (k.bits & K_BACKWARDS) != 0 { return }

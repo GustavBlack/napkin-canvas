@@ -14,7 +14,7 @@ table-row-group table-header-group table-footer-group table-row table-cell table
 static relative absolute fixed sticky -webkit-sticky
 clip scroll overlay collapse
 row row-reverse column column-reverse nowrap wrap wrap-reverse balance pretty stable
-flex-start flex-end self-start self-end space-between space-around space-evenly anchor-center legacy
+flex-start flex-end flow-start flow-end self-start self-end space-between space-around space-evenly anchor-center legacy
 min-content max-content fit-content -webkit-fit-content -webkit-max-content -webkit-min-content -webkit-fill-available -moz-available
 content-box border-box padding-box margin-box fill-box stroke-box view-box half-border-box no-clip border-area text -webkit-text
 subgrid masonry auto-fill auto-fit dense span
@@ -93,8 +93,7 @@ safe-area-inset-top safe-area-inset-right safe-area-inset-bottom safe-area-inset
 plaintext isolate-override embed bidi-override
 bounding-box visiblepainted visiblefill visiblestroke painted
 aria-hidden on off each-line hanging inline-start inline-end block-start block-end small-caption alternate alternate-reverse
-last-baseline symbolic visiblestroke box fixed-position weight none-font
-loose over auto-phrase manual from-font under filled dot double-circle triangle sesame trim-start trim-end trim-both cap ex ideographic-ink cap-height ch-width ic-width ic-height ex-height light dark clone slice no-autospace space-all space-first inter-word inter-character distribute full-size-kana math-auto stylistic styleset character-variant swash ornaments annotation base-palette override-colors unicode
+last-baseline symbolic visiblestroke box fixed-position weight none-font loose over auto-phrase manual from-font under filled dot double-circle triangle sesame trim-start trim-end trim-both cap ex ideographic-ink cap-height ch-width ic-width ic-height ex-height light dark drop raise clone slice no-autospace space-all space-first inter-word inter-character distribute full-size-kana math-auto stylistic styleset character-variant swash ornaments annotation base-palette override-colors unicode balance-reverse
 intersection around between overlap-join row-over-column column-over-row avoid avoid-column avoid-page avoid-region recto verso always
 geometricprecision datetime-local textfield searchfield menulist menulist-button listbox progress-bar push-button square-button slider-horizontal base-select antialiased subpixel-antialiased scroll-state anchored block-size min-block-size max-block-size max-inline-size min-inline-size crispedges align clear wrap start text x-start x-end y-start y-end auto-flow border padding content separate ellipsis important infinite bgcolor face cellpadding cellspacing valign hspace vspace nowrap noshade rows cols bordercolor compact marginwidth marginheight frameborder value reversed checkbox radio submit reset range file summary tel email number password date month week time
 """.split()
@@ -112,7 +111,7 @@ text-align! text-align-last! text-indent! text-transform! white-space-collapse! 
 word-break! overflow-wrap! tab-size! text-shadow! -webkit-text-stroke-width! -webkit-text-stroke-color! -webkit-text-fill-color!
 visibility! list-style-type! list-style-position! list-style-image! border-spacing! border-collapse! quotes!
 writing-mode! text-orientation! text-combine-upright! caption-side! pointer-events! image-rendering! image-orientation! accent-color! -webkit-font-smoothing! text-underline-offset! text-decoration-skip-ink!
-line-break! hyphens! hyphenate-character! text-emphasis-style! text-emphasis-color! text-emphasis-position! text-underline-position! text-box-edge!
+line-break! hyphens! hyphenate-character! hyphenate-limit-chars! text-emphasis-style! text-emphasis-color! text-emphasis-position! text-underline-position! text-box-edge!
 font-palette! font-synthesis-weight! font-synthesis-style! font-synthesis-small-caps! font-variant-emoji! text-autospace! text-spacing-trim! text-justify!
 display container-type container-name appearance position top right bottom left inset-inline-start inset-inline-end z-index float clear box-sizing
 width height min-width min-height max-width max-height aspect-ratio
@@ -124,7 +123,7 @@ border-top-color border-right-color border-bottom-color border-left-color border
 border-top-left-radius border-top-right-radius border-bottom-right-radius border-bottom-left-radius
 border-start-start-radius border-start-end-radius border-end-end-radius border-end-start-radius
 overflow-x overflow-y text-overflow -webkit-line-clamp vertical-align
-flex-direction flex-wrap flex-grow flex-shrink flex-basis order
+flex-direction flex-wrap flex-line-count flex-grow flex-shrink flex-basis order
 align-items align-self align-content justify-items justify-self justify-content row-gap column-gap
 grid-template-columns grid-template-rows grid-template-areas grid-auto-columns grid-auto-rows grid-auto-flow
 grid-row-start grid-column-start grid-row-end grid-column-end table-layout
@@ -133,7 +132,7 @@ mask-image mask-position-x mask-position-y mask-size mask-repeat mask-origin mas
 box-shadow outline-width outline-style outline-color outline-offset opacity mix-blend-mode isolation zoom
 filter backdrop-filter translate rotate scale transform transform-origin clip-path border-shape will-change contain content-visibility contain-intrinsic-width contain-intrinsic-height
 text-decoration-line text-decoration-style text-decoration-color text-decoration-thickness text-decoration-inset
-unicode-bidi text-box-trim box-decoration-break
+unicode-bidi text-box-trim box-decoration-break initial-letter
 object-fit object-position
 border-image-source border-image-slice border-image-width border-image-outset border-image-repeat
 corner-top-left-shape corner-top-right-shape corner-bottom-right-shape corner-bottom-left-shape
@@ -275,8 +274,8 @@ IGNORED = """
 align-tracks alignment-baseline animation-composition animation-range app-region buffered-rendering caret-color
 caret-shape color-interpolation color-rendering
 cursor empty-cells field-sizing font-palette font-size-adjust font-synthesis font-synthesis-weight
-font-synthesis-style font-synthesis-small-caps font-variant-emoji forced-color-adjust hanging-punctuation hyphenate-character hyphenate-limit-chars
-hyphens initial-letter interactivity interpolate-size line-break mask-border mask-type math-depth math-shift math-style overflow-anchor
+font-synthesis-style font-synthesis-small-caps font-variant-emoji forced-color-adjust hanging-punctuation hyphenate-character
+hyphens interactivity interpolate-size line-break mask-border mask-type math-depth math-shift math-style overflow-anchor
 overscroll-behavior overscroll-behavior-x overscroll-behavior-y page
 position-try print-color-adjust -webkit-print-color-adjust ruby-align ruby-position
 scroll-behavior scroll-margin scroll-margin-top scroll-margin-right scroll-margin-bottom scroll-margin-left scroll-padding scroll-padding-top scroll-padding-right scroll-padding-bottom scroll-padding-left scroll-snap-align scroll-snap-stop scroll-snap-type scroll-timeline scrollbar-color scrollbar-gutter scrollbar-width    shape-rendering speak

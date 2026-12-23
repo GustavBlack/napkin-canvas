@@ -174,7 +174,7 @@ private:
             auto* i = static_cast<const SkImageShader*>(o.s);
             u(image(o.image.get()));
             u(static_cast<uint32_t>(i->tileModeX())); u(static_cast<uint32_t>(i->tileModeY()));
-            u(nearest(i->sampling()) ? 0 : 1);
+            u(sampled(i->sampling()));
             mat(o.m);
             return;
         }
@@ -205,7 +205,12 @@ private:
             f(g->getPos(i)); f(c.fR); f(c.fG); f(c.fB); f(c.fA);
         }
     }
-    static bool nearest(const SkSamplingOptions& s) { return !s.useCubic && !s.isAniso() && s.filter == SkFilterMode::kNearest; }
+    // As `sampling` in nk_skia.cpp counts them.
+    static uint32_t sampled(const SkSamplingOptions& s) {
+        if (s.useCubic) return 3;
+        if (s.isAniso() || s.mipmap == SkMipmapMode::kLinear) return 2;
+        return s.mipmap == SkMipmapMode::kNearest ? 4 : s.filter == SkFilterMode::kNearest ? 0 : 1;
+    }
     // Whether the paint can be said in numbers at all.
     bool plain(const SkPaint& p) {
         if (p.getImageFilter() || !p.asBlendMode()) return false;
@@ -217,7 +222,7 @@ private:
     }
     void put_paint(const SkPaint& p, const Ink& ink) {
         f(ink.color.fR); f(ink.color.fG); f(ink.color.fB); f(ink.color.fA);
-        u(p.getStyle()); f(p.getStrokeWidth()); f(p.getStrokeMiter()); u(p.getStrokeCap()); u(p.getStrokeJoin());
+        u(p.getStyle() | !p.isAntiAlias() << 2 | p.isDither() << 3); f(p.getStrokeWidth()); f(p.getStrokeMiter()); u(p.getStrokeCap()); u(p.getStrokeJoin());
         u(static_cast<uint32_t>(p.getBlendMode_or(SkBlendMode::kSrcOver)));
         SkMaskFilterBase::BlurRec b{0, kNormal_SkBlurStyle};
         if (p.getMaskFilter()) as_MFB(p.getMaskFilter())->asABlur(&b);
@@ -355,7 +360,7 @@ private:
         bool flat = m.hasPerspective();
         if (!flat) sync_matrix();
         size_t at = begin(T_CLIP);
-        u(op == SkClipOp::kDifference);
+        u((op == SkClipOp::kDifference) | (edge != kSoft_ClipEdgeStyle) << 1);
         u(flat);
         path(flat ? p.makeTransform(m) : p);
         end(at);
@@ -488,7 +493,7 @@ private:
         size_t at = begin(T_IMAGE);
         u(image(img.get()));
         box(src); box(dst);
-        u(nearest(s) ? 0 : 1);
+        u(sampled(s) | (k == SkCanvas::kStrict_SrcRectConstraint) << 3);
         f(q.getAlphaf());
         u(static_cast<uint32_t>(q.getBlendMode_or(SkBlendMode::kSrcOver)));
         end(at);
@@ -572,7 +577,9 @@ private:
         size_t w = begin(T_GLYPHS);
         put_paint(p, ink);
         u(static_cast<uint32_t>(face)); u(static_cast<uint32_t>(face >> 32));
-        f(font.getSize()); f(font.getScaleX()); f(font.getSkewX()); u(font.isEmbolden() | hidden << 1);
+        f(font.getSize()); f(font.getScaleX()); f(font.getSkewX()); 
+        u(font.isEmbolden() | hidden << 1 | static_cast<uint32_t>(font.getEdging()) << 2 | static_cast<uint32_t>(font.getHinting()) << 4 |
+          font.isSubpixel() << 6 | font.isLinearMetrics() << 7 | font.isBaselineSnap() << 8);
         pt(o);
         u(n);
         for (uint32_t i = 0; i < n; i++) u(it.glyphs()[i]);

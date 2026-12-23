@@ -1,6 +1,11 @@
 /// Images: a JPEG goes in as it is, pixels are packed without loss and carry their alpha beside them.
 namespace pdfw
 
+/// Good as long as the document.
+@derive(Copy)
+priv struct Image { at: u32 }
+priv const NO_IMAGE: Image = Image { at: 0 }
+
 @derive(Copy)
 priv struct Picture { id: u32, w: u32, h: u32 }
 /// An image, written when it is first drawn: many are on a page but outside what shows.
@@ -13,6 +18,7 @@ priv struct Waiting {
     mask: Vec<u8>
 }
 
+priv fn image_of(c: Canvas, i: gfx.Image) -> Image { c.given.lookup((i.id, c.gray > 0)) ?? NO_IMAGE }
 priv fn picture_of(c: Canvas, i: Image) -> Option<Picture> { if i.at == 0 || i.at.to_u64() > c.images.len() { .None } else { .Some(c.images[i.at.to_u64() - 1].pic) } }
 /// The image as an object in the file.
 priv fn written(mut c: Canvas, i: Image) -> Option<Picture> {
@@ -106,15 +112,17 @@ priv fn tiff_word(d: [u8], at: u64, big: bool) -> u32 {
     if big { d[at].to_u32() << 8 | d[at + 1].to_u32() } else { d[at + 1].to_u32() << 8 | d[at].to_u32() }
 }
 
-/// A JPEG, untouched; `NO_IMAGE` when it is not one PDF can hold.
-pub fn Canvas.jpeg(mut c: Canvas, bytes: [u8]) -> Image {
-    let .Some(j) = jpeg_info(bytes) else { return NO_IMAGE }
+/// The image as the JPEG file it is; false when PDF cannot hold it as it is.
+pub fn Canvas.give_jpeg(mut c: Canvas, i: gfx.Image, bytes: [u8]) -> bool {
+    let .Some(j) = jpeg_info(bytes) else { return false }
     let d: Vec<u8> = []
     put_image_head(mut d, j.w, j.h)
     d.push_str(if j.parts == 1 { "/ColorSpace /DeviceGray\n" } else if j.parts == 3 { "/ColorSpace /DeviceRGB\n" } else { "/ColorSpace /DeviceCMYK\n" })
     if j.parts == 4 && j.adobe { d.push_str("/Decode [1 0 1 0 1 0 1 0]\n") }
     d.push_str("/BitsPerComponent 8\n/Filter /DCTDecode\n")
-    add_picture(mut c, j.w, j.h, d, bytes.to_vec(), true, [])
+    let made = add_picture(mut c, j.w, j.h, d, bytes.to_vec(), true, [])
+    c.given.insert((i.id, false), made)
+    true
 }
 priv fn put_image_head(mut d: Vec<u8>, w: u32, h: u32) {
     d.push_str("/Type /XObject\n/Subtype /Image\n/Width ")
@@ -123,9 +131,29 @@ priv fn put_image_head(mut d: Vec<u8>, w: u32, h: u32) {
     d.push_u64(h.to_u64())
     d.push('\n')
 }
-/// Red, green, blue, alpha, not premultiplied. `predict` packs drawings far better, but leaves a photo
-/// that `pdf`'s `share` is to shrink out of its reach.
-pub fn Canvas.pixels(mut c: Canvas, w: u32, h: u32, px: [u8], predict: bool) -> Image {
+/// The image as red, green, blue, alpha, not premultiplied; none of them when there is nothing to show.
+/// `gray` is for luminance masks: it makes them as gray as they are bright. `predict` packs drawings far
+/// better, but leaves a photo that `pdf`'s `share` is to shrink out of its reach.
+pub fn Canvas.give_pixels(mut c: Canvas, i: gfx.Image, gray: bool, px: [u8], predict: bool) {
+    let (w, h) = (std.num.max(i.w, 0).to_u32(), std.num.max(i.h, 0).to_u32())
+    let made = if gray {
+        let own = px.to_vec()
+        to_luminance(mut own)
+        pixels(mut c, w, h, own, predict)
+    } else { pixels(mut c, w, h, px, predict) }
+    c.given.insert((i.id, gray), made)
+}
+priv fn to_luminance(mut px: Vec<u8>) {
+    let i: u64 = 0
+    while i + 3 < px.len() {
+        let v = (px[i].to_f32() * 0.2126 + px[i + 1].to_f32() * 0.7152 + px[i + 2].to_f32() * 0.0722 + 0.5).to_u8()
+        px[i] = v
+        px[i + 1] = v
+        px[i + 2] = v
+        i += 4
+    }
+}
+priv fn pixels(mut c: Canvas, w: u32, h: u32, px: [u8], predict: bool) -> Image {
     let n = w.to_u64() * h.to_u64()
     if n == 0 || px.len() < n * 4 { return NO_IMAGE }
     let rgb = Vec.zeroed_u8(n * 3)
@@ -187,7 +215,7 @@ priv fn gray_image(mut f: File, w: u32, h: u32, a: [u8]) -> u32 {
     f.shared_stream(d, predicted(a, w.to_u64(), 1), false)
 }
 /// One colour seen through a mask of `w` by `h` values.
-fn Canvas.tinted(mut c: Canvas, w: u32, h: u32, a: [u8], color: Color) -> u32 {
+fn Canvas.tinted(mut c: Canvas, w: u32, h: u32, a: [u8], color: gfx.Color) -> u32 {
     let mask = gray_image(mut c.f, w, h, a)
     let d: Vec<u8> = []
     put_image_head(mut d, w, h)
@@ -235,7 +263,25 @@ priv fn predicted(d: [u8], row: u64, step: u64) -> Vec<u8> {
 priv fn size_of_step(v: u8) -> u64 { if v < 128 { v.to_u64() } else { 256 - v.to_u64() } }
 
 /// Part of an image into a rect; `src` may be all of it.
-pub fn Canvas.draw_image(mut c: Canvas, i: Image, src: gfx.Rect, dst: gfx.Rect, sampling: i32, p: Paint) {
+pub fn Canvas.draw_image(mut c: Canvas, i: gfx.Image, src: gfx.Rect, dst: gfx.Rect, sampling: i32, p: gfx.Paint) {
+    let (image, ink) = (image_of(c, i), taken(mut c, p))
+    put_image(mut c, image, src, dst, sampling, ink)
+}
+pub fn Canvas.draw_image_part(mut c: Canvas, i: gfx.Image, src: gfx.Rect, dst: gfx.Rect, sampling: i32, p: gfx.Paint) { c.draw_image(i, src, dst, sampling, p) }
+/// Stretches the middle; the corners outside `l, t, r, b` keep their size.
+pub fn Canvas.draw_image_nine(mut c: Canvas, i: gfx.Image, l: i32, t: i32, r: i32, b: i32, dst: gfx.Rect, p: gfx.Paint) {
+    let xs: [f32; 4] = [0.0, l.to_f32(), r.to_f32(), i.w.to_f32()]
+    let ys: [f32; 4] = [0.0, t.to_f32(), b.to_f32(), i.h.to_f32()]
+    let (x, y) = (nine_places(xs, dst.l, dst.r), nine_places(ys, dst.t, dst.b))
+    for v in 0..3u64 { for u in 0..3u64 { c.draw_image(i, gfx.Rect { l: xs[u], t: ys[v], r: xs[u + 1], b: ys[v + 1] }, gfx.Rect { l: x[u], t: y[v], r: x[u + 1], b: y[v + 1] }, gfx.LINEAR, p) } }
+}
+/// Where the four edges of three parts go: the outer two keep their size if there is room.
+priv fn nine_places(s: [f32; 4], from: f32, to: f32) -> [f32; 4] {
+    let (a, b) = (s[1] - s[0], s[3] - s[2])
+    let k = if a + b > to - from && a + b > 0.0 { (to - from) / (a + b) } else { 1.0 }
+    [from, from + a * k, to - b * k, to]
+}
+priv fn put_image(mut c: Canvas, i: Image, src: gfx.Rect, dst: gfx.Rect, sampling: i32, p: Paint) {
     let .Some(pic) = picture_of(c, i) else { return }
     if src.is_empty() || dst.is_empty() || c.box.is_empty() || p.color.a <= 0.0 { return }
     settle(mut c)
@@ -243,8 +289,8 @@ pub fn Canvas.draw_image(mut c: Canvas, i: Image, src: gfx.Rect, dst: gfx.Rect, 
     let m = gfx.Matrix { sx: dst.width() / src.width(), sy: dst.height() / src.height(), tx: dst.l - src.l * dst.width() / src.width(), ty: dst.t - src.t * dst.height() / src.height() }
     let whole = src.l <= 0.0 && src.t <= 0.0 && src.r >= w && src.b >= h
     if !whole || is_exotic(p.blend) || p.blur > 0.0 {
-        let s = c.image_shader(i, TILE_DECAL, TILE_DECAL, sampling, m)
-        c.draw_path(path_of_rect(dst.l, dst.t, dst.width(), dst.height()), Paint { style: FILL, shader: s, ..p })
+        let s = image_shader(mut c, i, gfx.TILE_DECAL, gfx.TILE_DECAL, sampling, m)
+        draw_shape(mut c, path_of_rect(dst.l, dst.t, dst.width(), dst.height()), Paint { style: gfx.FILL, shader: s, ..p })
         return
     }
     let box = c.m.map_rect(m.map_rect(gfx.Rect { l: 0.0, t: 0.0, r: w, b: h }))
@@ -261,5 +307,3 @@ pub fn Canvas.draw_image(mut c: Canvas, i: Image, src: gfx.Rect, dst: gfx.Rect, 
     c.top.body.push_str("Do Q\n")
     note_ink(mut c, box, seen)
 }
-pub fn Canvas.draw_image_part(mut c: Canvas, i: Image, src: gfx.Rect, dst: gfx.Rect, sampling: i32, p: Paint) { c.draw_image(i, src, dst, sampling, p) }
-pub fn Canvas.image_size(c: Canvas, i: Image) -> (u32, u32) { if picture_of(c, i) is .Some(p) { (p.w, p.h) } else { (0, 0) } }

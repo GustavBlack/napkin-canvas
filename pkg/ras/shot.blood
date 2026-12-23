@@ -1,0 +1,630 @@
+/// What image filters hand from one to the next: a picture somewhere on a layer with the work that is
+/// still to be done on it, so that a crop, a move and a colour filter in a row cost one drawing and not
+/// three. Skia's skif::FilterResult, for its raster backend; when exactly a picture is drawn after all
+/// is part of what comes out, so the conditions are Skia's.
+namespace ras
+
+// What is known of the pixels right around a picture
+const E_UNKNOWN: u8 = 0
+const E_CLEAR: u8 = 1
+/// Something that may be read.
+const E_FILLED: u8 = 2
+
+@derive(Copy)
+priv struct Shot {
+    /// In the store of `Fx`.
+    img: gfx.Image = gfx.NO_IMAGE
+    part: gfx.IRect = gfx.NO_IRECT
+    edge: u8 = 0
+    sampling: i32 = 1
+    tile: i32 = 3
+    /// From the part's pixels to the layer.
+    m: gfx.Matrix = gfx.IDENTITY
+    /// A colour filter of `Fx.tints`, counted from 1, and whether it makes something of nothing.
+    tint: u32 = 0
+    fills: bool = false
+    /// The caller's image and not a drawing. Those have a colour space and canvases none, for which Skia
+    /// draws them before they are read many times.
+    foreign: bool = false
+    /// Nothing is seen outside of this part of the layer.
+    area: gfx.IRect = gfx.NO_IRECT
+}
+priv fn no_shot(s: Shot) -> bool { s.img.id == 0 }
+/// Where layers lie: what is drawn goes through `m` to the layer and through `out` to the ground.
+@derive(Copy)
+priv struct Mapping {
+    m: gfx.Matrix = gfx.IDENTITY
+    out: gfx.Matrix = gfx.IDENTITY
+    back: gfx.Matrix = gfx.IDENTITY
+}
+/// What a filter works for: the part of the layer it has to fill and what it starts from.
+@derive(Copy)
+priv struct Task {
+    map: Mapping
+    want: gfx.IRect
+    src: Shot
+}
+/// The workshop.
+priv struct Fx {
+    st: Store
+    tints: Vec<gfx.ColorFilter>
+    /// Draws every picture in between.
+    tool: Canvas
+}
+priv fn new_fx() -> Fx { Fx { st: Store.new(), tints: [], tool: Canvas.new(0, 0) } }
+/// Gives the memory of all pictures to the next filter.
+priv fn sweep(mut f: Fx) {
+    for i in 0..f.st.images.len() { give_back(mut f.tool.spare, mut f.st.images[i].px) }
+    f.st.images.clear()
+    f.tints.clear()
+}
+
+// Rectangles and matrices the way skif takes them: a thousandth of a pixel is nothing
+
+const ROUND_EPS: f32 = 0.001
+priv fn snug_in(r: gfx.Rect) -> gfx.IRect { r.outset(0.001, 0.001).round_in() }
+/// SkIRect::isEmpty64 and intersect.
+priv fn hollow(r: gfx.IRect) -> bool { r.r <= r.l || r.b <= r.t }
+priv fn sat_f64(x: f64) -> i32 { (if x < 2147483647.0 { if x > -2147483648.0 { x } else { -2147483648.0 } } else { 2147483647.0 }).to_i32() }
+priv fn snug_f64(l: f64, t: f64, r: f64, b: f64) -> gfx.IRect {
+    let e = ROUND_EPS.to_f64()
+    gfx.IRect {
+        l: sat_f64(std.f64.floor((if r < l { r } else { l }) + e)), t: sat_f64(std.f64.floor((if b < t { b } else { t }) + e)),
+        r: sat_f64(std.f64.ceil((if l < r { r } else { l }) - e)), b: sat_f64(std.f64.ceil((if t < b { b } else { t }) - e)),
+    }
+}
+priv fn map_box(m: gfx.Matrix, r: gfx.IRect) -> gfx.IRect {
+    if hollow(r) { return gfx.NO_IRECT }
+    if !m.is_scale_translate() { return snug_out(m.map_rect(r.to_rect())) }
+    let sx = m.sx.to_f64()
+    let sy = m.sy.to_f64()
+    let tx = m.tx.to_f64()
+    let ty = m.ty.to_f64()
+    snug_f64(sx * r.l.to_f64() + tx, sy * r.t.to_f64() + ty, sx * r.r.to_f64() + tx, sy * r.b.to_f64() + ty)
+}
+priv fn unmap_box(m: gfx.Matrix, r: gfx.IRect) -> Option<gfx.IRect> {
+    if hollow(r) { return .Some(gfx.NO_IRECT) }
+    if !m.is_scale_translate() {
+        let .Some(i) = m.invert() else { return .None }
+        return .Some(snug_out(i.map_rect(r.to_rect())))
+    }
+    if m.sx == 0.0 || m.sy == 0.0 { return .None }
+    let sx = m.sx.to_f64()
+    let sy = m.sy.to_f64()
+    let tx = m.tx.to_f64()
+    let ty = m.ty.to_f64()
+    .Some(snug_f64((r.l.to_f64() - tx) / sx, (r.t.to_f64() - ty) / sy, (r.r.to_f64() - tx) / sx, (r.b.to_f64() - ty) / sy))
+}
+priv fn unmap_rect(m: gfx.Matrix, r: gfx.Rect) -> Option<gfx.Rect> {
+    if r.is_empty() { return .Some(gfx.NO_RECT) }
+    if !m.is_scale_translate() {
+        let .Some(i) = m.invert() else { return .None }
+        return .Some(i.map_rect(r))
+    }
+    if m.sx == 0.0 || m.sy == 0.0 { return .None }
+    let q = r.offset(-m.tx, -m.ty)
+    if m.is_translate() { return .Some(q) }
+    let x = 1.0 / m.sx
+    let y = 1.0 / m.sy
+    let o = gfx.Rect { l: q.l * x, t: q.t * y, r: q.r * x, b: q.b * y }
+    if x < 0.0 { std.mem.swap(mut o.l, mut o.r) }
+    if y < 0.0 { std.mem.swap(mut o.t, mut o.b) }
+    .Some(o)
+}
+priv fn map_area(m: gfx.Matrix, r: gfx.Rect) -> gfx.Rect { if r.is_empty() { gfx.NO_RECT } else { m.map_rect(r) } }
+/// A width and a height.
+priv fn map_size(m: gfx.Matrix, s: gfx.Point) -> gfx.Point {
+    if m.is_scale_translate() {
+        let v = m.map_vector(s)
+        return pt(fabs(v.x), fabs(v.y))
+    }
+    pt(plen(m.map_vector(pt(s.x, 0.0))), plen(m.map_vector(pt(0.0, s.y))))
+}
+priv fn close_to(a: f32, b: f32) -> bool { fabs(a - b) <= ROUND_EPS }
+/// Along which sides a matrix only moves by whole pixels, or nearly.
+priv fn aligned(m: gfx.Matrix) -> (bool, bool) {
+    (close_to(1.0, m.sx) && close_to(0.0, m.kx) && close_to(round_f(m.tx), m.tx), close_to(0.0, m.ky) && close_to(1.0, m.sy) && close_to(round_f(m.ty), m.ty))
+}
+priv fn whole_shift(m: gfx.Matrix) -> Option<(i32, i32)> {
+    let (x, y) = aligned(m)
+    if x && y { .Some((round_f(m.tx).to_i32(), round_f(m.ty).to_i32())) } else { .None }
+}
+priv fn is_shift(m: gfx.Matrix) -> bool { whole_shift(m) is .Some(_) }
+/// A scale and what is left: decompose_transform, which gives (what is left, the scale).
+priv fn take_scale(m: gfx.Matrix) -> (gfx.Matrix, gfx.Matrix) {
+    let x = plen(pt(m.sx, m.ky))
+    let y = plen(pt(m.kx, m.sy))
+    if finite(x) && finite(y) && !near_zero(x) && !near_zero(y) { return (m.pre_scale(1.0 / x, 1.0 / y), gfx.Matrix.scale(x, y)) }
+    let a = fabs((m.sx.to_f64() * m.sy.to_f64() - m.kx.to_f64() * m.ky.to_f64()).to_f32())
+    let k = if finite(a) && !near_zero(a) { std.f32.sqrt(a) } else { 1.0 }
+    (m.pre_scale(1.0 / k, 1.0 / k), gfx.Matrix.scale(k, k))
+}
+/// The least and the greatest scale: SkMatrix::getMinMaxScales.
+priv fn scale_range(m: gfx.Matrix) -> Option<(f32, f32)> {
+    if m.is_scale_translate() { return .Some((fmin(fabs(m.sx), fabs(m.sy)), fmax(fabs(m.sx), fabs(m.sy)))) }
+    let a = m.sx * m.sx + m.ky * m.ky
+    let b = m.sx * m.kx + m.sy * m.ky
+    let c = m.kx * m.kx + m.sy * m.sy
+    let q = b * b
+    let lo = fmin(a, c)
+    let hi = fmax(a, c)
+    if q > NEARLY_ZERO * NEARLY_ZERO {
+        let d = a - c
+        let mid = (a + c) / 2.0
+        let x = std.f32.sqrt(d * d + 4.0 * q) / 2.0
+        lo = mid - x
+        hi = mid + x
+    }
+    if !finite(lo) || !finite(hi) { return .None }
+    .Some((std.f32.sqrt(fmax(lo, 0.0)), std.f32.sqrt(fmax(hi, 0.0))))
+}
+/// The part of `s` that can show in `d` when it goes on by `tile`: relevantSubset.
+priv fn useful(s: gfx.IRect, d: gfx.IRect, tile: i32) -> gfx.IRect {
+    if tile != gfx.TILE_DECAL && tile != gfx.TILE_CLAMP { return s }
+    if s.intersect(d) is .Some(k) { return k }
+    if tile == gfx.TILE_DECAL || s.is_empty() || d.is_empty() { return gfx.NO_IRECT }
+    let (l, r) = nearest_side(s.l, s.r, d.l, d.r)
+    let (t, b) = nearest_side(s.t, s.b, d.t, d.b)
+    gfx.IRect { l, t, r, b }
+}
+/// SkRectPriv::ClosestDisjointEdge
+priv fn nearest_side(a: i32, b: i32, from: i32, to: i32) -> (i32, i32) {
+    if b <= from { return (b - 1, b) }
+    if a >= to { return (a, a + 1) }
+    (iclamp(a, from, to), iclamp(b, from, to))
+}
+/// Which edges of `a`, seen through `m`, have all of `b` inside: top, right, bottom, left.
+/// SkRectPriv::QuadContainsRectMask
+priv fn holds(m: gfx.Matrix, a: gfx.Rect, b: gfx.Rect) -> [bool; 4] {
+    if a.is_empty() { return [false; 4] }
+    let q = gfx.quad_of(a)
+    let x: [f32; 4] = [0.0; 4]
+    let y: [f32; 4] = [0.0; 4]
+    for i in 0..4u64 {
+        x[i] = m.sx * q[i].x + m.kx * q[i].y + m.tx
+        y[i] = m.ky * q[i].x + m.sy * q[i].y + m.ty
+    }
+    let la: [f32; 4] = [0.0; 4]
+    let lb: [f32; 4] = [0.0; 4]
+    let lc: [f32; 4] = [0.0; 4]
+    for i in 0..4u64 {
+        let j = (i + 1) & 3
+        la[i] = y[i] - y[j]
+        lb[i] = x[j] - x[i]
+        lc[i] = x[i] * y[j] - y[i] * x[j]
+    }
+    let sign: f32 = if la[0] * lb[1] - lb[0] * la[1] < 0.0 { -1.0 } else { 1.0 }
+    let e = b.outset(-ROUND_EPS, -ROUND_EPS)
+    let o: [bool; 4] = [true; 4]
+    for i in 0..4u64 {
+        for p in gfx.quad_of(e) { if !(sign * (la[i] * p.x + lb[i] * p.y + lc[i]) >= 0.0) { o[i] = false } }
+    }
+    o
+}
+priv fn holds_all(m: gfx.Matrix, a: gfx.Rect, b: gfx.Rect) -> bool {
+    let q = holds(m, a, b)
+    q[0] && q[1] && q[2] && q[3]
+}
+priv fn size_box(r: gfx.IRect) -> gfx.IRect { gfx.IRect { l: 0, t: 0, r: r.width(), b: r.height() } }
+
+// Making pictures
+
+/// Where the pixels of `part` of an image lie when its corner is at `x, y`.
+priv fn shot_at(img: gfx.Image, part: gfx.IRect, x: i32, y: i32, edge: u8) -> Shot {
+    let m = gfx.Matrix.translate(x.to_f32(), y.to_f32())
+    Shot { img, part, edge, m, area: map_box(m, size_box(part)) }
+}
+/// Makes the tool draw on a clear picture of `area` of the layer; `snap` takes it. With another edge
+/// than an unknown one it has a pixel more on every side. False when that is no picture.
+priv fn open(mut f: Fx, area: gfx.IRect, edge: u8) -> bool {
+    if hollow(area) { return false }
+    let o = area
+    if edge != E_UNKNOWN {
+        o = area.outset(1, 1)
+        if o.l >= area.l || o.t >= area.t || o.r <= area.r || o.b <= area.b { return false }
+    }
+    if o.is_empty() || o.width().to_i64() * o.height().to_i64() > 268435456 { return false }
+    let all = size_box(o)
+    f.tool.dev = take_bitmap(mut f.tool.spare, all.r, all.b)
+    f.tool.blit.rc = box_clip(if edge == E_CLEAR { all.outset(-1, -1) } else { all })
+    f.tool.blit.soft = false
+    f.tool.blit.row = 0
+    f.tool.world = gfx.IDENTITY
+    f.tool.to_dev = gfx.Matrix.translate(-o.l.to_f32(), -o.t.to_f32())
+    f.tool.m = f.tool.to_dev
+    true
+}
+priv fn snap(mut f: Fx, area: gfx.IRect, edge: u8) -> Shot {
+    let w = f.tool.dev.w
+    let h = f.tool.dev.h
+    let px: Vec<u32> = []
+    std.mem.swap(mut px, mut f.tool.dev.px)
+    f.tool.dev.w = 0
+    f.tool.dev.h = 0
+    let img = f.st.image_of(w, h, PREMULTIPLIED, move px)
+    let all = gfx.IRect { l: 0, t: 0, r: w, b: h }
+    shot_at(img, if edge == E_UNKNOWN { all } else { all.outset(-1, -1) }, area.l, area.t, edge)
+}
+
+// What a drawing of a shot needs: FilterResult::BoundsAnalysis
+
+/// There are pixels it does not reach.
+const A_OPEN: u32 = 1
+/// It fills those with something.
+const A_FILLS: u32 = 2
+/// Its area has to be cut out.
+const A_CROP: u32 = 4
+/// Nothing beside its part may be read.
+const A_STRICT: u32 = 8
+/// Its edges are to be soft by the layer's pixels, not its own.
+const A_FRAME: u32 = 16
+
+// What for
+const Q_LATER: u8 = 0
+const Q_DIRECT: u8 = 1
+const Q_SHADER: u8 = 2
+const Q_SCALE: u8 = 3
+
+/// FilterResult::analyzeBounds
+priv fn study(st: Store, s: Shot, x: gfx.Matrix, dst: gfx.IRect, what: u8) -> u32 {
+    let o: u32 = 0
+    let fills = s.tile != gfx.TILE_DECAL || s.fills
+    let see = dst.to_rect()
+    let size = size_box(s.part)
+    if !holds_all(x, s.area.to_rect(), dst.to_rect()) {
+        if fills || !s.area.contains(map_box(s.m, size)) {
+            o |= A_CROP
+            see = see.intersect(map_box(x, s.area).to_rect()) ?? see
+        }
+    }
+    let whole = size.to_rect()
+    let net = x.concat(s.m)
+    let (ax, ay) = aligned(net)
+    let exact = ax && ay
+    let leaks = what != Q_SCALE && s.tile == gfx.TILE_DECAL && s.sampling != gfx.NEAREST && !exact
+    let k: f32 = if s.sampling == gfx.CUBIC { 1.5 } else { 0.5 }
+    let safe = whole.outset(-k, -k)
+    if s.sampling == gfx.LINEAR && !exact { safe = safe.outset(if ax { 0.0 } else { -ROUND_EPS }, if ay { 0.0 } else { -ROUND_EPS }) }
+    let padded = s.edge != E_UNKNOWN
+    if !holds_all(net, if leaks { safe } else { whole }, see) {
+        o |= A_OPEN
+        if fills { o |= A_FILLS }
+        if leaks {
+            let even = if scale_range(net) is .Some((a, b)) { fabs(a - 1.0) <= 0.2 && fabs(b - 1.0) <= 0.2 } else { false }
+            if !even {
+                o |= A_FRAME
+                if s.edge == E_CLEAR { padded = false }
+            }
+        }
+    }
+    if what == Q_LATER { return o }
+    if what == Q_DIRECT && o & A_FILLS == 0 && (s.sampling == gfx.LINEAR || s.sampling == gfx.NEAREST) && (padded || exact) { return o }
+    if padded { safe = safe.outset(1.0, 1.0) }
+    let inside = holds(net, safe, see.outset(-0.5, -0.5))
+    if !(inside[0] && inside[1] && inside[2] && inside[3]) {
+        // Where the image itself ends nothing else can be read
+        let (w, h) = st.image_size(s.img)
+        let e: [bool; 4] = [s.part.t == 0, s.part.r == w, s.part.b == h, s.part.l == 0]
+        if s.tile == gfx.TILE_REPEAT || s.tile == gfx.TILE_MIRROR { e = [e[0] && e[2], e[1] && e[3], e[0] && e[2], e[1] && e[3]] }
+        for i in 0..4u64 { if !(inside[i] || e[i]) { o |= A_STRICT } }
+    }
+    o
+}
+/// Whether the clear pixels around it may take the place of nothing.
+priv fn clear_around(s: Shot, a: u32) -> bool { s.tile == gfx.TILE_DECAL && s.edge == E_CLEAR && a & A_FRAME == 0 }
+
+/// A shot as a source of colour: getAnalyzedShaderView, all but its colour filter.
+priv fn shot_look(st: Store, s: Shot, sampling: i32, a: u32) -> Look {
+    let whole = size_box(s.part).to_rect()
+    let post = gfx.IDENTITY
+    let pre = s.m
+    if !s.m.keeps_rects() && a & A_FRAME != 0 {
+        let (p, q) = take_scale(s.m)
+        post = p
+        pre = q
+    }
+    let strict = a & A_STRICT != 0
+    if strict && clear_around(s, a) {
+        let k = s.part.outset(1, 1)
+        return Look { image: s.img, part: k, sampling, local: pre.pre_translate(-1.0, -1.0) }
+    }
+    let tile = if a & A_OPEN == 0 || a & A_FRAME != 0 { gfx.TILE_CLAMP } else { s.tile }
+    let o = Look { image: s.img, part: s.part, sampling, local: pre }
+    if !strict {
+        let (w, h) = st.image_size(s.img)
+        o.part = gfx.IRect { l: 0, t: 0, r: w, b: h }
+        o.local = pre.concat(gfx.Matrix.translate(-s.part.l.to_f32(), -s.part.t.to_f32()))
+    }
+    o.tx = tile_of(tile, o.part.width())
+    o.ty = tile_of(tile, o.part.height())
+    if a & A_FRAME != 0 {
+        o.framed = true
+        o.frame = pre.map_rect(whole)
+        o.post = post
+    }
+    o
+}
+priv fn tint_of(tints: Vec<gfx.ColorFilter>, n: u32) -> gfx.ColorFilter { if n == 0 { gfx.NO_COLOR_FILTER } else { tints[n.to_u64() - 1].clone() } }
+priv fn fx_paint(blend: i32) -> gfx.Paint { gfx.Paint { aa: 0, blend, ..gfx.Paint.fill(gfx.BLACK) } }
+
+/// Draws a shot with the matrix `c.m` has. `fresh` is for a clear canvas, which need not be blended with
+/// and whose clip may be left as it is afterwards. FilterResult::draw
+priv fn paint_shot(mut c: Canvas, st: Store, tints: Vec<gfx.ColorFilter>, s: Shot, fresh: bool, blend: i32) {
+    if no_shot(s) { return }
+    let floods = blend_fills(blend)
+    let a = study(st, s, c.m, c.blit.rc.box, if floods { Q_SHADER } else { Q_DIRECT })
+    let m = c.m
+    let cut = a & A_CROP != 0
+    if cut {
+        if !fresh {
+            c.save()
+            c.m = m
+        }
+        c.clip_rect(s.area.to_rect(), false, true)
+    }
+    let sampling = if s.sampling == gfx.LINEAR && is_shift(s.m) && is_shift(m) { gfx.NEAREST } else { s.sampling }
+    let k = if fresh { gfx.SRC } else { blend }
+    let tint = tint_of(tints, s.tint)
+    if a & A_FILLS != 0 || (floods && a & A_OPEN != 0) {
+        flood(mut c, gfx.Paint { color_filter: move tint, ..fx_paint(k) }, shot_look(st, s, sampling, a), st)
+    } else if clear_around(s, a) && s.sampling == gfx.LINEAR {
+        draw_bitmap(mut c, Look { image: s.img, part: s.part.outset(1, 1), sampling }, m.concat(s.m).pre_translate(-1.0, -1.0), gfx.Paint { color_filter: move tint, ..fx_paint(k) }, st)
+    } else {
+        draw_bitmap(mut c, Look { image: s.img, part: s.part, sampling }, m.concat(s.m), gfx.Paint { color_filter: move tint, aa: 1, ..fx_paint(blend) }, st)
+    }
+    if cut && !fresh {
+        c.restore(st)
+        c.m = m
+    }
+}
+/// The same on a canvas that is not the workshop's.
+priv fn draw_shot(mut c: Canvas, mut f: Fx, s: Shot, blend: i32) {
+    if blend_fills(blend) {
+        if no_shot(s) {
+            c.draw_paint(gfx.Paint { blend, ..gfx.Paint.fill(gfx.TRANSPARENT) }, f.st)
+            return
+        }
+        if study(f.st, s, c.m, c.blit.rc.box, Q_SHADER) & A_CROP != 0 {
+            let .Some(d) = unmap_box(c.m, c.blit.rc.box) else { return }
+            let cut = settled(mut f, s, d, false)
+            if no_shot(cut) { return draw_shot(mut c, mut f, cut, blend) }
+            return paint_shot(mut c, f.st, f.tints, cut, false, blend)
+        }
+    }
+    paint_shot(mut c, f.st, f.tints, s, false, blend)
+}
+
+/// A shot with all its work done, no larger than `dst`, or as large with `keep`: FilterResult::resolve
+priv fn settled(mut f: Fx, s: Shot, dst0: gfx.IRect, keep: bool) -> Shot {
+    if no_shot(s) { return Shot {} }
+    let dst = dst0
+    if !keep {
+        let .Some(k) = dst.intersect(s.area) else { return Shot {} }
+        dst = k
+        if s.tint == 0 && s.tile == gfx.TILE_DECAL { if whole_shift(s.m) is .Some((x, y)) { return piece_of(f.st, s, x, y, dst, false) } }
+    }
+    let edge = if keep { E_UNKNOWN } else { E_CLEAR }
+    if !open(mut f, dst, edge) { return Shot {} }
+    paint_shot(mut f.tool, f.st, f.tints, s, true, gfx.SRC_OVER)
+    snap(mut f, dst, edge)
+}
+/// The part of a shot that is only shifted, without drawing: FilterResult::subset
+priv fn piece_of(st: Store, s: Shot, x: i32, y: i32, area: gfx.IRect, clamp: bool) -> Shot {
+    let k = useful(gfx.IRect { l: x, t: y, r: sat_add(x, s.part.width()), b: sat_add(y, s.part.height()) }, area, if clamp { gfx.TILE_CLAMP } else { gfx.TILE_DECAL })
+    if hollow(k) { return Shot {} }
+    let part = gfx.IRect { l: s.part.l + (k.l - x), t: s.part.t + (k.t - y), r: s.part.l + (k.r - x), b: s.part.t + (k.b - y) }
+    let o = shot_at(s.img, part, k.l, k.t, E_UNKNOWN)
+    o.tint = s.tint
+    o.fills = s.fills
+    o.foreign = s.foreign
+    if part == s.part { o.edge = s.edge } else if (if s.edge == E_UNKNOWN { s.part.outset(-1, -1) } else { s.part }).contains(part) { o.edge = E_FILLED }
+    o
+}
+/// Without its outermost pixels, which are there to be read.
+priv fn shaved(st: Store, s: Shot) -> Shot { piece_of(st, s, s.area.l, s.area.t, s.area.outset(-1, -1), false) }
+priv fn with_tile(t: Task, s: Shot, tile: i32) -> Shot {
+    if no_shot(s) { return s }
+    Shot { tile, area: if tile == gfx.TILE_DECAL { s.area } else { t.want }, ..s }
+}
+/// Where one copy of a pattern is all that shows, the move that brings it there.
+priv fn one_period(tile: i32, crop: gfx.IRect, out: gfx.IRect) -> Option<gfx.Matrix> {
+    if tile == gfx.TILE_CLAMP || tile == gfx.TILE_DECAL { return .None }
+    let l = crop.l.to_f64()
+    let t = crop.t.to_f64()
+    let w = crop.r.to_f64() - l
+    let h = crop.b.to_f64() - t
+    let pl = std.f64.floor((out.l.to_f64() - l) / w)
+    let ptop = std.f64.floor((out.t.to_f64() - t) / h)
+    let pr = std.f64.ceil((out.r.to_f64() - l) / w)
+    let pb = std.f64.ceil((out.b.to_f64() - t) / h)
+    if pr - pl > 1.0 || pb - ptop > 1.0 { return .None }
+    let sx: f32 = 1.0
+    let sy: f32 = 1.0
+    let tx = -l
+    let ty = -t
+    if tile == gfx.TILE_MIRROR {
+        if pl % 2.0 > NEARLY_ZERO.to_f64() {
+            sx = -1.0
+            tx = w - tx
+        }
+        if ptop % 2.0 > NEARLY_ZERO.to_f64() {
+            sy = -1.0
+            ty = h - ty
+        }
+    }
+    tx += pl * w + l
+    ty += ptop * h + t
+    if sat_f64(tx).to_f32() != tx.to_f32() || sat_f64(ty).to_f32() != ty.to_f32() { return .None }
+    .Some(gfx.scale_translate(sx, sy, tx.to_f32(), ty.to_f32()))
+}
+/// FilterResult::applyCrop
+priv fn cropped(mut f: Fx, t: Task, s: Shot, crop: gfx.IRect, tile0: i32) -> Shot {
+    let tile = tile0
+    if hollow(crop) || hollow(t.want) || no_shot(s) { return Shot {} }
+    let .Some(c0) = crop.intersect(s.area) else { return Shot {} }
+    let fit = useful(crop, t.want, tile)
+    let .Some(content) = c0.intersect(fit) else { return Shot {} }
+    if one_period(tile, fit, t.want) is .Some(m) { return moved(mut f, t, s, m, gfx.LINEAR) }
+    let border = false
+    if tile == gfx.TILE_DECAL { fit = content } else if fit.contains(t.want) {
+        tile = gfx.TILE_DECAL
+        fit = t.want
+    } else if !content.contains(fit) {
+        // The clear pixels between what there is and the crop go on with it
+        border = true
+        if s.tile == gfx.TILE_DECAL && tile == gfx.TILE_CLAMP { fit = fit.intersect(content.outset(1, 1)) ?? fit }
+    }
+    let twice = s.tile == gfx.TILE_CLAMP && tile == gfx.TILE_CLAMP
+    if !border {
+        if whole_shift(s.m) is .Some((x, y)) {
+            if twice || study(f.st, s, gfx.IDENTITY, fit, Q_LATER) & A_FILLS == 0 {
+                let o = with_tile(t, piece_of(f.st, s, x, y, fit, twice), tile)
+                if o.edge == E_FILLED || tile != gfx.TILE_DECAL { o.edge = E_UNKNOWN }
+                return o
+            }
+        }
+        if tile == gfx.TILE_DECAL { return Shot { area: fit, ..s } }
+    }
+    let o = settled(mut f, s, fit, true)
+    with_tile(t, o, tile)
+}
+/// FilterResult::applyColorFilter
+priv fn dyed(mut f: Fx, t: Task, s: Shot, k: gfx.ColorFilter) -> Shot {
+    if hollow(t.want) || k.is_none() { return if k.is_none() { s } else { Shot {} } }
+    let area = s.area
+    if tint_fills(mut f.tool, k) {
+        let seen = if no_shot(s) { gfx.NO_IRECT } else { area.intersect(t.want) ?? gfx.NO_IRECT }
+        if hollow(seen) {
+            // One colour everywhere
+            let one = gfx.IRect { l: t.want.l, t: t.want.t, r: sat_add(t.want.l, 1), b: sat_add(t.want.t, 1) }
+            if !open(mut f, one, E_FILLED) { return Shot {} }
+            f.tool.draw_paint(gfx.Paint { blend: gfx.SRC, color_filter: k.clone(), ..gfx.Paint.fill(gfx.TRANSPARENT) }, f.st)
+            return with_tile(t, snap(mut f, one, E_FILLED), gfx.TILE_CLAMP)
+        }
+        if study(f.st, s, gfx.IDENTITY, t.want, Q_LATER) & A_CROP != 0 {
+            area = seen.outset(1, 1).intersect(t.want) ?? seen
+            let o = settled(mut f, s, area, true)
+            if no_shot(o) { return o }
+            f.tints.push(k.clone())
+            o.tint = f.tints.len().to_u32()
+            o.fills = true
+            return with_tile(t, o, gfx.TILE_CLAMP)
+        }
+        area = t.want
+    } else if no_shot(s) || !area.meets(t.want) { return Shot {} }
+    let all = if s.tint == 0 { k.clone() } else { k.after(f.tints[s.tint.to_u64() - 1]) }
+    let fills = tint_fills(mut f.tool, all)
+    f.tints.push(move all)
+    Shot { area, tint: f.tints.len().to_u32(), fills, ..s }
+}
+/// One sampling that does for two moves in a row, if there is one: compatible_sampling
+priv fn one_sampling(now: i32, now_whole: bool, next: i32, next_whole: bool) -> Option<i32> {
+    let smooth = now != gfx.NEAREST && now != gfx.CUBIC
+    let next_smooth = next != gfx.NEAREST && next != gfx.CUBIC
+    if now == gfx.CUBIC && (next_smooth || next == gfx.CUBIC) { return .Some(now) }
+    if next == gfx.CUBIC && smooth { return .Some(next) }
+    if smooth && next_smooth { return .Some(next) }
+    // Cubics count as nearest from here on, as they do in Skia
+    if !next_smooth && now_whole { return .Some(next) }
+    if !smooth && next_whole { return .Some(now) }
+    .None
+}
+/// FilterResult::applyTransform
+priv fn moved(mut f: Fx, t: Task, s: Shot, m: gfx.Matrix, sampling: i32) -> Shot {
+    if no_shot(s) || hollow(t.want) || m.invert() is .None { return Shot {} }
+    let now_whole = is_shift(s.m)
+    let next_whole = is_shift(m)
+    let next = if next_whole { gfx.LINEAR } else { sampling }
+    let cut = !next_whole && study(f.st, s, m, t.want, Q_LATER) & A_CROP != 0
+    let o = s
+    let how: Option<i32> = if cut { .None } else { one_sampling(s.sampling, now_whole, next, next_whole) }
+    if how is .Some(k) { next = k } else {
+        let .Some(d) = unmap_box(m, t.want) else { return Shot {} }
+        o = settled(mut f, s, d, false)
+        if no_shot(o) { return o }
+    }
+    o.sampling = next
+    o.m = m.concat(o.m)
+    o.area = map_box(m, o.area)
+    if o.area.meets(t.want) { o } else { Shot {} }
+}
+
+// Making things smaller, for blurs too wide to be worked out
+
+/// In how many steps to go to a scale, each at most a half: downscale_step_count
+priv fn half_steps(k: f32) -> i32 {
+    if !finite(k) { return S32_MAX }
+    let n = ceil_int(1.0 / k)
+    let o: i32 = 0
+    while o < 31 && (1i64 << o.to_i64()) < n.to_i64() { o += 1 }
+    if o > 0 {
+        let last = k * (1i64 << (o - 1).to_i64()).to_f32()
+        if last >= (if o == 1 { 1.0 - ROUND_EPS } else { 0.9 }) { o -= 1 }
+    }
+    o
+}
+priv fn scale_mid(r: gfx.Rect, sx: f32, sy: f32) -> gfx.Rect {
+    let x = if sx == 1.0 { 0.0 } else { 0.5 * r.l + 0.5 * r.r }
+    let y = if sy == 1.0 { 0.0 } else { 0.5 * r.t + 0.5 * r.b }
+    gfx.Rect { l: (r.l - x) * sx, t: (r.t - y) * sy, r: (r.r - x) * sx, b: (r.b - y) * sy }
+}
+/// FilterResult::rescale, as its raster backend asks for it: nothing around, and exactly this scale.
+priv fn rescaled(mut f: Fx, t: Task, s: Shot, k: gfx.Point) -> Shot {
+    if no_shot(s) || !(k.x > 0.0 && k.y > 0.0) { return Shot {} }
+    let .Some(src) = s.area.intersect(t.want) else { return Shot {} }
+    let shift = whole_shift(s.m)
+    let a = study(f.st, s, gfx.IDENTITY, t.want, Q_SCALE)
+    let nx = half_steps(k.x)
+    let ny = half_steps(k.y)
+    if nx == 0 && ny == 0 && s.tint == 0 && a & (A_CROP | A_FILLS) == 0 { if shift is .Some((x, y)) { return piece_of(f.st, s, x, y, src, false) } }
+    let step = src.to_rect()
+    let o = s
+    if shift is .None && (nx > 0 || ny > 0) {
+        let net = map_size(s.m, k)
+        if (nx > 0 && half_steps(net.x) > nx) || (ny > 0 && half_steps(net.y) > ny) {
+            o = settled(mut f, o, src, false)
+            if no_shot(o) { return o }
+            o.tile = gfx.TILE_DECAL
+        }
+    }
+    let ex = if nx > 0 { k.x } else { 1.0 }
+    let ey = if ny > 0 { k.y } else { 1.0 }
+    loop {
+        let sx: f32 = 1.0
+        if nx > 0 {
+            sx = if nx > 1 { 0.5 } else { src.width().to_f32() * ex / step.width() }
+            nx -= 1
+        }
+        let sy: f32 = 1.0
+        if ny > 0 {
+            sy = if ny > 1 { 0.5 } else { src.height().to_f32() * ey / step.height() }
+            ny -= 1
+        }
+        let d = scale_mid(step, sx, sy)
+        let box = snug_out(d)
+        if !open(mut f, box, E_CLEAR) { return Shot {} }
+        let m = rect_to_rect(step, d)
+        let e = study(f.st, o, m, box, Q_SCALE)
+        let look = shot_look(f.st, o, o.sampling, e)
+        let p = gfx.Paint { color_filter: tint_of(f.tints, o.tint), ..fx_paint(gfx.SRC) }
+        let r = unmap_rect(m, box.to_rect()) ?? step
+        f.tool.m = concat44(f.tool.to_dev, m)
+        draw_box_of(mut f.tool, r, r, p, look, gfx.IDENTITY, f.st)
+        o = snap(mut f, box, E_CLEAR)
+        step = d
+        if nx <= 0 && ny <= 0 { break }
+    }
+    o.m = rect_to_rect(step, src.to_rect()).concat(o.m)
+    o.area = src
+    o
+}
+/// Each over the ones before: FilterResult::Builder::merge
+priv fn merged(mut f: Fx, t: Task, all: [Shot]) -> Shot {
+    if all.len() == 1 { return all[0] }
+    let area = gfx.NO_IRECT
+    for s in all { area = area.join(s.area) }
+    let .Some(k) = t.want.intersect(area) else { return Shot {} }
+    if !open(mut f, k, E_CLEAR) { return Shot {} }
+    for s in all { paint_shot(mut f.tool, f.st, f.tints, s, false, gfx.SRC_OVER) }
+    snap(mut f, k, E_CLEAR)
+}

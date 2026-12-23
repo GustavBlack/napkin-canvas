@@ -1,0 +1,257 @@
+/// The handler's side of one request: the reply, streams, and whether the client is still there.
+namespace web
+
+/// Pipelined input buffered while a handler runs; past this, a disconnect goes unnoticed until
+/// it is consumed.
+priv const INBOX_PEEK_LIMIT: u64 = 65536
+
+/// Asks a [[web.Server]] to shut down, from any thread. Every handle ends in
+/// [[web.Stop.release]].
+pub struct Stop {
+    priv flag: std.sync.Shared<std.sync.Atomic<u32>>,
+}
+
+pub fn Stop.new() -> Stop {
+    Stop { flag: std.sync.Shared.new_atomic<u32>(0) }
+}
+
+/// Another handle on the same flag.
+pub fn Stop.share(s: Stop) -> Stop {
+    Stop { flag: s.flag.share() }
+}
+
+pub fn Stop.stop(s: Stop) {
+    std.sync.Shared.with(s.flag, { a => a.store(1, std.sync.Ordering.SeqCst) })
+}
+
+pub fn Stop.is_stopped(s: Stop) -> bool {
+    std.sync.Shared.with(s.flag, { a => a.load(std.sync.Ordering.SeqCst) }) != 0
+}
+
+pub fn Stop.release(move s: Stop) {
+    let Stop { flag } = move s
+    std.sync.Shared.release_atomic(move flag)
+}
+
+pub struct Exchange {
+    priv conn: Conn,
+    priv stop: Stop,
+    priv write_timeout_ms: u64,
+    priv cors: Vec<Header>,
+    priv http11: bool,
+    priv head_only: bool,
+    priv keep_alive: bool,
+    priv answer: Option<Response>,
+    priv streaming: bool,
+    /// Input is still arriving that will not be read: close gently.
+    priv unread: bool,
+}
+
+fn Exchange.open_on(move conn: Conn, move stop: Stop, write_timeout_ms: u64) -> Exchange {
+    Exchange {
+        conn,
+        stop,
+        write_timeout_ms,
+        cors: [],
+        http11: true,
+        head_only: false,
+        keep_alive: false,
+        answer: .None,
+        streaming: false,
+        unread: false,
+    }
+}
+
+/// Sets the reply to send when the handler returns. A later call replaces it; ignored once a
+/// stream has started.
+pub fn Exchange.reply(mut ex: Exchange, move response: Response) {
+    if !ex.streaming { ex.answer = .Some(response) }
+}
+
+/// Whether the client has disconnected (or closed its sending side, which axum treats the same
+/// way). A long poll should stop, and claim nothing, once this is true.
+pub fn Exchange.client_gone(mut ex: Exchange) -> bool needs { std.sys.Net } {
+    if !ex.conn.closed && ex.conn.inbox.len() < INBOX_PEEK_LIMIT {
+        let _ = ex.conn.fill()
+    }
+    ex.conn.closed
+}
+
+/// Whether the server is shutting down.
+pub fn Exchange.stopping(ex: Exchange) -> bool { ex.stop.is_stopped() }
+
+/// Whether it is still worth working on this request: the client is there, the server is not
+/// shutting down and the task is not cancelled.
+pub fn Exchange.live(mut ex: Exchange) -> bool needs { std.sys.Net } {
+    !ex.client_gone() && !ex.stopping() && !std.tasks.scope_cancelled()
+}
+
+/// Waits `ms`, returning early with `false` as soon as [[web.Exchange.live]] would be false.
+pub fn Exchange.pause(mut ex: Exchange, ms: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let deadline: u64 = std.sys.Clock.now() + ms * 1000000
+    loop {
+        if !ex.live() { return false }
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline { return true }
+        let slice: u64 = std.num.min((deadline - now) / 1000000 + 1, 50)
+        if ex.conn.inbox.len() < INBOX_PEEK_LIMIT {
+            let _ = ex.conn.wait(false, slice)
+        } else {
+            std.tasks.sleep(std.time.millis(slice.to_i64())) ?? ()
+        }
+    }
+}
+
+/// Sends the head of a streamed response now (`head.body` is not used). False when there is
+/// nothing to stream to: the client is gone, or it asked with `HEAD`.
+pub fn Exchange.start_stream(mut ex: Exchange, head: Response) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if ex.streaming || ex.answer.is_some() { return false }
+    ex.streaming = true
+    if !ex.http11 { ex.keep_alive = false }
+    let framing: str = if ex.http11 { "transfer-encoding: chunked\r\n" } else { "" }
+    let out: std.bytes.Bytes = ex.render_head(head.status, head.headers, framing)
+    let sent: bool = ex.conn.write(out, ex.write_timeout_ms)
+    sent && !ex.head_only
+}
+
+/// Sends more of a stream. False once the client is gone; stop producing then.
+pub fn Exchange.send_chunk(mut ex: Exchange, data: [u8]) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !ex.streaming || ex.head_only || ex.client_gone() { return false }
+    if data.len == 0 { return true }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len + 24)
+    if ex.http11 {
+        push_hex(mut out, data.len)
+        out.push_bytes(std.bytes.of_str("\r\n"))
+    }
+    out.push_bytes(data)
+    if ex.http11 { out.push_bytes(std.bytes.of_str("\r\n")) }
+    ex.conn.write(out, ex.write_timeout_ms)
+}
+
+/// Starts a `text/event-stream` response.
+pub fn Exchange.start_sse(mut ex: Exchange) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let head: Response = Response.new(200)
+    head.add_header("content-type", "text/event-stream")
+    head.add_header("cache-control", "no-cache")
+    ex.start_stream(head)
+}
+
+/// Sends one event. False once the client is gone.
+pub fn Exchange.send_event(mut ex: Exchange, event: SseEvent) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    ex.send_chunk(std.bytes.of_str(sse_text(event)))
+}
+
+/// The bytes of one event as they go on the wire.
+fn sse_text(event: SseEvent) -> str {
+    let out: str = ""
+    if !event.event.is_empty() {
+        out.push("event: ")
+        out.push(event.event.replace("\r", "").replace("\n", ""))
+        out.push("\n")
+    }
+    for line in event.data.replace("\r\n", "\n").replace("\r", "\n").split("\n") {
+        out.push("data: ")
+        out.push(line)
+        out.push("\n")
+    }
+    if event.id > 0 {
+        out.push("id: ${event.id}\n")
+    }
+    out.push("\n")
+    out
+}
+
+/// Forwards `events` to a stream started with [[web.Exchange.start_sse]], with `ping()` every
+/// `keepalive_ms`, until the client disconnects, the server stops or the channel closes.
+pub fn Exchange.pump<T: std.Portable>(
+    mut ex: Exchange,
+    events: std.sync.Channel<T>,
+    keepalive_ms: u64,
+    encode: |T| -> SseEvent,
+    ping: || -> SseEvent,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let every: u64 = std.num.max(1, keepalive_ms) * 1000000
+    let due: u64 = std.sys.Clock.now() + every
+    while ex.live() {
+        let now: u64 = std.sys.Clock.now()
+        if now >= due {
+            if !ex.send_event(ping()) { break }
+            due = now + every
+            continue
+        }
+        match events.recv_timeout(std.num.min(due - now, 50000000)) {
+            .Ok(item) => {
+                if !ex.send_event(encode(item)) { break }
+            },
+            .Err(why) => {
+                if why is .Closed { break }
+            },
+        }
+    }
+}
+
+priv fn push_hex(mut out: std.bytes.Bytes, n: u64) {
+    let shift: u64 = 60
+    while shift > 0 && (n >> shift) == 0 { shift -= 4 }
+    loop {
+        out.push_byte(hex_digit(((n >> shift) & 15).to_u8()))
+        if shift == 0 { break }
+        shift -= 4
+    }
+}
+
+/// Fields the server writes itself.
+priv fn is_framing_field(name: str) -> bool {
+    name == "content-length" || name == "transfer-encoding" || name == "connection"
+}
+
+priv fn is_clean_value(value: str) -> bool {
+    for i in 0..value.len() {
+        let b: u8 = value.byte(i)
+        if b == '\r' || b == '\n' || b == 0 { return false }
+    }
+    true
+}
+
+priv fn push_field(mut out: std.bytes.Bytes, field: Header) {
+    if !is_token(field.name) || is_framing_field(field.name) || !is_clean_value(field.value) { return }
+    out.push_bytes(std.bytes.of_str(field.name))
+    out.push_bytes(std.bytes.of_str(": "))
+    out.push_bytes(std.bytes.of_str(field.value))
+    out.push_bytes(std.bytes.of_str("\r\n"))
+}
+
+priv fn http_date() -> str needs { std.sys.Clock } {
+    std.time.format_civil(std.time.utc(std.sys.Clock.wall()), "%a, %d %b %Y %H:%M:%S GMT")
+}
+
+priv fn Exchange.render_head(ex: Exchange, status: u16, headers: Vec<Header>, framing: str) -> std.bytes.Bytes needs { std.sys.Clock } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    out.push_bytes(std.bytes.of_str("HTTP/1.1 $status ${reason_phrase(status)}\r\n"))
+    for field in headers { push_field(mut out, field) }
+    for field in ex.cors { push_field(mut out, field) }
+    out.push_bytes(std.bytes.of_str("date: ${http_date()}\r\n"))
+    out.push_bytes(std.bytes.of_str(framing))
+    if !ex.keep_alive {
+        out.push_bytes(std.bytes.of_str("connection: close\r\n"))
+    } else if !ex.http11 {
+        out.push_bytes(std.bytes.of_str("connection: keep-alive\r\n"))
+    }
+    out.push_bytes(std.bytes.of_str("\r\n"))
+    out
+}
+
+fn Exchange.write_response(mut ex: Exchange, response: Response) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let bodiless: bool = response.status == 204 || response.status == 304 || response.status < 200
+    let framing: str = if bodiless { "" } else { "content-length: ${response.body.len()}\r\n" }
+    let out: std.bytes.Bytes = ex.render_head(response.status, response.headers, framing)
+    let with_body: bool = !bodiless && !ex.head_only
+    if with_body && response.body.len() <= 65536 {
+        out.push_bytes(response.body.view_of())
+        let _ = ex.conn.write(out, ex.write_timeout_ms)
+        return
+    }
+    if ex.conn.write(out, ex.write_timeout_ms) && with_body {
+        let _ = ex.conn.write(response.body, ex.write_timeout_ms)
+    }
+}

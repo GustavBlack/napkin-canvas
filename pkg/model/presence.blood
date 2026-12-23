@@ -1,0 +1,294 @@
+/// Live multi-agent presence for one project: who is connected, where their cursors are, what
+/// they claimed, what the human has selected, and a short broadcast feed.
+///
+/// Everything here is in memory and advisory; time is passed in as milliseconds so callers
+/// (and tests) control the clock. `now_ms` gives wall-clock time.
+namespace model
+
+/// How many broadcast messages the feed keeps.
+pub const MESSAGE_CAPACITY: u64 = 100
+/// How long a claim lasts when the caller does not say.
+pub const DEFAULT_CLAIM_TTL_MS: u64 = 120_000
+/// Agents quiet for longer than this can be dropped with `PresenceHub.prune_idle`.
+pub const DEFAULT_IDLE_MS: u64 = 600_000
+/// Longest agent name kept by `sanitize_agent_name`.
+pub const MAX_AGENT_NAME: u64 = 24
+
+/// Vibrant, mutually distinct badge colors that read on light and dark canvases.
+pub const AGENT_PALETTE: [str; 12] = [
+    "#3b82f6", // blue
+    "#ef4444", // red
+    "#10b981", // emerald
+    "#f59e0b", // amber
+    "#8b5cf6", // violet
+    "#ec4899", // pink
+    "#06b6d4", // cyan
+    "#84cc16", // lime
+    "#f97316", // orange
+    "#6366f1", // indigo
+    "#14b8a6", // teal
+    "#d946ef", // fuchsia
+]
+
+/// Milliseconds since the Unix epoch.
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns < 0 { 0 } else { (ns / 1_000_000).to_u64() }
+}
+
+/// The same palette color for the same agent name (any case), on every run and machine.
+pub fn agent_color(name: str) -> str {
+    // FNV-1a over the bytes.
+    let hash: u32 = 0x811c_9dc5
+    let lower: str = lowercase(trimmed(name))
+    for i in 0..lower.len() {
+        hash ^= lower.byte(i).to_u32()
+        hash = std.u32.wrapping_mul(hash, 0x0100_0193)
+    }
+    AGENT_PALETTE[hash.to_u64() % 12].clone()
+}
+
+/// An agent name fit to show on the canvas: letters, digits, spaces, `.`, `_` and `-` only,
+/// trimmed, at most `MAX_AGENT_NAME` characters. `.None` when nothing is left.
+pub fn sanitize_agent_name(raw: str) -> Option<str> {
+    let kept: str = ""
+    for c: u32 in raw.chars() {
+        if std.text.is_alphanumeric(std.text.Char(c)) || c == ' ' || c == '.' || c == '_' || c == '-' {
+            push_char(mut kept, c)
+        }
+    }
+    let cut: str = ""
+    let count: u64 = 0
+    for c: u32 in trimmed(kept).chars() {
+        if count == MAX_AGENT_NAME { break }
+        push_char(mut cut, c)
+        count += 1
+    }
+    let name: str = trimmed(cut)
+    if name.len() == 0 { .None } else { .Some(name) }
+}
+
+/// Presence state for one project.
+pub struct PresenceHub {
+    /// The connected agents, ordered by lowercased name. `upsert` answers an index into it.
+    pub roster: Vec<AgentPresence> = [],
+    priv held: Vec<Claim> = [],
+    priv picked: HumanSelection = HumanSelection { updated_at_ms: 0 },
+    priv feed: Vec<AgentMessage> = [],
+}
+
+pub fn PresenceHub.new() -> PresenceHub { PresenceHub {} }
+
+pub fn PresenceHub.default() -> PresenceHub { PresenceHub {} }
+
+priv fn roster_index(h: PresenceHub, name: str) -> Option<u64> {
+    let key: str = lowercase(name)
+    for i in 0..h.roster.len() {
+        if lowercase(h.roster[i].name) == key { return .Some(i) }
+    }
+    .None
+}
+
+/// The agent's index in `roster`, created on first sight and marked seen at `now_ms`.
+pub fn PresenceHub.upsert(mut h: PresenceHub, name: str, now_ms: u64) -> u64 {
+    let at: u64 = 0
+    if roster_index(h, name) is .Some(found) {
+        at = found
+    } else {
+        let key: str = lowercase(name)
+        while at < h.roster.len() && std.Ord.cmp(lowercase(h.roster[at].name), key) is .Less { at += 1 }
+        let joined: AgentPresence = AgentPresence {
+            name: name.clone(),
+            color: agent_color(name),
+            status: .Idle,
+            last_seen_ms: now_ms,
+        }
+        // `at` is at most the length, so there is always room.
+        let _ = try h.roster.insert(at, joined)
+    }
+    h.roster[at].last_seen_ms = std.num.max(h.roster[at].last_seen_ms, now_ms)
+    at
+}
+
+/// `agent.join`: registers (or refreshes) an agent.
+pub fn PresenceHub.join(mut h: PresenceHub, name: str, now_ms: u64) -> AgentPresence {
+    let at: u64 = h.upsert(name, now_ms)
+    h.roster[at].clone()
+}
+
+pub fn PresenceHub.agent(h: PresenceHub, name: str) -> Option<view AgentPresence> from { h } {
+    let .Some(at) = roster_index(h, name) else { return .None }
+    h.roster.get_view(at)
+}
+
+/// Every connected agent, by name.
+pub fn PresenceHub.agents(h: PresenceHub) -> Vec<AgentPresence> { h.roster.clone() }
+
+/// `agent.cursor`: where the agent is looking, in world coordinates.
+pub fn PresenceHub.set_cursor(mut h: PresenceHub, name: str, cursor: Option<Point>, now_ms: u64) {
+    let at: u64 = h.upsert(name, now_ms)
+    h.roster[at].cursor = cursor
+}
+
+/// What the agent is doing, with an optional short note ("Rewriting the hero copy").
+pub fn PresenceHub.set_status(mut h: PresenceHub, name: str, status: AgentStatus, note: Option<str>, now_ms: u64) {
+    let at: u64 = h.upsert(name, now_ms)
+    h.roster[at].status = status
+    h.roster[at].note = note.clone()
+}
+
+/// Which card (and element inside an artboard) the agent is working on.
+pub fn PresenceHub.set_focus(mut h: PresenceHub, name: str, card_id: Option<str>, element_selector: Option<str>, now_ms: u64) {
+    let at: u64 = h.upsert(name, now_ms)
+    h.roster[at].card_id = card_id.clone()
+    h.roster[at].element_selector = element_selector.clone()
+}
+
+/// Removes the agent and releases everything it claimed. `false` when it was not here.
+pub fn PresenceHub.leave(mut h: PresenceHub, name: str) -> bool {
+    let _ = h.release_all(name)
+    let .Some(at) = roster_index(h, name) else { return false }
+    let key: str = lowercase(name)
+    h.roster.retain({ a => lowercase(a.name) != key })
+    true
+}
+
+/// Drops agents not seen for `idle_ms` (and their claims); returns their names.
+pub fn PresenceHub.prune_idle(mut h: PresenceHub, now_ms: u64, idle_ms: u64) -> Vec<str> {
+    let gone: Vec<str> = []
+    for agent in h.roster {
+        let quiet: u64 = if now_ms > agent.last_seen_ms { now_ms - agent.last_seen_ms } else { 0 }
+        if quiet > idle_ms { gone.push(agent.name.clone()) }
+    }
+    for name in gone { let _ = h.leave(name) }
+    gone
+}
+
+/// `agent.claim`: an advisory lease on a card, artboard or area for `ttl_ms`. The holder
+/// can renew it; another agent gets `ModelError.ClaimHeld` until it expires or is released.
+pub fn PresenceHub.claim(
+    mut h: PresenceHub,
+    target_id: str,
+    agent: str,
+    note: Option<str>,
+    ttl_ms: u64,
+    now_ms: u64,
+) -> Claim fails { ModelError } {
+    let _ = h.prune_expired(now_ms)
+    let ttl: u64 = std.num.max(ttl_ms, 1)
+    let expires_at_ms: u64 = if ttl > std.u64.MAX - now_ms { std.u64.MAX } else { now_ms + ttl }
+    for i in 0..h.held.len() {
+        if h.held[i].target_id != target_id { continue }
+        if !same(h.held[i].agent, agent) {
+            fail ModelError.ClaimHeld {
+                target_id: h.held[i].target_id.clone(),
+                agent: h.held[i].agent.clone(),
+                expires_at_ms: h.held[i].expires_at_ms,
+            }
+        }
+        h.held[i].expires_at_ms = expires_at_ms
+        h.held[i].note = note.clone()
+        return h.held[i].clone()
+    }
+    let claim: Claim = Claim { target_id: target_id.clone(), agent: agent.clone(), note: note.clone(), expires_at_ms }
+    h.held.push(claim.clone())
+    claim
+}
+
+/// `agent.release`: gives up the agent's claim on the target. `false` when the agent held
+/// none there (another agent's claim is never released).
+pub fn PresenceHub.release(mut h: PresenceHub, target_id: str, agent: str) -> bool {
+    let before: u64 = h.held.len()
+    h.held.retain({ c => !(c.target_id == target_id && same(c.agent, agent)) })
+    h.held.len() != before
+}
+
+/// Releases every claim the agent holds; returns how many.
+pub fn PresenceHub.release_all(mut h: PresenceHub, agent: str) -> u64 {
+    let before: u64 = h.held.len()
+    h.held.retain({ c => !same(c.agent, agent) })
+    before - h.held.len()
+}
+
+/// Drops claims that expired by `now_ms`; returns them.
+pub fn PresenceHub.prune_expired(mut h: PresenceHub, now_ms: u64) -> Vec<Claim> {
+    let expired: Vec<Claim> = []
+    for c in h.held {
+        if c.expires_at_ms <= now_ms { expired.push(c.clone()) }
+    }
+    h.held.retain({ c => c.expires_at_ms > now_ms })
+    expired
+}
+
+/// Live claims held by `agent`.
+pub fn PresenceHub.claims_for(h: PresenceHub, agent: str, now_ms: u64) -> Vec<Claim> {
+    let out: Vec<Claim> = []
+    for c in h.held {
+        if c.expires_at_ms > now_ms && same(c.agent, agent) { out.push(c.clone()) }
+    }
+    out
+}
+
+/// The live claim on `target_id`, if any.
+pub fn PresenceHub.claim_on(h: PresenceHub, target_id: str, now_ms: u64) -> Option<view Claim> from { h } {
+    for i in 0..h.held.len() {
+        if h.held[i].target_id == target_id && h.held[i].expires_at_ms > now_ms { return h.held.get_view(i) }
+    }
+    .None
+}
+
+/// Every live claim.
+pub fn PresenceHub.claims(h: PresenceHub, now_ms: u64) -> Vec<Claim> {
+    let out: Vec<Claim> = []
+    for c in h.held {
+        if c.expires_at_ms > now_ms { out.push(c.clone()) }
+    }
+    out
+}
+
+/// `selection.get`: what the human has selected in the native canvas.
+pub fn PresenceHub.selection(h: PresenceHub) -> view HumanSelection from { h } { h.picked }
+
+/// `selection.set`: called by the native UI whenever the human's selection changes.
+pub fn PresenceHub.set_selection(mut h: PresenceHub, selection: HumanSelection) { h.picked = selection.clone() }
+
+/// `agent.broadcast`: posts a message to the shared feed, which keeps the last
+/// `MESSAGE_CAPACITY`.
+pub fn PresenceHub.broadcast(
+    mut h: PresenceHub,
+    agent: str,
+    text: str,
+    card_id: Option<str>,
+    now_ms: u64,
+) -> AgentMessage needs { std.sys.Random } {
+    let message: AgentMessage = AgentMessage {
+        id: fresh_id(),
+        agent: agent.clone(),
+        text: text.clone(),
+        card_id: card_id.clone(),
+        timestamp_ms: now_ms,
+    }
+    if h.feed.len() == MESSAGE_CAPACITY {
+        let first: AgentMessage = h.feed[0].clone()
+        h.feed.retain({ m => m.id != first.id })
+    }
+    h.feed.push(message.clone())
+    message
+}
+
+/// The feed, oldest first.
+pub fn PresenceHub.messages(h: PresenceHub) -> Vec<AgentMessage> { h.feed.clone() }
+
+/// Messages posted after `timestamp_ms`, oldest first.
+pub fn PresenceHub.messages_since(h: PresenceHub, timestamp_ms: u64) -> Vec<AgentMessage> {
+    let out: Vec<AgentMessage> = []
+    for m in h.feed {
+        if m.timestamp_ms > timestamp_ms { out.push(m.clone()) }
+    }
+    out
+}
+
+/// The `presence` SSE event: every agent and every live claim.
+pub fn PresenceHub.presence_event(h: PresenceHub, project: str, now_ms: u64) -> BoardEvent {
+    BoardEvent.Presence { project: project.clone(), agents: h.agents(), claims: h.claims(now_ms) }
+}

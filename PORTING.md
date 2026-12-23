@@ -17,7 +17,8 @@ This branch (`blood-rewrite`) replaces the Rust workspace in `crates/` with Bloo
 | `vg` | `usvg`: SVG painting | `dom`, `css`, `sk`, `txt` |
 | `paint` | `blitz-paint`: boxes to a Skia canvas | `layout`, `vg`, ... |
 | `doc` | `canvas-html`: `document`, `hit_test`, `diagnostics`, `net`, `fonts` | engine, `src`, `model` |
-| `render` | `canvas-render` | `doc`, `sk`, `model` |
+| `pdf` | `canvas-render`: `pdf_optimize`, `pdf_compat` | `sk` (JPEG and image work only) |
+| `render` | the rest of `canvas-render` | `doc`, `sk`, `model`, `pdf` |
 | `watcher` | `canvas-watch` | `model` |
 | `server` | `canvas-server` | `model`, `doc`, `render`, `watcher` |
 | `mcp` | `canvas-mcp` | `model` |
@@ -75,6 +76,18 @@ report and do the closest thing that works.
   never `sk.Lib` directly.
 - Other packages arrive on branches `bw/NAME`. When you need one that has commits, `git merge bw/NAME`
   into your branch: packages do not overlap, so it is clean.
+
+## Above the engine
+
+- `doc.Engine` holds what outlives a document (fonts, decoded images, glyph runs). There is one per
+  thread; `render.ArtboardCache` owns one as `engine`. A document is loaded with it, and is given back
+  with `d.free()`; pictures and images are counted, and whoever is said to own one frees it.
+- Views (`view T`) take the place of Rust's borrowed struct fields; a struct that holds views is
+  passed down the stack and never stored.
+- `web` is the HTTP and SSE layer; `server` implements its `Handler`. `watcher` hands out channels.
+  `mac` is the window: events come from `mac.next_event`. Read the `///` docs of what you call.
+- `priv fn Type.method` is visible only in its own file; `priv fn free_function` in the whole package.
+  Leave `priv` off a method that a sibling file calls.
 
 ## Blood in practice
 

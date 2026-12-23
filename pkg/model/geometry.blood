@@ -1,0 +1,296 @@
+/// Camera math and wire/arrow routing.
+///
+/// The camera maps world to screen as `screen = world * z + (x, y)`.
+namespace model
+
+/// Furthest the camera zooms out.
+pub const MIN_ZOOM: f64 = 0.04
+/// Furthest the camera zooms in.
+pub const MAX_ZOOM: f64 = 8.0
+
+/// Clamps a zoom factor to `MIN_ZOOM..=MAX_ZOOM` (a NaN zoom becomes 1).
+pub fn clamp_zoom(z: f64) -> f64 {
+    if z.is_nan() { return 1.0 }
+    std.f64.clamp(z, MIN_ZOOM, MAX_ZOOM)
+}
+
+/// Screen point to world point.
+pub fn to_world(camera: Camera, point: Point) -> Point {
+    Point.new((point.x - camera.x) / camera.z, (point.y - camera.y) / camera.z)
+}
+
+/// World point to screen point.
+pub fn to_screen(camera: Camera, point: Point) -> Point {
+    Point.new(point.x * camera.z + camera.x, point.y * camera.z + camera.y)
+}
+
+/// Zooms to `zoom` while keeping the world point under screen `point` fixed.
+pub fn zoom_at(camera: Camera, point: Point, zoom: f64) -> Camera {
+    let z: f64 = clamp_zoom(zoom)
+    let world: Point = to_world(camera, point)
+    Camera { x: point.x - world.x * z, y: point.y - world.y * z, z }
+}
+
+/// Smallest rectangle holding every rectangle, or `.None` for an empty slice.
+pub fn bounds(rects: [Rect]) -> Option<Rect> {
+    if rects.len() == 0 { return .None }
+    let first: Rect = rects[0]
+    let left: f64 = first.x
+    let top: f64 = first.y
+    let right: f64 = first.right()
+    let bottom: f64 = first.bottom()
+    for i in 1..rects.len() {
+        let rect: Rect = rects[i]
+        left = std.f64.min(left, rect.x)
+        top = std.f64.min(top, rect.y)
+        right = std.f64.max(right, rect.right())
+        bottom = std.f64.max(bottom, rect.bottom())
+    }
+    .Some(Rect.new(left, top, right - left, bottom - top))
+}
+
+/// Camera that centres `rect` in the viewport with `padding` on every side, never zooming in
+/// past `max_zoom`.
+pub fn fit(rect: Rect, viewport_w: f64, viewport_h: f64, padding: f64, max_zoom: f64) -> Camera {
+    let across: f64 = (viewport_w - padding * 2.0) / std.f64.max(rect.w, 1.0)
+    let down: f64 = (viewport_h - padding * 2.0) / std.f64.max(rect.h, 1.0)
+    let z: f64 = clamp_zoom(std.f64.min(std.f64.min(max_zoom, across), down))
+    let centre: Point = rect.center()
+    Camera { x: viewport_w / 2.0 - centre.x * z, y: viewport_h / 2.0 - centre.y * z, z }
+}
+
+/// How far to slide a span `start..end` so it sits inside `low..high`; 0 when it already does
+/// or cannot fit at all.
+priv fn slid(start: f64, end: f64, low: f64, high: f64) -> f64 {
+    if end - start > high - low {
+        0.0
+    } else if start < low {
+        low - start
+    } else if end > high {
+        high - end
+    } else {
+        0.0
+    }
+}
+
+/// Pans (never zooms) the camera just enough that `rect` is clear of the screen insets:
+/// `top`/`bottom` chrome and `side` margins. A rect too big to fit on an axis stays put on it.
+pub fn nudged(camera: Camera, vw: f64, vh: f64, rect: Rect, top: f64, bottom: f64, side: f64) -> Camera {
+    let left: f64 = rect.x * camera.z + camera.x
+    let upper: f64 = rect.y * camera.z + camera.y
+    Camera {
+        x: camera.x + slid(left, left + rect.w * camera.z, side, vw - side),
+        y: camera.y + slid(upper, upper + rect.h * camera.z, top, vh - bottom),
+        z: camera.z,
+    }
+}
+
+/// Zooms out to also show a freshly placed rect that landed off screen, or `.None` when it is
+/// already in view or showing it would shrink the view below 40% of the current zoom.
+pub fn widened(camera: Camera, vw: f64, vh: f64, fresh: Rect) -> Option<Camera> {
+    let seen: Rect = Rect.new(0.0 - camera.x / camera.z, 0.0 - camera.y / camera.z, vw / camera.z, vh / camera.z)
+    let edge: f64 = 28.0 / camera.z
+    let chrome: f64 = 110.0 / camera.z
+    let inside: bool = fresh.x >= seen.x + edge
+        && fresh.y >= seen.y + chrome / 2.0
+        && fresh.right() <= seen.right() - edge
+        && fresh.bottom() <= seen.bottom() - chrome
+    if inside { return .None }
+    let pair: [Rect; 2] = [seen, fresh]
+    let .Some(both) = bounds(pair) else { return .None }
+    let wider: Camera = fit(both, vw, vh, 96.0, camera.z)
+    if wider.z >= camera.z * 0.4 { .Some(wider) } else { .None }
+}
+
+/// Whether two rectangles overlap (touching edges do not count).
+pub fn intersects(a: Rect, b: Rect) -> bool {
+    a.x < b.right() && a.right() > b.x && a.y < b.bottom() && a.bottom() > b.y
+}
+
+/// One step of a wire path after its implicit move-to `start`.
+@derive(Copy, Eq)
+pub enum WireSegment {
+    LineTo(Point),
+    QuadTo { ctrl: Point, to: Point },
+}
+
+/// Where the segment ends.
+pub fn WireSegment.end(s: WireSegment) -> Point {
+    match s {
+        .LineTo(to) => to,
+        .QuadTo { to, .. } => to,
+    }
+}
+
+/// A routed wire or arrow: a path from `start` through `segments` to `end`, a `mid` point for a
+/// label or delete handle, and a three-point arrow head (`wing, tip, wing`).
+@derive(Eq)
+pub struct WirePath {
+    pub mid: Point,
+    pub start: Point,
+    pub end: Point,
+    pub segments: Vec<WireSegment>,
+    pub arrow_head: [Point; 3],
+}
+
+priv fn push_point(mut out: str, command: str, p: Point) {
+    out.push(command)
+    out.push(number(p.x))
+    out.push(",")
+    out.push(number(p.y))
+}
+
+/// The wire as an SVG path (`M…L…Q…`).
+pub fn WirePath.svg_path(w: WirePath) -> str {
+    let out: str = ""
+    push_point(mut out, "M", w.start)
+    for segment in w.segments {
+        match segment {
+            .LineTo(p) => push_point(mut out, "L", p),
+            .QuadTo { ctrl, to } => {
+                push_point(mut out, "Q", ctrl)
+                push_point(mut out, " ", to)
+            },
+        }
+    }
+    out
+}
+
+/// The arrow head as an SVG path.
+pub fn WirePath.svg_head(w: WirePath) -> str {
+    let out: str = ""
+    push_point(mut out, "M", w.arrow_head[0])
+    push_point(mut out, "L", w.arrow_head[1])
+    push_point(mut out, "L", w.arrow_head[2])
+    out
+}
+
+/// JavaScript `Math.sign`: 0 stays 0.
+priv fn sign(v: f64) -> f64 {
+    if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 }
+}
+
+/// How shown cards join, read left to right like a node graph: a wire from the right side of
+/// `from` into the left side of `to`, or, for a card that starts under `from`, down from under
+/// it and into that card's side. Wires that leave one card or reach one card each turn in a
+/// lane of their own (`lane` counts from the middle one, of `lanes`), so they fan out instead
+/// of running on top of each other. `.None` when the cards sit too close to route between.
+pub fn wire(from: Rect, to: Rect, lane: f64, lanes: u64, gap: f64) -> Option<WirePath> {
+    let end: Point = Point.new(to.x - gap, to.y + to.h / 2.0)
+    let arrow_head: [Point; 3] = [Point.new(end.x - 8.0, end.y - 4.0), end, Point.new(end.x - 8.0, end.y + 4.0)]
+    let start: Point = Point.new(from.right() + gap, from.y + from.h / 2.0)
+    let run: f64 = end.x - start.x
+    if run >= 24.0 {
+        let fall: f64 = end.y - start.y
+        let side: f64 = sign(fall)
+        let count: f64 = std.num.max(lanes, 1).to_f64()
+        let x: f64 = (start.x + end.x) / 2.0 - side * lane * std.f64.min(14.0, (run - 24.0) / count)
+        let turn: f64 = std.f64.min(std.f64.min(std.f64.min(12.0, std.f64.abs(fall) / 2.0), x - start.x), end.x - x)
+        let segments: Vec<WireSegment> = [
+            .LineTo(Point.new(x - turn, start.y)),
+            .QuadTo { ctrl: Point.new(x, start.y), to: Point.new(x, start.y + side * turn) },
+            .LineTo(Point.new(x, end.y - side * turn)),
+            .QuadTo { ctrl: Point.new(x, end.y), to: Point.new(x + turn, end.y) },
+            .LineTo(end),
+        ]
+        return .Some(WirePath {
+            mid: Point.new(x, (start.y + end.y) / 2.0),
+            start,
+            end,
+            segments,
+            arrow_head,
+        })
+    }
+    let x: f64 = from.x + 36.0
+    let turn: f64 = 14.0
+    if to.y < from.bottom() + 24.0 || end.x < x + turn + 12.0 { return .None }
+    let segments: Vec<WireSegment> = [
+        .LineTo(Point.new(x, end.y - turn)),
+        .QuadTo { ctrl: Point.new(x, end.y), to: Point.new(x + turn, end.y) },
+        .LineTo(end),
+    ]
+    .Some(WirePath {
+        mid: Point.new(x, end.y),
+        start: Point.new(x, from.bottom() + gap),
+        end,
+        segments,
+        arrow_head,
+    })
+}
+
+/// Where a ray from the centre of `rect` toward `toward` leaves the rect plus `gap`, and how
+/// far along the ray that is.
+priv fn leave_rect(rect: Rect, toward: Point, gap: f64) -> (Point, f64) {
+    let centre: Point = rect.center()
+    let dx: f64 = toward.x - centre.x
+    let dy: f64 = toward.y - centre.y
+    let length: f64 = std.f64.hypot(dx, dy)
+    if length == 0.0 { return (centre, 0.0) }
+    let tx: f64 = if dx != 0.0 { (rect.w / 2.0 + gap) / std.f64.abs(dx) } else { infinity() }
+    let ty: f64 = if dy != 0.0 { (rect.h / 2.0 + gap) / std.f64.abs(dy) } else { infinity() }
+    let t: f64 = std.f64.min(tx, ty)
+    (Point.new(centre.x + dx * t, centre.y + dy * t), t * length)
+}
+
+priv fn infinity() -> f64 { std.f64.from_bits(0x7ff0_0000_0000_0000) }
+
+priv fn wing_at(end: Point, angle: f64) -> Point {
+    Point.new(end.x - 9.0 * std.f64.cos(angle), end.y - 9.0 * std.f64.sin(angle))
+}
+
+priv fn straight(from: Rect, target: Point, to_point: Point, to_reach: f64, gap: f64) -> Option<WirePath> {
+    let centre: Point = from.center()
+    let (start, start_reach) = leave_rect(from, target, gap)
+    let length: f64 = std.f64.hypot(target.x - centre.x, target.y - centre.y)
+    if start_reach + to_reach >= length - 4.0 { return .None }
+    let end: Point = to_point
+    let angle: f64 = std.f64.atan2(end.y - start.y, end.x - start.x)
+    let segments: Vec<WireSegment> = [.LineTo(end)]
+    .Some(WirePath {
+        mid: Point.new((start.x + end.x) / 2.0, (start.y + end.y) / 2.0),
+        start,
+        end,
+        segments,
+        arrow_head: [wing_at(end, angle + 0.42), end, wing_at(end, angle - 0.42)],
+    })
+}
+
+/// A straight arrow between the edges of two rects, aimed centre to centre. `.None` when the
+/// rects overlap or nearly touch.
+pub fn arrow(from: Rect, to: Rect, gap: f64) -> Option<WirePath> {
+    let target: Point = to.center()
+    let (end, reach) = leave_rect(to, from.center(), gap)
+    straight(from, target, end, reach, gap)
+}
+
+/// A straight arrow from the edge of a rect to a point (e.g. while dragging a new connection).
+pub fn arrow_to_point(from: Rect, to: Point, gap: f64) -> Option<WirePath> {
+    straight(from, to, to, 0.0, gap)
+}
+
+priv fn within(card: Card, area: Card) -> bool {
+    let c: Point = card.rect().center()
+    c.x >= area.x && c.x <= area.x + area.w && c.y >= area.y && c.y <= area.y + area.h
+}
+
+/// Every named area on the board with the ids of the cards whose centres sit inside it.
+pub fn areas(board: Board) -> Vec<AreaInfo> {
+    let out: Vec<AreaInfo> = []
+    for area in board.cards {
+        if !(area.kind is .Area) { continue }
+        let inside: Vec<str> = []
+        for card in board.cards {
+            if card.id != area.id && within(card, area) { inside.push(card.id.clone()) }
+        }
+        out.push(AreaInfo {
+            id: area.id.clone(),
+            name: area.title.clone() ?? "",
+            x: area.x,
+            y: area.y,
+            w: area.w,
+            h: area.h,
+            cards: inside,
+        })
+    }
+    out
+}

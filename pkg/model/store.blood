@@ -1,0 +1,343 @@
+/// Atomic `board.json` persistence. Every operation of `operations.blood` exists here too: it
+/// loads the project's board, applies the change, and saves only when something changed.
+namespace model
+
+/// A save that removes at least this many cards keeps the board it replaces as a snapshot.
+pub const SNAPSHOT_AFTER_LOSING: u64 = 3
+/// How many snapshots each project keeps; the oldest go first.
+pub const SNAPSHOTS_KEPT: u64 = 20
+
+/// Told of every save, after it is on disk (e.g. to broadcast over SSE).
+pub shareable service StoreListener default StoreListener.Silent {
+    fn saved(project: str, board: Board);
+}
+
+pub layer StoreListener.Silent: StoreListener {
+    fn saved(project: str, board: Board) {}
+}
+
+/// Projects on disk: `<root>/projects/<project>/board.json` plus a `media/` folder.
+///
+/// Writes are atomic (a sibling temp file, flushed, then renamed over `board.json`) and every
+/// read-modify-write holds an advisory lock on `<root>/locks/<project>.lock`, so parallel
+/// requests, and a second process on the same data folder, never lose each other's edits.
+///
+/// A save that removes `SNAPSHOT_AFTER_LOSING` cards or more, or the last card, first keeps the
+/// board it replaces in `<project>/backups/board-<unix ms>.json`.
+@derive(Eq, Show)
+pub struct Store {
+    priv folder: str,
+}
+
+pub fn Store.new(root: str) -> Store { Store { folder: root.clone() } }
+
+pub fn Store.root(s: Store) -> str { s.folder.clone() }
+
+/// `<root>/projects/<project>`.
+pub fn Store.project_dir(s: Store, project: str) -> str fails { ModelError } {
+    std.path.join(std.path.join(s.folder, "projects"), safe_name(project)?)
+}
+
+/// `<root>/projects/<project>/board.json`.
+pub fn Store.board_path(s: Store, project: str) -> str fails { ModelError } {
+    std.path.join(s.project_dir(project)?, "board.json")
+}
+
+/// `<root>/projects/<project>/media`, created when missing.
+pub fn Store.media_dir(s: Store, project: str) -> str needs { std.sys.Fs } fails { ModelError } {
+    let dir: str = std.path.join(s.project_dir(project)?, "media")
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        e => fail ModelError.Io(e),
+    }
+    dir
+}
+
+/// The project's board; an empty board when it has never been saved.
+pub fn Store.get(s: Store, project: str) -> Board needs { std.sys.Fs } fails { ModelError } {
+    let file: str = s.board_path(project)?
+    let text: str = try {
+        std.sys.Fs.read_text(file)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .NotFound { return Board.default() }
+            fail ModelError.IoAt { path: file.clone(), source: std.sys.IoError { kind, path } }
+        },
+        std.Malformed { .. } => fail ModelError.IoAt {
+            path: file.clone(),
+            source: std.sys.IoError { kind: .Invalid, path: file.clone() },
+        },
+    }
+    try {
+        std.json.decode<Board>(text)?
+    } catch {
+        bad => fail ModelError.Json(bad),
+    }
+}
+
+/// Atomically replaces the project's `board.json`.
+pub fn Store.save(s: Store, project: str, board: Board)
+    needs { std.sys.Fs, std.sys.Clock, StoreListener } fails { ModelError } {
+    let lock: Option<std.os.Fd> = lock_project(s.folder, project)
+    defer unlock(move lock)
+    // A board that cannot be read is replaced without a snapshot.
+    let before: Result<Board, ModelError> = try s.get(project)
+    let snapshot: bool = match before {
+        .Ok(old) => loses_many_cards(old, board),
+        .Err(_) => false,
+    }
+    write_board(s, project, board, snapshot)?
+}
+
+/// The snapshots kept for the project, oldest first. See `Store`.
+pub fn Store.snapshots(s: Store, project: str) -> Vec<str> needs { std.sys.Fs } fails { ModelError } {
+    snapshot_files(std.path.join(s.project_dir(project)?, "backups"))
+}
+
+/// Loads the board, applies `change` under the store lock, and saves only when the board
+/// actually changed. A failed change leaves `board.json` untouched.
+pub fn Store.transact<T>(s: Store, project: str, change: (mut Board) -> T fails E) -> T
+    needs { std.sys.Fs, std.sys.Clock, StoreListener } fails { ModelError, E } {
+    let lock: Option<std.os.Fd> = lock_project(s.folder, project)
+    defer unlock(move lock)
+    let before: Board = s.get(project)?
+    let board: Board = before.clone()
+    let out: T = change(mut board)?
+    if board != before { write_board(s, project, board, loses_many_cards(before, board))? }
+    out
+}
+
+/// Holds other processes and threads that share this data folder out of a read-modify-write.
+/// Best effort: a folder where the lock file cannot be made is used without one.
+priv fn lock_project(root: str, project: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    let checked: Result<str, ModelError> = try safe_name(project)
+    let .Ok(name) = checked else { return .None }
+    let dir: str = std.path.join(root, "locks")
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        .Some(locked_file(std.path.join(dir, "${name}.lock"))?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn locked_file(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+    let locked: Result<(), std.sys.IoError> = try std.sys.Fs.lock(fd, .Exclusive)
+    if locked is .Err(e) {
+        std.sys.close_quiet(move fd)
+        fail e
+    }
+    fd
+}
+
+/// Closing the descriptor releases its lock.
+priv fn unlock(move lock: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match move lock {
+        .Some(fd) => std.sys.close_quiet(move fd),
+        .None => {},
+    }
+}
+
+/// True when saving `after` over `before` drops enough cards to be worth a snapshot.
+priv fn loses_many_cards(before: Board, after: Board) -> bool {
+    let kept: Set<str> = Set.new()
+    for card in after.cards { let _ = kept.insert(card.id.clone()) }
+    let lost: u64 = 0
+    for card in before.cards {
+        if !kept.contains(card.id) { lost += 1 }
+    }
+    lost >= SNAPSHOT_AFTER_LOSING || (lost > 0 && after.cards.len() == 0)
+}
+
+priv fn write_board(s: Store, project: str, board: Board, snapshot: bool)
+    needs { std.sys.Fs, std.sys.Clock, StoreListener } fails { ModelError } {
+    let dir: str = s.project_dir(project)?
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        e => fail ModelError.IoAt { path: dir.clone(), source: e },
+    }
+    let file: str = std.path.join(dir, "board.json")
+    if snapshot { keep_snapshot(dir, file) }
+    let text: str = std.json.encode_pretty(board)
+    text.push("\n")
+    try {
+        std.sys.Fs.write_durable(file, text, .Stable)?
+    } catch {
+        e => fail ModelError.IoAt { path: file.clone(), source: e },
+    }
+    StoreListener.saved(project, board)
+}
+
+/// Keeps the current `board.json` under `backups/` before it is replaced. Best effort: a
+/// snapshot that cannot be made never stops the save.
+priv fn keep_snapshot(dir: str, file: str) needs { std.sys.Fs, std.sys.Clock } {
+    let backups: str = std.path.join(dir, "backups")
+    if !is_file(file) { return }
+    try {
+        std.sys.Fs.make_dir_all(backups)?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    let stamp: str = "${now_ms()}"
+    while stamp.len() < 13 { stamp = "0${stamp}" }
+    let target: str = std.path.join(backups, "board-${stamp}.json")
+    let again: u64 = 1
+    while path_exists(target) {
+        target = std.path.join(backups, "board-${stamp}-${again}.json")
+        again += 1
+    }
+    if !link_or_copy(file, target) { return }
+    let files: Vec<str> = snapshot_files(backups)
+    let extra: u64 = if files.len() > SNAPSHOTS_KEPT { files.len() - SNAPSHOTS_KEPT } else { 0 }
+    for i in 0..extra {
+        // A snapshot that cannot be removed is one too many, not a failed save.
+        let _ = try std.sys.Fs.remove(files[i])
+    }
+}
+
+priv fn link_or_copy(from: str, to: str) -> bool needs { std.sys.Fs } {
+    let linked: Result<(), std.sys.IoError> =
+        try std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))
+    if linked is .Ok(_) { return true }
+    try {
+        let _ = std.sys.Fs.copy_file(from, to)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn snapshot_files(backups: str) -> Vec<str> needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    for entry in entries_of(backups) {
+        if entry.name.starts_with("board-") && entry.name.ends_with(".json") {
+            files.push(std.path.join(backups, entry.name))
+        }
+    }
+    files.sort()
+    files
+}
+
+/// What is in `dir`; nothing when it cannot be listed.
+priv fn entries_of(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.list_lossless(dir)?.entries
+    } catch {
+        std.sys.IoError { .. } => [],
+    }
+}
+
+/// The kind of what `path` leads to, links followed.
+priv fn kind_of(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } { kind_of(path) is .Some(.File) }
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } { kind_of(path) is .Some(.Dir) }
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } { kind_of(path) is .Some(_) }
+
+/// See `Board.room`.
+pub fn Store.room(s: Store, project: str, area_name: str, size: (f64, f64)) -> Point
+    needs { std.sys.Fs, std.sys.Clock, StoreListener } fails { ModelError } {
+    s.transact(project, { mut board => board.room(area_name, size)? })?
+}
+
+/// See `Board.add_card`.
+pub fn Store.add_card(s: Store, project: str, input: CardAddInput, agent: Option<str>) -> Card
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, StoreListener } fails { ModelError } {
+    s.transact(project, { mut board => board.add_card(input, agent)? })?
+}
+
+/// See `Board.update_card`.
+pub fn Store.update_card(s: Store, project: str, patch: CardUpdate, agent: Option<str>) -> Card
+    needs { std.sys.Fs, std.sys.Clock, StoreListener } fails { ModelError } {
+    s.transact(project, { mut board => board.update_card(patch, agent)? })?
+}
+
+/// See `Board.delete_cards`.
+pub fn Store.delete_cards(s: Store, project: str, ids: [str], kind: Option<CardKind>) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Clock, StoreListener } fails { ModelError } {
+    s.transact(project, { mut board => board.delete_cards(ids, kind) })?
+}
+
+/// See `Board.connect`.
+pub fn Store.connect(s: Store, project: str, from_id_or_code: str, to_id_or_code: str) -> Edge
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, StoreListener } fails { ModelError } {
+    s.transact(project, { mut board => board.connect(from_id_or_code, to_id_or_code)? })?
+}
+
+/// See `Board.disconnect`.
+pub fn Store.disconnect(s: Store, project: str, edge_id: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock, StoreListener } fails { ModelError } {
+    s.transact(project, { mut board => board.disconnect(edge_id) })?
+}
+
+/// See `Board.restore`; returns what was restored.
+pub fn Store.restore(s: Store, project: str, cards: [Card], edges: [Edge], replace: bool, unlink: [str]) -> Board
+    needs { std.sys.Fs, std.sys.Clock, StoreListener } fails { ModelError } {
+    s.transact(project, { mut board => board.restore(cards, edges, replace, unlink) })?
+}
+
+/// See `Board.draw_sketch`.
+pub fn Store.draw_sketch(s: Store, project: str, input: DrawInput, agent: Option<str>) -> DrawResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, StoreListener } fails { ModelError } {
+    s.transact(project, { mut board => board.draw_sketch(input, agent)? })?
+}
+
+/// See `Board.sync_artboards`. Saves only when something changed.
+pub fn Store.sync_artboards(s: Store, project: str, entries: [ArtboardEntry]) -> Vec<Card>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, StoreListener } fails { ModelError } {
+    s.transact(project, { mut board => board.sync_artboards(entries) })?
+}
+
+/// See `extract_mentions`.
+pub fn Store.mentions(s: Store, project: str, agent: Option<str>, include_done: bool) -> Vec<Mention>
+    needs { std.sys.Fs } fails { ModelError } {
+    extract_mentions(s.get(project)?, agent, include_done)
+}
+
+/// See `claim_open_mentions`.
+pub fn Store.claim_mentions(s: Store, project: str, agent: str) -> Vec<Mention>
+    needs { std.sys.Fs, std.sys.Clock, StoreListener } fails { ModelError } {
+    s.transact(project, { mut board => claim_open_mentions(mut board, agent) })?
+}
+
+/// See `mark_answered` (`mention.done`).
+pub fn Store.mark_answered(s: Store, project: str, card_id_or_code: str, agent: str) -> Card
+    needs { std.sys.Fs, std.sys.Clock, StoreListener } fails { ModelError } {
+    s.transact(project, { mut board => model.mark_answered(mut board, card_id_or_code, agent)? })?
+}
+
+/// `mention.reply`: marks the tag answered and puts the answer in a note right of the note it
+/// answers, wired from it. Returns the answer note.
+pub fn Store.reply_mention(s: Store, project: str, card_id_or_code: str, text: str, agent: str) -> Card
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, StoreListener } fails { ModelError } {
+    s.transact(project, { mut board => answer(mut board, card_id_or_code, text, agent)? })?
+}
+
+priv fn answer(mut board: Board, card_id_or_code: str, text: str, agent: str) -> Card
+    needs { std.sys.Random } fails { ModelError } {
+    let note: Card = mark_answered(mut board, card_id_or_code, agent)?
+    let reply: CardAddInput = CardAddInput.new(.Note)
+    reply.text = .Some(text.clone())
+    reply.after = .Some(note.id.clone())
+    // Right of the note is where an answer goes. When that is taken (a note pinned under an
+    // artboard in a row of them), the nearest free side of the note, not the first clear place
+    // far down that column.
+    let level: Rect = Rect.new(note.x + note.w + LINKED_GAP, note.y, note.w, note.h)
+    if placement(board, level) != Point.new(level.x, level.y)
+        && near_part(board, note, note.rect(), (note.w, note.h)) is .Some(at) {
+        reply.x = .Some(at.x)
+        reply.y = .Some(at.y)
+    }
+    board.add_card(reply, .Some(agent.clone()))?
+}

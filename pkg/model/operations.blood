@@ -1,0 +1,664 @@
+/// In-memory board operations. `Store` wraps each in an atomic load → apply → save.
+namespace model
+
+/// Room between the edge of an area and what an agent puts in it.
+pub const AREA_INSET: f64 = 32.0
+/// Room above an area's box for the tab that carries its name.
+pub const AREA_TAB: f64 = 34.0
+/// Artboards synced from disk are laid out this many across.
+pub const ARTBOARD_COLUMNS: u64 = 4
+/// Space between synced artboards (room for each card's title header).
+pub const ARTBOARD_GAP: f64 = 64.0
+
+/// A project or file name made only of ASCII letters, digits, `_` and `-`.
+pub fn safe_name(name: str) -> str fails { ModelError } {
+    let ok: bool = name.len() > 0
+    for i in 0..name.len() {
+        let b: u8 = name.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_' || b == '-') { ok = false }
+    }
+    if !ok { fail ModelError.InvalidName(name.clone()) }
+    name.clone()
+}
+
+priv fn lookup_card(board: Board, id_or_code: str) -> Option<u64> {
+    if board.card_index(id_or_code) is .Some(at) { return .Some(at) }
+    for i in 0..board.cards.len() {
+        if board.cards[i].code is .Some(code) && std.text.eq_ignore_ascii_case(code, id_or_code) { return .Some(i) }
+    }
+    artboard_index_by_file(board, id_or_code)
+}
+
+/// Index of the card named the way people and agents name it: by id, by the code on its
+/// face (any case), or, for an artboard, by its file (`02-landing.html`, `deck/02-landing.html`
+/// or the whole path) when only one artboard on the board is that file.
+pub fn card_index(board: Board, id_or_code: str) -> u64 fails { ModelError } {
+    let .Some(at) = lookup_card(board, id_or_code) else { fail card_not_found(board, id_or_code) }
+    at
+}
+
+/// The one artboard whose file path ends with `file`, compared a whole path component at a
+/// time, so `landing.html` does not name `02-landing.html`.
+priv fn artboard_index_by_file(board: Board, file: str) -> Option<u64> {
+    let wanted: str = trimmed(file)
+    if file_name_of(wanted) is .None { return .None }
+    let tail: Vec<str> = parts(wanted)
+    let found: Option<u64> = .None
+    for i in 0..board.cards.len() {
+        let .Some(path) = board.cards[i].html_path else { continue }
+        if !parts_end_with(parts(path), tail) { continue }
+        if found is .Some(_) { return .None }
+        found = .Some(i)
+    }
+    found
+}
+
+/// The error for a name no card answers to, with the names that would have worked.
+priv fn card_not_found(board: Board, name: str) -> ModelError {
+    let shown: u64 = 24
+    let named: Vec<str> = []
+    for card in board.cards {
+        let .Some(code) = card.code else { continue }
+        let entry: str = code.clone()
+        if card.html_path is .Some(path) && file_name_of(path) is .Some(file) { entry.push(" (${file})") }
+        named.push(entry)
+    }
+    let known: str = if named.len() == 0 {
+        "It has no cards with a code yet."
+    } else if named.len() > shown {
+        "Cards here: ${std.text.join(named.slice(0, shown), ", ")} and ${named.len() - shown} more."
+    } else {
+        "Cards here: ${std.text.join(named, ", ")}."
+    }
+    ModelError.CardNotFound { name: name.clone(), known }
+}
+
+/// The card with this id, with this code on its face (any case), or showing this file.
+pub fn find_card(board: Board, id_or_code: str) -> view Card from { board } fails { ModelError } {
+    let at: u64 = card_index(board, id_or_code)?
+    board.cards[at]
+}
+
+priv fn area_index(board: Board, id_or_name: str) -> u64 fails { ModelError } {
+    for i in 0..board.cards.len() {
+        if board.cards[i].kind is .Area && board.cards[i].id == id_or_name { return i }
+    }
+    let wanted: str = lowercase(trimmed(id_or_name))
+    for i in 0..board.cards.len() {
+        if board.cards[i].kind is .Area && board.cards[i].title is .Some(title) && lowercase(trimmed(title)) == wanted {
+            return i
+        }
+    }
+    let names: Vec<str> = []
+    for card in board.cards {
+        if card.kind is .Area && card.title is .Some(title) { names.push(title.clone()) }
+    }
+    let known: str = if names.len() == 0 { "It has no areas yet" } else { "Its areas: ${std.text.join(names, ", ")}" }
+    fail ModelError.AreaNotFound { name: id_or_name.clone(), known }
+}
+
+/// The area with this id, or with this name (trimmed, any case).
+pub fn find_area(board: Board, id_or_name: str) -> view Card from { board } fails { ModelError } {
+    let at: u64 = area_index(board, id_or_name)?
+    board.cards[at]
+}
+
+priv fn kind_name(kind: CardKind) -> str {
+    match kind {
+        .Artboard => "artboard",
+        .Image => "image",
+        .Note => "note",
+        .Idea => "idea",
+        .Shape => "shape",
+        .Ink => "drawing",
+        .Text => "text",
+        .Area => "area",
+    }
+}
+
+/// Whether an arrow may join `from` and `to` (both ids of cards on the board).
+priv fn check_link(board: Board, from: str, to: str) fails { ModelError } {
+    if from == to { fail ModelError.SelfLoop }
+    check_link_end(board, from)?
+    check_link_end(board, to)?
+}
+
+priv fn check_link_end(board: Board, id: str) fails { ModelError } {
+    let .Some(at) = board.card_index(id) else { fail card_not_found(board, id) }
+    check_endpoint(board.cards[at])?
+}
+
+priv fn check_endpoint(card: Card) fails { ModelError } {
+    if card.kind is .Ink { fail ModelError.InvalidEdge("Drawings cannot be connected") }
+    if card.kind is .Area { fail ModelError.InvalidEdge("Areas cannot be connected") }
+}
+
+/// Default size of a new card of `kind` that says none of its own.
+priv fn default_size(input: CardAddInput) -> (f64, f64) {
+    match input.kind {
+        .Artboard => artboard_frame(input.viewport ?? [1920, 1080]),
+        .Image => (320.0, 240.0),
+        .Area => (640.0, 400.0),
+        .Ink => ink_size(input),
+        // 20 px type: a line is 28 tall and a character about 11 wide. The app refits the
+        // width to the real glyphs when the text is next edited.
+        .Text => text_size(input.text.clone() ?? ""),
+        _ => DEFAULT_CARD_SIZE,
+    }
+}
+
+priv fn ink_size(input: CardAddInput) -> (f64, f64) {
+    if input.points is .Some(points) && points.len() >= 2 {
+        let w: f64 = 1.0
+        let h: f64 = 1.0
+        for i in 0..points.len() {
+            if i % 2 == 0 { w = std.f64.max(w, points[i]) } else { h = std.f64.max(h, points[i]) }
+        }
+        return (w, h)
+    }
+    DEFAULT_CARD_SIZE
+}
+
+priv fn text_size(text: str) -> (f64, f64) {
+    let longest: u64 = 0
+    let lines: u64 = 0
+    for line in text.lines() {
+        let count: u64 = 0
+        for _ in line.chars() { count += 1 }
+        longest = std.num.max(longest, count)
+        lines += 1
+    }
+    (std.num.max(longest, 1).to_f64() * 11.0, std.num.max(lines, 1).to_f64() * 28.0)
+}
+
+/// Where a box of `size` goes in the area (id or name): clear of what is already in it.
+/// The area grows to hold the box, and whatever lay beyond an edge that moved shifts out
+/// by as much, so nothing ends up under the grown area.
+pub fn Board.room(mut b: Board, area: str, size: (f64, f64)) -> Point fails { ModelError } {
+    let area_at: u64 = area_index(b, area)?
+    let area_id: str = b.cards[area_at].id.clone()
+    let inside: Set<str> = Set.new()
+    for info in areas(b) {
+        if info.id != area_id { continue }
+        for id in info.cards { let _ = inside.insert(id.clone()) }
+        break
+    }
+    let held: Board = Board {}
+    for card in b.cards {
+        if inside.contains(card.id) { held.cards.push(card.clone()) }
+    }
+    let space: Rect = b.cards[area_at].rect()
+    let at: Point = placement(held, Rect.new(space.x + AREA_INSET, space.y + AREA_INSET, size.0, size.1))
+    let w: f64 = std.f64.max(at.x + size.0 + AREA_INSET - space.right(), 0.0)
+    let h: f64 = std.f64.max(at.y + size.1 + AREA_INSET - space.bottom(), 0.0)
+    for card in mut b.cards {
+        if card.id == area_id || inside.contains(card.id) { continue }
+        let across: bool = card.x < space.right() + w && card.x + card.w > space.x
+        let along: bool = card.y < space.bottom() + h && card.y + card.h > space.y
+        if across && card.y >= space.bottom() {
+            card.y += h
+        } else if along && card.x >= space.right() {
+            card.x += w
+        }
+    }
+    b.cards[area_at].w += w
+    b.cards[area_at].h += h
+    at
+}
+
+/// Adds a card where `CardAddInput` says, wired from `after` when given, and returns it.
+pub fn Board.add_card(mut b: Board, input: CardAddInput, agent: Option<str>) -> Card
+    needs { std.sys.Random } fails { ModelError } {
+    let source: Option<Card> = .None
+    if input.after is .Some(name) {
+        let at: u64 = card_index(b, name)?
+        check_endpoint(b.cards[at])?
+        if input.kind is .Ink | .Area {
+            fail ModelError.InvalidEdge("A new ${kind_name(input.kind)} cannot follow a card")
+        }
+        source = .Some(b.cards[at].clone())
+    }
+    let size: (f64, f64) = if source is .Some(from) && from.kind == input.kind { (from.w, from.h) } else { default_size(input) }
+    let w: f64 = input.w ?? size.0
+    let h: f64 = input.h ?? size.1
+    let free: bool = input.x is .None && input.y is .None
+    let drawn: bool = (input.exact || input.kind.is_floating()) && !free
+    let at: Point = Point.new(0.0, 0.0)
+    if input.in_area is .Some(area) && source is .None && free {
+        at = b.room(area, (w, h))?
+    } else if drawn && input.x is .Some(x) && input.y is .Some(y) {
+        at = Point.new(x, y)
+    } else if source is .Some(from) && free {
+        // The source was found above, so there is always a place beside it.
+        at = make_room_beside(mut b, from.id, (w, h)) ?? Point.new(ORIGIN, ORIGIN)
+    } else if !free {
+        at = placement(b, Rect.new(input.x ?? ORIGIN, input.y ?? ORIGIN, w, h))
+    } else {
+        at = auto_placement(b, (w, h))
+    }
+    let card: Card = Card.new(input.kind, Rect.new(at.x, at.y, w, h))
+    card.title = input.title.clone()
+    card.text = input.text.clone()
+    card.code = input.code.clone()
+    card.group = input.group.clone()
+    card.html_path = input.html_path.clone()
+    card.viewport = input.viewport
+    card.order = input.order
+    card.image = input.image.clone()
+    card.revision = input.revision.clone()
+    card.pin = input.pin.clone()
+    card.points = input.points.clone()
+    card.ink = input.ink
+    card.color = input.color
+    card.figure = input.figure
+    card.fill = input.fill
+    card.updated_by = agent.clone()
+    if source is .Some(from) { b.edges.push(Edge.new(from.id, card.id)) }
+    if card.kind is .Artboard && card.html_path is .Some(path) { include_artboard(mut b, path) }
+    b.cards.push(card.clone())
+    card
+}
+
+/// Applies every field the patch sets to the card (`patch.id` is an id or code). A new
+/// artboard viewport without a new height keeps the card's width and takes the viewport's
+/// aspect ratio.
+pub fn Board.update_card(mut b: Board, patch: CardUpdate, agent: Option<str>) -> Card fails { ModelError } {
+    let index: u64 = card_index(b, patch.id)?
+    let card: Card = b.cards[index].clone()
+    if patch.x is .Some(value) { card.x = value }
+    if patch.y is .Some(value) { card.y = value }
+    if patch.w is .Some(value) { card.w = value }
+    if patch.h is .Some(value) { card.h = value }
+    if patch.title is .Some(value) { card.title = .Some(value.clone()) }
+    if patch.text is .Some(value) { card.text = .Some(value.clone()) }
+    if patch.html_path is .Some(value) { card.html_path = .Some(value.clone()) }
+    if patch.viewport is .Some(value) { card.viewport = .Some(value) }
+    if patch.order is .Some(value) { card.order = .Some(value) }
+    if patch.image is .Some(value) { card.image = .Some(value.clone()) }
+    if patch.revision is .Some(value) { card.revision = .Some(value.clone()) }
+    if patch.pin is .Some(value) { card.pin = .Some(value.clone()) }
+    if patch.color is .Some(value) { card.color = .Some(value) }
+    if patch.fill is .Some(value) { card.fill = .Some(value) }
+    if patch.points is .Some(value) { card.points = .Some(value.clone()) }
+    if patch.viewport is .Some(viewport) && card.kind is .Artboard && patch.h is .None && viewport[0] > 0 {
+        card.h = std.f64.round(card.w * viewport[1].to_f64() / viewport[0].to_f64())
+    }
+    if agent is .Some(name) { card.updated_by = .Some(name.clone()) }
+    b.cards[index] = card.clone()
+    if card.kind is .Artboard && card.html_path is .Some(path) { include_artboard(mut b, path) }
+    card
+}
+
+/// Deletes the cards named in `ids` (ids or codes; unknown names are skipped) that are of
+/// `kind` when given, or every card of `kind` when `ids` is empty, with their arrows.
+/// Returns the deleted ids. With no ids and no kind nothing is deleted.
+pub fn Board.delete_cards(mut b: Board, ids: [str], kind: Option<CardKind>) -> Vec<str> {
+    let gone: Vec<str> = []
+    if ids.len() == 0 && kind is .None { return gone }
+    let named: Set<str> = Set.new()
+    for name in ids {
+        if lookup_card(b, name) is .Some(at) { let _ = named.insert(b.cards[at].id.clone()) }
+    }
+    let set: Set<str> = Set.new()
+    let removed_artboards: Vec<str> = []
+    for card in b.cards {
+        if ids.len() != 0 && !named.contains(card.id) { continue }
+        if kind is .Some(wanted) && card.kind != wanted { continue }
+        gone.push(card.id.clone())
+        let _ = set.insert(card.id.clone())
+    }
+    for card in b.cards {
+        if set.contains(card.id) && card.kind is .Artboard && card.html_path is .Some(path) {
+            removed_artboards.push(path.clone())
+        }
+    }
+    b.cards.retain({ card => !set.contains(card.id) })
+    b.edges.retain({ edge => !set.contains(edge.from) && !set.contains(edge.to) })
+    for path in removed_artboards {
+        let still_present: bool = false
+        for card in b.cards {
+            if card.kind is .Artboard && card.html_path is .Some(other) && other == path { still_present = true }
+        }
+        if !still_present { exclude_artboard(mut b, path) }
+    }
+    gone
+}
+
+priv fn edge_between(b: Board, from: str, to: str) -> Option<u64> {
+    for i in 0..b.edges.len() {
+        if b.edges[i].from == from && b.edges[i].to == to { return .Some(i) }
+    }
+    .None
+}
+
+/// Wires `from` to `to` (ids or codes). Idempotent: an existing arrow between them is
+/// returned as is. Refuses self-loops, drawings and areas.
+pub fn Board.connect(mut b: Board, from: str, to: str) -> Edge needs { std.sys.Random } fails { ModelError } {
+    let from_at: u64 = card_index(b, from)?
+    let to_at: u64 = card_index(b, to)?
+    let from_id: str = b.cards[from_at].id.clone()
+    let to_id: str = b.cards[to_at].id.clone()
+    if edge_between(b, from_id, to_id) is .Some(at) { return b.edges[at].clone() }
+    check_link(b, from_id, to_id)?
+    let edge: Edge = Edge.new(from_id, to_id)
+    b.edges.push(edge.clone())
+    edge
+}
+
+/// Removes the arrow with this id; `false` when there was none.
+pub fn Board.disconnect(mut b: Board, edge_id: str) -> bool {
+    let before: u64 = b.edges.len()
+    b.edges.retain({ edge => edge.id != edge_id })
+    b.edges.len() != before
+}
+
+priv fn can_link(b: Board, from: str, to: str) -> bool {
+    let checked: Result<(), ModelError> = try check_link(b, from, to)
+    checked is .Ok(_)
+}
+
+/// Puts cards and arrows back (undo of a delete, paste, import). Cards already on the board
+/// are kept unless `replace`; arrows in `unlink` are removed first; arrows are added once
+/// both ends exist and only when no arrow joins the same cards. Returns what was restored.
+pub fn Board.restore(mut b: Board, cards: [Card], edges: [Edge], replace: bool, unlink: [str]) -> Board {
+    let unlinked: Set<str> = Set.new()
+    for id in unlink { let _ = unlinked.insert(id.clone()) }
+    b.edges.retain({ edge => !unlinked.contains(edge.id) })
+    let present: Set<str> = Set.new()
+    for card in b.cards { let _ = present.insert(card.id.clone()) }
+    let incoming: Vec<Card> = []
+    let slot: Map<str, u64> = Map.new()
+    for card in cards {
+        if !replace && present.contains(card.id) { continue }
+        if slot.lookup(card.id) is .Some(i) {
+            incoming[i] = card.clone()
+        } else {
+            slot.insert(card.id.clone(), incoming.len())
+            incoming.push(card.clone())
+        }
+    }
+    for card in mut b.cards {
+        if slot.lookup(card.id) is .Some(i) { card = incoming[i].clone() }
+    }
+    for card in incoming {
+        if !present.contains(card.id) { b.cards.push(card.clone()) }
+    }
+    for card in incoming {
+        if card.kind is .Artboard && card.html_path is .Some(path) { include_artboard(mut b, path) }
+    }
+    let restored: Vec<Edge> = []
+    let waiting: Vec<Edge> = []
+    for edge in edges { waiting.push(edge.clone()) }
+    loop (placed: bool = true) {
+        if !placed { break }
+        let still: Vec<Edge> = []
+        let any: bool = false
+        for edge in waiting {
+            let known: bool = edge_between(b, edge.from, edge.to) is .Some(_)
+            for e in b.edges {
+                if e.id == edge.id { known = true }
+            }
+            if known { continue }
+            if !can_link(b, edge.from, edge.to) {
+                still.push(edge.clone())
+                continue
+            }
+            b.edges.push(edge.clone())
+            restored.push(edge.clone())
+            any = true
+        }
+        waiting = still
+        continue(any)
+    }
+    Board { cards: incoming, edges: restored }
+}
+
+priv fn item_box(item: DrawItem) -> Option<Rect> {
+    match item {
+        .Shape { x, y, w, h, .. } => .Some(Rect.new(x, y, w ?? DEFAULT_CARD_SIZE.0, h ?? DEFAULT_CARD_SIZE.1)),
+        .Note { x, y, w, h, .. } => .Some(Rect.new(x, y, w ?? DEFAULT_CARD_SIZE.0, h ?? DEFAULT_CARD_SIZE.1)),
+        .Arrow(_) => .None,
+    }
+}
+
+priv fn item_ref(item: DrawItem) -> Option<str> {
+    match item {
+        .Shape { reference, .. } => reference.clone(),
+        .Note { reference, .. } => reference.clone(),
+        .Arrow(_) => .None,
+    }
+}
+
+priv fn item_card(item: DrawItem, dx: f64, dy: f64) -> Option<CardAddInput> {
+    match item {
+        .Shape { shape, label, x, y, w, h, color, fill, .. } => .Some(CardAddInput {
+            kind: .Shape,
+            figure: .Some(shape),
+            title: label.clone(),
+            color,
+            fill,
+            w,
+            h,
+            x: .Some(x + dx),
+            y: .Some(y + dy),
+            exact: true,
+        }),
+        .Note { note, title, x, y, w, h, .. } => .Some(CardAddInput {
+            kind: .Note,
+            text: .Some(note.clone()),
+            title: title.clone(),
+            w,
+            h,
+            x: .Some(x + dx),
+            y: .Some(y + dy),
+            exact: true,
+        }),
+        .Arrow(_) => .None,
+    }
+}
+
+priv fn check_sketch(b: Board, input: DrawInput) fails { ModelError } {
+    if input.section is .Some(_) && input.in_area is .Some(_) {
+        fail ModelError.InvalidInput("Give section to make a new area, or in to draw in one, not both")
+    }
+    let refs: Set<str> = Set.new()
+    for item in input.items {
+        if item_ref(item) is .Some(name) && !refs.insert(name.clone()) {
+            fail ModelError.InvalidInput("Two items use the ref ${name}")
+        }
+    }
+    for item in input.items {
+        match item {
+            .Arrow(ends) => {
+                if ends[0] == ends[1] { fail ModelError.SelfLoop }
+                for i in 0..2 {
+                    if refs.contains(ends[i]) { continue }
+                    let at: u64 = card_index(b, ends[i])?
+                    if b.cards[at].kind is .Area { fail ModelError.InvalidEdge("An arrow cannot end at an area") }
+                    if b.cards[at].kind is .Ink { fail ModelError.InvalidEdge("An arrow cannot end at a drawing") }
+                }
+            },
+            _ => {},
+        }
+    }
+    if input.in_area is .Some(area) { let _ = area_index(b, area)? }
+}
+
+/// An agent sketch in one call: labelled shapes, notes, and arrows between them (by
+/// `ref`) or to cards already on the board, optionally wrapped in a new named area
+/// (`section`) or drawn into an existing one (`in`).
+pub fn Board.draw_sketch(mut b: Board, input: DrawInput, agent: Option<str>) -> DrawResult
+    needs { std.sys.Random } fails { ModelError } {
+    check_sketch(b, input)?
+    let boxes: Vec<Rect> = []
+    for item in input.items {
+        if item_box(item) is .Some(r) { boxes.push(r) }
+    }
+    let left: f64 = 0.0
+    let top: f64 = 0.0
+    let right: f64 = 0.0
+    let bottom: f64 = 0.0
+    for r in boxes {
+        left = std.f64.min(left, r.x)
+        top = std.f64.min(top, r.y)
+        right = std.f64.max(right, r.right())
+        bottom = std.f64.max(bottom, r.bottom())
+    }
+    let w: f64 = right - left
+    let h: f64 = bottom - top
+    let pad: f64 = if input.section is .Some(_) { AREA_INSET } else { 0.0 }
+    let lift: f64 = if input.section is .Some(_) { AREA_TAB } else { 0.0 }
+    let origin: Point = Point.new(0.0, 0.0)
+    if input.in_area is .Some(area) {
+        origin = b.room(area, (w, h))?
+    } else if input.x is .Some(_) || input.y is .Some(_) {
+        origin = Point.new(input.x ?? ORIGIN, input.y ?? ORIGIN)
+    } else {
+        let at: Point = placement(b, Rect.new(ORIGIN, ORIGIN, w + pad * 2.0, h + pad * 2.0 + lift))
+        origin = Point.new(at.x + pad, at.y + pad + lift)
+    }
+    let dx: f64 = origin.x - left
+    let dy: f64 = origin.y - top
+    let result: DrawResult = DrawResult.default()
+    if input.section is .Some(section) && boxes.len() != 0 {
+        let area: CardAddInput = CardAddInput {
+            kind: .Area,
+            title: .Some(section.clone()),
+            x: .Some(origin.x - pad),
+            y: .Some(origin.y - pad),
+            w: .Some(w + pad * 2.0),
+            h: .Some(h + pad * 2.0),
+            exact: true,
+        }
+        result.cards.push(b.add_card(area, agent)?)
+    }
+    let named: Map<str, str> = Map.new()
+    for item in input.items {
+        let .Some(add) = item_card(item, dx, dy) else { continue }
+        let card: Card = b.add_card(add, agent)?
+        if item_ref(item) is .Some(name) { named.insert(name.clone(), card.id.clone()) }
+        result.cards.push(card)
+    }
+    for item in input.items {
+        match item {
+            .Arrow(ends) => {
+                let from: str = named.lookup(ends[0]) ?? ends[0].clone()
+                let to: str = named.lookup(ends[1]) ?? ends[1].clone()
+                let edge: Edge = b.connect(from, to)?
+                if !result.edges.contains(edge) { result.edges.push(edge) }
+            },
+            _ => {},
+        }
+    }
+    result
+}
+
+priv fn artboard_at(b: Board, html_path: str) -> Option<u64> {
+    for i in 0..b.cards.len() {
+        if b.cards[i].kind is .Artboard && b.cards[i].html_path is .Some(path) && path == html_path { return .Some(i) }
+    }
+    .None
+}
+
+priv fn entry_title(entry: ArtboardEntry) -> str {
+    entry.title.clone() ?? file_stem(entry.html_path)
+}
+
+/// Mirrors `.html` files on disk as artboard cards, idempotently. A file that already has
+/// a card keeps its position and width (the person may have arranged it); its viewport,
+/// revision and order follow the entry, and its title is filled only when it has none.
+/// Paths listed in `excluded_artboards` (artboard cards explicitly removed from the board)
+/// are skipped until re-added, repointed, or restored. New included files arrive as one
+/// sheet (codes `NA`, `NB`, …) in a grid clear of everything else. Returns one card per
+/// distinct included entry path, in entry order.
+pub fn Board.sync_artboards(mut b: Board, entries: [ArtboardEntry]) -> Vec<Card> needs { std.sys.Random } {
+    let seen: Set<str> = Set.new()
+    let distinct: Vec<u64> = []
+    for i in 0..entries.len() {
+        if seen.insert(entries[i].html_path.clone()) { distinct.push(i) }
+    }
+    let ids: Vec<Option<str>> = []
+    let fresh: Vec<u64> = []
+    let slots: Vec<u64> = []
+    for slot in 0..distinct.len() {
+        let e: u64 = distinct[slot]
+        let .Some(at) = artboard_at(b, entries[e].html_path) else {
+            ids.push(.None)
+            if !b.is_artboard_excluded(entries[e].html_path) {
+                fresh.push(e)
+                slots.push(slot)
+            }
+            continue
+        }
+        if b.cards[at].title is .None { b.cards[at].title = .Some(entry_title(entries[e])) }
+        if entries[e].viewport is .Some(viewport) && !(b.cards[at].viewport is .Some(old) && old == viewport) {
+            b.cards[at].viewport = .Some(viewport)
+            if viewport[0] > 0 {
+                b.cards[at].h = std.f64.round(b.cards[at].w * viewport[1].to_f64() / viewport[0].to_f64())
+            }
+        }
+        if entries[e].revision is .Some(_) { b.cards[at].revision = entries[e].revision.clone() }
+        if entries[e].order is .Some(_) { b.cards[at].order = entries[e].order }
+        ids.push(.Some(b.cards[at].id.clone()))
+    }
+    if fresh.len() != 0 {
+        let frames: Vec<(f64, f64)> = []
+        let cell_w: f64 = 0.0
+        let cell_h: f64 = 0.0
+        for e in fresh {
+            let frame: (f64, f64) = artboard_frame(entries[e].viewport ?? [1920, 1080])
+            cell_w = std.f64.max(cell_w, frame.0)
+            cell_h = std.f64.max(cell_h, frame.1)
+            frames.push(frame)
+        }
+        // The first artboards on a board are laid out as one grid. Later ones carry on
+        // the rows already there, one at a time.
+        let has_artboards: bool = false
+        for c in b.cards {
+            if c.kind is .Artboard { has_artboards = true }
+        }
+        let grid: Vec<Point> = if has_artboards {
+            []
+        } else {
+            artboard_grid_positions(b, fresh.len(), cell_w, cell_h, ARTBOARD_COLUMNS, ARTBOARD_GAP)
+        }
+        let number: u32 = next_sheet_number(b)
+        let group: Option<str> = if fresh.len() > 1 { .Some(fresh_id()) } else { .None }
+        for index in 0..fresh.len() {
+            let e: u64 = fresh[index]
+            let frame: (f64, f64) = frames[index]
+            let spot: Point = if index < grid.len() {
+                grid[index]
+            } else {
+                artboard_row_position(b, frame, ARTBOARD_COLUMNS, ARTBOARD_GAP)
+            }
+            let card: Card = Card.new(.Artboard, Rect.new(spot.x, spot.y, frame.0, frame.1))
+            card.title = .Some(entry_title(entries[e]))
+            card.html_path = .Some(entries[e].html_path.clone())
+            card.viewport = entries[e].viewport
+            card.revision = entries[e].revision.clone()
+            card.order = entries[e].order
+            card.code = .Some(sheet_code(number, index))
+            card.group = group.clone()
+            ids[slots[index]] = .Some(card.id.clone())
+            b.cards.push(card)
+        }
+    }
+    let out: Vec<Card> = []
+    for id in ids {
+        if id is .Some(found) && b.card_index(found) is .Some(at) { out.push(b.cards[at].clone()) }
+    }
+    out
+}
+
+/// See `find_card`.
+pub fn Board.find_card(b: Board, id_or_code: str) -> view Card from { b } fails { ModelError } {
+    let at: u64 = card_index(b, id_or_code)?
+    b.cards[at]
+}
+
+/// See `find_area`.
+pub fn Board.find_area(b: Board, id_or_name: str) -> view Card from { b } fails { ModelError } {
+    let at: u64 = area_index(b, id_or_name)?
+    b.cards[at]
+}

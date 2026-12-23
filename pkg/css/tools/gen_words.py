@@ -205,7 +205,6 @@ font-width font-stretch
 -webkit-text-emphasis-color text-emphasis-color
 -webkit-text-emphasis-position text-emphasis-position
 -webkit-text-decoration-skip-ink text-decoration-skip-ink
-line-clamp -webkit-line-clamp
 -webkit-background-clip background-clip
 -webkit-background-origin background-origin
 -webkit-background-size background-size

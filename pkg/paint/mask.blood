@@ -2,8 +2,8 @@
 namespace paint
 
 /// The rect of a mask that is one alpha gradient over the whole element: it needs no layer.
-priv fn simple_mask(cx: Cx, st: css.Style, f: Frame) -> Option<Tiles> {
-    if st.masks.len() != 1 { return .None }
+priv fn simple_mask(cx: Cx, id: u32, st: css.Style, f: Frame) -> Option<Tiles> {
+    if st.masks.len() != 1 || box_of(cx, id).kind == .Inline { return .None }
     let l = st.masks[0]
     if l.mask_mode == .Luminance || l.clip == .NoClip || l.clip == .Text || !(l.image is .Gradient(_)) { return .None }
     let clip = area_rect(f, l.clip)
@@ -17,7 +17,7 @@ priv fn simple_mask(cx: Cx, st: css.Style, f: Frame) -> Option<Tiles> {
 /// Draws the mask over the element, whose layer is open. `ink` is where anything can be.
 priv fn apply_masks(cx: Cx, c: sk.Canvas, mut fonts: txt.Fonts, id: u32, st: css.Style, f: Frame, ink: layout.Rect) needs { sk.Lib } {
     let bounds = unite(ink, frame_rect(f))
-    if simple_mask(cx, st, f) is .Some(t) {
+    if simple_mask(cx, id, st, f) is .Some(t) {
         // The element is clipped to the mask's area already.
         if st.masks[0].image is .Gradient(g) {
             c.draw_rect(t.x, t.y, t.w, t.h, ink_paint(gradient_ink(cx.s, g, t.x, t.y, t.w, t.h), sk.DST_IN))
@@ -25,22 +25,14 @@ priv fn apply_masks(cx: Cx, c: sk.Canvas, mut fonts: txt.Fonts, id: u32, st: css
         return
     }
     c.save_layer_in(bounds.x, bounds.y, bounds.w, bounds.h, sk.Paint { blend: sk.DST_IN, ..sk.Paint.alpha(1.0) }, sk.NO_FILTER)
+    let pieces: Vec<(Frame, Frame)> = if box_of(cx, id).kind == .Inline { whole_pieces(cx, id) } else { [(f, f)] }
     let i = st.masks.len()
     let first = true
     while i > 0 {
         i -= 1
         let l = st.masks[i]
         if l.image is .None { continue }
-        let blend = if first {
-            sk.SRC_OVER
-        } else {
-            match st.masks[i].mask_op {
-                .Add => sk.SRC_OVER
-                .Subtract => sk.SRC_OUT
-                .Intersect => sk.SRC_IN
-                .Exclude => sk.XOR
-            }
-        }
+        let blend = mask_blend(l.mask_op, first)
         first = false
         let paint = sk.Paint { blend, ..sk.Paint.alpha(1.0) }
         if l.image is .Url(u) {
@@ -68,12 +60,59 @@ priv fn apply_masks(cx: Cx, c: sk.Canvas, mut fonts: txt.Fonts, id: u32, st: css
                 if !is_picture { continue }
             }
         }
-        if l.mask_mode == .Luminance { paint.color_filter = sk.ColorFilter.luma() }
-        let shape = if l.clip == .NoClip { rounded(bounds, NO_RADII) } else { area_shape(f, l.clip) }
-        let plain = blend == sk.SRC_OVER && l.mask_mode != .Luminance
-        if !plain { c.save_layer_in(bounds.x, bounds.y, bounds.w, bounds.h, paint, sk.NO_FILTER) }
-        draw_layer(cx, c, mut fonts, st, l, area_rect(f, l.origin), shape, sk.SRC_OVER)
-        if !plain { c.restore() }
+        let spots: Vec<Spot> = []
+        for p in pieces { spots.push(Spot { origin: area_rect(p.0, l.origin), shape: if l.clip == .NoClip { rounded(bounds, NO_RADII) } else { area_shape(p.1, l.clip) } }) }
+        mask_layer(cx, c, mut fonts, st, l, spots, bounds, paint)
     }
     c.restore()
+}
+
+/// Where a layer goes: what its positions are measured in, and what it covers.
+@derive(Copy)
+priv struct Spot {
+    origin: layout.Rect
+    shape: Contour
+}
+
+/// One layer, put on the ones below it as `paint` says.
+priv fn mask_layer(cx: Cx, c: sk.Canvas, mut fonts: txt.Fonts, st: css.Style, l: css.Layer, spots: Vec<Spot>, bounds: layout.Rect, how: sk.Paint) needs { sk.Lib } {
+    let paint = how
+    if l.mask_mode == .Luminance { paint.color_filter = sk.ColorFilter.luma() }
+    let plain = paint.blend == sk.SRC_OVER && l.mask_mode != .Luminance
+    if !plain { c.save_layer_in(bounds.x, bounds.y, bounds.w, bounds.h, paint, sk.NO_FILTER) }
+    for s in spots { draw_layer(cx, c, mut fonts, st, l, s.origin, s.shape, sk.SRC_OVER) }
+    if !plain { c.restore() }
+}
+priv fn mask_blend(op: css.MaskOp, first: bool) -> i32 {
+    if first { return sk.SRC_OVER }
+    match op {
+        .Add => sk.SRC_OVER
+        .Subtract => sk.SRC_OUT
+        .Intersect => sk.SRC_IN
+        .Exclude => sk.XOR
+    }
+}
+
+/// The mask of an element of a drawing, as it covers what it hides.
+priv fn drawn_mask(cx: Cx, c: sk.Canvas, mut fonts: txt.Fonts, st: css.Style, p: vg.MaskPlace) needs { sk.Lib } {
+    let all = layout.Rect { x: -1e5, y: -1e5, w: 2e5, h: 2e5 }
+    let i = st.masks.len()
+    let first = true
+    while i > 0 {
+        i -= 1
+        let l = st.masks[i]
+        if l.image is .None { continue }
+        let origin = drawn_area(p, l.origin)
+        let shape = rounded(if l.clip == .NoClip { all } else { drawn_area(p, l.clip) }, NO_RADII)
+        mask_layer(cx, c, mut fonts, st, l, [Spot { origin, shape }], all, sk.Paint { blend: mask_blend(l.mask_op, first), ..sk.Paint.alpha(1.0) })
+        first = false
+    }
+}
+priv fn drawn_area(p: vg.MaskPlace, a: css.Area) -> layout.Rect {
+    let r = match a {
+        .View => p.view
+        .Padding | .Content | .Fill => p.fill
+        _ => p.stroke
+    }
+    layout.Rect { x: r.x, y: r.y, w: r.w, h: r.h }
 }

@@ -340,6 +340,20 @@ for m in re.finditer(r"((?:case HB_SCRIPT_\w+:\s*)+)for \(buffer->idx = 0;(.*?)\
         rows += [(s, f, a, z) for s in scripts for f in firsts for a, z in seconds]
 emit("VOWEL_CONSTRAINTS", "u32", [x for r in sorted(rows) for x in r])
 
+# ---- Apple's feature types: tag, type, setting for on, setting for off
+ah = nocomment(text("hb-aat-layout.h"))
+AAT = {m[1]: int(m[2]) for m in re.finditer(r"HB_AAT_LAYOUT_FEATURE_(\w+)\s*=\s*(\d+)", ah)}
+
+
+def aat_value(x):
+    x = x.strip()
+    m = re.match(r"\(\w+\)\s*(\d+)$", x)
+    return int(m[1]) if m else AAT[x.replace("HB_AAT_LAYOUT_FEATURE_", "")]
+
+
+am = re.search(r"feature_mappings\[\] =\s*\{(.*?)\n\};", nocomment(text("hb-aat-layout.cc")), re.S)[1]
+emit("AAT_FEATURES", "u32", [v for m in re.finditer(r"\{(HB_TAG \([^)]*\)),([^}]*)\}", am) for v in [tag(m[1])] + [aat_value(x) for x in m[2].split(",")]])
+
 # ---- language tags
 tt = nocomment(text("hb-ot-tag-table.hh"))
 TAG = r"HB_TAG\([^)]*\)"

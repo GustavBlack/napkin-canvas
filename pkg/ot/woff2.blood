@@ -1,0 +1,310 @@
+/// WOFF2: a font whose tables are packed together with Brotli, `glyf` and `hmtx` in a form of their own.
+namespace ot
+
+/// The tags a WOFF2 file writes as a number.
+priv const W2_TAGS: [u8; 252] = b"cmapheadhheahmtxmaxpnameOS/2postcvt fpgmglyflocaprepCFF VORGEBDTEBLCgasphdmxkernLTSHPCLTVDMXvheavmtxBASEGDEFGPOSGSUBEBSCJSTFMATHCBDTCBLCCOLRCPALSVG sbixacntavarbdatblocbslncvarfdscfeatfmtxfvargvarhstyjustlcarmortmorxopbdproptrakZapfSilfGlatGlocFeatSill"
+/// The most the tables of one file may unpack to.
+priv const W2_MOST: u64 = 0x1000_0000
+priv const W_GLYF: u32 = 0x676c7966
+priv const W_LOCA: u32 = 0x6c6f6361
+priv const W_HMTX: u32 = 0x686d7478
+priv const W_HEAD: u32 = 0x68656164
+priv const W_HHEA: u32 = 0x68686561
+
+/// A place in some bytes; `bad` once it ran past their end.
+struct Cursor { at: u64, bad: bool = false }
+@inline
+@overflow(wrap)
+fn Cursor.byte(mut c: Cursor, d: [u8]) -> u32 {
+    if c.at >= d.len() { c.bad = true; return 0 }
+    c.at += 1
+    d[c.at - 1].to_u32()
+}
+@inline
+@overflow(wrap)
+fn Cursor.two(mut c: Cursor, d: [u8]) -> u32 { let a = c.byte(d); (a << 8) | c.byte(d) }
+/// A number of one to five bytes of seven bits.
+@overflow(wrap)
+fn Cursor.base128(mut c: Cursor, d: [u8]) -> u64 {
+    let v: u64 = 0
+    for i in 0..5 {
+        let b = c.byte(d)
+        if i == 0 && b == 0x80 { c.bad = true }
+        v = (v << 7) | (b & 0x7f).to_u64()
+        if (b & 0x80) == 0 { if v > 0xffff_ffff { c.bad = true }; return v }
+    }
+    c.bad = true
+    0
+}
+/// A number of one to three bytes.
+@inline
+@overflow(wrap)
+fn Cursor.short(mut c: Cursor, d: [u8]) -> u32 {
+    let b = c.byte(d)
+    if b < 253 { b } else if b == 253 { c.two(d) } else if b == 255 { c.byte(d) + 253 } else { c.byte(d) + 506 }
+}
+
+/// A table of the file: where it is in the unpacked bytes, and whether it is in a form of its own.
+@derive(Copy)
+struct Packed { tag: u32, at: u64, size: u64, turned: bool }
+
+/// How many fonts a WOFF2 file holds.
+fn woff2_count(d: [u8]) -> u32 {
+    if r32(d, 4) != 0x74746366 { return 1 }
+    match woff2_tables(d) { .Some(t) => { let c = Cursor { at: t.end + 4 }; c.short(d) }, .None => 0 }
+}
+struct Listed { tables: Vec<Packed>, end: u64, total: u64 }
+@overflow(wrap)
+priv fn woff2_tables(d: [u8]) -> Option<Listed> {
+    let c = Cursor { at: 48 }
+    let out = Listed { tables: [], end: 0, total: 0 }
+    for _ in 0..r16(d, 12) {
+        let flags = c.byte(d)
+        let k = (flags & 63).to_u64()
+        let tag = if k == 63 { let a = c.two(d); (a << 16) | c.two(d) } else { r32(W2_TAGS[0..252], k * 4) }
+        let size = c.base128(d)
+        let form = flags >> 6
+        let turned = if tag == W_GLYF || tag == W_LOCA { form != 3 } else { form != 0 }
+        if turned { size = c.base128(d) }
+        if c.bad || out.total + size > W2_MOST { return .None }
+        out.tables.push(Packed { tag, at: out.total, size, turned })
+        out.total += size
+    }
+    out.end = c.at
+    .Some(out)
+}
+
+/// Unpacks exactly `size` bytes. Some files count the zeros that fill up the last word.
+@overflow(wrap)
+priv fn unpack(d: [u8], size: u64) -> Option<Vec<u8>> {
+    for spare in 0..4u64 {
+        if spare > d.len() || (spare > 0 && d[d.len() - spare] != 0) { return .None }
+        let r = try brotli.decompress(d[0..d.len() - spare], size)
+        match r {
+            .Ok(v) => { if v.len() != size { return .None }; return .Some(v) },
+            .Err(e) => { if !(e is .TrailingGarbage) { return .None } },
+        }
+    }
+    .None
+}
+
+/// Font `face` of a WOFF2 file as an ordinary font file.
+@overflow(wrap)
+fn unwrap_woff2(d: [u8], face: u32) -> Option<Vec<u8>> {
+    let l = match woff2_tables(d) { .Some(l) => l, .None => return .None }
+    let flavor = r32(d, 4)
+    let c = Cursor { at: l.end }
+    let mine: Vec<Packed> = []
+    if flavor == 0x74746366 {
+        c.at += 4
+        let fonts = c.short(d)
+        if face >= fonts { return .None }
+        for i in 0..fonts {
+            let n = c.short(d)
+            let own = (c.two(d) << 16) | c.two(d)
+            if i == face { flavor = own }
+            for _ in 0..n {
+                let k = c.short(d).to_u64()
+                if c.bad || k >= l.tables.len() { return .None }
+                if i == face { mine.push(l.tables[k]) }
+            }
+        }
+    } else {
+        if face != 0 { return .None }
+        for t in l.tables { mine.push(t) }
+    }
+    if c.bad || mine.is_empty() || mine.len() > 4096 { return .None }
+    let all = match unpack(cut(d, c.at, r32l(d, 20)), l.total) { .Some(v) => v, .None => return .None }
+
+    let glyphs = Glyphs { glyf: [], loca: [], left: [] }
+    let turned = false
+    for t in mine { if t.tag == W_GLYF && t.turned { turned = true; if !unpack_glyf(all[t.at..t.at + t.size], mut glyphs) { return .None } } }
+    let out: Vec<u8> = []
+    put32(mut out, flavor)
+    put16(mut out, mine.len().to_u32())
+    for _ in 0..3 { put16(mut out, 0) }
+    for _ in 0..mine.len() * 16 { out.push(0) }
+    let wide: u64 = 0
+    for t in mine { if t.tag == W_HHEA { wide = r16l(all.view_of(), t.at + 34) } }
+    for i in 0..mine.len() {
+        let t = mine[i]
+        let at = out.len()
+        let body = all[t.at..t.at + t.size]
+        if t.tag == W_GLYF && t.turned { put_bytes(mut out, glyphs.glyf.view_of()) } else if t.tag == W_LOCA && turned {
+            for x in glyphs.loca { put32(mut out, x) }
+        } else if t.tag == W_HMTX && t.turned {
+            if !turned || !unpack_hmtx(body, wide, glyphs.left, mut out) { return .None }
+        } else {
+            put_bytes(mut out, body)
+            // The places of the glyphs are written long.
+            if t.tag == W_HEAD && turned && t.size >= 52 { out[at + 50] = 0; out[at + 51] = 1 }
+        }
+        let p = 12 + i * 16
+        set32(mut out, p, t.tag)
+        set32(mut out, p + 8, at.to_u32())
+        set32(mut out, p + 12, (out.len() - at).to_u32())
+        while (out.len() & 3) != 0 { out.push(0) }
+    }
+    .Some(out)
+}
+
+/// `glyf` and `loca` as they are made again, and the left edge of every glyph.
+struct Glyphs { glyf: Vec<u8>, loca: Vec<u32>, left: Vec<i32> }
+
+/// The streams of a turned `glyf`.
+struct Streams { contours: Cursor, points: Cursor, flags: Cursor, glyphs: Cursor, parts: Cursor, boxes: Cursor, code: Cursor }
+
+@overflow(wrap)
+priv fn unpack_glyf(d: [u8], mut out: Glyphs) -> bool {
+    let n = r16l(d, 4)
+    let ends: [u64; 8] = [36, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..7u64 { ends[i + 1] = ends[i] + r32l(d, 8 + i * 4) }
+    if d.len() < 36 || ends[7] > d.len() { return false }
+    let has_overlap = (r16(d, 2) & 1) != 0
+    let overlap = ends[7]
+    let boxed = ends[5]
+    if ends[5] + ((n + 31) >> 5) * 4 > ends[6] || (has_overlap && overlap + ((n + 7) >> 3) > d.len()) { return false }
+    let s = Streams {
+        contours: Cursor { at: ends[0] }, points: Cursor { at: ends[1] }, flags: Cursor { at: ends[2] }, glyphs: Cursor { at: ends[3] },
+        parts: Cursor { at: ends[4] }, boxes: Cursor { at: boxed + ((n + 31) >> 5) * 4 }, code: Cursor { at: ends[6] },
+    }
+    let hops: Vec<Hop> = []
+    for g in 0..n {
+        out.loca.push(out.glyf.len().to_u32())
+        let count = s.contours.two(d)
+        let bit = (d[boxed + (g >> 3)].to_u32() >> (7 - (g & 7)).to_u32()) & 1 != 0
+        if count == 0 { if bit { return false }; out.left.push(0); continue }
+        let start = out.glyf.len()
+        put16(mut out.glyf, count)
+        for _ in 0..4 { put16(mut out.glyf, if bit { s.boxes.two(d) } else { 0 }) }
+        if count == 0xffff {
+            if !bit { return false }
+            let coded = false
+            while true {
+                let from = s.parts.at
+                let flags = s.parts.two(d)
+                let size: u64 = 4 + (if (flags & 1) != 0 { 2 } else { 0 }) + (if (flags & 8) != 0 { 2 } else if (flags & 0x40) != 0 { 4 } else if (flags & 0x80) != 0 { 8 } else { 0 })
+                s.parts.at += size
+                if s.parts.at > ends[5] { return false }
+                put_bytes(mut out.glyf, d[from..from + size + 2])
+                if (flags & 0x100) != 0 { coded = true }
+                if (flags & 0x20) == 0 { break }
+            }
+            if coded && !copy_code(d, mut s, mut out.glyf) { return false }
+        } else {
+            let total: u64 = 0
+            for _ in 0..count {
+                total += s.points.short(d).to_u64()
+                put16(mut out.glyf, (total - 1).to_u32())
+            }
+            if s.points.bad || total == 0 || s.flags.at + total > d.len() { return false }
+            hops.clear()
+            for _ in 0..total { hops.push(next_hop(d, mut s)) }
+            if !copy_code(d, mut s, mut out.glyf) { return false }
+            let crossing = has_overlap && (d[overlap + (g >> 3)].to_u32() >> (7 - (g & 7)).to_u32()) & 1 != 0
+            put_points(hops, crossing, mut out.glyf)
+            if !bit { put_box(hops, start, mut out.glyf) }
+        }
+        out.left.push(i16_at(out.glyf.view_of(), start + 2))
+        while (out.glyf.len() & 3) != 0 { out.glyf.push(0) }
+        if s.contours.bad || s.points.bad || s.flags.bad || s.glyphs.bad || s.parts.bad || s.boxes.bad || s.code.bad { return false }
+        // No glyph needs more than the file could hold many times over.
+        if out.glyf.len() > W2_MOST { return false }
+    }
+    out.loca.push(out.glyf.len().to_u32())
+    true
+}
+@overflow(wrap)
+priv fn copy_code(d: [u8], mut s: Streams, mut out: Vec<u8>) -> bool {
+    let n = s.glyphs.short(d).to_u64()
+    if s.code.at + n > d.len() { return false }
+    put16(mut out, n.to_u32())
+    put_bytes(mut out, d[s.code.at..s.code.at + n])
+    s.code.at += n
+    true
+}
+
+/// How far a point is from the one before it.
+@derive(Copy)
+struct Hop { x: i32, y: i32, on: bool }
+@overflow(wrap)
+priv fn next_hop(d: [u8], mut s: Streams) -> Hop {
+    let f = s.flags.byte(d)
+    let on = (f & 0x80) == 0
+    f &= 0x7f
+    let a = s.glyphs.byte(d)
+    let (x, y): (u32, u32) = (0, 0)
+    if f < 10 { y = ((f & 14) << 7) + a; return Hop { x: 0, y: signed(f, y), on } }
+    if f < 20 { x = (((f - 10) & 14) << 7) + a; return Hop { x: signed(f, x), y: 0, on } }
+    if f < 84 {
+        let b = f - 20
+        x = 1 + (b & 0x30) + (a >> 4)
+        y = 1 + ((b & 0x0c) << 2) + (a & 15)
+    } else if f < 120 {
+        let b = f - 84
+        x = 1 + ((b / 12) << 8) + a
+        y = 1 + (((b % 12) >> 2) << 8) + s.glyphs.byte(d)
+    } else if f < 124 {
+        let b = s.glyphs.byte(d)
+        x = (a << 4) + (b >> 4)
+        y = ((b & 15) << 8) + s.glyphs.byte(d)
+    } else {
+        x = (a << 8) + s.glyphs.byte(d)
+        y = s.glyphs.two(d)
+    }
+    Hop { x: signed(f, x), y: signed(f >> 1, y), on }
+}
+@inline
+@overflow(wrap)
+priv fn signed(flag: u32, v: u32) -> i32 { if (flag & 1) != 0 { v.to_i32() } else { -v.to_i32() } }
+
+@overflow(wrap)
+priv fn put_points(hops: Vec<Hop>, crossing: bool, mut out: Vec<u8>) {
+    let first = true
+    for p in hops {
+        let f: u32 = if p.on { 1 } else { 0 }
+        if first && crossing { f |= 0x40 }
+        first = false
+        if p.x == 0 { f |= 0x10 } else if p.x.abs() < 256 { f |= 2 + (if p.x > 0 { 0x10 } else { 0 }) }
+        if p.y == 0 { f |= 0x20 } else if p.y.abs() < 256 { f |= 4 + (if p.y > 0 { 0x20 } else { 0 }) }
+        out.push(f.to_u8())
+    }
+    for p in hops { put_way(p.x, mut out) }
+    for p in hops { put_way(p.y, mut out) }
+}
+@inline
+@overflow(wrap)
+priv fn put_way(v: i32, mut out: Vec<u8>) {
+    if v == 0 { return }
+    if v.abs() < 256 { out.push(v.abs().to_u8()) } else { put16(mut out, v.to_u32() & 0xffff) }
+}
+/// The box around the points, for a glyph whose file leaves it out.
+@overflow(wrap)
+priv fn put_box(hops: Vec<Hop>, start: u64, mut out: Vec<u8>) {
+    let (x, y): (i32, i32) = (0, 0)
+    let b: [i32; 4] = [0x7fffffff, 0x7fffffff, -0x7fffffff, -0x7fffffff]
+    for p in hops {
+        x += p.x
+        y += p.y
+        b = [std.num.min(b[0], x), std.num.min(b[1], y), std.num.max(b[2], x), std.num.max(b[3], y)]
+    }
+    for i in 0..4u64 { let v = b[i].to_u32(); out[start + 2 + i * 2] = (v >> 8).to_u8(); out[start + 3 + i * 2] = v.to_u8() }
+}
+
+/// `hmtx` without the bearings that are the left edges of the glyphs.
+@overflow(wrap)
+priv fn unpack_hmtx(d: [u8], wide: u64, left: Vec<i32>, mut out: Vec<u8>) -> bool {
+    let c = Cursor { at: 0 }
+    let flags = c.byte(d)
+    if wide == 0 || wide > left.len() || (flags & 3) == 0 { return false }
+    let bearings = 1 + wide * 2
+    for i in 0..left.len() {
+        if i < wide { put16(mut out, c.two(d)) }
+        let own = if i < wide { (flags & 1) == 0 } else { (flags & 2) == 0 }
+        // Of the two runs of bearings the first may be missing.
+        let at = bearings + (if i < wide { i } else if (flags & 1) == 0 { i } else { i - wide }) * 2
+        if own && at + 2 > d.len() { return false }
+        put16(mut out, if own { r16(d, at) } else { left[i].to_u32() & 0xffff })
+    }
+    !c.bad
+}

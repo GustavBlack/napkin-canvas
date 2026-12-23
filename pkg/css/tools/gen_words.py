@@ -94,6 +94,7 @@ bounding-box visiblepainted visiblefill visiblestroke painted
 aria-hidden on off each-line hanging inline-start inline-end block-start block-end small-caption alternate alternate-reverse
 last-baseline symbolic visiblestroke box fixed-position weight none-font
 loose over auto-phrase manual from-font under filled dot double-circle triangle sesame trim-start trim-end trim-both cap ex ideographic-ink cap-height ch-width ic-width ic-height ex-height light dark clone slice no-autospace space-all space-first inter-word inter-character distribute full-size-kana math-auto stylistic styleset character-variant swash ornaments annotation base-palette override-colors unicode
+avoid avoid-column avoid-page avoid-region recto verso always
 geometricprecision datetime-local textfield searchfield menulist menulist-button listbox progress-bar push-button square-button slider-horizontal base-select antialiased subpixel-antialiased scroll-state anchored block-size min-block-size max-block-size max-inline-size min-inline-size crispedges align clear wrap start text x-start x-end y-start y-end auto-flow border padding content separate ellipsis important infinite bgcolor face cellpadding cellspacing valign hspace vspace nowrap noshade rows cols bordercolor compact marginwidth marginheight frameborder value reversed checkbox radio submit reset range file summary tel email number password date month week time
 """.split()
 
@@ -139,6 +140,7 @@ perspective perspective-origin backface-visibility transform-style clip object-v
 offset-path offset-distance offset-rotate offset-anchor offset-position
 shape-outside shape-margin shape-image-threshold anchor-name anchor-scope position-anchor position-area
 column-count column-width column-fill column-span column-rule-width column-rule-style column-rule-color
+column-height column-wrap break-before break-after break-inside orphans! widows!
 content counter-reset counter-increment counter-set
 -webkit-box-orient -webkit-box-align -webkit-box-pack
 animation-name animation-duration animation-delay animation-iteration-count animation-direction animation-fill-mode animation-play-state animation-timing-function animation-timeline
@@ -192,6 +194,9 @@ border-block-end-color border-bottom-color
 overflow-inline overflow-x
 overflow-block overflow-y
 word-wrap overflow-wrap
+page-break-before break-before
+page-break-after break-after
+page-break-inside break-inside
 grid-gap gap
 grid-row-gap row-gap
 grid-column-gap column-gap
@@ -262,16 +267,16 @@ line-clamp -webkit-line-clamp
 
 # Properties Chrome has that change nothing here: valid in @supports, dropped otherwise.
 IGNORED = """
-align-tracks alignment-baseline animation-composition animation-range app-region break-after break-before break-inside buffered-rendering caret-color
+align-tracks alignment-baseline animation-composition animation-range app-region buffered-rendering caret-color
 caret-shape color-interpolation color-rendering
 cursor empty-cells field-sizing font-palette font-size-adjust font-synthesis font-synthesis-weight
 font-synthesis-style font-synthesis-small-caps font-variant-emoji forced-color-adjust hanging-punctuation hyphenate-character hyphenate-limit-chars
-hyphens initial-letter interactivity interpolate-size line-break mask-border mask-type math-depth math-shift math-style orphans overflow-anchor
-overscroll-behavior overscroll-behavior-x overscroll-behavior-y page page-break-after page-break-before page-break-inside
+hyphens initial-letter interactivity interpolate-size line-break mask-border mask-type math-depth math-shift math-style overflow-anchor
+overscroll-behavior overscroll-behavior-x overscroll-behavior-y page
 position-try print-color-adjust -webkit-print-color-adjust ruby-align ruby-position
 scroll-behavior scroll-margin scroll-margin-top scroll-margin-right scroll-margin-bottom scroll-margin-left scroll-padding scroll-padding-top scroll-padding-right scroll-padding-bottom scroll-padding-left scroll-snap-align scroll-snap-stop scroll-snap-type scroll-timeline scrollbar-color scrollbar-gutter scrollbar-width    shape-rendering speak
 text-box text-box-edge text-box-trim  text-decoration-skip text-emphasis text-emphasis-color text-emphasis-position text-emphasis-style  text-rendering text-size-adjust -webkit-text-size-adjust text-spacing-trim text-underline-position touch-action transform-box  transition transition-behavior transition-delay transition-duration transition-property transition-timing-function
-unicode-bidi user-select -webkit-user-select -webkit-user-drag -webkit-user-modify view-timeline view-transition-name widows  zoom -webkit-tap-highlight-color -webkit-locale
+unicode-bidi user-select -webkit-user-select -webkit-user-drag -webkit-user-modify view-timeline view-transition-name  zoom -webkit-tap-highlight-color -webkit-locale
 """.split()
 
 COLORS = """

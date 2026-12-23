@@ -10,6 +10,8 @@ This branch (`blood-rewrite`) replaces the Rust workspace in `crates/` with Bloo
 | `model` | `canvas-model` | - |
 | `src` | `canvas-html`: `source_map`, `patch`, `editor`, entities | `model` |
 | `sk` | `skia-safe`: C ABI over the prebuilt Skia m157 libraries (`pkg/sk/native`) | - |
+| `gfx` | value types of drawing (shapes, paints, shaders, filters), made to replace `sk`'s | - |
+| `ras` | Skia's raster half, in Blood; `rascmp` compares the two | `gfx` |
 | `dom` | `html5ever` / `blitz-html`: HTML parser and node tree | - |
 | `css` | `stylo` / `cssparser`: parser, selectors, cascade, computed values | `dom` |
 | `txt` | `parley`, `fontique`: font matching, shaping, bidi, line breaking, inline boxes | `css`, `sk` |
@@ -90,6 +92,21 @@ report and do the closest thing that works.
   Leave `priv` off a method that a sibling file calls.
 - Never name a source file `*_test.blood`, `*_tests.blood`, `*_spec.blood` or `tests.blood` unless it
   holds tests: `blood check` reads it, `blood build` leaves it out.
+
+## Writing modes in `layout`
+
+Every algorithm in `pkg/layout` works along lines: `x`, `w`, `fw`, `min_w` run along the lines of the box
+at hand, `y`, `h` across them, whatever the writing mode, and side 0 is the block's start. A property
+of a style is in the frame of `e.nd[id].facing`, so read sizes and edges from `e.st[id]` and
+`e.boxes[id].*_w`, never from `s.all[..].width` and the like. `layout` turns a box whose own lines run
+another way (`enter`, `leave`), `finish` turns every rect to the page (`settle`); see `turn.blood`.
+Code that only uses `Space`, `Out`, `e.st` and `e.boxes` needs nothing for vertical text. `Box.turn` tells
+the painter how lines run.
+
+Columns: cells and `strip` rects are in the frame of `strip_base(k)`, from its corner; `strip_page` and
+`strip_back` turn them to the page and back. A box whose `mode` is not its `outer` is whole in a strip, and
+what is in it goes by its border (`flow` stays `NONE`). `Piece.whole` is the rect of the unbroken box, so that
+pieces beside each other work like pieces below each other. `GapSet`s are in the frame of their container.
 
 ## Blood in practice
 

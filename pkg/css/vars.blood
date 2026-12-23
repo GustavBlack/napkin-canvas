@@ -159,10 +159,31 @@ priv fn settle(mut e: Eng, env: u32, i: u32, mut stack: Vec<u32>) {
     let _ = stack.try_pop()
     if ok && e.vars[i.to_u64()].state == .Busy {
         let r = keep_tokens(mut e.d, out)
+        // `var(--a, inherit)` comes to the keyword itself.
+        if out.len() == 1 && out[0].kind == .Ident && is_wide(out[0].word) {
+            settle_wide(mut e, env, i, out[0].word)
+            return
+        }
         e.vars[i.to_u64()] = Var { name: v.name, from: r.0, to: r.1, state: .Good }
     } else {
         e.vars[i.to_u64()].state = .Bad
     }
+}
+
+/// Variable `i` of environment `env` turned out to be a CSS-wide keyword.
+priv fn settle_wide(mut e: Eng, env: u32, i: u32, w: W) {
+    let name = e.vars[i.to_u64()].name
+    let r = registered(e.d, name)
+    let inherits = if r is .Some(k) { e.d.registered[k].inherits } else { true }
+    let up = e.envs[env.to_u64()].parent
+    let from = NONE
+    if w == .Inherit || (w != .Initial && inherits) {
+        from = if up == NONE { NONE } else { find_var(e, up, name) }
+    } else if r is .Some(k) && e.d.registered[k].has_initial {
+        e.vars[i.to_u64()] = Var { name, from: e.d.registered[k].from, to: e.d.registered[k].to, state: .Good }
+        return
+    }
+    e.vars[i.to_u64()] = if from == NONE { Var { name, from: 0, to: 0, state: .Bad } } else { e.vars[from.to_u64()] }
 }
 
 /// Stores tokens put together from several places, with their closers found again.
@@ -196,7 +217,7 @@ priv fn expand(mut e: Eng, env: u32, from: u32, to: u32, mut out: Vec<Tok>, mut 
     let i = from
     while i < to {
         let t = e.d.toks[i.to_u64()]
-        if t.kind != .Function || !(t.word is .Var | .Env) {
+        if !is_reference(t) {
             out.push(t)
             i += 1
             continue
@@ -232,6 +253,8 @@ priv fn expand(mut e: Eng, env: u32, from: u32, to: u32, mut out: Vec<Tok>, mut 
                 }
                 done = true
             }
+        } else if t.word == .Attr {
+            done = attr_tokens(mut e, name, close, comma, mut out)
         } else if e.d.toks[name.to_u64()].word is .SafeAreaInsetTop | .SafeAreaInsetRight | .SafeAreaInsetBottom | .SafeAreaInsetLeft {
             out.push(Tok { kind: .Dimension, flags: 0, ch: 0, word: .Px, start: 0, end: 0, num: 0.0, skip: 0 })
             done = true
@@ -248,7 +271,7 @@ priv fn expand(mut e: Eng, env: u32, from: u32, to: u32, mut out: Vec<Tok>, mut 
         if close + 1 < to {
             let next = e.d.toks[(close + 1).to_u64()]
             next.flags |= F_SPACE
-            if !(next.kind == .Function && (next.word is .Var | .Env)) && next.kind is .Ident | .Number | .Dimension | .Percent | .Function {
+            if !is_reference(next) && next.kind is .Ident | .Number | .Dimension | .Percent | .Function {
                 out.push(next)
                 i = close + 2
                 continue
@@ -257,6 +280,116 @@ priv fn expand(mut e: Eng, env: u32, from: u32, to: u32, mut out: Vec<Tok>, mut 
         i = close + 1
     }
     true
+}
+
+/// Puts in what `attr()` stands for: `from..comma` is its name and type, and `comma < close` when it
+/// says what to use instead.
+priv fn attr_tokens(mut e: Eng, from: u32, close: u32, comma: u32, mut out: Vec<Tok>) -> bool {
+    let old = (e.d.at, e.d.end)
+    e.d.at = from
+    e.d.end = std.num.min(comma, close)
+    let first = e.d.toks.len()
+    let ok = attr_value(mut e, comma < close, mut out)
+    if e.d.toks.len() > first + 100000 {
+        ok = false
+    }
+    e.d.at = old.0
+    e.d.end = old.1
+    ok
+}
+priv fn attr_value(mut e: Eng, has_other: bool, mut out: Vec<Tok>) -> bool {
+    let .Some(name) = attr_name(mut e.d) else { return false }
+    let value = NONE
+    for i in 0..e.attr_values.len() {
+        if e.d.attr_names[i] == name {
+            value = e.attr_values[i]
+        }
+    }
+    let kind = peek(e.d)
+    if done(e.d) || kind.word == .RawString {
+        if value == NONE && has_other {
+            return false
+        }
+        let text: str = if value == NONE { "" } else { e.d.names[value.to_u64()].clone() }
+        let at = stash(mut e.d, text)
+        out.push(Tok { kind: .Str, flags: 0, ch: 0, word: .Nil, start: at.0, end: at.1, num: 0.0, skip: 0 })
+        return true
+    }
+    if value == NONE {
+        return false
+    }
+    let text = e.d.names[value.to_u64()].clone()
+    if kind.kind == .Function {
+        let syntax = ""
+        let w = enter(mut e.d)
+        while !done(e.d) {
+            let t = peek(e.d)
+            if t.kind == .Delim {
+                let _ = syntax.push_scalar(t.ch.to_u32())
+            } else {
+                syntax.push(std.text.from_utf8_lossy(tok_text(e.d, t)))
+            }
+            e.d.at += 1
+        }
+        leave(mut e.d, w)
+        let r = tokenize(mut e.d, text)
+        e.d.at = r.0
+        e.d.end = r.1
+        // A page may not load what an attribute says, and references in it stay unread.
+        for i in r.0..r.1 {
+            let t = e.d.toks[i.to_u64()]
+            if t.kind is .Url || is_reference(t) || (t.kind == .Function && t.word is .Url | .Src | .Image | .ImageSet) {
+                return false
+            }
+        }
+        if (try check_value(e.d)) is .Err(_) || !fits_syntax(mut e.d, syntax) {
+            return false
+        }
+        for i in r.0..r.1 {
+            let t = e.d.toks[i.to_u64()]
+            out.push(t)
+        }
+        return true
+    }
+    let r = tokenize(mut e.d, text)
+    if r.1 != r.0 + 1 || e.d.toks[r.0.to_u64()].kind != .Number {
+        return false
+    }
+    let n = e.d.toks[r.0.to_u64()]
+    if is_delim(kind, '%') {
+        out.push(Tok { kind: .Percent, num: n.num / 100.0, ..n })
+    } else if kind.word == .Number {
+        out.push(n)
+    } else {
+        out.push(Tok { kind: .Dimension, word: kind.word, start: kind.start, end: kind.end, ..n })
+    }
+    true
+}
+/// Looks up what `attr()` needs of an element.
+priv fn see_attrs(mut e: Eng, t: dom.Tree, el: u32) {
+    if e.d.attr_names.len() == 0 {
+        return
+    }
+    let values: Vec<u32> = []
+    let key = ""
+    for i in 0..e.d.attr_names.len() {
+        let v = NONE
+        if attr_of(t, el, e.d.names[e.d.attr_names[i].to_u64()]) is .Some(x) {
+            v = intern(mut e.d, x)
+        }
+        key.push("$v ")
+        values.push(v)
+    }
+    e.attr_values = move values
+    e.attr_key = intern(mut e.d, key)
+}
+/// An attribute by the name a sheet gives it: HTML's are in lower case.
+priv fn attr_of(t: dom.Tree, el: u32, name: str) -> Option<str> {
+    if t.nodes[el.to_u64()].ns == .Html {
+        let lower = std.text.ascii_lower_str(name)
+        return if dom.Tree.attr(t, el, lower) is .Some(v) { .Some(v.to_owned()) } else { .None }
+    }
+    if dom.Tree.attr(t, el, name) is .Some(v) { .Some(v.to_owned()) } else { .None }
 }
 
 /// A registered property holds a value of its syntax, or else what it inherits or starts with.
@@ -353,7 +486,7 @@ priv fn fits_one(mut d: Db, s: str) -> bool {
 priv fn settle_pending(mut e: Eng, i: u32, p: u16, rtl: bool) -> V {
     let k = i.to_u64()
     let q = e.d.pending[k]
-    if q.memo_env != e.env {
+    if q.memo_env != e.env || q.memo_attrs != e.attr_key {
         let out: Vec<Tok> = []
         let stack: Vec<u32> = []
         let from = e.d.decls.len().to_u32()
@@ -371,6 +504,7 @@ priv fn settle_pending(mut e: Eng, i: u32, p: u16, rtl: bool) -> V {
             e.d.base = old.2
         }
         q.memo_env = e.env
+        q.memo_attrs = e.attr_key
         q.memo_from = from
         q.memo_to = e.d.decls.len().to_u32()
         e.d.pending[k] = q

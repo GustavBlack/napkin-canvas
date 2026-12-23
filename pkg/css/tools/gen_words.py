@@ -45,6 +45,7 @@ text-top text-bottom middle
 disc square decimal decimal-leading-zero lower-roman upper-roman lower-alpha upper-alpha lower-latin upper-latin lower-greek disclosure-open disclosure-closed inside outside
 rtl ltr
 underline overline line-through blink from-font skip-ink all
+system additive-symbols negative prefix suffix pad fallback cyclic numeric additive extends
 pixelated crisp-edges -webkit-optimize-contrast optimizespeed optimizequality smooth high-quality
 open-quote close-quote no-open-quote no-close-quote
 currentcolor transparent light dark only

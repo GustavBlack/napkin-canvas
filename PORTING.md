@@ -10,6 +10,8 @@ This branch (`blood-rewrite`) replaces the Rust workspace in `crates/` with Bloo
 | `model` | `canvas-model` | - |
 | `src` | `canvas-html`: `source_map`, `patch`, `editor`, entities | `model` |
 | `sk` | `skia-safe`: C ABI over the prebuilt Skia m157 libraries (`pkg/sk/native`) | - |
+| `gfx` | value types of drawing (shapes, paints, shaders, filters), made to replace `sk`'s | - |
+| `ras` | Skia's raster half, in Blood; `rascmp` compares the two | `gfx` |
 | `dom` | `html5ever` / `blitz-html`: HTML parser and node tree | - |
 | `css` | `stylo` / `cssparser`: parser, selectors, cascade, computed values | `dom` |
 | `txt` | `parley`, `fontique`: font matching, shaping, bidi, line breaking, inline boxes | `css`, `sk` |

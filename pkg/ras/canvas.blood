@@ -1,0 +1,155 @@
+/// A canvas that draws into its own memory: `sk.Surface` and the `sk.Canvas` on it in one value.
+namespace ras
+
+pub struct Canvas {
+    dev: Bitmap
+    m: Matrix
+    clip: IRect
+    scan: Scan
+    path: Path
+    pen: Stroker
+    dashed: Path
+}
+pub fn Canvas.new(w: i32, h: i32) -> Canvas {
+    let dev = Bitmap.new(w, h)
+    let clip = IRect { l: 0, t: 0, r: dev.w, b: dev.h }
+    Canvas { dev: move dev, m: Matrix {}, clip, scan: new_scan(), path: Path.new(), pen: new_stroker(), dashed: Path.new() }
+}
+/// Red, green, blue, alpha, not premultiplied: `sk.Surface.pixels`.
+pub fn Canvas.pixels(c: Canvas, x: i32, y: i32, w: i32, h: i32) -> Vec<u8> {
+    let o: Vec<u8> = []
+    for j in y..(y + h) {
+        for i in x..(x + w) {
+            let p = if i < 0 || j < 0 || i >= c.dev.w || j >= c.dev.h { 0u32 } else { unpremul(c.dev.px[row_at(c.dev, i, j)]) }
+            for k in 0..4u32 { o.push((p >> (8 * k)).to_u8()) }
+        }
+    }
+    o
+}
+priv fn unpremul(p: u32) -> u32 {
+    let a = p >> 24
+    if a == 255 || a == 0 { return if a == 0 { 0 } else { p } }
+    let k = 1.0 / (a.to_f32() * (1.0 / 255.0))
+    let o = a << 24
+    for i in 0..3u32 {
+        let v = ((p >> (8 * i)) & 255).to_f32() * (1.0 / 255.0) * k
+        o |= near_byte(fpin(v, 0.0, 1.0)) << (8 * i)
+    }
+    o
+}
+priv fn too_big(r: Rect) -> bool {
+    let k: f32 = SCALAR_MAX * 0.25
+    !(r.l > -k && r.t > -k && r.r < k && r.b < k)
+}
+priv fn solid_blitter(p: Paint) -> Blitter {
+    let c = color_u32(p.color)
+    let pm = premul(c)
+    Blitter { kind: if c >> 24 == 0 { B_NONE } else if c == 4278190080 { B_BLACK } else if c >> 24 == 255 { B_OPAQUE } else { B_COLOR }, pm, rgn: [] }
+}
+/// Strokes thinner than a pixel become hairlines of less alpha: the coverage, if so.
+priv fn as_hairline(p: Paint, m: Matrix) -> Option<f32> {
+    if p.style != STROKE { return .None }
+    if p.width == 0.0 { return .Some(1.0) }
+    if p.aa == 0 { return .None }
+    let a = fast_len(m.map_vector(pt(p.width, 0.0)))
+    let b = fast_len(m.map_vector(pt(0.0, p.width)))
+    if a <= 1.0 && b <= 1.0 { .Some(midpoint(a, b)) } else { .None }
+}
+priv fn fast_len(v: Point) -> f32 {
+    let x = fabs(v.x)
+    let y = fabs(v.y)
+    if x < y { y + x / 2.0 } else { x + y / 2.0 }
+}
+/// How many device pixels a unit of the matrix is, for the precision of strokes.
+priv fn stroke_scale(m: Matrix) -> f32 {
+    let x = plen(pt(m.sx, m.ky))
+    let y = plen(pt(m.kx, m.sy))
+    let s = fmax(x, y)
+    if finite(x) && finite(y) && s > 0.0 { s } else { 1.0 }
+}
+priv fn paint_dash(p: Paint) -> Option<Dash> {
+    if p.dash_on > 0.0 || p.dash_off > 0.0 { Dash.new([p.dash_on, p.dash_off], p.dash_phase) } else { .None }
+}
+/// Dashes and strokes `p` as the paint says, into `pen.outer`: skpathutils::FillPathWithPaint.
+/// True when the result is an outline to fill, false for a hairline.
+priv fn outline_path(mut pen: Stroker, mut dashed: Path, p: Path, paint: Paint, m: Matrix, cull: Option<Rect>) -> bool {
+    pen.outer.clear()
+    if !p_finite(p) { return false }
+    let fill = paint.style == STROKE_AND_FILL
+    let k = Stroke { width: if paint.style == FILL || (fill && paint.width == 0.0) { -1.0 } else { paint.width }, miter: paint.miter, cap: paint.cap, join: paint.join, fill: fill && paint.width != 0.0, scale: stroke_scale(m) }
+    let how = D_NONE
+    if paint_dash(paint) is .Some(dash) {
+        dashed.clear()
+        how = dash_path(p, dash, k, cull, mut dashed)
+    }
+    if k.width > 0.0 && how != D_DONE {
+        if how == D_LINES { stroke_path(mut pen, dashed, k) } else { stroke_path(mut pen, p, k) }
+    } else {
+        if how == D_NONE { transform_into(p, IDENTITY, mut pen.outer) } else { transform_into(dashed, IDENTITY, mut pen.outer) }
+        // Skia copies the path point by point here and forgets whether it was convex
+        pen.outer.convexity = CX_UNKNOWN
+    }
+    if !p_finite(pen.outer) {
+        pen.outer.clear()
+        return false
+    }
+    how == D_DONE || k.width != 0.0
+}
+/// `sk.Path.outline`
+pub fn Path.outline(p: Path, paint: Paint) -> Path {
+    let pen = new_stroker()
+    let dashed = Path.new()
+    let fill = outline_path(mut pen, mut dashed, p, paint, IDENTITY, .None)
+    let o = Path.new()
+    std.mem.swap(mut o, mut pen.outer)
+    o
+}
+/// A box around what the clip lets see, before the matrix.
+priv fn seen_box(c: Canvas) -> Option<Rect> {
+    if c.clip.is_empty() { return .None }
+    let .Some(i) = c.m.invert() else { return .None }
+    .Some(i.map_rect(c.clip.outset(1, 1).to_rect()))
+}
+pub fn Canvas.draw_path(mut c: Canvas, p: Path, paint: Paint) {
+    if p.is_empty() || c.clip.is_empty() { return }
+    let k = paint
+    if as_hairline(paint, c.m) is .Some(cover) {
+        if cover == 1.0 { k.width = 0.0 } else if fades_by_alpha(k.blend) {
+            let a = to_byte(k.color.a) * (cover * 256.0).to_u32() >> 8
+            k.color.a = a.to_f32() * (1.0 / 255.0)
+            k.width = 0.0
+        }
+    }
+    let fill = true
+    if k.style != FILL || k.dash_on > 0.0 || k.dash_off > 0.0 {
+        fill = outline_path(mut c.pen, mut c.dashed, p, k, c.m, seen_box(c))
+        transform_into(c.pen.outer, c.m, mut c.path)
+    } else { transform_into(p, c.m, mut c.path) }
+    if !p_finite(c.path) || too_big(loose_bounds(c.path)) { return }
+    let convex = resolve_convexity(mut c.path)
+    let b = solid_blitter(k)
+    if fill { fill_path_aa(mut c.scan, mut b, mut c.dev, c.path, convex, c.clip, false) } else { hair_path(mut b, mut c.dev, c.path, k.cap, c.clip, k.aa != 0) }
+}
+/// Blend modes for which less coverage is the same as less alpha.
+priv fn fades_by_alpha(mode: i32) -> bool { mode == 2 || mode == 3 || mode == 4 || mode == 8 || mode == 9 || mode == 11 || mode == 12 }
+/// Premultiplied in floats and rounded once, as the raster pipeline does.
+priv fn pack_premul(c: Color) -> u32 {
+    let a = fpin(c.a, 0.0, 1.0)
+    near_byte(a) << 24 | near_byte(fpin(c.b * c.a, 0.0, a)) << 16 | near_byte(fpin(c.g * c.a, 0.0, a)) << 8 | near_byte(fpin(c.r * c.a, 0.0, a))
+}
+priv fn near_byte(x: f32) -> u32 { std.f32.round_ties_even(x * 255.0).to_u32() }
+/// The canvas multiplies in plain floats, in SkM44's order; `Matrix.concat` is SkMatrix's way.
+priv fn concat44(a: Matrix, b: Matrix) -> Matrix {
+    Matrix {
+        sx: a.sx * b.sx + a.kx * b.ky, ky: a.ky * b.sx + a.sy * b.ky,
+        kx: a.sx * b.kx + a.kx * b.sy, sy: a.ky * b.kx + a.sy * b.sy,
+        tx: a.sx * b.tx + (a.kx * b.ty + a.tx), ty: a.ky * b.tx + (a.sy * b.ty + a.ty),
+    }
+}
+pub fn Canvas.concat(mut c: Canvas, m: Matrix) { if !m.is_identity() { c.m = concat44(c.m, m) } }
+pub fn Canvas.clear(mut c: Canvas, color: Color) {
+    // An opaque colour takes the way of 8 bit colours, as in Skia
+    let n = color_u32(color)
+    let k = if n >> 24 == 255 { premul(n) } else { pack_premul(color) }
+    fill_px(mut c.dev.px, k)
+}

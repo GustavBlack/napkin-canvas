@@ -1,0 +1,413 @@
+namespace dom
+
+/// Pops until the current node is an HTML element named `a`, `b` or `c`, a template or html.
+priv fn clear_back_to(mut p: Parser, a: u16, b: u16, c: u16) {
+    while !p.open.is_empty() {
+        let id = current(p)
+        let tag = p.tags[id.to_u64()]
+        let stop = tag == a || tag == b || tag == c || tag == T_TEMPLATE || tag == T_HTML
+        if stop && p.tree.nodes[id.to_u64()].ns is .Html {
+            break
+        }
+        pop(mut p)
+    }
+}
+
+priv fn to_table_context(mut p: Parser) {
+    clear_back_to(mut p, T_TABLE, T_TABLE, T_TABLE)
+}
+
+priv fn to_body_context(mut p: Parser) {
+    clear_back_to(mut p, T_TBODY, T_TFOOT, T_THEAD)
+}
+
+priv fn to_row_context(mut p: Parser) {
+    clear_back_to(mut p, T_TR, T_TR, T_TR)
+}
+
+/// The "anything else" rule of tables: body rules with foster parenting on.
+priv fn foster_in_body(mut p: Parser, mut t: Token) -> Flow {
+    p.foster = true
+    let flow = mode_in_body(mut p, mut t)
+    p.foster = false
+    flow
+}
+
+priv fn mode_in_table(mut p: Parser, mut t: Token) -> Flow {
+    match t.kind {
+        .Text | .Null => {
+            let id = current(p)
+            let tag = p.tags[id.to_u64()]
+            let in_table = tag == T_TABLE || tag == T_TBODY || tag == T_TEMPLATE || tag == T_TFOOT || tag == T_THEAD || tag == T_TR
+            if in_table && p.tree.nodes[id.to_u64()].ns is .Html {
+                p.table_text.clear()
+                p.table_text_solid = false
+                p.original = p.mode
+                p.mode = .InTableText
+                return .Again
+            }
+        }
+        .Comment => {
+            insert_comment(mut p, mut t, NONE)
+            return .Done
+        }
+        .Doctype => return .Done,
+        .StartTag => {
+            match t.tag {
+                T_CAPTION => {
+                    to_table_context(mut p)
+                    p.formatting.push(NONE)
+                    let _ = insert_html(mut p, mut t)
+                    p.mode = .InCaption
+                    return .Done
+                }
+                T_COLGROUP => {
+                    to_table_context(mut p)
+                    let _ = insert_html(mut p, mut t)
+                    p.mode = .InColumnGroup
+                    return .Done
+                }
+                T_COL => {
+                    to_table_context(mut p)
+                    let _ = insert_made(mut p, T_COLGROUP, "colgroup")
+                    p.mode = .InColumnGroup
+                    return .Again
+                }
+                T_TBODY | T_TFOOT | T_THEAD => {
+                    to_table_context(mut p)
+                    let _ = insert_html(mut p, mut t)
+                    p.mode = .InTableBody
+                    return .Done
+                }
+                T_TD | T_TH | T_TR => {
+                    to_table_context(mut p)
+                    let _ = insert_made(mut p, T_TBODY, "tbody")
+                    p.mode = .InTableBody
+                    return .Again
+                }
+                T_TABLE => {
+                    if !in_scope(p, T_TABLE, .Table) {
+                        return .Done
+                    }
+                    pop_through(mut p, T_TABLE, false)
+                    reset_mode(mut p)
+                    return .Again
+                }
+                T_STYLE | T_SCRIPT | T_TEMPLATE => return mode_in_head(mut p, mut t),
+                T_INPUT => {
+                    if is_hidden_input(t) {
+                        insert_void(mut p, mut t)
+                        return .Done
+                    }
+                }
+                T_FORM => {
+                    let in_template = template_open(p)
+                    if p.form != NONE && !in_template {
+                        return .Done
+                    }
+                    let id = insert_html(mut p, mut t)
+                    if !in_template {
+                        p.form = id
+                    }
+                    pop(mut p)
+                    return .Done
+                }
+                _ => {}
+            }
+        }
+        .EndTag => {
+            match t.tag {
+                T_TABLE => {
+                    if in_scope(p, T_TABLE, .Table) {
+                        pop_through(mut p, T_TABLE, true)
+                        reset_mode(mut p)
+                    }
+                    return .Done
+                }
+                T_BODY | T_CAPTION | T_COL | T_COLGROUP | T_HTML | T_TBODY | T_TD | T_TFOOT | T_TH | T_THEAD | T_TR => return .Done,
+                T_TEMPLATE => return mode_in_head(mut p, mut t),
+                _ => {}
+            }
+        }
+        .Eof => return mode_in_body(mut p, mut t),
+    }
+    foster_in_body(mut p, mut t)
+}
+
+priv fn mode_in_table_text(mut p: Parser, mut t: Token) -> Flow {
+    match t.kind {
+        .Null => return .Done,
+        .Text => {
+            if p.table_text.is_empty() {
+                p.table_text_start = t.start
+            }
+            p.table_text_end = t.end
+            let d: [u8] = t.data
+            if skip_space(d, 0) < d.len() {
+                p.table_text_solid = true
+            }
+            p.table_text.push_str(t.data)
+            return .Done
+        }
+        _ => {}
+    }
+    let held = std.mem.replace(mut p.table_text, std.bytes.Bytes.new())
+    let pending = text_token(p.table_text_start, p.table_text_end, std.bytes.Bytes.into_str_lossy(move held))
+    if !pending.data.is_empty() {
+        if p.table_text_solid {
+            let _ = foster_in_body(mut p, mut pending)
+        } else {
+            insert_chars(mut p, mut pending)
+        }
+    }
+    p.mode = p.original
+    .Again
+}
+
+priv fn close_caption(mut p: Parser, matched: bool) -> bool {
+    if !in_scope(p, T_CAPTION, .Table) {
+        return false
+    }
+    generate_implied(mut p, T_NONE)
+    pop_through(mut p, T_CAPTION, matched)
+    clear_to_marker(mut p)
+    p.mode = .InTable
+    true
+}
+
+priv fn mode_in_caption(mut p: Parser, mut t: Token) -> Flow {
+    match t.kind {
+        .StartTag => {
+            match t.tag {
+                T_CAPTION | T_COL | T_COLGROUP | T_TBODY | T_TD | T_TFOOT | T_TH | T_THEAD | T_TR => {
+                    return if close_caption(mut p, false) { .Again } else { .Done }
+                }
+                _ => {}
+            }
+        }
+        .EndTag => {
+            match t.tag {
+                T_CAPTION => {
+                    let _ = close_caption(mut p, true)
+                    return .Done
+                }
+                T_TABLE => {
+                    return if close_caption(mut p, false) { .Again } else { .Done }
+                }
+                T_BODY | T_COL | T_COLGROUP | T_HTML | T_TBODY | T_TD | T_TFOOT | T_TH | T_THEAD | T_TR => return .Done,
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    mode_in_body(mut p, mut t)
+}
+
+priv fn mode_in_column_group(mut p: Parser, mut t: Token) -> Flow {
+    match t.kind {
+        .Text => {
+            if head_space(mut p, mut t) {
+                return .Done
+            }
+        }
+        .Comment => {
+            insert_comment(mut p, mut t, NONE)
+            return .Done
+        }
+        .Doctype => return .Done,
+        .StartTag => {
+            match t.tag {
+                T_HTML => return mode_in_body(mut p, mut t),
+                T_COL => {
+                    insert_void(mut p, mut t)
+                    return .Done
+                }
+                T_TEMPLATE => return mode_in_head(mut p, mut t),
+                _ => {}
+            }
+        }
+        .EndTag => {
+            match t.tag {
+                T_COLGROUP => {
+                    if current_is(p, T_COLGROUP) {
+                        close_matched(mut p, current(p))
+                        pop(mut p)
+                        p.mode = .InTable
+                    }
+                    return .Done
+                }
+                T_COL => return .Done,
+                T_TEMPLATE => return mode_in_head(mut p, mut t),
+                _ => {}
+            }
+        }
+        .Eof => return mode_in_body(mut p, mut t),
+        _ => {}
+    }
+    if !current_is(p, T_COLGROUP) {
+        return .Done
+    }
+    pop(mut p)
+    p.mode = .InTable
+    .Again
+}
+
+priv fn mode_in_table_body(mut p: Parser, mut t: Token) -> Flow {
+    match t.kind {
+        .StartTag => {
+            match t.tag {
+                T_TR => {
+                    to_body_context(mut p)
+                    let _ = insert_html(mut p, mut t)
+                    p.mode = .InRow
+                    return .Done
+                }
+                T_TH | T_TD => {
+                    to_body_context(mut p)
+                    let _ = insert_made(mut p, T_TR, "tr")
+                    p.mode = .InRow
+                    return .Again
+                }
+                T_CAPTION | T_COL | T_COLGROUP | T_TBODY | T_TFOOT | T_THEAD => return leave_table_body(mut p),
+                _ => {}
+            }
+        }
+        .EndTag => {
+            match t.tag {
+                T_TBODY | T_TFOOT | T_THEAD => {
+                    if in_scope(p, t.tag, .Table) {
+                        to_body_context(mut p)
+                        close_matched(mut p, current(p))
+                        pop(mut p)
+                        p.mode = .InTable
+                    }
+                    return .Done
+                }
+                T_TABLE => return leave_table_body(mut p),
+                T_BODY | T_CAPTION | T_COL | T_COLGROUP | T_HTML | T_TD | T_TH | T_TR => return .Done,
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    mode_in_table(mut p, mut t)
+}
+
+priv fn leave_table_body(mut p: Parser) -> Flow {
+    if !in_scope(p, T_TBODY, .Table) && !in_scope(p, T_THEAD, .Table) && !in_scope(p, T_TFOOT, .Table) {
+        return .Done
+    }
+    to_body_context(mut p)
+    pop(mut p)
+    p.mode = .InTable
+    .Again
+}
+
+priv fn close_row(mut p: Parser, matched: bool) -> bool {
+    if !in_scope(p, T_TR, .Table) {
+        return false
+    }
+    to_row_context(mut p)
+    if matched {
+        close_matched(mut p, current(p))
+    }
+    pop(mut p)
+    p.mode = .InTableBody
+    true
+}
+
+priv fn mode_in_row(mut p: Parser, mut t: Token) -> Flow {
+    match t.kind {
+        .StartTag => {
+            match t.tag {
+                T_TH | T_TD => {
+                    to_row_context(mut p)
+                    let _ = insert_html(mut p, mut t)
+                    p.mode = .InCell
+                    p.formatting.push(NONE)
+                    return .Done
+                }
+                T_CAPTION | T_COL | T_COLGROUP | T_TBODY | T_TFOOT | T_THEAD | T_TR => {
+                    return if close_row(mut p, false) { .Again } else { .Done }
+                }
+                _ => {}
+            }
+        }
+        .EndTag => {
+            match t.tag {
+                T_TR => {
+                    let _ = close_row(mut p, true)
+                    return .Done
+                }
+                T_TABLE => {
+                    return if close_row(mut p, false) { .Again } else { .Done }
+                }
+                T_TBODY | T_TFOOT | T_THEAD => {
+                    if !in_scope(p, t.tag, .Table) {
+                        return .Done
+                    }
+                    return if close_row(mut p, false) { .Again } else { .Done }
+                }
+                T_BODY | T_CAPTION | T_COL | T_COLGROUP | T_HTML | T_TD | T_TH => return .Done,
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    mode_in_table(mut p, mut t)
+}
+
+priv fn close_cell(mut p: Parser) {
+    generate_implied(mut p, T_NONE)
+    while !p.open.is_empty() {
+        let id = current(p)
+        let cell = is_html(p, id, T_TD) || is_html(p, id, T_TH)
+        pop(mut p)
+        if cell {
+            break
+        }
+    }
+    clear_to_marker(mut p)
+    p.mode = .InRow
+}
+
+priv fn mode_in_cell(mut p: Parser, mut t: Token) -> Flow {
+    match t.kind {
+        .StartTag => {
+            match t.tag {
+                T_CAPTION | T_COL | T_COLGROUP | T_TBODY | T_TD | T_TFOOT | T_TH | T_THEAD | T_TR => {
+                    if !in_scope(p, T_TD, .Table) && !in_scope(p, T_TH, .Table) {
+                        return .Done
+                    }
+                    close_cell(mut p)
+                    return .Again
+                }
+                _ => {}
+            }
+        }
+        .EndTag => {
+            match t.tag {
+                T_TD | T_TH => {
+                    if in_scope(p, t.tag, .Table) {
+                        generate_implied(mut p, T_NONE)
+                        pop_through(mut p, t.tag, true)
+                        clear_to_marker(mut p)
+                        p.mode = .InRow
+                    }
+                    return .Done
+                }
+                T_BODY | T_CAPTION | T_COL | T_COLGROUP | T_HTML => return .Done,
+                T_TABLE | T_TBODY | T_TFOOT | T_THEAD | T_TR => {
+                    if !in_scope(p, t.tag, .Table) {
+                        return .Done
+                    }
+                    close_cell(mut p)
+                    return .Again
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    mode_in_body(mut p, mut t)
+}

@@ -26,8 +26,11 @@ priv fn path_of(url: str) -> str { if url.starts_with("file://") { url[7..].clon
 
 priv fn add_asset(mut a: vg.Assets, url: str) needs { sk.Lib, std.sys.Fs } {
     if a.find(url).is_some() || url.starts_with("#") || url.is_empty() { return }
-    let bytes: Vec<u8> = (try std.sys.Fs.read(path_of(url))) ?? []
-    if url.starts_with("data:") { bytes = vg.data_bytes(url) }
+    let bytes: Vec<u8> = (std.sys.Fs.read(path_of(url)) ?? [])
+    if url.starts_with("data:") {
+        let comma = url.find(",") ?? url.len() - 1
+        bytes = (std.enc.base64_decode_vec(url[comma + 1..], .Standard) ?? [])
+    }
     if bytes.is_empty() { return }
     if url.ends_with(".svg") || url.starts_with("data:image/svg") {
         let .Some(d) = vg.open(bytes, url) else { return }
@@ -50,19 +53,20 @@ priv fn add_layers(mut a: vg.Assets, layers: Vec<css.Layer>) needs { sk.Lib, std
 
 priv fn open_page(path: str, w: f32, h: f32) -> Doc needs { sk.Lib, std.sys.Fs } fails { std.sys.IoError } {
     let html = std.text.from_utf8_lossy(std.sys.Fs.read(path)?)
-    let base = "file://$path"
+    // A relative path keeps a made-up host, so that `..` and `/` resolve.
+    let base = "file://${if path.starts_with("/") { "" } else { "./" }}$path"
     let t = dom.parse(html)
     let sheets: Vec<css.Sheet> = []
     for i in 0..t.nodes.len() {
         let id = i.to_u32()
         if t.nodes[i].kind != .Element { continue }
         if t.nodes[i].tag == "style" && t.nodes[i].ns == .Html {
-            sheets.push(css.Sheet { text: t.text_content(id), base: base.clone(), media: (t.attr(id, "media") ?? "").clone() })
+            sheets.push(css.Sheet { text: t.text_content(id), base: base.clone(), media: (t.attr(id, "media") ?? "").to_owned() })
         }
         if t.nodes[i].tag == "link" && (t.attr(id, "rel") ?? "") == "stylesheet" {
             let url = absolute(base, t.attr(id, "href") ?? "")
-            let text = std.text.from_utf8_lossy((try std.sys.Fs.read(path_of(url))) ?? [])
-            sheets.push(css.Sheet { text, base: url, media: (t.attr(id, "media") ?? "").clone() })
+            let text = std.text.from_utf8_lossy((std.sys.Fs.read(path_of(url)) ?? []))
+            sheets.push(css.Sheet { text, base: url, media: (t.attr(id, "media") ?? "").to_owned() })
         }
     }
     let input = css.Input { sheets, env: css.Env { width: w, height: h }, base: base.clone() }
@@ -71,7 +75,7 @@ priv fn open_page(path: str, w: f32, h: f32) -> Doc needs { sk.Lib, std.sys.Fs }
     for f in s.fonts {
         for src in f.sources {
             if src is .Url { url, .. } {
-                let bytes = (try std.sys.Fs.read(path_of(url))) ?? []
+                let bytes = (std.sys.Fs.read(path_of(url)) ?? [])
                 if bytes.is_empty() { continue }
                 let face = sk.Face.from_bytes(bytes, 0)
                 if face.is_none() { continue }
@@ -120,7 +124,7 @@ fn Doc.paint(mut d: Doc, c: sk.Canvas, pdf: bool) needs { sk.Lib } {
 
 priv fn page_dir() -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     let here = std.sys.Env.var("PAINT_FIXTURES") ?? "pkg/paint/fixtures"
-    std.sys.Fs.canonicalize(if std.sys.Fs.exists(here)? { here } else { "fixtures" })?
+    if std.sys.Fs.exists(here)? { here } else { "fixtures" }
 }
 
 /// Mean difference per channel of 0 to 255, and the percentage of pixels off by more than 16.
@@ -162,15 +166,15 @@ priv fn put_pixels(c: sk.Canvas, px: Vec<u8>, x: f32, y: f32) needs { sk.Lib } {
     i.free()
 }
 
-priv fn write_sheet(path: str, shots: Vec<Pair>) needs { sk.Lib, std.sys.Fs } fails { std.sys.IoError } {
-    let s = sk.Surface.raster(3 * 616, (shots.len().to_i32() + 2) / 3 * 220, 0.0, 0.0)
+priv fn write_sheet(path: str, shots: Vec<Pair>, from: u64, to: u64) needs { sk.Lib, std.sys.Fs } fails { std.sys.IoError } {
+    let s = sk.Surface.raster(3 * 616, ((to - from).to_i32() + 2) / 3 * 220, 0.0, 0.0)
     defer s.free()
     let c = s.canvas()
     c.clear(sk.rgb(0x666666))
     let font = sk.Font { face: sk.Face.find("Helvetica", 400, 5, 0), size: 13.0 }
-    for i in 0..shots.len() {
-        let x = (i % 3 * 616).to_f32()
-        let y = (i / 3 * 220).to_f32()
+    for i in from..to {
+        let x = ((i - from) % 3 * 616).to_f32()
+        let y = ((i - from) / 3 * 220).to_f32()
         let diff: Vec<u8> = Vec.zeroed_u8(shots[i].ours.len())
         for k in 0..diff.len() {
             let b: i32 = if shots[i].theirs.len() == diff.len() { shots[i].theirs[k].to_i32() } else { 0 }
@@ -219,12 +223,10 @@ test "pages look as they do in Chrome" {
         }
         if std.sys.Env.var("PAINT_OUT") is .Some(to) {
             std.sys.Fs.write_atomic("$to/report.tsv", report)?
-            let part: u64 = 0
-            while shots.len() > 0 {
-                let rest = if shots.len() > 15 { shots.split_off(15) } else { [] }
-                write_sheet("$to/sheet$part.png", shots)?
-                shots = rest
-                part += 1
+            let from: u64 = 0
+            while from < shots.len() {
+                write_sheet("$to/sheet${from / 15}.png", shots, from, std.num.min(from + 15, shots.len()))?
+                from += 15
             }
         }
         assert bad == []

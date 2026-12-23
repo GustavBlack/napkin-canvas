@@ -8,7 +8,7 @@ HERE = pathlib.Path(__file__).resolve().parent.parent
 WORDS = """
 initial inherit unset revert revert-layer
 auto none normal hidden visible both left right top bottom center start end stretch baseline first last safe unsafe
-block inline inline-block flow flow-root flex inline-flex grid inline-grid table inline-table contents list-item run-in ruby math
+block inline inline-block flow flow-root flex inline-flex grid inline-grid table inline-table contents list-item run-in ruby block-ruby ruby-text spaces math
 table-row-group table-header-group table-footer-group table-row table-cell table-column table-column-group table-caption
 -webkit-box -webkit-inline-box -webkit-flex -webkit-inline-flex
 static relative absolute fixed sticky -webkit-sticky
@@ -111,7 +111,7 @@ text-align! text-align-last! text-indent! text-transform! white-space-collapse! 
 word-break! overflow-wrap! tab-size! text-shadow! -webkit-text-stroke-width! -webkit-text-stroke-color! -webkit-text-fill-color!
 visibility! list-style-type! list-style-position! list-style-image! border-spacing! border-collapse! quotes!
 writing-mode! text-orientation! text-combine-upright! caption-side! pointer-events! image-rendering! image-orientation! accent-color! -webkit-font-smoothing! text-underline-offset! text-decoration-skip-ink!
-line-break! hyphens! hyphenate-character! hyphenate-limit-chars! text-emphasis-style! text-emphasis-color! text-emphasis-position! text-underline-position! text-box-edge!
+line-break! hyphens! hyphenate-character! hyphenate-limit-chars! text-emphasis-style! text-emphasis-color! text-emphasis-position! text-underline-position! ruby-position! ruby-align! ruby-overhang! text-box-edge!
 font-palette! font-synthesis-weight! font-synthesis-style! font-synthesis-small-caps! font-variant-emoji! font-language-override! text-autospace! text-spacing-trim! text-justify!
 display container-type container-name appearance position top right bottom left inset-inline-start inset-inline-end z-index float clear box-sizing
 width height min-width min-height max-width max-height aspect-ratio
@@ -277,7 +277,7 @@ cursor empty-cells field-sizing font-palette font-size-adjust font-synthesis fon
 font-synthesis-style font-synthesis-small-caps font-variant-emoji forced-color-adjust hanging-punctuation hyphenate-character
 hyphens interactivity interpolate-size line-break mask-border mask-type math-depth math-shift math-style overflow-anchor
 overscroll-behavior overscroll-behavior-x overscroll-behavior-y page
-position-try print-color-adjust -webkit-print-color-adjust ruby-align ruby-position
+position-try print-color-adjust -webkit-print-color-adjust
 scroll-behavior scroll-margin scroll-margin-top scroll-margin-right scroll-margin-bottom scroll-margin-left scroll-padding scroll-padding-top scroll-padding-right scroll-padding-bottom scroll-padding-left scroll-snap-align scroll-snap-stop scroll-snap-type scroll-timeline scrollbar-color scrollbar-gutter scrollbar-width    shape-rendering speak
 text-box text-box-edge text-box-trim  text-decoration-skip text-emphasis text-emphasis-color text-emphasis-position text-emphasis-style  text-rendering text-size-adjust -webkit-text-size-adjust text-spacing-trim text-underline-position touch-action transform-box  transition transition-behavior transition-delay transition-duration transition-property transition-timing-function
 unicode-bidi user-select -webkit-user-select -webkit-user-drag -webkit-user-modify view-timeline view-transition-name -webkit-tap-highlight-color -webkit-locale

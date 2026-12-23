@@ -244,6 +244,8 @@ o += table("Characters that are pictures unless asked otherwise: first and last 
 for k in range(10):
     for a, b in ((f".HiraKakuInterface-W{k}", f"HiraginoSans-W{k}"), (f".HiraginoSansGBInterface-W{k}", f"HiraginoSansGB-W{k}")):
         if a in FILE_STYLE and b in FILE_STYLE: styles[a] = styles.get(b, FILE_STYLE[b])
+# In fallback this one is heavier than ExtraBold, whatever CoreText says of it.
+styles.pop(".AppleSDGothicNeoI-Heavy", None)
 marks = "|".join(f"{n}={w}/{d}/{i}" for n, (w, d, i) in sorted(styles.items()))
 o += f"/// Fonts whose style the system takes to be another than the file says: PostScript name, weight, width, italic.\npriv const STYLES: str = \"{marks}\"\n"
 o += f"/// Families that macOS finds by name but does not list.\npriv const UNLISTED: str = \"{'|'.join(hidden)}\"\n"

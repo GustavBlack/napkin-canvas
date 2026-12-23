@@ -10,6 +10,15 @@ priv struct Run {
     to: u32
     level: u32
     important: bool
+    /// Of a link that was visited: from a selector with `:visited`, which may set nothing but colours,
+    /// or with `:link`, whose colours do not count.
+    only: Only = .All
+}
+
+@derive(Copy, Eq)
+priv enum Only { All, Colors, Others }
+priv fn is_left_out(o: Only, p: u16) -> bool {
+    o != .All && is_visited_color(p) != (o == .Colors)
 }
 
 /// The element a style is for, as far as its style depends on it.
@@ -27,8 +36,13 @@ priv struct Target {
 }
 /// Elements whose `display` is not free.
 @derive(Copy, Eq)
-priv enum TagKind { Plain, Button, Control, Area, Replaced }
+priv enum TagKind { Plain, Button, Control, Area, Replaced, Body }
 
+
+/// What `:visited` may set.
+priv fn is_visited_color(p: u16) -> bool {
+    is_box_color(p) || p == P_COLOR || p == P_FILL || p == P_STROKE || p == P_WEBKIT_TEXT_FILL_COLOR || p == P_WEBKIT_TEXT_STROKE_COLOR
+}
 
 priv fn text_color(dark: bool) -> Color {
     if dark { Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 } } else { BLACK_TEXT }
@@ -38,24 +52,28 @@ priv fn text_color(dark: bool) -> Color {
 priv fn below(e: Eng, runs: Vec<Run>, p: u16, rtl: bool, i: u32, w: W) -> u32 {
     let at = runs.len()
     let level: u32 = 0
+    let important = false
     for r in 0..runs.len() {
         let x = runs[r]
         if i >= x.from && i < x.to && e.d.decls[i.to_u64()].important == x.important {
             at = r
             level = x.level
+            // A `style` attribute is above all layers either way.
+            important = x.important && x.level != 3 + e.d.layers[0].rank
         }
     }
     while at > 0 {
         at -= 1
         let x = runs[at]
-        if (w == .Revert && x.level > 0) || x.level == level {
+        // An important declaration takes everything down to its layer's normal ones along.
+        if (w == .Revert && x.level > 0) || x.level == level || (important && (x.important || x.level > level)) {
             continue
         }
         let k = x.to
         while k > x.from {
             k -= 1
             let c = e.d.decls[k.to_u64()]
-            if c.important == x.important && (c.prop == p || physical(c.prop, rtl) == p) {
+            if c.important == x.important && !is_left_out(x.only, c.prop) && (c.prop == p || physical(c.prop, rtl) == p) {
                 return k
             }
         }
@@ -100,7 +118,7 @@ priv fn wide(mut e: Eng, mut s: Style, mut x: Aux, p: u16, w: W, parent: u32) {
 
 /// Works out a style and stores it.
 priv fn build(mut e: Eng, runs: Vec<Run>, t: Target) -> u32 {
-    let slots: [u32; 300] = [0; 300]
+    let slots: [u32; 340] = [0; 340]
     let rtl = false
     let parent = t.parent
     let pi = parent.to_u64()
@@ -111,6 +129,9 @@ priv fn build(mut e: Eng, runs: Vec<Run>, t: Target) -> u32 {
         // Which side a logical property is on has to be known first.
         for r in runs {
             for i in r.from..r.to {
+                if r.only != .All && is_left_out(r.only, e.d.decls[i.to_u64()].prop) {
+                    continue
+                }
                 let c = e.d.decls[i.to_u64()]
                 if c.prop == P_DIRECTION && c.important == r.important {
                     slots[P_DIRECTION.to_u64()] = i + 1
@@ -122,6 +143,9 @@ priv fn build(mut e: Eng, runs: Vec<Run>, t: Target) -> u32 {
     let own: Vec<u32> = []
     for r in runs {
         for i in r.from..r.to {
+            if r.only != .All && is_left_out(r.only, e.d.decls[i.to_u64()].prop) {
+                continue
+            }
             let c = e.d.decls[i.to_u64()]
             if c.prop == P_CUSTOM && c.important == r.important {
                 add_custom(e.d, mut own, c.v)
@@ -149,6 +173,9 @@ priv fn build(mut e: Eng, runs: Vec<Run>, t: Target) -> u32 {
     }
     for r in runs {
         for i in r.from..r.to {
+            if r.only != .All && is_left_out(r.only, e.d.decls[i.to_u64()].prop) {
+                continue
+            }
             let c = e.d.decls[i.to_u64()]
             if c.important == r.important && (!first || applies_to(t.pseudo, c.prop)) {
                 slots[physical(c.prop, rtl).to_u64()] = i + 1
@@ -219,24 +246,14 @@ priv fn build(mut e: Eng, runs: Vec<Run>, t: Target) -> u32 {
     }
     s.outline.color = cur
     s.decoration.color = cur
-    if x.current & CUR_FILL != 0 {
-        s.text.fill = cur
-    }
-    if x.current & CUR_STROKE != 0 {
-        s.text.stroke_color = cur
-    }
-    if x.current > 0xff {
-        for i in 0..s.text.shadows.len() {
-            if x.current & shadow_bit(i.to_u32()) != 0 {
-                s.text.shadows[i].color = cur
-            }
-        }
-    }
+    follow_color(mut s, x)
 
     let back: [V; 9] = [.Nil, .Nil, .Nil, .Nil, .Nil, .Nil, .Nil, .Nil, .Nil]
     let mask: [V; 9] = back
     let moves: [V; 4] = [.Nil, .Nil, .Nil, .Nil]
     let layered = false
+    let shadow: V = .Nil
+    let above_layers = if parent == NONE { NONE } else { e.aux[pi].layers }
     let masked = false
     let moved = false
     let featured = false
@@ -257,11 +274,14 @@ priv fn build(mut e: Eng, runs: Vec<Run>, t: Target) -> u32 {
             let of_mask = p >= P_MASK_IMAGE
             let k = (p - (if of_mask { P_MASK_IMAGE } else { P_BACKGROUND_IMAGE })).to_u64()
             if v is .Wide(w) {
-                if w == .Inherit && k == 0 && parent != NONE {
+                // Read again: `currentcolor` is the own one.
+                if w == .Inherit && above_layers != NONE {
                     if of_mask {
-                        s.masks = e.out.all[pi].masks.clone()
+                        mask[k] = e.layers[above_layers.to_u64()].mask[k]
+                        masked = true
                     } else {
-                        s.backgrounds = e.out.all[pi].backgrounds.clone()
+                        back[k] = e.layers[above_layers.to_u64()].back[k]
+                        layered = true
                     }
                 }
                 continue
@@ -299,6 +319,31 @@ priv fn build(mut e: Eng, runs: Vec<Run>, t: Target) -> u32 {
             }
             continue
         }
+        if is_box_color(p) {
+            if v is .Wide(.Inherit) && parent != NONE {
+                let a = e.aux[pi]
+                for k in a.tied..a.tied + a.ties {
+                    if e.tied[k.to_u64()].0 == p {
+                        v = e.tied[k.to_u64()].1
+                    }
+                }
+            }
+            if leans(e.d, v) {
+                if x.ties == 0 {
+                    x.tied = e.tied.len().to_u32()
+                }
+                e.tied.push((p, v))
+                x.ties += 1
+            }
+        }
+        if p == P_BOX_SHADOW {
+            if v is .Wide(w) {
+                v = if w == .Inherit && above_layers != NONE { e.layers[above_layers.to_u64()].shadow } else { .Nil }
+            }
+            shadow = v
+            set_prop(mut e, mut s, mut x, p, v)
+            continue
+        }
         featured = featured || (p >= P_FONT_FEATURE_SETTINGS && p <= P_FONT_VARIANT_POSITION)
         if v is .Wide(w) {
             wide(mut e, mut s, mut x, p, w, parent)
@@ -311,9 +356,15 @@ priv fn build(mut e: Eng, runs: Vec<Run>, t: Target) -> u32 {
         svg = svg || slots[p.to_u64()] != 0
     }
 
+    // An explicit `inherit` brought the parent's color along.
+    if x.current != 0 { follow_color(mut s, x) }
     if moving && !(anims[0] is .Nil) {
         x.anims = e.anims.len().to_u32()
         e.anims.push(anims)
+    }
+    if layered || masked || !(shadow is .Nil) {
+        x.layers = e.layers.len().to_u32()
+        e.layers.push(Layered { back, mask, shadow })
     }
     if layered {
         if !(back[0] is .Nil) {
@@ -359,6 +410,11 @@ priv fn build(mut e: Eng, runs: Vec<Run>, t: Target) -> u32 {
     id
 }
 
+/// Colours that are not inherited by themselves.
+priv fn is_box_color(p: u16) -> bool {
+    p is P_BACKGROUND_COLOR | P_BORDER_TOP_COLOR | P_BORDER_RIGHT_COLOR | P_BORDER_BOTTOM_COLOR | P_BORDER_LEFT_COLOR | P_OUTLINE_COLOR | P_TEXT_DECORATION_COLOR
+}
+
 priv fn add_custom(d: Db, mut own: Vec<u32>, v: V) {
     let .Custom(i) = v else { return }
     for k in 0..own.len() {
@@ -393,6 +449,24 @@ priv fn legacy_box(mut s: Style, vertical: bool, align: W, pack: W) {
     }
 }
 
+/// Gives the inherited properties that say `currentcolor` this element's color.
+priv fn follow_color(mut s: Style, x: Aux) {
+    let cur = s.text.color
+    if x.current & CUR_FILL != 0 {
+        s.text.fill = cur
+    }
+    if x.current & CUR_STROKE != 0 {
+        s.text.stroke_color = cur
+    }
+    if x.current > 0xff {
+        for i in 0..s.text.shadows.len() {
+            if x.current & shadow_bit(i.to_u32()) != 0 {
+                s.text.shadows[i].color = cur
+            }
+        }
+    }
+}
+
 /// What computed values change in the light of each other and of the parent.
 priv fn adjust(e: Eng, mut s: Style, mut x: Aux, t: Target) {
     if t.kind is .Button | .Control | .Area {
@@ -405,6 +479,10 @@ priv fn adjust(e: Eng, mut s: Style, mut x: Aux, t: Target) {
     }
     if t.kind is .Control | .Area | .Replaced && s.outside == .Contents {
         s.outside = .None
+    }
+    if t.kind == .Replaced && !(s.outside is .Block | .Inline | .None | .ListItem) {
+        s.outside = .Inline
+        s.inside = .Flow
     }
     // A text area shows its text as typed.
     if t.kind == .Area && (s.text.collapse is .Collapse | .PreserveBreaks) {
@@ -435,6 +513,10 @@ priv fn adjust(e: Eng, mut s: Style, mut x: Aux, t: Target) {
         }
     }
     contained(mut s, mut x, t)
+    x.widths = [s.border[0].width, s.border[1].width, s.border[2].width, s.border[3].width, s.outline.width]
+    if s.column_rule.style is .None | .Hidden {
+        s.column_rule.width = 0.0
+    }
     for i in 0..4 {
         if s.border[i].style is .None | .Hidden {
             s.border[i].width = 0.0
@@ -452,6 +534,18 @@ priv fn adjust(e: Eng, mut s: Style, mut x: Aux, t: Target) {
         s.overflow_x = if s.overflow_x == .Visible { .Auto } else { .Clip }
     } else if free_y && !free_x {
         s.overflow_y = if s.overflow_y == .Visible { .Auto } else { .Clip }
+    }
+    // The overflow of `<body>` is the viewport's, unless the root has some of its own.
+    if t.kind == .Body && t.parent == e.root && s.contain == 0 {
+        let up = e.out.all[t.parent.to_u64()]
+        if up.overflow_x == .Visible && up.overflow_y == .Visible && up.contain == 0 {
+            s.overflow_x = .Visible
+            s.overflow_y = .Visible
+        }
+    }
+    if s.outside is .TableRow | .TableRowGroup | .TableHeaderGroup | .TableFooterGroup | .TableColumn | .TableColumnGroup {
+        s.overflow_x = .Visible
+        s.overflow_y = .Visible
     }
     x.items = match s.outside {
         .Contents => item
@@ -497,7 +591,7 @@ priv fn contained(mut s: Style, mut x: Aux, t: Target) {
 }
 
 /// Finds or makes the SVG style that goes with a style.
-priv fn svg_style(mut e: Eng, mut s: Style, mut x: Aux, t: Target, runs: Vec<Run>, slots: [u32; 300], set: bool, rtl: bool) {
+priv fn svg_style(mut e: Eng, mut s: Style, mut x: Aux, t: Target, runs: Vec<Run>, slots: [u32; 340], set: bool, rtl: bool) {
     let old = x.svg
     let old_own = t.parent != NONE && e.aux[t.parent.to_u64()].svg_own
     let recolor = old != NONE && x.current & (CUR_SVG_FILL | CUR_SVG_STROKE) != 0 && e.out.all[t.parent.to_u64()].text.color != s.text.color

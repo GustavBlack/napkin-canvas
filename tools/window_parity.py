@@ -6,7 +6,9 @@
 Each has its own copy of examples/demo-deck and its own HOME, on ports 4471 and 4472. The commands go
 through NAPKIN_QA_SOCK (see AGENTS.md), so they are not a real mouse. After each one the state of both
 windows is compared: cards, camera, selection, editors, notices and every control's place. The files
-are compared at the end. Two windows open on the screen; the clipboard is left alone."""
+are compared at the end. Known to differ from the Rust window: the default font is called Times and has
+Chrome's line height, and a refused save names the file and not its temporary copy. Two windows open
+on the screen; the clipboard is left alone."""
 import argparse, json, os, pathlib, re, shutil, socket, subprocess, tempfile, time, urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -97,6 +99,19 @@ def typed(text):
     return [{"op": "ime_commit", "text": text}]
 
 
+def on(card, do="click", fx=0.5, fy=0.5, **more):
+    """A press on a card (an index into the state's cards), `fx`, `fy` of the way across and down."""
+    return {"op": "ON", "card": card, "do": do, "fx": fx, "fy": fy, **more}
+
+
+def hud(id):
+    return {"op": "click_hud", "id": id}
+
+
+def disk(do, name, **more):
+    return {"disk": do, "name": name, **more}
+
+
 BOARD = [
     {"op": "state"}, {"op": "move", "x": 250, "y": 420}, {"op": "click", "x": 250, "y": 420}, {"op": "drag", "x1": 250, "y1": 420, "x2": 300, "y2": 560, "steps": 8}, key("z", primary=True), key("z", primary=True, shift=True), key("z", primary=True),
     {"op": "wheel", "x": 700, "y": 400, "dx": 30, "dy": -60}, {"op": "wheel", "x": 700, "y": 400, "dx": 0, "dy": 80, "zoom": True}, {"op": "wheel", "x": 200, "y": 300, "dx": 0, "dy": -200, "zoom": True}, key("1", shift=True), key("a", primary=True), key("Escape"),
@@ -109,10 +124,10 @@ BOARD = [
     key("a"), {"op": "drag", "x1": 80, "y1": 330, "x2": 720, "y2": 580, "steps": 6}, *typed("Intro"), key("Enter", "editor_key"), key("Escape"),
     key("c"), {"op": "drag", "x1": 870, "y1": 460, "x2": 1200, "y2": 460, "steps": 8}, key("v"), key("e"), {"op": "drag", "x1": 380, "y1": 205, "x2": 620, "y2": 205, "steps": 10}, key("v"), {"op": "ORDER"}, key("z", primary=True), {"op": "ORDER"}, key("z", primary=True), {"op": "ORDER"},
     {"op": "double_click", "x": 200, "y": 690}, key("ArrowRight", "editor_key"), *typed("!"), key("Backspace", "editor_key"), key("Escape", "editor_key", shift=True), {"op": "click", "x": 200, "y": 690}, key("Delete"), key("z", primary=True),
-    key("h"), {"op": "drag", "x1": 700, "y1": 300, "x2": 640, "y2": 340, "steps": 4}, key("v"), key("l", primary=True, shift=True), key("l", primary=True, shift=True),
+    key("h"), {"op": "drag", "x1": 700, "y1": 300, "x2": 640, "y2": 340, "steps": 4, "rest": 3}, key("v"), key("l", primary=True, shift=True), key("l", primary=True, shift=True),
     {"op": "click_hud", "id": "nothing"}, key("e", primary=True), key("Escape"),
     # Editing inside an artboard.
-    key("1", shift=True), {"op": "click", "x": 230, "y": 450}, key("Enter"), {"op": "SELECT", "selector": ".hero-title"}, key("ArrowRight"), key("ArrowDown", shift=True), key("b", primary=True), key("b", primary=True), key("z", primary=True),
+    key("1", shift=True), on(0), key("Enter"), {"op": "SELECT", "selector": ".hero-title"}, key("ArrowRight"), key("ArrowDown", shift=True), key("b", primary=True), key("b", primary=True), key("z", primary=True),
     key("Enter"), key("a", "editor_key", primary=True), *typed("Design by eye & hand"), key("Enter", "editor_key", primary=True), key("z", primary=True), key("z", primary=True, shift=True), {"op": "SELECT", "selector": ".hero-sub"}, key("h", primary=True, shift=True), key("z", primary=True), {"op": "SELECT", "selector": ".hero-sub"}, key("Delete"), key("z", primary=True),
     {"op": "DRAG", "selector": ".hero-title", "dx": 40, "dy": 12}, key("z", primary=True), {"op": "SELECT", "selector": ".hero-title"}, key("m"), *typed("make this two lines"), key("Escape", "editor_key"), key("Escape"), key("Escape"), key("Escape"),
     # What agents do.
@@ -123,19 +138,6 @@ HOME = [
     {"op": "state"}, key("ArrowRight"), *typed("de"), key("Escape"), *typed("zzz"), key("Backspace"), key("Backspace"), key("Backspace"), key("n", primary=True), *typed("My board"), key("Escape"), {"op": "wheel", "dy": 100},
     {"op": "OPEN"}, key("1", shift=True), key("o", primary=True), {"op": "state"}, key("Enter"), {"op": "state"}, key("o", primary=True), key("Escape"),
 ]
-
-
-def on(card, do="click", fx=0.5, fy=0.5, **more):
-    """A press on a card (an index into the state's cards), `fx`, `fy` of the way across and down."""
-    return {"op": "ON", "card": card, "do": do, "fx": fx, "fy": fy, **more}
-
-
-def hud(id):
-    return {"op": "click_hud", "id": id}
-
-
-def disk(do, name, **more):
-    return {"disk": do, "name": name, **more}
 
 
 BROKEN = "<!doctype html><title>Broken</title><div><p style='color:'>open <b>and <table><tr><h1 class=\"x>never closed"
@@ -153,7 +155,7 @@ EDITS = [
     key("1", shift=True), hud("export-pdf"), hud("pdf-menu:scope-selected"), hud("pdf-menu:scope-all"), key("Escape"), on(0), hud("export-pdf"), hud("pdf-menu:scope-selected"), hud("pdf-menu:lossless"), {"disk": "list"}, hud("export-pdf"), hud("pdf-menu:scope-all"), hud("pdf-menu:share"), {"disk": "list"}, hud("toast"),
     hud("boards"), key("Escape"), hud("boards"), {"op": "click", "x": 900, "y": 760}, hud("theme-toggle"), hud("theme-toggle"), hud("zoom-in"), hud("zoom-out"), hud("zoom-reset"), hud("zoom-fit"), hud("minimap"), key("1", shift=True),
     # Undo with an agent's edits in between.
-    on(0, "drag", dx=10, dy=120), {"api": "card.update", "body": {"id": "1B", "y": 900}}, key("z", primary=True), key("z", primary=True, shift=True), {"api": "card.update", "body": {"id": "1A", "x": -300, "title": "Moved by an agent"}}, key("z", primary=True), on(2), {"api": "card.delete", "body": {"id": "1C"}}, key("z", primary=True), {"api": "card.add", "body": {"kind": "note", "text": "left by an agent", "x": 40, "y": 900}}, key("z", primary=True), key("z", primary=True, shift=True), key("1", shift=True),
+    on(0, "drag", dx=10, dy=120), {"api": "card.update", "body": {"id": "1B", "y": 900}}, key("z", primary=True), key("z", primary=True, shift=True), {"api": "card.update", "body": {"id": "1A", "x": -300, "title": "Moved by an agent"}}, key("z", primary=True), on(2), {"api": "card.delete", "body": {"id": "1C"}}, key("z", primary=True), {"api": "card.add", "body": {"kind": "note", "text": "left by an agent", "x": 40, "y": 900}}, key("z", primary=True), key("z", primary=True, shift=True), {"wait": 1}, key("1", shift=True),
     on(0, "double_click"), {"op": "SELECT", "selector": "h1"}, key("ArrowRight"), {"api": "artboard.patch", "body": {"cardId": "1A", "selector": "h1", "text": "By the agent"}}, key("z", primary=True), key("z", primary=True, shift=True), key("Escape"), key("Escape"),
     # Files going, coming back and being wrong, with their card selected.
     on(0), disk("remove", "01-cover.html"), on(0, "double_click"), key("Escape"), disk("write", "01-cover.html", text="<!doctype html><title>Back</title><h1>Back again</h1>"), on(0, "double_click"), {"op": "SELECT", "selector": "h1"}, key("b", primary=True), disk("write", "01-cover.html", text=BROKEN), {"op": "SELECT", "selector": "b"}, key("ArrowDown"), key("z", primary=True), disk("write", "01-cover.html", text=""), key("Escape"), key("Escape"), disk("write", "zz-new.html", text=BROKEN), disk("rename", "zz-new.html", to="zz-other.html"), disk("remove", "zz-other.html"),
@@ -174,6 +176,10 @@ def step(ws, cmd):
         for w in ws:
             w.ask({"op": "open_folder", "path": str(w.dir)})
         pause = 2
+    if "rest" in cmd:  # A flung camera is compared where it comes to rest.
+        for w in ws:
+            w.ask(cmd)
+        pause = cmd["rest"]
     if "disk" in cmd:
         got, pause = [disk_step(w, cmd) for w in ws], 1.2
     if pause:

@@ -1,0 +1,172 @@
+/// Configuration, and everything the operations share.
+namespace server
+
+/// Port the canvas listens on unless told otherwise.
+pub const DEFAULT_PORT: u16 = 4318
+
+/// Where and how the server runs.
+@derive(Eq)
+pub struct ServerConfig {
+    pub host: str = "127.0.0.1"
+    /// `0` picks a free port (see [[server.CanvasServer.port]]).
+    pub port: u16 = DEFAULT_PORT
+    /// Holds `projects/<project>/board.json`, media and exports.
+    pub data_dir: str = ".canvas-data"
+    /// Folder of `.html` artboards to watch and mirror onto `default_project`.
+    pub workspace_dir: Option<str> = .None
+    pub default_project: str = "default"
+    /// Token protecting the API, events, media, render and export routes. Never printed.
+    pub token: Option<str> = .None
+    /// Explicit opt-in to bind a non-loopback host without `token` (behind an authenticating VPN).
+    pub allow_insecure_no_auth: bool = false
+    /// Extra browser origins allowed to make cross-origin requests.
+    pub allowed_origins: Vec<str> = []
+    /// External URL told to clients and trusted for reverse-proxy `Host` and `Origin` matching.
+    pub public_url: Option<str> = .None
+}
+
+/// Serves `workspace`, with its data in `<workspace>/.canvas-data` (which the watcher ignores).
+pub fn ServerConfig.for_workspace(workspace: str) -> ServerConfig {
+    ServerConfig { data_dir: join_path(workspace, ".canvas-data"), workspace_dir: .Some(workspace.clone()) }
+}
+
+fn ServerConfig.web(c: ServerConfig) -> web.Config {
+    let out = web.Config.new(c.port)
+    out.host = c.host.clone()
+    out.token = c.token.clone()
+    out.allow_insecure_no_auth = c.allow_insecure_no_auth
+    out.allowed_origins = c.allowed_origins.clone()
+    out.public_url = c.public_url.clone()
+    out
+}
+
+/// Everything the operations share. It belongs to a [[server.CanvasServer]]; the app reads and
+/// writes boards through it directly.
+pub struct AppState {
+    pub config: ServerConfig
+    pub store: model.Store
+    pub collab: CollabState
+    pub worker: DocWorkers
+    /// Marks the server's own file writes, so the watcher does not echo them.
+    pub guard: watcher.SelfWriteGuard
+    /// Canonical workspace folder, when one is watched.
+    pub workspace: Option<str>
+    priv watching: Vec<watcher.WorkspaceWatcher>
+    priv stop: web.Stop
+    pub started_at_ms: u64
+}
+
+priv fn AppState.open(given: ServerConfig) -> AppState needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { ServerError } {
+    let config = given.clone()
+    config.token = filled(config.token)
+    config.public_url = without_trailing_slashes(config.public_url)
+    if !web.is_loopback_host(config.host) && config.token.is_none() && !config.allow_insecure_no_auth {
+        fail ServerError.bad_request("${web.BindError.Insecure { host: config.host.clone() }}")
+    }
+    if (try model.safe_name(config.default_project)) is .Err(why) { fail ServerError.from_model(why) }
+    std.sys.Fs.make_dir_all(config.data_dir) catch { e => fail ServerError.internal("Cannot create the data folder ${config.data_dir}: ${io_text(e)}") }
+    let watching = Vec.new_linear<watcher.WorkspaceWatcher>()
+    let workspace: Option<str> = .None
+    let guard = watcher.SelfWriteGuard.new()
+    if config.workspace_dir is .Some(dir) {
+        match move (try watcher.WorkspaceWatcher.start(dir)) {
+            .Ok(w) => {
+                workspace = .Some(w.root())
+                guard.release()
+                guard = w.self_write_guard()
+                watching.push_linear(move w)
+            }
+            .Err(why) => {
+                guard.release()
+                Vec.drain_with(move watching, { move w => watcher.WorkspaceWatcher.close(move w) })
+                fail ServerError.bad_request("Cannot watch the workspace $dir: $why")
+            }
+        }
+    }
+    AppState {
+        store: model.Store.new(config.data_dir),
+        config,
+        collab: CollabState.new(),
+        worker: DocWorkers.new(std.num.clamp(std.tasks.Tasks.width(), 2, 4)),
+        guard: move guard,
+        workspace,
+        watching: move watching,
+        stop: web.Stop.new(),
+        started_at_ms: model.now_ms(),
+    }
+}
+
+priv fn without_trailing_slashes(url: Option<str>) -> Option<str> {
+    let text: str = (filled(url)?).clone()
+    while text.ends_with("/") { text = text[..text.len() - 1].clone() }
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+priv fn AppState.release(move s: AppState) {
+    let AppState { collab, worker, guard, watching, stop, .. } = move s
+    Vec.drain_with(move watching, { move w => watcher.WorkspaceWatcher.close(move w) })
+    guard.release()
+    worker.release()
+    collab.release()
+    stop.release()
+}
+
+/// Live events of `project` (board saves, presence, selection, reloads, broadcasts).
+pub fn AppState.subscribe(s: AppState, project: str) -> Subscription { s.collab.subscribe(project) }
+
+/// Presence and events of `project`: release the handle when done.
+pub fn AppState.hub(s: AppState, project: str) -> ProjectHub { s.collab.hub(project) }
+
+/// The folder relative paths of `project` resolve against: the workspace for the default project
+/// when one is watched, else `<data_dir>/projects/<project>` (created).
+pub fn AppState.project_root(s: AppState, project: str) -> str needs { std.sys.Fs } fails { ServerError } {
+    if project == s.config.default_project && s.workspace is .Some(folder) { return folder.clone() }
+    let dir = project_dir(s.store, project)?
+    std.sys.Fs.make_dir_all(dir) catch { e => fail ServerError.from_model(.Io(e)) }
+    dir
+}
+
+priv fn project_dir(store: model.Store, project: str) -> str fails { ServerError } {
+    match (try store.project_dir(project)) {
+        .Ok(dir) => dir
+        .Err(why) => fail ServerError.from_model(why)
+    }
+}
+
+/// Whether `project` is the one mirroring the watched workspace.
+pub fn AppState.is_workspace_project(s: AppState, project: str) -> bool { s.workspace.is_some() && project == s.config.default_project }
+
+/// Artboards the workspace watcher knows, in deck order.
+pub fn AppState.discovered_artboards(s: AppState) -> Vec<watcher.DiscoveredArtboard> {
+    if s.watching.len_linear() == 0 { [] } else { s.watching[0].artboards() }
+}
+
+/// The project's board.
+pub fn AppState.board(s: AppState, project: str) -> model.Board needs { std.sys.Fs } fails { ServerError } {
+    match move (try s.store.get(project)) {
+        .Ok(board) => board
+        .Err(why) => fail ServerError.from_model(why)
+    }
+}
+
+pub fn AppState.is_shutting_down(s: AppState) -> bool { s.stop.is_stopped() }
+
+/// Projects with a board on disk or a live hub, and the default one.
+pub fn AppState.known_projects(s: AppState) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let folder = join_path(s.store.root(), "projects")
+    for name in names_in(folder) {
+        if is_file(join_path(join_path(folder, name), "board.json")) && (try model.safe_name(name)).is_ok() { out.push(name.clone()) }
+    }
+    for name in s.collab.projects() { if !out.contains(name) { out.push(name.clone()) } }
+    if !out.contains(s.config.default_project) { out.push(s.config.default_project.clone()) }
+    out
+}
+
+/// The names in a folder; none when it cannot be read.
+priv fn names_in(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list(folder) catch { _ => return out }
+    for entry in entries { out.push(entry.name.clone()) }
+    out
+}

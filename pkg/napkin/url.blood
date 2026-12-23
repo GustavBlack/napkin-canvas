@@ -3,6 +3,8 @@ namespace napkin
 
 pub struct ApiUrl {
     scheme: str
+    /// Whether `//` follows the scheme.
+    slashes: bool = true
     /// `user:password`, or empty.
     user: str
     host: str
@@ -13,6 +15,7 @@ pub struct ApiUrl {
 }
 
 fn ApiUrl.shown(u: ApiUrl) -> str {
+    if u.scheme != "http" && u.scheme != "https" && !u.slashes { return "${u.scheme}:${u.path}${u.query}" }
     let user = if u.user.is_empty() { "" } else { "${u.user}@" }
     "${u.scheme}://$user${u.authority()}${u.path}${u.query}"
 }
@@ -78,7 +81,7 @@ fn read_url(raw: str) -> Result<ApiUrl, str> {
     } else if rest.starts_with("//") {
         rest = rest[2..].clone()
     } else {
-        return .Ok(ApiUrl { scheme, user: "", host: "", port: 0, path: move rest, query: "" })
+        return .Ok(ApiUrl { scheme, slashes: false, user: "", host: "", port: 0, path: move rest, query: "" })
     }
     let end: u64 = 0
     while end < rest.len() {
@@ -113,15 +116,15 @@ fn read_url(raw: str) -> Result<ApiUrl, str> {
         if !host.ends_with("]") { return .Err("invalid IPv6 address") }
         if (try std.sys.SocketAddr.parse_ip(host[1..host.len() - 1].clone(), 0)).ok() is .None { return .Err("invalid IPv6 address") }
     } else {
-        host = std.text.lower(host)
+        host = std.text.lower(percent_decoded(host))
         for i in 0..host.len() {
             let b = host.byte(i)
             if b <= ' ' || b == '<' || b == '>' || b == '[' || b == ']' || b == '^' || b == '|' || b == '%' || b == 0x7f || b == '\\' {
                 return .Err("invalid international domain name")
             }
         }
-        if ends_in_number(host) {
-            if (try std.sys.SocketAddr.parse_ip(host, 0)).ok() is .None { return .Err("invalid IPv4 address") }
+        if web && ends_in_number(host) {
+            host = ipv4_text(host) ?? return .Err("invalid IPv4 address")
         }
     }
     if (scheme == "http" && port == 80) || (scheme == "https" && port == 443) { port = 0 }
@@ -138,13 +141,74 @@ fn read_url(raw: str) -> Result<ApiUrl, str> {
     })
 }
 
+fn percent_decoded(text: str) -> str {
+    if !text.contains("%") { return text.clone() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '%' && i + 3 <= text.len() {
+            if parse_radix(text[i + 1..i + 3].clone(), 16) is .Some(b) {
+                out.push_byte(b.to_u8())
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn host_labels(host: str) -> Vec<str> {
+    let labels = host.split(".")
+    if labels.len() > 1 && labels[labels.len() - 1].is_empty() { labels.slice(0, labels.len() - 1) } else { labels }
+}
+
 /// Whether the last label of a host is a number, which makes the host an IPv4 address.
 fn ends_in_number(host: str) -> bool {
-    let labels = host.split(".")
+    let labels = host_labels(host)
     let last = labels[labels.len() - 1].clone()
     if last.is_empty() { return false }
-    for i in 0..last.len() { if last.byte(i) < '0' || last.byte(i) > '9' { return false } }
-    true
+    if parse_radix(last, 10) is .Some(_) { return true }
+    last.starts_with("0x") && ipv4_part(last) is .Some(_)
+}
+
+/// `127.1`, `0x7f.1` and the like as four numbers.
+fn ipv4_text(host: str) -> Option<str> {
+    let labels = host_labels(host)
+    if labels.len() > 4 { return .None }
+    let whole: u64 = 0
+    for i in 0..labels.len() {
+        let n = ipv4_part(labels[i])?
+        if i + 1 < labels.len() {
+            if n > 255 { return .None }
+            whole += n << (8 * (3 - i))
+        } else {
+            if n >= 1u64 << (8 * (4 - i)) { return .None }
+            whole += n
+        }
+    }
+    .Some("${whole >> 24}.${(whole >> 16) & 255}.${(whole >> 8) & 255}.${whole & 255}")
+}
+
+fn ipv4_part(text: str) -> Option<u64> {
+    if text.is_empty() { return .None }
+    if text.starts_with("0x") { return if text.len() == 2 { .Some(0) } else { parse_radix(text[2..].clone(), 16) } }
+    if text.len() > 1 && text.starts_with("0") { return parse_radix(text[1..].clone(), 8) }
+    parse_radix(text, 10)
+}
+
+fn parse_radix(text: str, radix: u64) -> Option<u64> {
+    if text.is_empty() { return .None }
+    let n: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let digit: u8 = if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else if b >= 'A' && b <= 'F' { b - 'A' + 10 } else { 99 }
+        if digit.to_u64() >= radix { return .None }
+        // Anything past 32 bits is refused by the callers.
+        n = std.num.min(n * radix + digit.to_u64(), 1u64 << 40)
+    }
+    .Some(n)
 }
 
 /// `path` with `.` and `..` followed and what may not stand in it escaped.
@@ -186,5 +250,5 @@ fn ApiUrl.is_loopback(u: ApiUrl) -> bool {
         let address = (try std.sys.SocketAddr.parse_ip(host[1..host.len() - 1].clone(), 0)).ok() ?? return false
         return address.text() == "[::1]:0"
     }
-    host.starts_with("127.") && ends_in_number(host)
+    host.starts_with("127.") && ipv4_text(host) is .Some(_)
 }

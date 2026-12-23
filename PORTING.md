@@ -17,7 +17,8 @@ This branch (`blood-rewrite`) replaces the Rust workspace in `crates/` with Bloo
 | `vg` | `usvg`: SVG painting | `dom`, `css`, `sk`, `txt` |
 | `paint` | `blitz-paint`: boxes to a Skia canvas | `layout`, `vg`, ... |
 | `doc` | `canvas-html`: `document`, `hit_test`, `diagnostics`, `net`, `fonts` | engine, `src`, `model` |
-| `render` | `canvas-render` | `doc`, `sk`, `model` |
+| `pdf` | `canvas-render`: `pdf_optimize`, `pdf_compat` | `sk` (JPEG and image work only) |
+| `render` | the rest of `canvas-render` | `doc`, `sk`, `model`, `pdf` |
 | `watcher` | `canvas-watch` | `model` |
 | `server` | `canvas-server` | `model`, `doc`, `render`, `watcher` |
 | `mcp` | `canvas-mcp` | `model` |

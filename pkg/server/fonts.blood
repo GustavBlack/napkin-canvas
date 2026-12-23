@@ -1,0 +1,485 @@
+/// Google Fonts, installed next to a board.
+///
+/// Artboards render offline, so a web font is fetched once into `<data_dir>/fonts/` and used
+/// through a relative stylesheet link. An old User-Agent makes Google Fonts answer with one whole
+/// `.ttf` per weight and style (Latin and Cyrillic together), not a set of `unicode-range` pieces.
+///
+/// Downloads go through the system's `curl`, one hop at a time: every address, redirects
+/// included, is checked against the hosts allowed before it is asked.
+namespace server
+
+/// Weights fetched when none are given, or none that exist.
+pub const DEFAULT_WEIGHTS: [u32; 4] = [400, 500, 600, 700]
+
+priv const GOOGLE_FONTS_USER_AGENT: str = "Mozilla/4.0"
+priv const MAX_FAMILY_LEN: u64 = 80
+priv const HTTP_TIMEOUT_NS: u64 = 15_000_000_000
+priv const MAX_REDIRECTS: u64 = 4
+priv const MAX_FONT_FILES: u64 = 32
+priv const MAX_FONT_FILE_BYTES: u64 = 15_728_640
+priv const MAX_CSS_BYTES: u64 = 2_097_152
+priv const MAX_CONCURRENT_DOWNLOADS: u64 = 8
+
+/// Where a board's fonts, their stylesheets, `all.css` and their manifests are.
+pub fn fonts_dir(data_dir: str) -> str { join_path(data_dir, "fonts") }
+
+/// An installed font family.
+pub struct InstalledFont {
+    pub family: str
+    pub slug: str
+    pub weights: Vec<u32>
+    pub italic: bool
+    pub styles: Vec<str>
+    pub css_file: str
+    pub css_path: str
+    pub css_rel_path: str
+    pub files: Vec<str>
+    pub link_tag: str
+    pub cached: bool
+}
+
+fn InstalledFont.obj(f: InstalledFont) -> Obj {
+    let o = Obj.new()
+    o.text("family", f.family)
+    o.text("slug", f.slug)
+    o.raw("weights", weights_json(f.weights))
+    o.flag("italic", f.italic)
+    o.raw("styles", texts_json(f.styles))
+    o.text("cssFile", f.css_file)
+    o.text("cssPath", f.css_path)
+    o.text("cssRelPath", f.css_rel_path)
+    o.raw("files", texts_json(f.files))
+    o.text("linkTag", f.link_tag)
+    o.flag("cached", f.cached)
+    o
+}
+
+priv fn weights_json(weights: Vec<u32>) -> str { "[${std.text.join(shown_weights(weights), ",")}]" }
+
+priv fn shown_weights(weights: Vec<u32>) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in weights { out.push("$w") }
+    out
+}
+
+/// What `<slug>.json` holds.
+priv struct FontManifest {
+    family: str
+    slug: str
+    weights: Vec<u32>
+    italic: bool
+    styles: Vec<str>
+    css_file: str
+    files: Vec<str>
+}
+
+/// The file name a family goes by: lower case, with `-` for anything but letters and digits.
+pub fn font_slug(family: str) -> str fails { ServerError } {
+    let name: str = family.trim().clone()
+    if name.is_empty() { fail ServerError.bad_request("font family must not be empty") }
+    if name.len() > MAX_FAMILY_LEN {
+        fail ServerError.bad_request("font family `$name` exceeds maximum length of $MAX_FAMILY_LEN characters")
+    }
+    if name.contains("..") || name.contains("/") || name.contains("\\") {
+        fail ServerError.bad_request("font family `$name` contains forbidden path characters")
+    }
+    let slug = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if is_alnum(b) {
+            slug.push(lower(name[i..i + 1]))
+        } else if b == ' ' || b == '-' || b == '+' || b == '_' {
+            if !slug.is_empty() && !slug.ends_with("-") { slug.push("-") }
+        } else {
+            fail ServerError.bad_request("font family `$name` may only contain ASCII letters, digits, spaces, `-`, `+`, and `_`")
+        }
+    }
+    if slug.ends_with("-") { slug = slug[..slug.len() - 1].clone() }
+    if slug.is_empty() { fail ServerError.bad_request("font family `$name` must contain at least one alphanumeric character") }
+    slug
+}
+
+priv fn is_alnum(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+/// The weights from 100 to 900, in order and once each; [[server.DEFAULT_WEIGHTS]] when none are
+/// left.
+pub fn normalize_weights(weights: Vec<u32>) -> Vec<u32> {
+    let sorted_weights = weights.clone()
+    sorted_weights.sort()
+    let out: Vec<u32> = []
+    for w in sorted_weights { if w >= 100 && w <= 900 && !out.contains(w) { out.push(w) } }
+    if out.is_empty() { for w in DEFAULT_WEIGHTS { out.push(w) } }
+    out
+}
+
+/// The address of a family's stylesheet.
+pub fn google_fonts_css_url(family: str, weights: Vec<u32>, italic: bool) -> str fails { ServerError } {
+    let _ = font_slug(family)?
+    let name = family.trim().replace("+", "%2B").replace(" ", "+")
+    let list = shown_weights(normalize_weights(weights))
+    let axis: str = "wght@${std.text.join(list, ";")}"
+    if italic {
+        let pairs: Vec<str> = []
+        for slant in ["0", "1"] { for w in list { pairs.push("$slant,$w") } }
+        axis = "ital,wght@${std.text.join(pairs, ";")}"
+    }
+    "https://fonts.googleapis.com/css2?family=$name:$axis&display=swap"
+}
+
+priv struct CssUrl { start: u64, end: u64, url: str }
+
+priv fn is_space(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
+/// Every `url(...)` of a stylesheet, bare or quoted.
+priv fn css_urls(css: str) -> Vec<CssUrl> {
+    let out: Vec<CssUrl> = []
+    let from: u64 = 0
+    loop {
+        let .Some(start) = find_ascii_ci(css, from, "url(") else { return out }
+        from = start + 1
+        let at = start + 4
+        while at < css.len() && is_space(css.byte(at)) { at += 1 }
+        if at >= css.len() { return out }
+        let open = at
+        let quote = css.byte(at)
+        let quoted = quote == '"' || quote == '\''
+        if quoted {
+            open = at + 1
+            let .Some(end) = find_byte(css, quote, open) else { continue }
+            at = end
+        } else {
+            while at < css.len() && !is_space(css.byte(at)) && css.byte(at) != ')' && css.byte(at) != '"' && css.byte(at) != '\'' { at += 1 }
+            if at == open { continue }
+        }
+        let url: str = css[open..at].trim().clone()
+        if quoted { at += 1 }
+        while at < css.len() && is_space(css.byte(at)) { at += 1 }
+        if at >= css.len() || css.byte(at) != ')' { continue }
+        out.push(CssUrl { start, end: at + 1, url })
+        from = at + 1
+    }
+}
+
+/// Every address a stylesheet loads, in the order first seen.
+pub fn extract_font_urls(css: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for found in css_urls(css) { if !found.url.is_empty() && !out.contains(found.url) { out.push(found.url.clone()) } }
+    out
+}
+
+/// Points each address in `from` at the local file at the same place in `to`.
+pub fn rewrite_css_urls(css: str, from: Vec<str>, to: Vec<str>) -> str {
+    let out = ""
+    let copied: u64 = 0
+    for found in css_urls(css) {
+        for i in 0..from.len() {
+            if from[i] == found.url {
+                out.push(css[copied..found.start])
+                out.push("url(\"./${to[i]}\")")
+                copied = found.end
+                break
+            }
+        }
+    }
+    out.push(css[copied..])
+    out
+}
+
+/// Refuses every address but an `https` one on Google's font hosts, at the usual port and
+/// without credentials.
+pub fn validate_google_font_host(raw: str) fails { ServerError } {
+    let url: str = raw.trim().clone()
+    let .Some(colon) = index_of(url, "://") else { fail ServerError.bad_request("invalid font URL `$url`: relative URL without a base") }
+    if lower(url[..colon]) != "https" { fail ServerError.bad_request("font URL `$url` must use https") }
+    let end = colon + 3
+    while end < url.len() {
+        let b = url.byte(end)
+        if b == '/' || b == '?' || b == '#' || b == '\\' { break }
+        end += 1
+    }
+    let host = lower(url[colon + 3..end])
+    if host.contains("@") { fail ServerError.bad_request("font URL `$url` must not contain credentials") }
+    if host.ends_with(":443") { host = host[..host.len() - 4].clone() }
+    if host.contains(":") { fail ServerError.bad_request("font URL `$url` must use the default HTTPS port") }
+    if host.is_empty() { fail ServerError.bad_request("invalid font URL `$url`: empty host") }
+    if host != "fonts.gstatic.com" && host != "fonts.googleapis.com" {
+        fail ServerError.bad_request("font URL host `$host` is not an allowed Google Fonts host")
+    }
+    for i in 0..url.len() { if url.byte(i) <= ' ' { fail ServerError.bad_request("invalid font URL `$url`: invalid character") } }
+}
+
+/// The fonts installed in `<data_dir>/fonts`, by family; files that are not a manifest are
+/// passed over.
+pub fn list_cached_fonts(data_dir: str, workspace_root: Option<str>) -> Vec<InstalledFont> needs { std.sys.Fs } {
+    let dir = fonts_dir(data_dir)
+    let fonts: Vec<InstalledFont> = []
+    for manifest in read_manifests(dir) { fonts.push(installed_from(manifest, dir, workspace_root, true)) }
+    fonts.sort_by { a, b =>
+        let by_name = lower(a.family).cmp(lower(b.family))
+        if by_name is .Equal { a.family.cmp(b.family) } else { by_name }
+    }
+    fonts
+}
+
+priv fn read_manifests(dir: str) -> Vec<FontManifest> needs { std.sys.Fs } {
+    let out: Vec<FontManifest> = []
+    let entries = std.sys.Fs.list(dir) catch { _ => return out }
+    for entry in entries {
+        if !entry.name.ends_with(".json") || entry.name == ".json" { continue }
+        if read_manifest(join_path(dir, entry.name)) is .Some(m) { out.push(m) }
+    }
+    out
+}
+
+priv fn read_manifest(path: str) -> Option<FontManifest> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_os(std.path.OsPath.from_str(path)) catch { _ => return .None }
+    let value = parse_json(bytes).ok()?
+    let read: Result<Input, Misfit> = try read_record("FontManifest", move value)
+    let .Ok(input) = move read else { return .None }
+    let weights: Vec<u32> = Input.part<Vec<u32>>(input, "weights") ?? []
+    let m = FontManifest {
+        family: input.text("family") ?? "",
+        slug: input.text("slug") ?? "",
+        weights,
+        italic: input.flag("italic") ?? false,
+        styles: input.texts("styles") ?? [],
+        css_file: input.text("cssFile") ?? "",
+        files: input.texts("files") ?? [],
+    }
+    if m.family.trim().is_empty() || !is_plain_file_name(m.slug) || !is_plain_file_name(m.css_file) { return .None }
+    if m.styles.is_empty() {
+        m.styles = styles_for(m.italic)
+    } else if m.styles.contains("italic") {
+        m.italic = true
+    }
+    .Some(m)
+}
+
+priv fn styles_for(italic: bool) -> Vec<str> { if italic { ["normal", "italic"] } else { ["normal"] } }
+
+priv fn is_plain_file_name(name: str) -> bool {
+    !name.is_empty() && !name.contains("..") && !name.contains("/") && !name.contains("\\") && !name.starts_with(".")
+}
+
+/// Makes sure a Google Fonts family is installed with these weights (and italics).
+///
+/// Nothing is fetched when a manifest already covers the request and its files are there; else
+/// the weights installed before are fetched again with the new ones, so none get lost.
+pub fn install_google_font(data_dir: str, workspace_root: Option<str>, family: str, weights: Vec<u32>, italic: bool) -> InstalledFont
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { ServerError } {
+    let slug = font_slug(family)?
+    let name: str = family.trim().clone()
+    let wanted = normalize_weights(weights)
+    let slanted = italic
+    let dir = fonts_dir(data_dir)
+    let manifest_path = join_path(dir, "$slug.json")
+    let old_files: Vec<str> = []
+    if read_manifest(manifest_path) is .Some(found) {
+        if covers(found, dir, wanted, italic) { return installed_from(found, dir, workspace_root, true) }
+        for w in found.weights { wanted.push(w) }
+        wanted = normalize_weights(wanted)
+        slanted = italic || found.italic
+        old_files = found.files.clone()
+    }
+    std.sys.Fs.make_dir_all(dir) catch { e => fail ServerError.internal("failed to create fonts directory $dir: ${io_text(e)}") }
+
+    let missing = "Google Font `$name` (weights ${debug_list(shown_weights(wanted))}) was not found"
+    let sheet = match move fetch(google_fonts_css_url(name, wanted, slanted)?, dir, MAX_CSS_BYTES, "Google Fonts CSS")? {
+        .Body(bytes) => bytes
+        .Status(code) => {
+            if code == 400 || code == 404 { fail ServerError.not_found(missing) }
+            fail ServerError.internal("Google Fonts returned HTTP $code for `$name`")
+        }
+        .Broken(why) => fail ServerError.internal("failed to fetch Google Fonts stylesheet for `$name`: $why")
+    }
+    let .Some(css) = text_of(move sheet) else { fail ServerError.internal("Google Fonts stylesheet for `$name` was not valid UTF-8") }
+    let urls = extract_font_urls(css)
+    if urls.is_empty() { fail ServerError.not_found(missing) }
+    if urls.len() > MAX_FONT_FILES {
+        fail ServerError.bad_request("Google Font `$name` references ${urls.len()} font files (maximum is $MAX_FONT_FILES)")
+    }
+    for url in urls { validate_google_font_host(url)? }
+
+    let fetched = std.tasks.for_n_bounded(urls.len(), MAX_CONCURRENT_DOWNLOADS) { i => fetch_font_file(urls[i], dir, "$slug-$i") }
+    let files: Vec<str> = []
+    for one in fetched {
+        match one {
+            .Ok(file) => files.push(file.clone())
+            .Err(why) => fail why.clone()
+        }
+    }
+    let css_file = "$slug.css"
+    write_font_file(join_path(dir, css_file), std.bytes.of_str(rewrite_css_urls(css, urls, files)))?
+    let manifest = FontManifest { family: name, slug, weights: wanted, italic: slanted, styles: styles_for(slanted), css_file, files }
+    write_font_file(manifest_path, std.bytes.of_str(manifest_json(manifest)))?
+    for old in old_files {
+        if is_plain_file_name(old) && !manifest.files.contains(old) { std.sys.Fs.remove(join_path(dir, old)) ?? () }
+    }
+    write_all_css(dir)?
+    installed_from(manifest, dir, workspace_root, false)
+}
+
+priv fn covers(m: FontManifest, dir: str, weights: Vec<u32>, italic: bool) -> bool needs { std.sys.Fs } {
+    if (italic && !m.italic) || m.files.is_empty() || !is_file(join_path(dir, m.css_file)) { return false }
+    for w in weights { if !m.weights.contains(w) { return false } }
+    for file in m.files { if !is_plain_file_name(file) || !is_file(join_path(dir, file)) { return false } }
+    true
+}
+
+priv fn installed_from(m: FontManifest, dir: str, workspace_root: Option<str>, cached: bool) -> InstalledFont needs { std.sys.Fs } {
+    let css_path = join_path(dir, m.css_file)
+    let rel = css_rel_path(css_path, workspace_root)
+    InstalledFont {
+        family: m.family.clone(),
+        slug: m.slug.clone(),
+        weights: m.weights.clone(),
+        italic: m.italic,
+        styles: m.styles.clone(),
+        css_file: m.css_file.clone(),
+        css_path: css_path.replace("\\", "/"),
+        css_rel_path: rel,
+        files: m.files.clone(),
+        link_tag: "<link rel=\"stylesheet\" href=\"$rel\">",
+        cached,
+    }
+}
+
+priv fn css_rel_path(css_path: str, workspace_root: Option<str>) -> str needs { std.sys.Fs } {
+    if workspace_root is .Some(root) {
+        if strip_base(css_path, root) is .Some(rel) { return rel.replace("\\", "/") }
+        let real_root: Option<str> = try std.sys.Fs.resolve(root)
+        let real_dir: Option<str> = try std.sys.Fs.resolve(parent_path(css_path) ?? "")
+        if real_root is .Some(base) && real_dir is .Some(dir) {
+            if strip_base(join_path(dir, name_of(css_path)), base) is .Some(rel) { return rel.replace("\\", "/") }
+        }
+    }
+    css_path.replace("\\", "/")
+}
+
+priv fn manifest_json(m: FontManifest) -> str {
+    let quoted_styles: Vec<str> = []
+    for s in m.styles { quoted_styles.push(quoted(s)) }
+    let quoted_files: Vec<str> = []
+    for f in m.files { quoted_files.push(quoted(f)) }
+    let out = "{\n"
+    out.push("  \"family\": ${quoted(m.family)},\n")
+    out.push("  \"slug\": ${quoted(m.slug)},\n")
+    out.push("  \"weights\": ${pretty_list(shown_weights(m.weights))},\n")
+    out.push("  \"italic\": ${m.italic},\n")
+    out.push("  \"styles\": ${pretty_list(quoted_styles)},\n")
+    out.push("  \"cssFile\": ${quoted(m.css_file)},\n")
+    out.push("  \"files\": ${pretty_list(quoted_files)}\n}")
+    out
+}
+
+priv fn pretty_list(items: Vec<str>) -> str { if items.is_empty() { "[]" } else { "[\n    ${std.text.join(items, ",\n    ")}\n  ]" } }
+
+/// `all.css` loads every installed family.
+priv fn write_all_css(dir: str) needs { std.sys.Fs, std.sys.Random } fails { ServerError } {
+    let sheets: Vec<str> = []
+    for m in read_manifests(dir) { if !sheets.contains(m.css_file) { sheets.push(m.css_file.clone()) } }
+    sheets.sort()
+    let out = ""
+    for sheet in sheets { out.push("@import url(\"./$sheet\");\n") }
+    write_font_file(join_path(dir, "all.css"), std.bytes.of_str(out))?
+}
+
+priv fn write_font_file(path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Random } fails { ServerError } {
+    let tmp = join_path(parent_path(path) ?? "", ".${name_of(path)}.${fresh_hex()}.tmp")
+    write_replacing(path, tmp, bytes) catch { e => fail ServerError.internal("failed to write $path: ${io_text(e)}") }
+}
+
+// ----- downloads ------------------------------------------------------------------------
+
+priv enum Fetched {
+    Body(Vec<u8>)
+    /// An answer other than 2xx.
+    Status(u64)
+    /// No answer at all.
+    Broken(str)
+}
+
+/// The body at `url`, following redirects between the allowed hosts. `label` names it when it is
+/// larger than `most` bytes.
+priv fn fetch(url: str, dir: str, most: u64, label: str) -> Fetched
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { ServerError } {
+    let body = join_path(dir, ".download.${fresh_hex()}.tmp")
+    defer { std.sys.Fs.remove(body) ?? () }
+    let deadline = std.sys.Clock.now() + HTTP_TIMEOUT_NS
+    let next: str = url.clone()
+    for hop in 0..MAX_REDIRECTS + 1 {
+        validate_google_font_host(next)?
+        let left = deadline.saturating_sub(std.sys.Clock.now())
+        if left == 0 { return .Broken("operation timed out") }
+        let cmd = std.sys.command("curl")
+        // `-q` first: the person's own `.curlrc` must not change what is asked.
+        for arg in ["-q", "--silent", "--show-error", "--globoff", "--proto", "=https", "--user-agent", GOOGLE_FONTS_USER_AGENT] { cmd.args.push(arg.clone()) }
+        for arg in ["--max-filesize", "$most", "--max-time", "${left.to_f64() / 1_000_000_000.0}"] { cmd.args.push(arg.clone()) }
+        for arg in ["--output", body.clone(), "--write-out", "%{http_code} %{redirect_url}", "--", next.clone()] { cmd.args.push(arg.clone()) }
+        cmd.timeout_ns = left + 2_000_000_000
+        let told = ""
+        try {
+            told = std.sys.Process.run(cmd)?.stdout.clone()
+        } catch {
+            std.sys.Nonzero { output } => {
+                if output.status is .Code(code) && code == 63 { fail too_large(label, most) }
+                return .Broken(output.stderr.trim().clone())
+            }
+            std.sys.IoError { path, kind } => return .Broken("cannot run curl: ${io_text(std.sys.IoError { path: path.clone(), kind })}")
+        }
+        let gap = told.find(" ") ?? told.len()
+        let status = parse_whole(told[..gap]) ?? 0
+        let onward: str = told[std.num.min(gap + 1, told.len())..].trim().clone()
+        if status >= 300 && status < 400 && !onward.is_empty() {
+            if (try validate_google_font_host(onward)) is .Err(_) { return .Broken("redirect to disallowed host") }
+            next = onward
+            continue
+        }
+        if status < 200 || status >= 300 { return .Status(status) }
+        let size: u64 = match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(body))) {
+            .Ok(st) => st.len
+            .Err(_) => return .Body([])
+        }
+        if size > most { fail too_large(label, most) }
+        let bytes = std.sys.Fs.read_os(std.path.OsPath.from_str(body)) catch { e => fail ServerError.internal("failed while reading $label: ${io_text(e)}") }
+        return .Body(bytes)
+    }
+    .Broken("too many redirects")
+}
+
+priv fn too_large(label: str, most: u64) -> ServerError {
+    ServerError.bad_request("$label exceeds maximum allowed size of $most bytes")
+}
+
+/// Fetches a font file into `dir` as `stem` with the extension it should have, and returns its
+/// name.
+priv fn fetch_font_file(url: str, dir: str, stem: str) -> Result<str, ServerError>
+needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    try {
+        let bytes = match move fetch(url, dir, MAX_FONT_FILE_BYTES, url)? {
+            .Body(body) => body
+            .Status(code) => fail ServerError.internal("font asset `$url` returned HTTP $code")
+            .Broken(why) => fail ServerError.internal("failed to download font asset `$url`: $why")
+        }
+        let file = "$stem.${font_extension(url, bytes)}"
+        write_font_file(join_path(dir, file), bytes)?
+        file
+    }
+}
+
+priv fn font_extension(url: str, bytes: [u8]) -> str {
+    let path: str = url.clone()
+    for mark in ["#", "?"] { if index_of(path, mark) is .Some(at) { path = path[..at].clone() } }
+    let ext = extension(path)
+    for known in ["ttf", "otf", "woff2", "woff"] { if ext == known { return ext } }
+    if starts_with_bytes(bytes, "wOF2") { return "woff2" }
+    if starts_with_bytes(bytes, "wOFF") { return "woff" }
+    if starts_with_bytes(bytes, "OTTO") { return "otf" }
+    "ttf"
+}
+
+priv fn starts_with_bytes(bytes: [u8], mark: str) -> bool {
+    if bytes.len() < mark.len() { return false }
+    for i in 0..mark.len() { if bytes[i] != mark.byte(i) { return false } }
+    true
+}

@@ -8,6 +8,38 @@ Your agents write slides, landing pages, screens and brand boards as plain HTML 
 
 <sub>A real session: Claude Opus 5.6 putting the set in [`examples/tideline`](examples/tideline) on the board, then answering a note pinned to a headline. The first scene plays about six times faster than it happened, the rest about 1.3 times.</sub>
 
+## Samples
+
+Every picture here is a plain `.html` file in this repository, drawn by Napkin Canvas itself (`napkin shot`). No JavaScript and no image files: the curves, maps and icons are inline SVG.
+
+**[`examples/tideline`](examples/tideline)**: a set for a made-up tide forecast app. Claude Opus 5.6 designed it on the board from a one-paragraph brief.
+
+<p>
+  <img src="docs/samples/tideline-01-brand.png" width="49%" alt="Tideline brand board: wordmark half under a waterline, palette, type and icons">
+  <img src="docs/samples/tideline-05-pitch.png" width="49%" alt="Tideline pitch cover: a beach from above with timed tide lines">
+</p>
+<p>
+  <img src="docs/samples/tideline-02-landing.png" width="43%" alt="Tideline landing page: one day of tide drawn edge to edge">
+  <img src="docs/samples/tideline-03-app-today.png" width="12.5%" alt="Tideline phone screen: today's tide curve and conditions">
+  <img src="docs/samples/tideline-04-app-spot.png" width="12.5%" alt="Tideline phone screen: one surf spot with a depth chart">
+  <img src="docs/samples/tideline-06-social.png" width="21.5%" alt="Tideline social card: a swimmer at sunrise">
+</p>
+
+The same set on the board, with the agent's cursor on the card it is checking:
+
+![The Tideline set on the board](docs/tideline-board.png)
+
+**[`examples/demo-deck`](examples/demo-deck)**: four slides about Napkin Canvas, sharing one `tokens.css`.
+
+<p>
+  <img src="docs/samples/deck-01-cover.png" width="49%" alt="Demo deck cover slide">
+  <img src="docs/samples/deck-02-overview.png" width="49%" alt="Demo deck overview slide">
+</p>
+<p>
+  <img src="docs/samples/deck-03-agents.png" width="49%" alt="Demo deck slide about agents sharing a board">
+  <img src="docs/samples/deck-04-features.png" width="49%" alt="Demo deck features slide">
+</p>
+
 ## Who it is for
 
 You already run a coding agent (Claude Code, Codex, Cursor, T3 Code) and you design with your eye, not your hands. You know what looks right when you see it. You do not want to draw it, and you do not want to open a browser tab per file to judge it.
@@ -115,9 +147,9 @@ revision 5f0ca581f713 -> 925ecf4ac472
 ### The examples
 
 - [`examples/demo-deck`](examples/demo-deck): four 1920×1080 slides about Napkin Canvas itself, sharing one `tokens.css`.
-- [`examples/tideline`](examples/tideline): a set for a made-up tide forecast app, in four sizes: brand board, landing page, two phone screens, pitch cover and social card. An agent (Claude Opus 5.6) designed it on the board, from a one-paragraph brief, with no JavaScript and no images: the tide curves, maps and icons are inline SVG.
+- [`examples/tideline`](examples/tideline): a set for a made-up tide forecast app, in four sizes: brand board, landing page, two phone screens, pitch cover and social card.
 
-![The Tideline set on the board, with the agent's cursor on the social card](docs/tideline-board.png)
+Both are pictured under [Samples](#samples).
 
 ### Writing artboards
 

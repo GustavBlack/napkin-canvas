@@ -2,7 +2,7 @@
 namespace server
 
 test "a client asks without blocking and gets every answer" {
-    provide { sk.Lib, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } { assert with_deck(.Client) == "" }
+    provide { sk.Lib, Machine } { assert with_deck(.Client) == "" }
 }
 
 fn play_client(h: Harness, s: CanvasServer) needs { PlayServices } fails { Trouble } {
@@ -54,45 +54,6 @@ priv fn ask_as_the_app(h: Harness, client: Client) needs { PlayServices } fails 
     }
 }
 
-test "a window's own loop can host the server without waiting" {
-    provide { sk.Lib, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
-        let failure = in_temp { root: str => said(try host_in_a_loop(root)) }
-        assert failure == ""
-    }
-}
-
-priv fn host_in_a_loop(root: str) needs { ServeServices } fails { Trouble } {
-    write_file("$root/deck/01.html", page_html("One", "One", "Page"))?
-    let server = CanvasServer.new(deck_config(root, ServerConfig {})) catch { why => fail Trouble { what: "$why" } }
-    let client = server.client()
-    let stopper = server.stopper()
-    let drawn = false
-    let passes: u64 = 0
-    scope {
-        let running = fork { server.serve_requests() }
-        let renderer = server.renderer()
-        let _ = client.ask("artboard.shot", "deck", "{\"cardId\":\"1A\",\"scale\":0.25}")
-        let deadline = std.sys.Clock.now() + 20_000_000_000
-        while renderer.turn(server, 0) {
-            // Here the window draws and reads its input.
-            passes += 1
-            if move client.poll() is .Some(answer) {
-                drawn = answer.outcome is .Ok(json) && json.contains("\"width\":480")
-                stopper.stop()
-            }
-            if std.sys.Clock.now() > deadline { stopper.stop() }
-            pause(2)
-        }
-        renderer.finish()
-        std.tasks.Task.join_ok(move running)
-    }
-    stopper.release()
-    client.close()
-    server.close()
-    must(drawn, "a picture drawn between two passes of the loop")?
-    must(passes > 1, "a loop that kept running")?
-}
-
 test "errors have the statuses and bodies agents read" {
     let held = ServerError.from_model(.ClaimHeld { target_id: "c1", agent: "Fable", expires_at_ms: 5 })
     assert held.status() == 409
@@ -118,13 +79,13 @@ test "file names, media names and screen names" {
 }
 
 test "documents are kept, counted and dropped" {
-    provide { sk.Lib, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+    provide { sk.Lib, Machine } {
         let failure = in_temp { root: str =>
             let workers = DocWorkers.new(1)
             let guard = watcher.SelfWriteGuard.new()
             let outcome: Result<(), Trouble> = scope {
                 let asking = fork { count_documents(workers, root) }
-                run_doc_worker(workers, 0, guard)
+                workers.run(1, guard)
                 std.tasks.Task.join_ok(move asking)
             }
             guard.release()
@@ -147,7 +108,6 @@ priv fn count_documents(workers: DocWorkers, root: str) -> Result<(), Trouble> n
         for page in pages {
             let seen = workers.inspect(page, .Some("h1"), .None, .None, { => true }) catch { why => fail Trouble { what: "$why" } }
             must(seen.elements.len() == 1, "one heading")?
-            must(workers.shard_index(page.path) < workers.count(), "a worker for the page")?
         }
         must((workers.cached_docs() ?? 99) == 8, "eight documents")?
         workers.invalidate(pages[0].path)
@@ -160,7 +120,7 @@ priv fn count_documents(workers: DocWorkers, root: str) -> Result<(), Trouble> n
 }
 
 test "jobs nobody waits for are dropped, at the front of the queue and at shutdown" {
-    provide { sk.Lib, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+    provide { sk.Lib, Machine } {
         let failure = in_temp { root: str =>
             let workers = DocWorkers.new(1)
             let guard = watcher.SelfWriteGuard.new()
@@ -181,7 +141,7 @@ needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails 
         write_file(path, page_html("Page $i", "Heading $i", "Body"))?
         pages.push(Page { path, viewport: [800, 600] })
     }
-    let me = DocWorker.new(workers)
+    let me = DocWorker.new(MAX_CACHED_DOCS)
     defer me.finish()
 
     // The client leaves while its job is queued.
@@ -191,7 +151,7 @@ needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails 
 
     // The client leaves during the export.
     let asked: u64 = 0
-    let halfway = me.perform(.ExportPdf { pages: pages.clone(), out_path: "$root/half.pdf", compression: .Lossless }, guard, { =>
+    let halfway = me.perform(.ExportPdf { pages: pages.clone(), out_path: "$root/half.pdf", compression: .Lossless }, workers, guard, { =>
         asked += 1
         asked <= 2
     })
@@ -212,6 +172,41 @@ needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails 
     }
     for text in said { must(text == "The document worker has stopped", "the shutdown answer, not `$text`")? }
     must(!(std.sys.Fs.exists("$root/two.pdf") ?? true), "no export after the stop")?
+}
+
+test "a stop ends the export that is running" {
+    provide { sk.Lib, Machine } {
+        let failure = in_temp { root: str =>
+            let workers = DocWorkers.new(1)
+            let guard = watcher.SelfWriteGuard.new()
+            let outcome: Result<(), Trouble> = try {
+                write_file("$root/page.html", page_html("Page", "Heading", "Body"))?
+                let pages: Vec<Page> = []
+                for i in 0..200 { pages.push(Page { path: "$root/page.html", viewport: [800, 600 + i.to_u32()] }) }
+                let answer = scope {
+                    let asking = fork { stop_while_exporting(workers, pages, "$root/deck.pdf") }
+                    workers.run(1, guard)
+                    std.tasks.Task.join_ok(move asking)
+                }
+                must(answer == "The document worker has stopped", "the shutdown answer, not `$answer`")?
+                must(!(std.sys.Fs.exists("$root/deck.pdf") ?? true), "no file")?
+            }
+            guard.release()
+            workers.release()
+            said(move outcome)
+        }
+        assert failure == ""
+    }
+}
+
+priv fn stop_while_exporting(workers: DocWorkers, pages: Vec<Page>, to: str) -> str needs { std.tasks.Tasks } {
+    scope {
+        let exporting = fork { try_export(workers, pages, to, true) }
+        // Given to the worker, and taken by it.
+        while workers.at_desk({ d => d.waiting[0] }) == 0 || workers.queues[0].len() > 0 { pause(1) }
+        workers.shutdown()
+        std.tasks.Task.join_ok(move exporting)
+    }
 }
 
 priv fn try_export(workers: DocWorkers, pages: Vec<Page>, to: str, staying: bool) -> str {

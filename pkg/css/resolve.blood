@@ -1,0 +1,808 @@
+namespace css
+
+// Specified values to computed ones: units, colours, images, shapes, tracks.
+
+/// The engine: everything parsed, everything computed so far, and what the element at hand needs.
+priv struct Eng {
+    d: Db
+    out: Styles
+    aux: Vec<Aux>
+    units: Vec<Units>
+    envs: Vec<EnvNode>
+    vars: Vec<Var>
+    /// Style of the root element, for `rem`.
+    root: u32 = NONE
+    /// The environment of the element at hand.
+    env: u32 = 0
+    dark: bool = false
+}
+
+/// What is computed with a style but is of no use outside the cascade.
+@derive(Copy)
+priv struct Aux {
+    env: u32 = 0
+    scheme: W = .Normal
+    dark: bool = false
+    /// Font size as a keyword (1 to 8), which a change to or from `monospace` rescales.
+    size_word: u8 = 0
+    size_fixed: bool = false
+    mono: bool = false
+    /// Which inherited colours are `currentcolor`: see `CUR_*`; from bit 8 on, text shadows.
+    current: u32 = 0
+    /// Index into `Styles.svg` of what SVG inherits, and whether it holds more than that.
+    svg: u32 = NONE
+    svg_own: bool = false
+    /// Children are flex or grid items.
+    items: bool = false
+    quotes: V = .Kw(.Auto)
+    /// `font-variant-*`, `font-kerning` and `font-feature-settings`, from `P_FONT_KERNING` on.
+    features: [V; 8] = [.Nil, .Nil, .Nil, .Nil, .Nil, .Nil, .Nil, .Nil]
+    // Not inherited.
+    content: V = .Nil
+    reset: V = .Nil
+    increment: V = .Nil
+    set: V = .Nil
+}
+priv const CUR_FILL: u32 = 1
+priv const CUR_STROKE: u32 = 2
+priv const CUR_SVG_FILL: u32 = 4
+priv const CUR_SVG_STROKE: u32 = 8
+priv const CUR_SVG_FALLBACK: u32 = 48
+
+priv fn unit_shares(mut e: Eng, tx: TextStyle) -> u32 {
+    for i in 0..e.units.len() {
+        if same_font(e.units[i].key, tx) {
+            return i.to_u32()
+        }
+    }
+    let missing = true
+    for w in e.out.wants {
+        if same_font(w, tx) {
+            missing = false
+        }
+    }
+    if missing {
+        e.out.wants.push(UnitKey { families: tx.families.clone(), weight: tx.weight, slant: tx.slant })
+    }
+    NONE
+}
+priv fn same_font(k: UnitKey, tx: TextStyle) -> bool {
+    if k.weight != tx.weight || k.slant != tx.slant || k.families.len() != tx.families.len() {
+        return false
+    }
+    for i in 0..k.families.len() {
+        if k.families[i] != tx.families[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Used px of `line-height`.
+priv fn line_px(mut e: Eng, tx: TextStyle) -> f32 {
+    match tx.line_height {
+        .Px(v) => v
+        .Number(n) => n * tx.size
+        .Normal => {
+            let u = unit_shares(mut e, tx)
+            tx.size * (if u == NONE { 1.2 } else { e.units[u.to_u64()].line })
+        }
+    }
+}
+
+/// px of one font-relative unit in the font of `tx`.
+priv fn unit_px(mut e: Eng, u: W, tx: TextStyle) -> f32 {
+    match u {
+        .Em => { return tx.size }
+        .Lh => { return line_px(mut e, tx) }
+        .Rem | .Rex | .Rch | .Rcap | .Ric | .Rlh => {
+            if e.root == NONE {
+                // On the root itself: its own font, except that `rem` in `font-size` never gets here.
+                return match u {
+                    .Rem => tx.size
+                    .Rex => unit_px(mut e, .Ex, tx)
+                    .Rch => unit_px(mut e, .Ch, tx)
+                    .Rcap => unit_px(mut e, .Cap, tx)
+                    .Ric => unit_px(mut e, .Ic, tx)
+                    _ => unit_px(mut e, .Lh, tx)
+                }
+            }
+            if u == .Rem {
+                return e.out.all[e.root.to_u64()].text.size
+            }
+            let root = e.out.all[e.root.to_u64()].text.clone()
+            return unit_px(mut e, match u {
+                .Rex => .Ex
+                .Rch => .Ch
+                .Rcap => .Cap
+                .Ric => .Ic
+                _ => .Lh
+            }, root)
+        }
+        _ => {}
+    }
+    let k = unit_shares(mut e, tx)
+    if k == NONE {
+        return tx.size * (match u {
+            .Cap => 0.7
+            .Ic => 1.0
+            _ => 0.5
+        })
+    }
+    let i = k.to_u64()
+    tx.size * (match u {
+        .Ex => e.units[i].ex
+        .Ch => e.units[i].ch
+        .Cap => e.units[i].cap
+        _ => e.units[i].ic
+    })
+}
+
+priv fn len(mut e: Eng, v: V, tx: TextStyle) -> Len {
+    match v {
+        .Px(x) => .Px(x)
+        .Num(x) => .Px(x)
+        .Pct(x) => .Pct(x)
+        .Dim { v: x, u } => .Px(x * unit_px(mut e, u, tx))
+        .Calc(i) => calc_len(mut e, i, tx)
+        .Kw(.MinContent) => .MinContent
+        .Kw(.MaxContent) => .MaxContent
+        .Kw(.FitContent) => .FitContent
+        .Kw(.Stretch) => {
+            // No keyword for it in the contract: all of the containing block is the nearest thing.
+            .Pct(1.0)
+        }
+        _ => .Auto
+    }
+}
+/// A length that cannot have a percentage.
+priv fn px(mut e: Eng, v: V, tx: TextStyle) -> f32 {
+    if len(mut e, v, tx) is .Px(x) { x } else { 0.0 }
+}
+
+priv fn calc_len(mut e: Eng, i: u32, tx: TextStyle) -> Len {
+    let ops: Vec<CalcOp> = []
+    let st: Vec<f32> = []
+    let shares = false
+    let k: u64 = 0
+    while k < e.d.exprs[i.to_u64()].len() {
+        let op = e.d.exprs[i.to_u64()][k]
+        k += 1
+        if op is .Dim { v: x, u } {
+            op = .Px(x * unit_px(mut e, u, tx))
+        }
+        if op is .Pct(_) {
+            shares = true
+        }
+        match op {
+            .Num(x) => {
+                st.push(x)
+                ops.push(.Px(x))
+            }
+            .Px(x) => {
+                st.push(x)
+                ops.push(.Px(x))
+            }
+            .Pct(x) => {
+                st.push(x)
+                ops.push(.Pct(x))
+            }
+            _ => {
+                math_step(op, mut st)
+                ops.push(match op {
+                    .Add => .Add
+                    .Sub => .Sub
+                    .Mul => .Times
+                    .Div => .Over
+                    .Min(n) => .Min(n)
+                    .Max(n) => .Max(n)
+                    .Clamp => .Clamp
+                    .Hypot(n) => .Hypot(n)
+                    .Round(.Up) => .Up
+                    .Round(.Down) => .Down
+                    .Round(.ToZero) => .ToZero
+                    .Round(_) => .Nearest
+                    .Call(.Mod) => .Mod
+                    .Call(.Rem) => .Rem
+                    .Call(.Abs) => .Abs
+                    _ => .Sign
+                })
+                // `50% * 2` is by far the usual product.
+                let n = ops.len()
+                if (op is .Mul | .Div) && ops[n - 2] is .Px(x) {
+                    ops.truncate(n - 2)
+                    ops.push(.Mul(if op is .Mul { x } else { 1.0 / x }))
+                }
+            }
+        }
+    }
+    if !shares {
+        return .Px(finite(pop_f(mut st)))
+    }
+    e.out.calcs.push(move ops)
+    .Calc(e.out.calcs.len().to_u32() - 1)
+}
+
+priv fn pair_of(mut e: Eng, x: V, y: V, tx: TextStyle) -> Pair {
+    let a = len(mut e, x, tx)
+    let b = len(mut e, y, tx)
+    Pair { x: a, y: b }
+}
+
+/// A colour value against `cur`, the element's `color`.
+priv fn rgba(mut e: Eng, v: V, cur: Color) -> Color {
+    let .Color(i) = v else { return cur }
+    match e.d.colors[i.to_u64()] {
+        .Rgba(c) => c
+        .Current => cur
+        .Late { from, to } => {
+            e.d.current = .Some(cur)
+            e.d.dark = e.dark
+            let at = e.d.at
+            let end = e.d.end
+            e.d.at = from
+            e.d.end = to
+            let c = read_color(mut e.d, 0) catch { Bad {} => cv_of(cur) }
+            e.d.at = at
+            e.d.end = end
+            e.d.current = .None
+            color_of(c)
+        }
+    }
+}
+priv fn is_current(d: Db, v: V) -> bool {
+    match v {
+        .Color(i) => d.colors[i.to_u64()] is .Current
+        _ => false
+    }
+}
+
+priv fn space_of(w: W) -> Space {
+    match w {
+        .SrgbLinear => .SrgbLinear
+        .Lab => .Lab
+        .Oklab => .Oklab
+        .Lch => .Lch
+        .Oklch => .Oklch
+        .Hsl => .Hsl
+        .Hwb => .Hwb
+        .DisplayP3 => .DisplayP3
+        _ => .Srgb
+    }
+}
+
+priv fn text_at(d: Db, v: V) -> str {
+    match v {
+        .Str(i) => d.names[i.to_u64()].clone()
+        .Ident(i) => d.names[i.to_u64()].clone()
+        .Url(i) => d.names[i.to_u64()].clone()
+        _ => ""
+    }
+}
+/// The id of `url(#id)`, or "".
+priv fn local_id(d: Db, v: V) -> str {
+    if v is .Url(i) {
+        let s: view str = d.names[i.to_u64()]
+        if s.starts_with("#") {
+            return s[1..s.len()].clone()
+        }
+    }
+    ""
+}
+
+priv fn picture_of(mut e: Eng, v: V, tx: TextStyle) -> Picture {
+    match v {
+        .Url(i) => .Url(e.d.names[i.to_u64()].clone())
+        .Fn { f, at: _, n } => .Gradient(gradient_of(mut e, v, f, n, tx))
+        _ => .None
+    }
+}
+priv fn extent_of(w: W) -> Extent {
+    match w {
+        .ClosestSide => .ClosestSide
+        .ClosestCorner => .ClosestCorner
+        .FarthestSide => .FarthestSide
+        _ => .FarthestCorner
+    }
+}
+priv fn opt_len(mut e: Eng, v: V, tx: TextStyle) -> Option<Len> {
+    if v is .Nil { .None } else { .Some(len(mut e, v, tx)) }
+}
+priv fn gradient_of(mut e: Eng, v: V, f: W, n: u32, tx: TextStyle) -> Gradient {
+    let head = item(e.d, v, 0)
+    let kind: GradientKind = match f {
+        .LinearGradient | .RepeatingLinearGradient => .Linear(if head is .Deg(a) {
+            .Angle(a)
+        } else {
+            .Corner { x: if item(e.d, head, 0) is .Num(x) { x.to_i32() } else { 0 }, y: if item(e.d, head, 1) is .Num(y) { y.to_i32() } else { 0 } }
+        })
+        .RadialGradient | .RepeatingRadialGradient => {
+            let extent = extent_of(kw_of(item(e.d, head, 1)))
+            let a = item(e.d, head, 2)
+            let b = item(e.d, head, 3)
+            let x = item(e.d, head, 4)
+            let y = item(e.d, head, 5)
+            let at = pair_of(mut e, x, y, tx)
+            if kw_of(item(e.d, head, 0)) == .Circle {
+                .Circle { extent, radius: opt_len(mut e, a, tx), at }
+            } else {
+                let radii: Option<Pair> = if a is .Nil { .None } else { .Some(pair_of(mut e, a, b, tx)) }
+                .Ellipse { extent, radii, at }
+            }
+        }
+        _ => {
+            let turn: f32 = if item(e.d, head, 0) is .Deg(a) { a } else { 0.0 }
+            let x = item(e.d, head, 1)
+            let y = item(e.d, head, 2)
+            .Conic { from_deg: turn, at: pair_of(mut e, x, y, tx) }
+        }
+    }
+    let stops: Vec<Stop> = Vec.with_capacity(n.to_u64())
+    for i in 3..n {
+        let s = item(e.d, v, i)
+        let c = item(e.d, s, 0)
+        let one = item(e.d, s, 1)
+        let two = item(e.d, s, 2)
+        let at = len(mut e, one, tx)
+        if c is .Nil {
+            stops.push(Stop { color: TRANSPARENT, at, hint: true })
+            continue
+        }
+        let color = rgba(mut e, c, tx.color)
+        stops.push(Stop { color, at })
+        if !(two is .Nil) {
+            stops.push(Stop { color, at: len(mut e, two, tx) })
+        }
+    }
+    if stops.len() == 1 {
+        let only = stops[0]
+        stops.push(only)
+    }
+    let hue: Hue = match kw_of(item(e.d, v, 2)) {
+        .Longer => .Longer
+        .Increasing => .Increasing
+        .Decreasing => .Decreasing
+        _ => .Shorter
+    }
+    Gradient {
+        kind: move kind
+        stops: move stops
+        repeating: f is .RepeatingLinearGradient | .RepeatingRadialGradient | .RepeatingConicGradient
+        space: space_of(kw_of(item(e.d, v, 1)))
+        hue
+    }
+}
+
+priv fn area_of(w: W) -> Area {
+    match w {
+        .PaddingBox => .Padding
+        .ContentBox => .Content
+        .Text => .Text
+        .NoClip => .NoClip
+        _ => .Border
+    }
+}
+priv fn tiling_of(w: W) -> Tiling {
+    match w {
+        .NoRepeat => .NoRepeat
+        .Space => .Space
+        .Round => .Round
+        _ => .Repeat
+    }
+}
+priv fn blend_of(w: W) -> Blend {
+    match w {
+        .Multiply => .Multiply
+        .Screen => .Screen
+        .Overlay => .Overlay
+        .Darken => .Darken
+        .Lighten => .Lighten
+        .ColorDodge => .ColorDodge
+        .ColorBurn => .ColorBurn
+        .HardLight => .HardLight
+        .SoftLight => .SoftLight
+        .Difference => .Difference
+        .Exclusion => .Exclusion
+        .Hue => .Hue
+        .Saturation => .Saturation
+        .Color => .Color
+        .Luminosity => .Luminosity
+        .PlusLighter => .PlusLighter
+        _ => .Normal
+    }
+}
+
+/// Layers out of the longhands' lists, in the order of their property codes. As many as there are
+/// images; shorter lists repeat.
+priv fn layers_of(mut e: Eng, cols: [V; 9], mask: bool, tx: TextStyle) -> Vec<Layer> {
+    let out: Vec<Layer> = []
+    let n = count(cols[0])
+    let any = false
+    for i in 0..n {
+        any = any || !(item(e.d, cols[0], i) is .Kw(_) | .Nil)
+    }
+    if !any {
+        return out
+    }
+    for i in 0..n {
+        let c: [V; 9] = cols
+        for k in 0..9 {
+            c[k] = if cols[k] is .Nil { .Nil } else { item(e.d, cols[k], i % count(cols[k])) }
+        }
+        let l = Layer { image: picture_of(mut e, c[0], tx) }
+        if !(c[1] is .Nil) {
+            l.pos.x = len(mut e, c[1], tx)
+        }
+        if !(c[2] is .Nil) {
+            l.pos.y = len(mut e, c[2], tx)
+        }
+        l.size = match c[3] {
+            .Kw(.Cover) => .Cover
+            .Kw(.Contain) => .Contain
+            .Nil => .Size(Pair { x: .Auto, y: .Auto })
+            _ => {
+                let x = item(e.d, c[3], 0)
+                let y = item(e.d, c[3], 1)
+                .Size(pair_of(mut e, x, y, tx))
+            }
+        }
+        l.tile_x = tiling_of(kw_of(item(e.d, c[4], 0)))
+        l.tile_y = tiling_of(kw_of(item(e.d, c[4], 1)))
+        l.origin = if c[5] is .Nil { if mask { .Border } else { .Padding } } else { area_of(kw_of(c[5])) }
+        l.clip = area_of(kw_of(c[6]))
+        if mask {
+            l.mask_mode = match kw_of(c[7]) {
+                .Alpha => .Alpha
+                .Luminance => .Luminance
+                _ => .MatchSource
+            }
+            l.mask_op = match kw_of(c[8]) {
+                .Subtract => .Subtract
+                .Intersect => .Intersect
+                .Exclude => .Exclude
+                _ => .Add
+            }
+        } else {
+            l.fixed = kw_of(c[7]) == .Fixed
+            l.blend = blend_of(kw_of(c[8]))
+        }
+        out.push(move l)
+    }
+    out
+}
+
+/// `[dx, dy, blur, spread, color, inset]`
+priv fn shadow_of(mut e: Eng, v: V, tx: TextStyle) -> Shadow {
+    let x: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0..4 {
+        let one = item(e.d, v, i.to_u32())
+        x[i] = px(mut e, one, tx)
+    }
+    let c = item(e.d, v, 4)
+    let color = rgba(mut e, c, tx.color)
+    Shadow { dx: x[0], dy: x[1], blur: std.f32.max(x[2], 0.0), spread: x[3], color, inset: kw_of(item(e.d, v, 5)) == .Inset }
+}
+
+priv fn filters_of(mut e: Eng, v: V, tx: TextStyle) -> Vec<FilterOp> {
+    let out: Vec<FilterOp> = []
+    if v is .Kw(_) {
+        return out
+    }
+    for i in 0..count(v) {
+        let one = item(e.d, v, i)
+        if one is .Url(u) {
+            e.out.urls.push(e.d.names[u.to_u64()].clone())
+            out.push(.Url(e.out.urls.len().to_u32() - 1))
+            continue
+        }
+        let .Fn { f, at: _, n: _ } = one else { continue }
+        let a = item(e.d, one, 0)
+        let n: f32 = match a {
+            .Num(x) => x
+            .Pct(x) => x
+            .Deg(x) => x
+            _ => 0.0
+        }
+        out.push(match f {
+            .Blur => .Blur(px(mut e, a, tx))
+            .Brightness => .Brightness(n)
+            .Contrast => .Contrast(n)
+            .Grayscale => .Grayscale(n)
+            .HueRotate => .HueRotate(n)
+            .Invert => .Invert(n)
+            .Opacity => .Opacity(n)
+            .Saturate => .Saturate(n)
+            .Sepia => .Sepia(n)
+            _ => .DropShadow(shadow_of(mut e, a, tx))
+        })
+    }
+    out
+}
+
+priv fn plain(v: V) -> f32 {
+    match v {
+        .Num(x) => x
+        .Pct(x) => x
+        .Px(x) => x
+        .Deg(x) => x
+        _ => 0.0
+    }
+}
+priv const IDENTITY: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+
+/// Rotation about an axis, column major.
+priv fn turn3(x0: f32, y0: f32, z0: f32, deg: f32) -> [f32; 16] {
+    let m = IDENTITY
+    let l = (x0 * x0 + y0 * y0 + z0 * z0).sqrt()
+    if l == 0.0 {
+        return m
+    }
+    let x = x0 / l
+    let y = y0 / l
+    let z = z0 / l
+    let s = trig(deg, .Sin)
+    let c = trig(deg, .Cos)
+    let t = 1.0 - c
+    m[0] = t * x * x + c
+    m[1] = t * x * y + s * z
+    m[2] = t * x * z - s * y
+    m[4] = t * x * y - s * z
+    m[5] = t * y * y + c
+    m[6] = t * y * z + s * x
+    m[8] = t * x * z + s * y
+    m[9] = t * y * z - s * x
+    m[10] = t * z * z + c
+    m
+}
+priv fn matrix3(mut e: Eng, mut out: Vec<TransformOp>, m: [f32; 16]) {
+    e.out.matrices.push(m)
+    out.push(.Matrix3d(e.out.matrices.len().to_u32() - 1))
+}
+
+priv fn add_transforms(mut e: Eng, mut out: Vec<TransformOp>, v: V, tx: TextStyle) {
+    match v {
+        .Fn { f, at, n } => add_transform(mut e, mut out, f, at.to_u64(), n, tx)
+        .List { at: _, n } => for i in 0..n {
+            if item(e.d, v, i) is .Fn { f, at, n: k } {
+                add_transform(mut e, mut out, f, at.to_u64(), k, tx)
+            }
+        }
+        _ => {}
+    }
+}
+priv fn add_transform(mut e: Eng, mut out: Vec<TransformOp>, f: W, at: u64, n: u32, tx: TextStyle) {
+    let zero: V = .Px(0.0)
+    let a = e.d.vals[at]
+    let b = if n > 1 { e.d.vals[at + 1] } else { zero }
+    match f {
+        .Matrix => out.push(.Matrix { a: plain(a), b: plain(b), c: plain(e.d.vals[at + 2]), d: plain(e.d.vals[at + 3]), e: plain(e.d.vals[at + 4]), f: plain(e.d.vals[at + 5]) })
+        .Matrix3d => {
+            let m = IDENTITY
+            for i in 0..16 {
+                m[i] = plain(e.d.vals[at + i])
+            }
+            matrix3(mut e, mut out, m)
+        }
+        .Translate => out.push(.Translate(pair_of(mut e, a, b, tx)))
+        .Translatex => out.push(.Translate(pair_of(mut e, a, zero, tx)))
+        .Translatey => out.push(.Translate(pair_of(mut e, zero, a, tx)))
+        .Translatez | .Translate3d => {
+            let depth = if f == .Translatez { a } else { e.d.vals[at + 2] }
+            if f == .Translate3d {
+                out.push(.Translate(pair_of(mut e, a, b, tx)))
+            }
+            let z = px(mut e, depth, tx)
+            if z != 0.0 {
+                let m = IDENTITY
+                m[14] = z
+                matrix3(mut e, mut out, m)
+            }
+        }
+        .Scale => out.push(.Scale { x: plain(a), y: if n > 1 { plain(b) } else { plain(a) } })
+        .Scalex => out.push(.Scale { x: plain(a), y: 1.0 })
+        .Scaley => out.push(.Scale { x: 1.0, y: plain(a) })
+        .Scalez | .Scale3d => {
+            let m = IDENTITY
+            if f == .Scale3d {
+                m[0] = plain(a)
+                m[5] = plain(b)
+                m[10] = plain(e.d.vals[at + 2])
+            } else {
+                m[10] = plain(a)
+            }
+            if m[10] == 1.0 {
+                out.push(.Scale { x: m[0], y: m[5] })
+            } else {
+                matrix3(mut e, mut out, m)
+            }
+        }
+        .Rotate => {
+            if n == 3 {
+                let x = plain(b)
+                let y = plain(e.d.vals[at + 2])
+                out.push(.Translate(Pair { x: .Px(x), y: .Px(y) }))
+                out.push(.Rotate(plain(a)))
+                out.push(.Translate(Pair { x: .Px(0.0 - x), y: .Px(0.0 - y) }))
+            } else {
+                out.push(.Rotate(plain(a)))
+            }
+        }
+        .Rotatez => out.push(.Rotate(plain(a)))
+        .Rotatex => matrix3(mut e, mut out, turn3(1.0, 0.0, 0.0, plain(a)))
+        .Rotatey => matrix3(mut e, mut out, turn3(0.0, 1.0, 0.0, plain(a)))
+        .Rotate3d => {
+            let z = plain(e.d.vals[at + 2])
+            let deg = plain(e.d.vals[at + 3])
+            if plain(a) == 0.0 && plain(b) == 0.0 {
+                out.push(.Rotate(if z < 0.0 { 0.0 - deg } else if z == 0.0 { 0.0 } else { deg }))
+            } else {
+                matrix3(mut e, mut out, turn3(plain(a), plain(b), z, deg))
+            }
+        }
+        .Skew => out.push(.Skew { x: plain(a), y: plain(b) })
+        .Skewx => out.push(.Skew { x: plain(a), y: 0.0 })
+        .Skewy => out.push(.Skew { x: 0.0, y: plain(a) })
+        .Perspective => {
+            if !(a is .Kw(_)) {
+                let m = IDENTITY
+                m[11] = -1.0 / std.f32.max(px(mut e, a, tx), 1.0)
+                matrix3(mut e, mut out, m)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn shape_of(mut e: Eng, v: V, tx: TextStyle) -> Shape {
+    if v is .Url(i) {
+        return .Url(e.d.names[i.to_u64()].clone())
+    }
+    let .Fn { f, at: _, n } = v else { return .None }
+    match f {
+        .Inset => {
+            let sides: [Len; 4] = [.Auto, .Auto, .Auto, .Auto]
+            let zero = Pair { x: .Px(0.0), y: .Px(0.0) }
+            let radii: [Pair; 4] = [zero, zero, zero, zero]
+            for i in 0..4 {
+                let one = item(e.d, v, i.to_u32())
+                sides[i] = len(mut e, one, tx)
+                let r = item(e.d, v, i.to_u32() + 4)
+                let x = item(e.d, r, 0)
+                let y = item(e.d, r, 1)
+                radii[i] = pair_of(mut e, x, y, tx)
+            }
+            .Inset { sides, radii }
+        }
+        .Circle | .Ellipse => {
+            let extent = extent_of(kw_of(item(e.d, v, 0)))
+            let a = item(e.d, v, 1)
+            let b = item(e.d, v, 2)
+            let x = item(e.d, v, 3)
+            let y = item(e.d, v, 4)
+            let at = pair_of(mut e, x, y, tx)
+            if f == .Circle {
+                return .Circle { radius: opt_len(mut e, a, tx), extent, at }
+            }
+            let radii: Option<Pair> = if a is .Nil { .None } else { .Some(pair_of(mut e, a, b, tx)) }
+            .Ellipse { radii, extent, at }
+        }
+        .Polygon => {
+            let points: Vec<Pair> = []
+            let i: u32 = 1
+            while i + 1 < n {
+                let x = item(e.d, v, i)
+                let y = item(e.d, v, i + 1)
+                points.push(pair_of(mut e, x, y, tx))
+                i += 2
+            }
+            .Polygon { even_odd: kw_of(item(e.d, v, 0)) == .Evenodd, points }
+        }
+        .Path => .Path { even_odd: kw_of(item(e.d, v, 0)) == .Evenodd, d: text_at(e.d, item(e.d, v, 1)) }
+        _ => .None
+    }
+}
+
+// Grid.
+
+priv fn names_of(d: Db, v: V) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..count(v) {
+        out.push(text_at(d, item(d, v, i)))
+    }
+    out
+}
+priv fn breadth_of(mut e: Eng, v: V, tx: TextStyle) -> Breadth {
+    if v is .Dim { v: x, u: .Fr } { .Fr(x) } else { .Len(len(mut e, v, tx)) }
+}
+priv fn track_item(mut e: Eng, v: V, tx: TextStyle) -> Option<TrackItem> {
+    let .Fn { f, at: _, n } = v else { return .None }
+    match f {
+        .Row => .Some(.Names(names_of(e.d, v)))
+        .Minmax => {
+            let a = item(e.d, v, 0)
+            let b = item(e.d, v, 1)
+            let min = breadth_of(mut e, a, tx)
+            let max = breadth_of(mut e, b, tx)
+            .Some(.One(.MinMax { min, max }))
+        }
+        .FitContent => {
+            let a = item(e.d, v, 0)
+            .Some(.One(.FitContent(len(mut e, a, tx))))
+        }
+        .Repeat => {
+            let count: Repeat = match item(e.d, v, 0) {
+                .Num(x) => .Count(x.to_u32())
+                .Kw(.AutoFit) => .AutoFit
+                _ => .AutoFill
+            }
+            let items: Vec<TrackItem> = []
+            for i in 1..n {
+                let one = item(e.d, v, i)
+                if track_item(mut e, one, tx) is .Some(x) {
+                    items.push(x.clone())
+                }
+            }
+            .Some(.Repeat { count, items })
+        }
+        _ => .None
+    }
+}
+priv fn tracks_of(mut e: Eng, v: V, tx: TextStyle) -> Tracks {
+    let out = Tracks {}
+    if v is .Kw(_) {
+        return out
+    }
+    for i in 0..count(v) {
+        let one = item(e.d, v, i)
+        if track_item(mut e, one, tx) is .Some(x) {
+            out.items.push(x.clone())
+        }
+    }
+    out
+}
+priv fn line_of(d: Db, v: V) -> GridLine {
+    if v is .Kw(_) | .Nil {
+        return .Auto
+    }
+    let n: i32 = if item(d, v, 1) is .Num(x) { x.to_i32() } else { 0 }
+    let name = text_at(d, item(d, v, 2))
+    if kw_of(item(d, v, 0)) == .Span {
+        let many = if n == 0 { 1 } else { n.to_u32() }
+        return if name.is_empty() { .Span(many) } else { .SpanNamed { name, count: many } }
+    }
+    if name.is_empty() { .Line(n) } else { .Named { name, index: n } }
+}
+
+priv fn align_of(w: W) -> Align {
+    match w {
+        .Auto => .Auto
+        .Stretch => .Stretch
+        .Start => .Start
+        .End => .End
+        .FlexStart => .FlexStart
+        .FlexEnd => .FlexEnd
+        .Center => .Center
+        .Baseline => .Baseline
+        .LastBaseline => .LastBaseline
+        .SpaceBetween => .SpaceBetween
+        .SpaceAround => .SpaceAround
+        .SpaceEvenly => .SpaceEvenly
+        .Left => .Left
+        .Right => .Right
+        _ => .Normal
+    }
+}
+priv fn line_style_of(w: W) -> LineStyle {
+    match w {
+        .Hidden => .Hidden
+        .Solid | .Auto => .Solid
+        .Dashed => .Dashed
+        .Dotted => .Dotted
+        .Double => .Double
+        .Groove => .Groove
+        .Ridge => .Ridge
+        .Inset => .Inset
+        .Outset => .Outset
+        _ => .None
+    }
+}

@@ -111,6 +111,8 @@ pub struct FileNetProvider {
     /// SVGs, fonts), deduplicated, in first-load order.
     loaded_files: Arc<Mutex<Vec<PathBuf>>>,
     failures: Arc<Mutex<Vec<NetFailure>>>,
+    /// Every local file that was asked for and could not be read.
+    missing_files: Mutex<Vec<PathBuf>>,
     /// Number of responses (success or error) handed to Blitz so far.
     delivered: AtomicUsize,
     /// Raster images decoded since the last [`FileNetProvider::take_decoded`].
@@ -163,6 +165,11 @@ impl FileNetProvider {
         lock(&self.failures).clone()
     }
 
+    /// The local files that could not be read. The document would look different with them.
+    pub fn missing_files(&self) -> Vec<PathBuf> {
+        lock(&self.missing_files).clone()
+    }
+
     /// Number of responses (bytes or errors) delivered to Blitz so far. A change across a
     /// `resolve` means new resources are waiting on the document's channel.
     pub fn delivered_count(&self) -> usize {
@@ -179,6 +186,7 @@ impl FileNetProvider {
     pub fn reset_tracking(&self) {
         lock(&self.loaded_files).clear();
         lock(&self.failures).clear();
+        lock(&self.missing_files).clear();
     }
 
     /// Loads `url` synchronously, returning the bytes plus the local file path (for `file://`).
@@ -252,6 +260,9 @@ impl NetProvider for FileNetProvider {
             Err(reason) => {
                 tracing::debug!(url = %short_url(&url_str), %reason, "local resource failed");
                 self.record_failure(&url_str, &reason);
+                if let Ok(path) = request.url.to_file_path() {
+                    lock(&self.missing_files).push(path);
+                }
                 self.delivered.fetch_add(1, Ordering::SeqCst);
                 handler.error(url_str, reason);
             }

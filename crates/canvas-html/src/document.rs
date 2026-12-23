@@ -402,6 +402,12 @@ impl ArtboardDoc {
         self.base_url.as_ref()
     }
 
+    /// The local files the document asked for that could not be read, as whole paths
+    /// ([`Self::net_failures`] has them shortened, for showing).
+    pub fn missing_files(&self) -> Vec<PathBuf> {
+        self.net.missing_files()
+    }
+
     /// Sub-resource requests that failed (missing files, blocked network URLs, bad data URIs).
     pub fn net_failures(&self) -> Vec<NetFailure> {
         self.net.failures()

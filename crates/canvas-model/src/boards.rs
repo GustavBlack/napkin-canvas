@@ -96,6 +96,11 @@ impl BoardList {
         &self.file
     }
 
+    /// The folder the list is kept in, for other files that go with it.
+    pub fn home(&self) -> &Path {
+        self.file.parent().unwrap_or(Path::new("."))
+    }
+
     /// Every board on the list, the most recently opened first.
     pub fn records(&self) -> Vec<BoardRecord> {
         let mut boards = self.read().boards;
@@ -178,7 +183,7 @@ impl BoardList {
     /// Reads the list, applies `change` and writes it back when `change` returns true.
     /// Two apps starting at once take turns.
     fn change(&self, change: impl FnOnce(&mut Vec<BoardRecord>) -> bool) -> io::Result<bool> {
-        let home = self.file.parent().unwrap_or(Path::new("."));
+        let home = self.home();
         fs::create_dir_all(home)?;
         let lock = fs::OpenOptions::new()
             .create(true)
@@ -221,6 +226,8 @@ pub struct BoardSummary {
     pub name: String,
     /// Whether the folder is still there.
     pub exists: bool,
+    /// The folder is there but its board file cannot be read, so the counts are unknown.
+    pub unreadable: bool,
     pub artboards: usize,
     /// Everything on the board: artboards, notes, images, drawings.
     pub cards: usize,
@@ -235,6 +242,9 @@ impl BoardSummary {
     pub fn detail(&self, now_ms: u64) -> String {
         if !self.exists {
             return "folder is gone".to_owned();
+        }
+        if self.unreadable {
+            return "cannot be read".to_owned();
         }
         let count = match (self.artboards, self.cards) {
             (0, 0) => "empty".to_owned(),
@@ -256,13 +266,9 @@ impl BoardSummary {
 /// Looks at what `record` points to. Reads the board file; changes nothing.
 pub fn summarize(record: BoardRecord) -> BoardSummary {
     let exists = record.folder.is_dir();
-    let board = exists
-        .then(|| {
-            Store::new(record.data_dir.clone())
-                .get(&record.project)
-                .ok()
-        })
-        .flatten();
+    let read = exists.then(|| Store::new(record.data_dir.clone()).get(&record.project));
+    let unreadable = matches!(read, Some(Err(_)));
+    let board = read.and_then(Result::ok);
     let (artboards, cards) = board.map_or((0, 0), |board| {
         let artboards = board
             .cards
@@ -274,6 +280,7 @@ pub fn summarize(record: BoardRecord) -> BoardSummary {
     BoardSummary {
         name: record.name(),
         exists,
+        unreadable,
         artboards,
         cards,
         projects: projects_in(&record.data_dir),
@@ -335,6 +342,40 @@ pub fn find_boards(root: &Path, max_depth: usize) -> Vec<PathBuf> {
     walk(root, max_depth, &mut found);
     found.sort();
     found
+}
+
+/// Where new boards go unless another place is chosen: `~/Napkin`.
+pub fn new_boards_dir() -> Option<PathBuf> {
+    Some(home_dir()?.join("Napkin"))
+}
+
+/// Why a new board cannot be made as the folder `name` in `place`, or `None` when it can.
+pub fn new_board_problem(place: &Path, name: &str) -> Option<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Some("Give the board a name.".to_owned());
+    }
+    if name.contains(['/', ':', '\0']) {
+        return Some("A name cannot contain / or :".to_owned());
+    }
+    if name.starts_with('.') {
+        return Some("A name that starts with a dot would make a hidden folder.".to_owned());
+    }
+    if name.len() > 200 {
+        return Some("That name is too long.".to_owned());
+    }
+    place
+        .join(name)
+        .exists()
+        .then(|| format!("There is already a folder called {name} here."))
+}
+
+/// `name`, or `name 2`, `name 3`, ... : the first that is not taken in `place`.
+pub fn free_board_name(place: &Path, name: &str) -> String {
+    std::iter::once(name.to_owned())
+        .chain((2..).map(|n| format!("{name} {n}")))
+        .find(|candidate| !place.join(candidate).exists())
+        .unwrap_or_else(|| name.to_owned())
 }
 
 /// The user's home folder.
@@ -501,6 +542,40 @@ mod tests {
         list.note_opened(&deck, &deck.join(DATA_DIR_NAME), "default")
             .unwrap();
         assert_eq!(list.records()[0].opens, 1);
+    }
+
+    #[test]
+    fn a_board_that_cannot_be_read_is_not_called_empty() {
+        let scratch = Scratch::new();
+        let list = BoardList::at(scratch.0.join("home"));
+        let deck = scratch.board("deck", 2);
+        list.note_opened(&deck, &deck.join(DATA_DIR_NAME), "default")
+            .unwrap();
+        fs::write(
+            deck.join(DATA_DIR_NAME).join("projects/default/board.json"),
+            b"{ not json",
+        )
+        .unwrap();
+        let summary = summarize(list.records().remove(0));
+        assert!(summary.exists && summary.unreadable);
+        assert_eq!(summary.detail(now_ms()), "cannot be read");
+    }
+
+    #[test]
+    fn a_new_board_needs_a_name_that_makes_a_new_visible_folder() {
+        let scratch = Scratch::new();
+        let place = scratch.0.join("Napkin");
+        assert_eq!(free_board_name(&place, "Untitled"), "Untitled");
+        for taken in ["Untitled", "Untitled 2"] {
+            fs::create_dir_all(place.join(taken)).unwrap();
+        }
+        assert_eq!(free_board_name(&place, "Untitled"), "Untitled 3");
+        for good in ["Untitled 3", "Осенний каталог", "v1.2", "  padded  "] {
+            assert_eq!(new_board_problem(&place, good), None, "{good}");
+        }
+        for bad in ["", "   ", "a/b", "..", ".hidden", "a:b", "Untitled"] {
+            assert!(new_board_problem(&place, bad).is_some(), "{bad:?}");
+        }
     }
 
     #[test]

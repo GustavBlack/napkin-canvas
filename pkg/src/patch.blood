@@ -1,0 +1,1338 @@
+/// Surgical byte-range write-back for HTML artboards.
+///
+/// Every mutator takes the current source text plus a [[src.SourceElement]] (or a byte span)
+/// and returns a new document that differs from the input only inside the bytes the edit owns:
+/// the text run, the `style` attribute value, or the element itself. Untouched declarations keep
+/// their exact spelling and entities in unedited text stay encoded, so a text tweak or a nudge
+/// is a one-line git diff.
+namespace src;
+
+/// Errors raised by the byte-range mutators.
+pub enum PatchError {
+    OutOfBounds { start: u64, end: u64, len: u64 }
+    NotCharBoundary { offset: u64 }
+    SpanContainsMarkup { start: u64, end: u64 }
+    StaleElement(str)
+    ElementNotFound(str)
+    NoTextSpan(str)
+    InvalidProperty(str)
+    InvalidValue { property: str, value: str, reason: str }
+    InvalidPatch(str)
+    Io(std.sys.IoError)
+}
+
+impl std.Show for PatchError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .OutOfBounds { start, end, len } => s.push("byte span $start..$end is out of bounds for a $len-byte document"),
+            .NotCharBoundary { offset } => s.push("byte offset $offset is not on a UTF-8 character boundary"),
+            .SpanContainsMarkup { start, end } => s.push("text span $start..$end contains markup and cannot be replaced as plain text"),
+            .StaleElement(why) => s.push("element no longer matches the document (re-parse the source map): $why"),
+            .ElementNotFound(what) => s.push("no element matches $what"),
+            .NoTextSpan(selector) => s.push("element `$selector` has no editable text"),
+            .InvalidProperty(name) => {
+                s.push("invalid CSS property name ")
+                push_quoted(mut s, name)
+            },
+            .InvalidValue { property, value, reason } => {
+                s.push("invalid value ")
+                push_quoted(mut s, value)
+                s.push(" for `$property`: $reason")
+            },
+            .InvalidPatch(why) => s.push("invalid patch: $why"),
+            .Io(source) => {
+                s.push("I/O error: ")
+                push_io_error(mut s, source)
+            },
+        }
+    }
+}
+
+/// `IoKind.Other` code for a file that is not UTF-8; no operating system uses it.
+priv const NOT_UTF8: i32 = -1
+
+/// The operating system's message and number for `source`, without the path.
+priv fn push_io_error(mut s: str, source: std.sys.IoError) {
+    let code: i32 = match source.kind {
+        .NotFound => std.os.ENOENT,
+        .Denied => std.os.EACCES,
+        .Exists => std.os.EEXIST,
+        .NotDir => std.os.ENOTDIR,
+        .IsDir => std.os.EISDIR,
+        .Invalid => std.os.EINVAL,
+        .NotEmpty => std.os.ENOTEMPTY,
+        .Other { code } => code,
+        _ => 0,
+    }
+    if code == NOT_UTF8 {
+        s.push("stream did not contain valid UTF-8")
+        return
+    }
+    s.push(source.kind.message())
+    if code != 0 { s.push(" (os error $code)") }
+}
+
+/// Appends `text` in double quotes with control and invisible characters escaped.
+priv fn push_quoted(mut s: str, text: str) {
+    s.push("\"")
+    for c in text.chars() {
+        let cu: u32 = c
+        if cu == '"' { s.push("\\\"") }
+        else if cu == '\\' { s.push("\\\\") }
+        else if cu == '\n' { s.push("\\n") }
+        else if cu == '\r' { s.push("\\r") }
+        else if cu == '\t' { s.push("\\t") }
+        else if cu == 0 { s.push("\\0") }
+        else if is_unprintable(cu) {
+            s.push("\\u{")
+            std.text.push_hex_u64(mut s, cu.to_u64(), 1)
+            s.push("}")
+        } else {
+            s.push_char(c)
+        }
+    }
+    s.push("\"")
+}
+
+priv fn is_unprintable(c: u32) -> bool {
+    c < 32
+        || (c >= 0x7F && c <= 0xA0)
+        || c == 0xAD
+        || (c >= 0x600 && c <= 0x605)
+        || c == 0x1680
+        || (c >= 0x2000 && c <= 0x200F)
+        || (c >= 0x2028 && c <= 0x202F)
+        || (c >= 0x205F && c <= 0x206F)
+        || c == 0x3000
+        || c == 0xFEFF
+        || (c >= 0xE000 && c <= 0xF8FF)
+}
+
+/// Outcome of a byte-range edit.
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct PatchResult {
+    /// The full patched document.
+    pub html: str
+    /// Byte range in the input that the edit replaced (for `patch_text`: the whole text span).
+    pub old_span: model.ByteSpan
+    /// Byte range in `html` holding the replacement (for `patch_text`: the new text span).
+    pub new_span: model.ByteSpan
+    /// False when the document is byte-identical to the input.
+    pub changed: bool
+}
+
+/// A no-op result pointing at `span`.
+pub fn PatchResult.unchanged(html: str, span: model.ByteSpan) -> PatchResult {
+    PatchResult { html: html.clone(), old_span: span, new_span: span, changed: false }
+}
+
+/// Declarative element patch, as sent by agents (`artboard.patch`) and the UI.
+///
+/// The target is `selector` (preferred) or `byte_span`. Operations run in this order,
+/// re-parsing the source map between each so spans stay exact: `text`, `styles`, `resize`,
+/// `nudge`, `visible`. `delete: true` removes the element and ignores every other operation.
+@derive(std.Json, std.Eq, std.Default)
+@std.Json(rename_all: "camelCase")
+pub struct StylePatch {
+    pub selector: Option<str> = .None
+    pub byte_span: Option<model.ByteSpan> = .None
+    /// New plain text for the element's primary text run.
+    pub text: Option<str> = .None
+    /// Inline style updates; `.None` removes a property.
+    pub styles: Option<Map<str, Option<str>>> = .None
+    /// `[dx, dy]` in CSS px, accumulated into `transform: translate(...)`.
+    pub nudge: Option<Vec<f64>> = .None
+    /// `[width, height]` in CSS px; `.None` leaves that axis alone.
+    pub resize: Option<Vec<Option<f64>>> = .None
+    pub visible: Option<bool> = .None
+    pub delete: Option<bool> = .None
+}
+
+// Shared helpers
+
+priv fn check_span(html: str, span: model.ByteSpan) fails { PatchError } {
+    if span.start > span.end || span.end > html.len() {
+        fail PatchError.OutOfBounds { start: span.start, end: span.end, len: html.len() }
+    }
+    if !html.is_char_boundary(span.start) { fail PatchError.NotCharBoundary { offset: span.start } }
+    if !html.is_char_boundary(span.end) { fail PatchError.NotCharBoundary { offset: span.end } }
+}
+
+/// Replaces `old` (already validated) with `replacement`.
+priv fn splice(html: str, old: model.ByteSpan, replacement: str) -> PatchResult {
+    let out: str = ""
+    out.reserve(html.len() - old.len() + replacement.len())
+    out.push(html[..old.start])
+    out.push(replacement)
+    out.push(html[old.end..])
+    PatchResult {
+        changed: html[old.start..old.end] != replacement,
+        html: out,
+        old_span: old,
+        new_span: model.ByteSpan.new(old.start, old.start + replacement.len()),
+    }
+}
+
+priv fn stale(elem: SourceElement, why: str) -> PatchError {
+    let selector: view str = elem.selector
+    PatchError.StaleElement("$selector ($why)")
+}
+
+/// Checks that `elem` still describes the element at its recorded position in `html`.
+priv fn validate_element(html: str, elem: SourceElement) fails { PatchError } {
+    let b: [u8] = html
+    let open: model.ByteSpan = elem.open_tag_span
+    let whole: model.ByteSpan = elem.byte_span
+    if open.start >= open.end || open.end > html.len() || whole.start != open.start
+        || whole.end < open.end || whole.end > html.len()
+    {
+        fail stale(elem, "spans out of range")
+    }
+    let name_end: u64 = open.start + 1 + elem.tag.len()
+    if b[open.start] != '<' || b[open.end - 1] != '>' || name_end >= open.end
+        || !has_at_ignore_case(b, open.start + 1, elem.tag)
+        || !(is_html_ws(b[name_end]) || b[name_end] == '/' || b[name_end] == '>')
+    {
+        fail stale(elem, "opening tag moved")
+    }
+    let pos: u64 = elem.open_tag_insert_pos
+    if pos <= open.start || pos >= open.end || !(b[pos] == '>' || b[pos] == '/') {
+        fail stale(elem, "insert position moved")
+    }
+    if !style_span_inside(elem.style_attr_span, open) || !style_span_inside(elem.style_attr_full_span, open) {
+        fail stale(elem, "style attribute moved")
+    }
+    if elem.text_span is .Some(text) && (text.start < open.end || text.end > whole.end) {
+        fail stale(elem, "text moved")
+    }
+}
+
+priv fn style_span_inside(span: Option<model.ByteSpan>, open: model.ByteSpan) -> bool {
+    match span {
+        .Some(s) => s.start >= open.start && s.end <= open.end && s.start <= s.end,
+        .None => true,
+    }
+}
+
+/// Escapes plain text for an HTML text node: `&`, `<`, `>` and U+00A0 (as `&nbsp;`).
+/// Everything else, Cyrillic and emoji included, is copied verbatim.
+pub fn escape_text(s: str) -> str {
+    let out: str = ""
+    let copied: u64 = 0
+    let n: u64 = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = s.byte(i)
+        let entity: str = ""
+        let width: u64 = 1
+        if b == '&' { entity = "&amp;" }
+        else if b == '<' { entity = "&lt;" }
+        else if b == '>' { entity = "&gt;" }
+        // U+00A0 is C2 A0.
+        else if b == 0xC2 && i + 1 < n && s.byte(i + 1) == 0xA0 {
+            entity = "&nbsp;"
+            width = 2
+        }
+        if entity.is_empty() {
+            i += 1
+            continue
+        }
+        out.push(s[copied..i])
+        out.push(entity)
+        i += width
+        copied = i
+    }
+    out.push(s[copied..])
+    out
+}
+
+/// SHA-256 lowercase hex digest of `content`, the artboard revision id.
+pub fn sha256_hex(content: str) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(content)
+    let hex: str = ""
+    hex.reserve(64)
+    for byte in digest {
+        std.text.push_hex_u64(mut hex, byte.to_u64(), 2)
+    }
+    hex
+}
+
+// Text
+
+/// One unit of raw text: a character, an entity, or a whitespace run.
+priv struct TextToken {
+    start: u64
+    end: u64
+    /// Decoded text when it differs from the raw bytes (entities).
+    decoded: Option<str> = .None
+    whitespace: bool = false
+    /// A `&` that is not a complete `&...;` reference; never keep it at the edge of an edit.
+    open_ref: bool = false
+}
+
+priv fn tokenize_text(raw: str) -> Vec<TextToken> {
+    let n: u64 = raw.len()
+    let tokens: Vec<TextToken> = []
+    let i: u64 = 0
+    while i < n {
+        if is_html_ws(raw.byte(i)) {
+            let start: u64 = i
+            while i < n && is_html_ws(raw.byte(i)) { i += 1 }
+            tokens.push(TextToken { start, end: i, whitespace: true })
+            continue
+        }
+        if raw.byte(i) == '&' {
+            if char_ref_at(raw, i) is .Some(r) {
+                let open_ref: bool = raw.byte(i + r.len - 1) != ';'
+                tokens.push(TextToken { start: i, end: i + r.len, decoded: .Some(r.text.clone()), open_ref })
+                i += r.len
+            } else {
+                tokens.push(TextToken { start: i, end: i + 1, open_ref: true })
+                i += 1
+            }
+            continue
+        }
+        let width: u64 = raw.decode_char(i).len
+        tokens.push(TextToken { start: i, end: i + width })
+        i += width
+    }
+    tokens
+}
+
+/// Whether `part` sits at the start (`front`) or end of `text[from..to]`.
+priv fn edge_is(text: str, from: u64, to: u64, part: str, front: bool) -> bool {
+    let width: u64 = part.len()
+    if width > to - from { return false }
+    let at: u64 = if front { from } else { to - width }
+    has_at(text, at, part)
+}
+
+/// How many bytes at the start (`front`) or end of `new_text[from..to]` the token accounts for.
+priv fn token_match(token: TextToken, raw: str, new_text: str, from: u64, to: u64, front: bool) -> Option<u64> {
+    let raw_text: str = raw[token.start..token.end].clone()
+    if token.whitespace {
+        if edge_is(new_text, from, to, raw_text, front) { return .Some(raw_text.len()) }
+        return if edge_is(new_text, from, to, " ", front) { .Some(1) } else { .None }
+    }
+    let decoded: str = token.decoded.clone() ?? raw_text
+    if edge_is(new_text, from, to, decoded, front) { .Some(decoded.len()) } else { .None }
+}
+
+/// The smallest raw byte range of `raw` to rewrite so it decodes to `new_text`.
+@derive(Copy)
+priv struct TextEdit {
+    raw_start: u64
+    raw_end: u64
+    /// The part of `new_text` that replaces it.
+    from: u64
+    to: u64
+}
+
+priv fn minimal_text_edit(raw: str, new_text: str) -> TextEdit {
+    let tokens: Vec<TextToken> = tokenize_text(raw)
+    let tp: u64 = 0
+    let np: u64 = 0
+    while tp < tokens.len() && !tokens[tp].open_ref {
+        let .Some(n) = token_match(tokens[tp], raw, new_text, np, new_text.len(), true) else { break }
+        np += n
+        tp += 1
+    }
+    let ts: u64 = tokens.len()
+    let ns: u64 = new_text.len()
+    while ts > tp {
+        let .Some(n) = token_match(tokens[ts - 1], raw, new_text, np, ns, false) else { break }
+        ns -= n
+        ts -= 1
+    }
+    let raw_start: u64 = if tp < tokens.len() { tokens[tp].start } else { raw.len() }
+    let raw_end: u64 = if ts < tokens.len() { tokens[ts].start } else { raw.len() }
+    TextEdit { raw_start, raw_end, from: np, to: ns }
+}
+
+/// Replaces the plain text in `text_span` with `new_text`.
+///
+/// Only the bytes inside `text_span` change, and within it only the smallest differing run:
+/// unchanged characters, entities (`&amp;`, `&nbsp;`) and line breaks keep their exact source
+/// spelling. New text is escaped (`&`, `<`, `>`, U+00A0). `new_span` is the new text span.
+pub fn patch_text(html: str, text_span: model.ByteSpan, new_text: str) -> PatchResult fails { PatchError } {
+    check_span(html, text_span)?
+    let raw: str = html[text_span.start..text_span.end].clone()
+    if raw.contains("<") {
+        fail PatchError.SpanContainsMarkup { start: text_span.start, end: text_span.end }
+    }
+    let edit_at = minimal_text_edit(raw, new_text)
+    let middle: str = new_text[edit_at.from..edit_at.to].clone()
+    let escaped: str = escape_text(middle)
+    let edit: model.ByteSpan = model.ByteSpan.new(text_span.start + edit_at.raw_start, text_span.start + edit_at.raw_end)
+    let result: PatchResult = splice(html, edit, escaped)
+    result.old_span = text_span
+    result.new_span = model.ByteSpan.new(text_span.start, text_span.end - edit.len() + escaped.len())
+    result
+}
+
+// Inline style declarations
+
+/// Result of scanning CSS declaration text from some offset.
+@derive(Copy)
+priv struct CssScan {
+    /// Index of the first top-level `;`, or the text length.
+    stop: u64
+    /// First top-level `:` before `stop`.
+    colon: Option<u64> = .None
+    /// Text ended inside a string.
+    open_quote: bool = false
+    /// Unclosed `(` / `[` depth at `stop`.
+    depth: u64 = 0
+    /// A `)`/`]` appeared without an opener.
+    unbalanced: bool = false
+}
+
+/// Scans CSS respecting strings (literal or entity-encoded quotes), parentheses, brackets,
+/// comments, escapes and HTML character references.
+priv fn scan_css(raw: str, from: u64) -> CssScan {
+    let len: u64 = raw.len()
+    let scan = CssScan { stop: len }
+    // The open quote character, or 0.
+    let quote: u8 = 0
+    let j: u64 = from
+    while j < len {
+        let c: u8 = raw.byte(j)
+        if c == '&' && char_ref_at(raw, j) is .Some(r) {
+            if r.text == "\"" || r.text == "'" {
+                let q: u8 = r.text.byte(0)
+                if quote == 0 { quote = q } else if quote == q { quote = 0 }
+            }
+            j += r.len
+            continue
+        }
+        if quote != 0 {
+            if c == '\\' {
+                j += 2
+                continue
+            }
+            if c == quote { quote = 0 }
+            j += 1
+            continue
+        }
+        if c == '"' || c == '\'' {
+            quote = c
+        } else if c == '\\' {
+            j += 2
+            continue
+        } else if c == '(' || c == '[' {
+            scan.depth += 1
+        } else if c == ')' || c == ']' {
+            if scan.depth == 0 {
+                scan.unbalanced = true
+            } else {
+                scan.depth -= 1
+            }
+        } else if c == '/' && j + 1 < len && raw.byte(j + 1) == '*' {
+            j = skip_past(raw, j + 2, "*/")
+            continue
+        } else if c == ':' && scan.depth == 0 && scan.colon.is_none() {
+            scan.colon = .Some(j)
+        } else if c == ';' && scan.depth == 0 {
+            scan.stop = j
+            return scan
+        }
+        j += 1
+    }
+    scan.open_quote = quote != 0
+    scan
+}
+
+/// One declaration inside a `style` attribute value.
+priv struct Decl {
+    /// Segment start (just after the previous `;`).
+    start: u64
+    /// First non-whitespace byte of the declaration.
+    text_start: u64
+    /// Normalized property name; empty when malformed (no `:`).
+    name: str
+    /// Trimmed value range.
+    value_start: u64
+    value_end: u64
+    /// Segment end: after `;` when present, else end of the trimmed text.
+    end: u64
+    has_semi: bool
+}
+
+priv fn strip_css_comments(s: str) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    loop {
+        let open: u64 = try { s.find_from("/*", at)? } catch { std.NotFound { .. } => s.len() }
+        out.push(s[at..open])
+        if open >= s.len() { break }
+        at = skip_past(s, open + 2, "*/")
+    }
+    out
+}
+
+priv fn normalize_property_name(name: str) -> str {
+    if name.starts_with("--") { name.clone() } else { std.text.ascii_lower_str(name).clone() }
+}
+
+/// Splits a raw `style` value into declarations; the trailing remainder starts at the last
+/// declaration's `end`.
+priv fn parse_declarations(raw: str) -> Vec<Decl> {
+    let len: u64 = raw.len()
+    let decls: Vec<Decl> = []
+    let seg: u64 = 0
+    while seg < len {
+        let scan = scan_css(raw, seg)
+        let stop: u64 = if scan.stop < len { scan.stop } else { len }
+        let has_semi: bool = stop < len
+        let text_start: u64 = seg
+        while text_start < stop && is_html_ws(raw.byte(text_start)) { text_start += 1 }
+        let text_end: u64 = stop
+        while text_end > text_start && is_html_ws(raw.byte(text_end - 1)) { text_end -= 1 }
+        if text_start == text_end && !has_semi { break }
+        let name: str = ""
+        let value_start: u64 = text_end
+        if scan.colon is .Some(colon) && colon >= text_start && colon < text_end {
+            let written: str = raw[text_start..colon].clone()
+            let bare: str = strip_css_comments(written)
+            let trimmed: str = trim_unicode(bare)
+            name = normalize_property_name(trimmed)
+            value_start = colon + 1
+            while value_start < text_end && is_html_ws(raw.byte(value_start)) { value_start += 1 }
+        }
+        let end: u64 = if has_semi { stop + 1 } else { text_end }
+        decls.push(Decl { start: seg, text_start, name, value_start, value_end: text_end, end, has_semi })
+        seg = end
+    }
+    decls
+}
+
+/// Validates and normalizes a property name (`color`, `-webkit-mask`, `--brand`).
+priv fn validate_property(name: str) -> str fails { PatchError } {
+    let n: str = trim_unicode(name)
+    let ok: bool = if n.starts_with("--") {
+        n.len() > 2 && is_custom_name(n)
+    } else {
+        let at: u64 = if n.starts_with("-") { 1 } else { 0 }
+        at < n.len() && std.text.is_ascii_alpha(n.byte(at)) && is_plain_name(n, at)
+    }
+    if !ok { fail PatchError.InvalidProperty(name.clone()) }
+    normalize_property_name(n)
+}
+
+priv fn is_custom_name(n: str) -> bool {
+    for i in 2..n.len() {
+        let c: u8 = n.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c >= 128) { return false }
+    }
+    true
+}
+
+priv fn is_plain_name(n: str, from: u64) -> bool {
+    for i in from..n.len() {
+        let c: u8 = n.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '-') { return false }
+    }
+    true
+}
+
+/// Validates a CSS value: no top-level `;`, balanced quotes and brackets.
+priv fn validate_value(property: str, value: str) fails { PatchError } {
+    let scan = scan_css(value, 0)
+    let reason: str = if scan.stop < value.len() {
+        "contains a top-level `;`"
+    } else if scan.open_quote {
+        "has an unterminated string"
+    } else if scan.depth != 0 || scan.unbalanced {
+        "has unbalanced brackets"
+    } else if value.contains("\0") {
+        "contains a NUL character"
+    } else {
+        return
+    }
+    fail PatchError.InvalidValue { property: property.clone(), value: value.clone(), reason }
+}
+
+/// Encodes a CSS value for an attribute delimited by `quote`.
+priv fn encode_attr_value(value: str, quote: u8) -> str {
+    let n: u64 = value.len()
+    let s: str = ""
+    let copied: u64 = 0
+    for i in 0..n {
+        // Escape ampersands that would otherwise start a character reference.
+        if value.byte(i) == '&' && i + 1 < n
+            && (std.text.is_ascii_alnum(value.byte(i + 1)) || value.byte(i + 1) == '#')
+        {
+            s.push(value[copied..i])
+            s.push("&amp;")
+            copied = i + 1
+        }
+    }
+    s.push(value[copied..])
+    let q: str = if quote == '\'' { "'" } else { "\"" }
+    let other: str = if quote == '\'' { "\"" } else { "'" }
+    let entity: str = if quote == '\'' { "&#39;" } else { "&quot;" }
+    if !s.contains(q) {
+        s
+    } else if !s.contains(other) {
+        // CSS strings accept either quote, so swap instead of entity-encoding.
+        s.replace(q, other)
+    } else {
+        s.replace(q, entity)
+    }
+}
+
+/// One property to set (`.Some`) or remove.
+priv struct StyleOp {
+    name: str
+    value: Option<str>
+}
+
+/// Validated operations, last write per property wins.
+priv fn normalize_updates(updates: [(str, Option<str>)]) -> Vec<StyleOp> fails { PatchError } {
+    let ops: Vec<StyleOp> = []
+    for i in 0..updates.len() {
+        let name: str = validate_property(updates[i].0)?
+        let value: Option<str> = .None
+        if updates[i].1 is .Some(v) {
+            let trimmed: str = trim_unicode(v)
+            if !trimmed.is_empty() {
+                validate_value(name, trimmed)?
+                value = .Some(move trimmed)
+            }
+        }
+        let found: bool = false
+        for k in 0..ops.len() {
+            if ops[k].name == name {
+                ops[k].value = value.clone()
+                found = true
+                break
+            }
+        }
+        if !found { ops.push(StyleOp { name, value }) }
+    }
+    ops
+}
+
+/// Applies `ops` (values already attribute-encoded) to a raw `style` value, preserving every
+/// untouched declaration byte-for-byte.
+priv fn rewrite_style_value(raw: str, ops: [StyleOp]) -> str {
+    let decls: Vec<Decl> = parse_declarations(raw)
+    let tail: u64 = if decls.len() > 0 { decls[decls.len() - 1].end } else { 0 }
+    let value_edit: Vec<Option<str>> = []
+    let removed: Vec<bool> = []
+    for _ in 0..decls.len() {
+        value_edit.push(.None)
+        removed.push(false)
+    }
+    let appended: Vec<str> = []
+    for op in ops {
+        let matching: Vec<u64> = []
+        for k in 0..decls.len() {
+            if !decls[k].name.is_empty() && decls[k].name == op.name { matching.push(k) }
+        }
+        match op.value {
+            .Some(v) => if matching.len() > 0 {
+                value_edit[matching[matching.len() - 1]] = .Some(v.clone())
+            } else {
+                let name: view str = op.name
+                appended.push("$name: $v")
+            },
+            .None => for k in matching { removed[k] = true },
+        }
+    }
+
+    // Each kept declaration is preceded by the whitespace that originally followed the previous
+    // kept one, so removals never glue or double separators and an untouched value reproduces
+    // the input byte-for-byte.
+    let out: str = ""
+    let kept_any: bool = false
+    let prev_kept: u64 = 0
+    let last_has_semi: bool = true
+    for k in 0..decls.len() {
+        if removed[k] { continue }
+        let lead: u64 = if kept_any { prev_kept + 1 } else { 0 }
+        out.push(raw[decls[lead].start..decls[lead].text_start])
+        match value_edit[k] {
+            .Some(v) => {
+                out.push(raw[decls[k].text_start..decls[k].value_start])
+                out.push(v)
+                out.push(raw[decls[k].value_end..decls[k].end])
+            },
+            .None => out.push(raw[decls[k].text_start..decls[k].end]),
+        }
+        kept_any = true
+        prev_kept = k
+        last_has_semi = decls[k].has_semi
+    }
+    if appended.len() > 0 {
+        let added: str = std.text.join(appended, "; ")
+        if kept_any {
+            if !last_has_semi { out.push(";") }
+            out.push(" ")
+            out.push(added)
+            if last_has_semi { out.push(";") }
+        } else {
+            out.push(added)
+            out.push(";")
+        }
+    }
+    out.push(raw[tail..])
+    out
+}
+
+@derive(Copy)
+priv enum AttrValue {
+    Quoted(u8)
+    Unquoted
+    Missing
+}
+
+priv fn attr_value_kind(html: str, value: model.ByteSpan, full: model.ByteSpan) -> AttrValue {
+    if value.start > full.start && value.end < full.end {
+        let q: u8 = html.byte(value.start - 1)
+        if (q == '"' || q == '\'') && html.byte(value.end) == q { return .Quoted(q) }
+    }
+    if html[full.start..value.start].contains("=") { .Unquoted } else { .Missing }
+}
+
+/// The text of `span`, or `.None` when it does not fit `html`.
+priv fn span_text(html: str, span: model.ByteSpan) -> Option<str> {
+    if span.start > span.end || span.end > html.len()
+        || !html.is_char_boundary(span.start) || !html.is_char_boundary(span.end)
+    {
+        return .None
+    }
+    .Some(html[span.start..span.end].clone())
+}
+
+priv fn decl_value(raw: str, decl: Decl) -> str {
+    let value: str = raw[decl.value_start..decl.value_end].clone()
+    decode_entities(value)
+}
+
+/// Current inline value of `property` (entity-decoded), if the element's `style` sets it.
+pub fn inline_style_value(html: str, elem: SourceElement, property: str) -> Option<str> {
+    let .Some(span) = elem.style_attr_span else { return .None }
+    let .Some(raw) = span_text(html, span) else { return .None }
+    let trimmed: str = trim_unicode(property)
+    let wanted: str = normalize_property_name(trimmed)
+    let decls: Vec<Decl> = parse_declarations(raw)
+    let k: u64 = decls.len()
+    while k > 0 {
+        k -= 1
+        if decls[k].name == wanted { return .Some(decl_value(raw, decls[k])) }
+    }
+    .None
+}
+
+/// All inline declarations of the element as `(property, value)`, in source order.
+pub fn inline_styles(html: str, elem: SourceElement) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let .Some(span) = elem.style_attr_span else { return out }
+    let .Some(raw) = span_text(html, span) else { return out }
+    for decl in parse_declarations(raw) {
+        if !decl.name.is_empty() {
+            out.push((decl.name.clone(), decl_value(raw, decl)))
+        }
+    }
+    out
+}
+
+/// Sets (`.Some`) or removes (`.None`) inline CSS properties on `elem`.
+///
+/// Existing declarations are edited in place (only their value bytes change), new ones are
+/// appended, removed ones disappear with their separator, and an attribute left empty is removed
+/// entirely. When the element has no `style`, ` style="..."` is inserted at
+/// `open_tag_insert_pos`. No byte outside the `style` attribute changes.
+pub fn patch_inline_style(html: str, elem: SourceElement, updates: [(str, Option<str>)]) -> PatchResult fails { PatchError } {
+    validate_element(html, elem)?
+    let ops: Vec<StyleOp> = normalize_updates(updates)?
+
+    let .Some(value_span) = elem.style_attr_span else {
+        let decls: Vec<str> = []
+        for op in ops {
+            if op.value is .Some(v) {
+                let name: view str = op.name
+                let encoded: str = encode_attr_value(v, '"')
+                decls.push("$name: $encoded")
+            }
+        }
+        let pos: u64 = elem.open_tag_insert_pos
+        if decls.len() == 0 { return PatchResult.unchanged(html, model.ByteSpan.new(pos, pos)) }
+        let body: str = std.text.join(decls, "; ")
+        let insert: str = if is_html_ws(html.byte(pos - 1)) {
+            let trailing: str = if html.byte(pos) == '/' { " " } else { "" }
+            "style=\"$body;\"$trailing"
+        } else {
+            " style=\"$body;\""
+        }
+        return splice(html, model.ByteSpan.new(pos, pos), insert)
+    }
+
+    let full: model.ByteSpan = elem.style_attr_full_span ?? value_span
+    let kind = attr_value_kind(html, value_span, full)
+    let quote: u8 = match kind {
+        .Quoted(q) => q,
+        _ => '"',
+    }
+    for k in 0..ops.len() {
+        if ops[k].value is .Some(v) {
+            let encoded: str = encode_attr_value(v, quote)
+            ops[k].value = .Some(move encoded)
+        }
+    }
+    let raw: str = html[value_span.start..value_span.end].clone()
+    let new_raw: str = rewrite_style_value(raw, ops)
+    if new_raw == raw { return PatchResult.unchanged(html, value_span) }
+    if is_all_html_ws(new_raw) {
+        // Nothing left: drop the whole attribute and the whitespace before it.
+        let start: u64 = full.start
+        while start > elem.open_tag_span.start + 1 && is_html_ws(html.byte(start - 1)) { start -= 1 }
+        return splice(html, model.ByteSpan.new(start, full.end), "")
+    }
+    match kind {
+        .Quoted(_) => splice(html, value_span, new_raw),
+        .Unquoted => splice(html, value_span, "\"$new_raw\""),
+        .Missing => splice(html, model.ByteSpan.new(full.end, full.end), "=\"$new_raw\""),
+    }
+}
+
+priv fn is_all_html_ws(s: str) -> bool {
+    for i in 0..s.len() {
+        if !is_html_ws(s.byte(i)) { return false }
+    }
+    true
+}
+
+// Geometry and visibility
+
+priv fn round2(v: f64) -> f64 {
+    let r: f64 = std.f64.round(v * 100.0) / 100.0
+    if r == 0.0 { 0.0 } else { r }
+}
+
+/// The shortest decimal form of `v`, never in exponent notation and without a trailing `.0`.
+priv fn plain_f64(v: f64) -> str {
+    let shown: str = "$v"
+    if !std.f64.is_finite(v) {
+        return if shown == "nan" { "NaN" } else { shown }
+    }
+    let sign: str = ""
+    let start: u64 = 0
+    if shown.starts_with("-") {
+        sign = "-"
+        start = 1
+    }
+    let digits: str = ""
+    let point: i64 = -1
+    let exponent: i64 = 0
+    let i: u64 = start
+    while i < shown.len() {
+        let c: u8 = shown.byte(i)
+        if c == '.' {
+            point = digits.len().to_i64()
+        } else if c == 'e' || c == 'E' {
+            let power: str = shown[i + 1..].clone()
+            exponent = try { std.num.parse_i64(power)? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+            break
+        } else {
+            digits.push(shown[i..i + 1])
+        }
+        i += 1
+    }
+    let at: i64 = if point < 0 { digits.len().to_i64() + exponent } else { point + exponent }
+    let out: str = sign
+    if at <= 0 {
+        out.push("0.")
+        for _ in 0..(0 - at).to_u64() { out.push("0") }
+        out.push(digits)
+    } else if at.to_u64() >= digits.len() {
+        out.push(digits)
+        for _ in 0..at.to_u64() - digits.len() { out.push("0") }
+    } else {
+        out.push(digits[..at.to_u64()])
+        out.push(".")
+        out.push(digits[at.to_u64()..])
+    }
+    if out.contains(".") {
+        let end: u64 = out.len()
+        while out.byte(end - 1) == '0' { end -= 1 }
+        if out.byte(end - 1) == '.' { end -= 1 }
+        out = out[..end].clone()
+    }
+    out
+}
+
+priv fn fmt_num(v: f64) -> str { plain_f64(round2(v)) }
+
+priv fn fmt_translate(x: f64, y: f64) -> str {
+    let px: str = fmt_num(x)
+    let py: str = fmt_num(y)
+    "translate(${px}px, ${py}px)"
+}
+
+priv fn check_finite(property: str, value: f64) fails { PatchError } {
+    if !std.f64.is_finite(value) {
+        fail PatchError.InvalidValue { property: property.clone(), value: plain_f64(value), reason: "must be a finite number" }
+    }
+}
+
+priv fn parse_f64_opt(s: str) -> Option<f64> {
+    try { .Some(std.num.parse_f64(s)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn parse_px(arg: str) -> Option<f64> {
+    let trimmed: str = trim_unicode(arg)
+    let lower: str = std.text.ascii_lower_str(trimmed).clone()
+    if lower.ends_with("px") {
+        let head: str = lower[..lower.len() - 2].clone()
+        let number: str = trim_unicode(head)
+        let .Some(v) = parse_f64_opt(number) else { return .None }
+        if std.f64.is_finite(v) { .Some(v) } else { .None }
+    } else {
+        let .Some(v) = parse_f64_opt(trimmed) else { return .None }
+        if v == 0.0 { .Some(v) } else { .None }
+    }
+}
+
+@derive(Copy)
+priv struct Translate {
+    start: u64
+    end: u64
+    x: f64
+    y: f64
+}
+
+/// First `translate(X, Y)` whose arguments are px (or `0`).
+priv fn find_px_translate(t: str) -> Option<Translate> {
+    let lower: str = std.text.ascii_lower_str(t).clone()
+    let from: u64 = 0
+    loop {
+        let start: u64 = try { lower.find_from("translate(", from)? } catch { std.NotFound { .. } => return .None }
+        let open: u64 = start + 9
+        let depth: u64 = 0
+        let close: u64 = lower.len()
+        for k in open..lower.len() {
+            if lower.byte(k) == '(' {
+                depth += 1
+            } else if lower.byte(k) == ')' {
+                depth -= 1
+                if depth == 0 {
+                    close = k
+                    break
+                }
+            }
+        }
+        if close >= lower.len() { return .None }
+        let at_boundary: bool = start == 0
+            || !(std.text.is_ascii_alnum(lower.byte(start - 1)) || lower.byte(start - 1) == '-')
+        if at_boundary {
+            let inside: str = t[open + 1..close].clone()
+            let args: Vec<str> = inside.split(",")
+            if args.len() == 1 {
+                if parse_px(args[0]) is .Some(x) { return .Some(Translate { start, end: close + 1, x, y: 0.0 }) }
+            } else if args.len() == 2 {
+                if parse_px(args[0]) is .Some(x) {
+                    if parse_px(args[1]) is .Some(y) { return .Some(Translate { start, end: close + 1, x, y }) }
+                }
+            }
+        }
+        from = close + 1
+    }
+}
+
+/// New inline `transform` after nudging by `(dx, dy)`; `.None` removes the property.
+priv fn accumulate_translate(current: Option<str>, dx: f64, dy: f64) -> Option<str> {
+    let rx: f64 = round2(dx)
+    let ry: f64 = round2(dy)
+    if rx == 0.0 && ry == 0.0 { return current.clone() }
+    let t: str = ""
+    if current is .Some(c) { t = trim_unicode(c) }
+    if t.is_empty() || std.text.eq_ignore_ascii_case(t, "none") { return .Some(fmt_translate(rx, ry)) }
+    let .Some(found) = find_px_translate(t) else {
+        // Non-px translates (e.g. `translate(-50%, -50%)`) stay intact; prepend a px one.
+        let head: str = fmt_translate(rx, ry)
+        return .Some("$head $t")
+    }
+    let nx: f64 = round2(found.x + rx)
+    let ny: f64 = round2(found.y + ry)
+    if nx == 0.0 && ny == 0.0 {
+        let head: str = t[..found.start].clone()
+        let rest: str = t[found.end..].clone()
+        let before: str = trim_end_unicode(head)
+        let after: str = trim_start_unicode(rest)
+        let joined: str = before.clone()
+        if !before.is_empty() && !after.is_empty() { joined.push(" ") }
+        joined.push(after)
+        if joined.is_empty() { .None } else { .Some(move joined) }
+    } else {
+        let out: str = t[..found.start].clone()
+        out.push(fmt_translate(nx, ny))
+        out.push(t[found.end..])
+        .Some(move out)
+    }
+}
+
+/// Moves `elem` by `(dx, dy)` CSS px by accumulating into the first px `translate(Xpx, Ypx)`
+/// of its inline `transform` (other transform functions are preserved). Nudging back to `(0, 0)`
+/// removes what the nudge added, so a round trip restores the original bytes.
+pub fn nudge_element(html: str, elem: SourceElement, dx: f64, dy: f64) -> PatchResult fails { PatchError } {
+    validate_element(html, elem)?
+    check_finite("transform", dx)?
+    check_finite("transform", dy)?
+    let current: Option<str> = inline_style_value(html, elem, "transform")
+    let next: Option<str> = accumulate_translate(current, dx, dy)
+    if next == current { return PatchResult.unchanged(html, elem.open_tag_span) }
+    patch_inline_style(html, elem, [("transform", move next)])?
+}
+
+priv fn check_length(property: str, value: Option<f64>) fails { PatchError } {
+    let .Some(v) = value else { return }
+    check_finite(property, v)?
+    if v < 0.0 {
+        fail PatchError.InvalidValue { property: property.clone(), value: plain_f64(v), reason: "must not be negative" }
+    }
+}
+
+/// Sets inline `width` / `height` in CSS px; `.None` leaves that axis untouched.
+pub fn resize_element(html: str, elem: SourceElement, width: Option<f64>, height: Option<f64>) -> PatchResult fails { PatchError } {
+    validate_element(html, elem)?
+    check_length("width", width)?
+    check_length("height", height)?
+    let updates: Vec<(str, Option<str>)> = []
+    if width is .Some(w) {
+        let px: str = fmt_num(w)
+        updates.push(("width", .Some("${px}px")))
+    }
+    if height is .Some(h) {
+        let px: str = fmt_num(h)
+        updates.push(("height", .Some("${px}px")))
+    }
+    if updates.len() == 0 { return PatchResult.unchanged(html, elem.open_tag_span) }
+    patch_inline_style(html, elem, updates)?
+}
+
+/// The inline value of `property` without `!important`, trimmed and lowercased.
+priv fn keyword_of(html: str, elem: SourceElement, property: str) -> str {
+    let .Some(value) = inline_style_value(html, elem, property) else { return "" }
+    let v: str = trim_unicode(value)
+    while v.ends_with("!important") {
+        v = v[..v.len() - 10].clone()
+    }
+    let bare: str = trim_unicode(v)
+    std.text.ascii_lower_str(bare).clone()
+}
+
+/// Hides (`visibility: hidden`, layout preserved) or shows the element.
+///
+/// Showing removes an inline `visibility: hidden|collapse` and an inline `display: none`; it
+/// cannot override hiding that comes from a stylesheet.
+pub fn set_element_visibility(html: str, elem: SourceElement, visible: bool) -> PatchResult fails { PatchError } {
+    validate_element(html, elem)?
+    if !visible {
+        return patch_inline_style(html, elem, [("visibility", .Some("hidden"))])?
+    }
+    let updates: Vec<(str, Option<str>)> = []
+    let visibility: str = keyword_of(html, elem, "visibility")
+    if visibility == "hidden" || visibility == "collapse" { updates.push(("visibility", .None)) }
+    if keyword_of(html, elem, "display") == "none" { updates.push(("display", .None)) }
+    if updates.len() == 0 { return PatchResult.unchanged(html, elem.open_tag_span) }
+    patch_inline_style(html, elem, updates)?
+}
+
+priv fn is_blank(html: str, from: u64, to: u64) -> bool {
+    for i in from..to {
+        let c: u8 = html.byte(i)
+        if !(c == ' ' || c == '\t' || c == '\r') { return false }
+    }
+    true
+}
+
+/// Removes the element. When it sits alone on its line(s), the whole lines go too, so the diff
+/// is a clean line deletion. `<html>`, `<head>` and `<body>` are refused.
+pub fn delete_element(html: str, elem: SourceElement) -> PatchResult fails { PatchError } {
+    validate_element(html, elem)?
+    if elem.tag == "html" || elem.tag == "head" || elem.tag == "body" {
+        let tag: view str = elem.tag
+        fail PatchError.InvalidPatch("refusing to delete <$tag>")
+    }
+    let span: model.ByteSpan = elem.byte_span
+    let line_start: u64 = span.start
+    while line_start > 0 && html.byte(line_start - 1) != '\n' { line_start -= 1 }
+    let line_end: u64 = span.end
+    while line_end < html.len() && html.byte(line_end) != '\n' { line_end += 1 }
+    let alone: bool = is_blank(html, line_start, span.start) && is_blank(html, span.end, line_end)
+    let remove: model.ByteSpan = if !alone {
+        span
+    } else if line_end < html.len() {
+        model.ByteSpan.new(line_start, line_end + 1)
+    } else if line_start > 0 {
+        model.ByteSpan.new(line_start - 1, line_end)
+    } else {
+        model.ByteSpan.new(line_start, line_end)
+    }
+    splice(html, remove, "")
+}
+
+// Declarative patches
+
+priv fn resolve_target(map: SourceMap, patch: StylePatch) -> u64 fails { PatchError } {
+    if patch.selector is .Some(selector) && !trim_unicode(selector).is_empty() {
+        if map.find_by_selector(selector) is .Some(e) { return e.index }
+        if patch.byte_span.is_none() { fail PatchError.ElementNotFound(selector.clone()) }
+    }
+    let .Some(span) = patch.byte_span else {
+        fail PatchError.InvalidPatch("a patch needs a `selector` or a `byteSpan`")
+    }
+    if map.find_by_byte_span(span) is .Some(e) { return e.index }
+    let start: u64 = span.start
+    let end: u64 = span.end
+    fail PatchError.ElementNotFound("byte span $start..$end")
+}
+
+/// The element's text span, or the (whitespace-only) inside of an element with no child elements.
+priv fn text_target(html: str, map: SourceMap, idx: u64) -> model.ByteSpan fails { PatchError } {
+    if map.elements[idx].text_span is .Some(span) { return span }
+    let tag: str = map.elements[idx].tag.clone()
+    let open_end: u64 = map.elements[idx].open_tag_span.end
+    let end: u64 = map.elements[idx].byte_span.end
+    let fillable: bool = !in_list(VOID_ELEMENTS, tag)
+        && !in_list(RAW_TEXT_ELEMENTS, tag)
+        && map.children(idx).len() == 0
+        && end > open_end
+    if fillable {
+        let inner: str = html[open_end..end].clone()
+        let rel: u64 = try { inner.rfind("</")? } catch { std.NotFound { .. } => inner.len() }
+        if rel < inner.len() {
+            let close: u64 = open_end + rel
+            let closes_self: bool = has_at_ignore_case(html, close + 2, tag)
+            if closes_self && !html[open_end..close].contains("<") {
+                return model.ByteSpan.new(open_end, close)
+            }
+        }
+    }
+    fail PatchError.NoTextSpan(map.elements[idx].selector.clone())
+}
+
+/// Smallest single span covering every difference between `old` and `new`.
+priv fn envelope(old: str, move new: str) -> PatchResult {
+    let old_len: u64 = old.len()
+    let new_len: u64 = new.len()
+    let max: u64 = if old_len < new_len { old_len } else { new_len }
+    let prefix: u64 = 0
+    while prefix < max && old.byte(prefix) == new.byte(prefix) { prefix += 1 }
+    while !old.is_char_boundary(prefix) { prefix -= 1 }
+    let max_suffix: u64 = max - prefix
+    let suffix: u64 = 0
+    while suffix < max_suffix && old.byte(old_len - 1 - suffix) == new.byte(new_len - 1 - suffix) { suffix += 1 }
+    while !old.is_char_boundary(old_len - suffix) || !new.is_char_boundary(new_len - suffix) { suffix -= 1 }
+    PatchResult {
+        old_span: model.ByteSpan.new(prefix, old_len - suffix),
+        new_span: model.ByteSpan.new(prefix, new_len - suffix),
+        changed: old != new,
+        html: new,
+    }
+}
+
+@derive(Copy)
+priv enum Op {
+    Text
+    Styles
+    Resize
+    Nudge
+    Visible
+}
+
+/// The `styles` of a patch as updates, sorted by property name.
+priv fn sorted_updates(styles: Map<str, Option<str>>) -> Vec<(str, Option<str>)> {
+    let names: Vec<str> = []
+    for name in styles.keys_view() { names.push(name.clone()) }
+    names.sort()
+    let updates: Vec<(str, Option<str>)> = []
+    for name in names {
+        let value: Option<str> = styles.lookup(name) ?? .None
+        updates.push((name.clone(), value))
+    }
+    updates
+}
+
+priv fn check_arity(patch: StylePatch) fails { PatchError } {
+    if patch.resize is .Some(size) && size.len() != 2 {
+        fail PatchError.InvalidPatch("`resize` needs [width, height]")
+    }
+    if patch.nudge is .Some(delta) && delta.len() != 2 {
+        fail PatchError.InvalidPatch("`nudge` needs [dx, dy]")
+    }
+}
+
+priv fn run_op(op: Op, html: str, map: SourceMap, idx: u64, patch: StylePatch) -> PatchResult fails { PatchError } {
+    match op {
+        .Text => {
+            let span: model.ByteSpan = text_target(html, map, idx)?
+            let text: str = patch.text.clone() ?? ""
+            patch_text(html, span, text)?
+        },
+        .Styles => {
+            let updates: Vec<(str, Option<str>)> = []
+            if patch.styles is .Some(styles) { updates = sorted_updates(styles) }
+            patch_inline_style(html, map.elements[idx], updates)?
+        },
+        .Resize => {
+            let width: Option<f64> = .None
+            let height: Option<f64> = .None
+            if patch.resize is .Some(size) {
+                width = size[0]
+                height = size[1]
+            }
+            resize_element(html, map.elements[idx], width, height)?
+        },
+        .Nudge => {
+            let dx: f64 = 0.0
+            let dy: f64 = 0.0
+            if patch.nudge is .Some(delta) {
+                dx = delta[0]
+                dy = delta[1]
+            }
+            nudge_element(html, map.elements[idx], dx, dy)?
+        },
+        .Visible => set_element_visibility(html, map.elements[idx], patch.visible ?? true)?,
+    }
+}
+
+/// Applies a declarative [[src.StylePatch]].
+///
+/// The source map is re-parsed after every operation, so chained edits (text + styles + nudge)
+/// each see exact spans. A single effective operation returns its own precise spans; several
+/// return the envelope of all changes.
+pub fn apply_patch(html: str, patch: StylePatch) -> PatchResult fails { PatchError } {
+    check_arity(patch)?
+    let map: SourceMap = SourceMap.parse(html)
+    let idx: u64 = resolve_target(map, patch)?
+    let tag: str = map.elements[idx].tag.clone()
+    if patch.delete == .Some(true) { return delete_element(html, map.elements[idx])? }
+
+    let ops: Vec<Op> = []
+    if patch.text.is_some() { ops.push(.Text) }
+    if patch.styles.is_some() { ops.push(.Styles) }
+    if patch.resize.is_some() { ops.push(.Resize) }
+    if patch.nudge.is_some() { ops.push(.Nudge) }
+    if patch.visible.is_some() { ops.push(.Visible) }
+
+    let current: str = html.clone()
+    let changed_steps: u64 = 0
+    let last: Option<PatchResult> = .None
+    for op in ops {
+        if idx >= map.elements.len() || map.elements[idx].tag != tag {
+            fail PatchError.StaleElement("element #$idx <$tag> vanished mid-patch")
+        }
+        let result: PatchResult = run_op(op, current, map, idx, patch)?
+        if result.changed {
+            changed_steps += 1
+            current = result.html.clone()
+            map = SourceMap.parse(current)
+            last = .Some(move result)
+        }
+    }
+    if changed_steps == 0 { return PatchResult.unchanged(html, map.elements[idx].byte_span) }
+    if changed_steps == 1 {
+        if last is .Some(result) { return result.clone() }
+    }
+    envelope(html, move current)
+}
+
+// Disk
+
+/// Atomically replaces `path` with `content` (temp file in the same directory, sync, then
+/// rename) and returns the SHA-256 hex revision of `content`.
+///
+/// Symlinks are followed (the link target is replaced) and existing file permissions are
+/// preserved. The temp file is a hidden `.<name>.<pid>.<n>.tmp` sibling, so `.html` watchers
+/// never see a half-written file.
+pub fn write_atomic(path: str, content: str) -> str needs { std.sys.Fs } fails { PatchError } {
+    try {
+        replace_file(path, content)?
+    } catch {
+        std.sys.IoError { path: at, kind } => fail PatchError.Io(std.sys.IoError { path: at.clone(), kind }),
+        _ => ?,
+    }
+    sha256_hex(content)
+}
+
+/// Whether `path` has a last component that can name a file.
+priv fn names_a_file(path: str) -> bool {
+    let end: u64 = path.len()
+    while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+    let start: u64 = end
+    while start > 0 && path.byte(start - 1) != '/' { start -= 1 }
+    let name: str = path[start..end].clone()
+    !(name.is_empty() || name == "..")
+}
+
+priv fn replace_file(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError, PatchError } {
+    let target: str = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => path.clone() }
+    if !names_a_file(target) {
+        fail PatchError.InvalidPatch("not a file path: $path")
+    }
+    let cut: u64 = target.len()
+    while cut > 0 && target.byte(cut - 1) == '/' { cut -= 1 }
+    let name_end: u64 = cut
+    while cut > 0 && target.byte(cut - 1) != '/' { cut -= 1 }
+    let dir: str = if cut == 0 { "." } else if cut == 1 { "/" } else { target[..cut - 1].clone() }
+    let name: str = target[cut..name_end].clone()
+
+    // Zero when the target does not exist yet, or on a filesystem without permission bits.
+    let mode: u32 = try { std.sys.Fs.stat(target)?.mode.to_u32() } catch { std.sys.IoError { .. } => 0 }
+
+    let (pid, seed) = std.sys.Fs.temp_seed(name)
+    let prefix: str = if dir == "/" { "" } else { dir.clone() }
+    let n: u64 = 0
+    let tmp: str = ""
+    loop {
+        tmp = "$prefix/.$name.$pid.${std.u64.wrapping_add(seed, n)}.tmp"
+        try {
+            write_new_file(tmp, content, mode)?
+            break
+        } catch {
+            std.sys.IoError { path: at, kind } => {
+                if kind != .Exists || n >= 63 {
+                    let failed: str = at.clone()
+                    fail std.sys.IoError { path: failed, kind }
+                }
+                n += 1
+            },
+        }
+    }
+    try {
+        std.sys.Fs.rename(tmp, target)?
+    } catch {
+        std.sys.IoError { path: at, kind } => {
+            remove_quiet(tmp)
+            fail std.sys.IoError { path: at.clone(), kind }
+        },
+    }
+    // Flushing the directory is best effort: the new bytes are already in place.
+    let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+/// Creates `path`, which must not exist, holding `content` with permission bits `mode`
+/// (when non-zero), flushed to disk. Removes it again if any later step fails.
+priv fn write_new_file(path: str, content: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .CreateNew)?
+    try {
+        std.sys.Fs.write_all(fd, content)?
+        if mode != 0 { std.sys.set_file_mode(fd, mode)? }
+        std.sys.Fs.sync(fd, .Stable)?
+    } catch {
+        std.sys.IoError { path: at, kind } => {
+            std.sys.close_quiet(move fd)
+            remove_quiet(path)
+            fail std.sys.IoError { path: at.clone(), kind }
+        },
+    }
+    std.sys.Fs.close(move fd)?
+}

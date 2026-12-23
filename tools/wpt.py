@@ -45,7 +45,7 @@ def prepare(folder):
         return print("already prepared")
     n = 0
     roots = "|".join(p.name for p in folder.iterdir() if p.is_dir() and not p.name.startswith("."))
-    absolute = re.compile(r"""((?:href|src|data)\s*=\s*["']?|url\(\s*["']?|@import\s+["'])/(?=(?:%s)/)""" % roots)
+    absolute = re.compile(r"""((?:href|src|srcset|data)\s*=\s*["']?|url\(\s*["']?|@import\s+["'])/(?=(?:%s)/)""" % roots)
     for f in folder.rglob("*"):
         if f.suffix not in PAGES + (".css", ".svg") or not f.is_file() or f.is_symlink():
             continue

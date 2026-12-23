@@ -1,0 +1,331 @@
+namespace mcp
+
+test "initialize_handshake" {
+    provide { std.sys.Host } {
+        let mcp = server()
+        let params = r#"{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"claude-code","version":"2.0.0"}}"#
+        let response = mcp.handle(rpc(1, "initialize", params)) ?? .Null
+        assert str_at(response, "jsonrpc") == "2.0"
+        assert at(response, "id").as_i64() == .Some(1)
+        assert str_at(response, "result.protocolVersion") == "2025-06-18"
+        assert str_at(response, "result.serverInfo.name") == "napkin-canvas"
+        assert str_at(response, "result.serverInfo.version") == SERVER_VERSION
+        assert at(response, "result.capabilities.tools").is_object()
+        let instructions = str_at(response, "result.instructions")
+        for needle in [
+            ".html", "2 ms", "agent_join", "agent_claim", "selection_get", "artboard_shot", "artboard_tree",
+            "artboard_create", "artboard_duplicate", "fonts_list", "font_install", "NAPKIN_TOKEN", "file_read",
+            "file_write", "projects_list", "project_create", "overflows", "netFailures", "recipes/", "backdrop-filter",
+            "mix-blend-mode", "agent_broadcast", "mention_wait", "events_wait", "http://127.0.0.1:9",
+        ] {
+            assert instructions.contains(needle)
+        }
+        // Unknown protocol versions are answered with the latest supported one.
+        let response = mcp.handle(j(r#"{"jsonrpc":"2.0","id":"init-2","method":"initialize","params":{"protocolVersion":"1999-01-01"}}"#)) ?? .Null
+        assert str_at(response, "id") == "init-2"
+        assert str_at(response, "result.protocolVersion") == LATEST_PROTOCOL_VERSION
+    }
+}
+
+test "notifications_and_ping" {
+    provide { std.sys.Host } {
+        let mcp = server()
+        assert mcp.handle(j(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)) is .None
+        assert mcp.handle(j(r#"{"jsonrpc":"2.0","method":"notifications/whatever"}"#)) is .None
+        assert mcp.handle(j(r#"{"jsonrpc":"2.0","id":4,"result":{}}"#)) is .None
+        let pong = mcp.handle(j(r#"{"jsonrpc":"2.0","id":9,"method":"ping"}"#)) ?? .Null
+        assert encode(pong) == r#"{"id":9,"jsonrpc":"2.0","result":{}}"#
+    }
+}
+
+test "format_tool_result_extracts_png" {
+    let result = format_tool_result(j(r#"{"cardId":"1A","width":1920,"height":1080,"revision":"abc123","pngBase64":"iVBORw0KGgo="}"#))
+    assert at(result, "isError").as_bool() == .Some(false)
+    assert at(result, "content").len() == 2
+    assert str_at(result, "content.0.type") == "text"
+    assert str_at(result, "content.0.text") == r#"{"cardId":"1A","height":1080,"revision":"abc123","width":1920}"#
+    assert encode(at(result, "content.1")) == r#"{"data":"iVBORw0KGgo=","mimeType":"image/png","type":"image"}"#
+}
+
+test "format_tool_result_nested_and_plain" {
+    // Nested (selection_get with shot:true) and data-URL images; empty strings are dropped.
+    let result = format_tool_result(j(r#"{"selection":{"cardIds":["c1"],"shot":{"pngBase64":"AAAA"}},"extra":[{"pngBase64":"data:image/png;base64,BBBB"},{"pngBase64":""}]}"#))
+    assert at(result, "content").len() == 3
+    assert !str_at(result, "content.0.text").contains("pngBase64")
+    // In key order, as the Rust bridge walks them.
+    assert str_at(result, "content.1.data") == "BBBB" && str_at(result, "content.2.data") == "AAAA"
+    assert str_at(result, "content.1.mimeType") == "image/png" && str_at(result, "content.2.mimeType") == "image/png"
+
+    let plain = format_tool_result(j(r#"{"ok":true,"cards":[]}"#))
+    assert at(plain, "content").len() == 1
+    assert str_at(plain, "content.0.text") == r#"{"cards":[],"ok":true}"#
+}
+
+test "jsonrpc_error_codes" {
+    provide { std.sys.Host } {
+        let mcp = server()
+        let response = mcp.handle(j(r#"{"jsonrpc":"2.0","id":3,"method":"resources/list"}"#)) ?? .Null
+        assert error_code(response) == METHOD_NOT_FOUND && error_code(response) == -32601
+        assert at(response, "id").as_i64() == .Some(3)
+
+        let response = mcp.handle(call_json(4, "video_ingest", "{}")) ?? .Null
+        assert error_code(response) == -32602
+        assert str_at(response, "error.message").contains("video_ingest")
+
+        assert error_code(mcp.handle(rpc(5, "tools/call", "{}")) ?? .Null) == INVALID_PARAMS
+        assert error_code(mcp.handle(rpc(6, "tools/call", r#"{"name":"board_get","arguments":[1,2]}"#)) ?? .Null) == -32602
+
+        let response = mcp.handle(j(r#""not an object""#)) ?? .Null
+        assert error_code(response) == INVALID_REQUEST
+        assert at(response, "id").is_null()
+        assert error_code(mcp.handle(j(r#"{"jsonrpc":"2.0","id":7}"#)) ?? .Null) == -32600
+
+        assert McpError.Parse("x").code() == -32700
+        assert McpError.UnknownTool("x").code() == -32602
+        assert McpError.Api { status: 409, message: "x" }.code() == INTERNAL_ERROR
+    }
+}
+
+test "batch_requests" {
+    provide { std.sys.Host } {
+        let mcp = server()
+        let batch = j(r#"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","id":2,"method":"nope"}]"#)
+        let response = mcp.handle(batch) ?? .Null
+        assert response.len() == 2
+        assert encode(at(response, "0.result")) == "{}"
+        assert error_code(at(response, "1")) == -32601
+        assert error_code(mcp.handle(j("[]")) ?? .Null) == -32600
+    }
+}
+
+test "invalid_arguments_are_tool_errors" {
+    provide { std.sys.Host } {
+        let mcp = server()
+        let cases: [(str, str, str); 29] = [
+            (r#"{}"#, "card_add", "`kind` is required"),
+            (r#"{"kind":"video"}"#, "card_add", "`kind` must be one of"),
+            (r#"{"kind":"note","bogus":1}"#, "card_add", "unknown property `bogus`"),
+            (r#"{"cardId":"1A","scale":9}"#, "artboard_shot", "`scale` must be at most 4"),
+            (r#"{"seconds":500}"#, "mention_wait", "`seconds` must be at most 240"),
+            (r#"{"agent":"has space"}"#, "board_get", "agent `has space` is invalid"),
+            (r#"{"project":"../etc"}"#, "board_get", "project `../etc` is invalid"),
+            (r#"{"items":[{"shape":"rect","x":0,"y":0,"w":10}]}"#, "draw", "`items[0].h` is required"),
+            (r#"{"items":[{"path":"a.html","viewport":"huge"}]}"#, "show", "items[0].viewport"),
+            (r#"{"cardId":"1A","selector":"h1","style":{"color":5}}"#, "artboard_patch", "`style.color` must be string or null"),
+            (r#"{}"#, "artboard_tree", "`cardId` is required"),
+            (r#"{"cardId":"1A","maxDepth":0}"#, "artboard_tree", "`maxDepth` must be at least 1"),
+            (r#"{"cardId":"1A","maxDepth":33}"#, "artboard_tree", "`maxDepth` must be at most 32"),
+            (r#"{"viewport":"huge"}"#, "artboard_create", "`viewport`"),
+            (r#"{"overwrite":"yes"}"#, "artboard_create", "`overwrite` must be boolean"),
+            (r#"{}"#, "artboard_duplicate", "`cardId` is required"),
+            (r#"{"source":"remote"}"#, "fonts_list", "`source` must be one of"),
+            (r#"{}"#, "font_install", "`family` is required"),
+            (r#"{"family":"Manrope","weights":[50]}"#, "font_install", "`weights[0]` must be at least 100"),
+            (r#"{"family":"Manrope","weights":[1000]}"#, "font_install", "`weights[0]` must be at most 900"),
+            (r#"{}"#, "project_create", "`name` is required"),
+            (r#"{"name":""}"#, "project_create", "`name` must not be empty"),
+            (r#"{"name":"../etc"}"#, "project_create", "`name` `../etc` is invalid"),
+            (r#"{"name":"has space"}"#, "project_create", "`name` `has space` is invalid"),
+            (r#"{}"#, "file_read", "`path` is required"),
+            (r#"{"path":"a.css","encoding":"ascii"}"#, "file_read", "`encoding` must be one of"),
+            (r#"{}"#, "file_write", "`path` is required"),
+            (r#"{"path":"a.css"}"#, "file_write", "`content` is required"),
+            (r#"{"path":"a.css","content":"x","encoding":"hex"}"#, "file_write", "`encoding` must be one of"),
+        ]
+        for one in cases {
+            let response = mcp.handle(call_json(1, one.1, one.0)) ?? .Null
+            assert at(response, "result.isError").as_bool() == .Some(true)
+            let text = result_text(response)
+            assert text.contains(one.2)
+        }
+    }
+}
+
+test "tools_call_round_trip_with_image" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ports: std.sync.Channel<u16> = std.sync.Channel.new(0)
+        defer ports.close_drain({ move _ => () })
+        let requests: std.sync.Channel<Captured> = std.sync.Channel.new(0)
+        defer requests.close_drain({ move _ => () })
+        scope {
+            let mock: std.tasks.Task<(), std.tasks.NoError> = fork {
+                mock_canvas(ports, requests, 200, r#"{"cardId":"1A","width":1920,"height":1080,"pngBase64":"iVBORw0KGgo="}"#, 0, 4)
+            }
+            let url = mock_url(ports)
+            let mcp = McpServer.new(url, .None)
+            let hello = r#"{"protocolVersion":"2025-06-18","clientInfo":{"name":"codex-mcp-client"}}"#
+            assert mcp.handle(rpc(0, "initialize", hello)) is .Some(_)
+
+            let shot = r#"{"cardId":"1A","scale":0.5,"project":"demo_deck","agent":"Fable"}"#
+            let response = mcp.handle(call_json(1, "artboard_shot", shot)) ?? .Null
+            assert at(response, "result.isError").as_bool() == .Some(false)
+            assert str_at(response, "result.content.1.type") == "image"
+            assert str_at(response, "result.content.1.data") == "iVBORw0KGgo="
+            assert !result_text(response).contains("pngBase64")
+
+            let sent = next_request(requests)
+            assert sent.request_line == "POST /api/artboard.shot?project=demo_deck HTTP/1.1"
+            assert header_of(sent, "x-canvas-agent") == "Fable"
+            assert header_of(sent, "content-type") == "application/json"
+            assert encode(sent.body) == r#"{"cardId":"1A","scale":0.5}"#
+
+            // project and agent are sticky; viewport presets are resolved before sending.
+            assert mcp.handle(call_json(2, "artboard_open", r#"{"path":"deck/02.html","viewport":"hd"}"#)) is .Some(_)
+            let sent = next_request(requests)
+            assert sent.request_line == "POST /api/artboard.open?project=demo_deck HTTP/1.1"
+            assert header_of(sent, "x-canvas-agent") == "Fable"
+            assert encode(sent.body) == r#"{"path":"deck/02.html","viewport":[1280,720]}"#
+
+            let create = r#"{"path":"05-pricing.html","viewport":"a4","title":"Pricing"}"#
+            assert mcp.handle(call_json(20, "artboard_create", create)) is .Some(_)
+            let sent = next_request(requests)
+            assert sent.request_line == "POST /api/artboard.create?project=demo_deck HTTP/1.1"
+            assert header_of(sent, "x-canvas-agent") == "Fable"
+            assert encode(sent.body) == r#"{"path":"05-pricing.html","title":"Pricing","viewport":[1240,1754]}"#
+
+            // Before any explicit agent, the clientInfo name is used.
+            let fresh = McpServer.new(mcp.client().base_url(), .None)
+            assert fresh.handle(rpc(0, "initialize", r#"{"clientInfo":{"name":"codex-mcp-client"}}"#)) is .Some(_)
+            assert fresh.handle(call_json(3, "board_get", "{}")) is .Some(_)
+            let sent = next_request(requests)
+            assert sent.request_line == "POST /api/board.get?project=default HTTP/1.1"
+            assert header_of(sent, "x-canvas-agent") == "Codex"
+            assert encode(sent.body) == "{}"
+            std.tasks.Task.join_ok<()>(move mock)
+        }
+    }
+}
+
+// ----- the stdio loop -----------------------------------------------------------------------------
+
+priv fn feed(events: std.sync.Channel<Event>, line: str) {
+    let _ = events.send(.Line(std.bytes.of_str(line)))
+}
+
+priv fn written() -> Vec<std.json.Value> needs { std.sys.Stdio.CaptureControl, std.test.Asserts } {
+    let text = ""
+    try { text = std.sys.Stdio.Capture.stdout_text()? } catch { std.Malformed { .. } => std.test.fail_msg("stdout is not UTF-8") }
+    let out: Vec<std.json.Value> = []
+    for line in text.split("\n") {
+        if line.is_empty() { continue }
+        match parse_json(std.bytes.of_str(line)) {
+            .Ok(message) => out.push(message.clone())
+            .Err(why) => std.test.fail_msg("not one JSON message per line: $line ($why)")
+        }
+    }
+    out
+}
+
+priv fn position(messages: Vec<std.json.Value>, id: i64) -> u64 needs { std.test.Asserts } {
+    for i in 0..messages.len() {
+        if at(messages[i], "id").as_i64() == .Some(id) { return i }
+    }
+    std.test.fail_msg("no reply to $id")
+    0
+}
+
+test "stdio_loop_parse_error_and_order" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture } {
+            let events: std.sync.Channel<Event> = std.sync.Channel.new(0)
+            defer events.close_drain({ move _ => () })
+            feed(events, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}\n")
+            feed(events, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+            feed(events, "\n")
+            feed(events, "{not json\n")
+            feed(events, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n")
+            feed(events, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"nope\"}}\n")
+            let _ = events.send(.Eof)
+            let mcp = server()
+            try { serve(mut mcp, events)? } catch { e => std.test.fail_msg(e.message()) }
+
+            let messages = written()
+            assert messages.len() == 4
+            assert str_at(messages[0], "result.protocolVersion") == "2025-03-26"
+            assert at(messages[1], "id").is_null()
+            assert error_code(messages[1]) == PARSE_ERROR && error_code(messages[1]) == -32700
+            assert at(messages[2], "result.tools").len() == 36
+            assert at(messages[3], "id").as_i64() == .Some(3)
+            assert error_code(messages[3]) == -32602
+        }
+    }
+}
+
+test "wait_tools_send_progress_keepalives" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture } {
+            let ports: std.sync.Channel<u16> = std.sync.Channel.new(0)
+            defer ports.close_drain({ move _ => () })
+            let requests: std.sync.Channel<Captured> = std.sync.Channel.new(0)
+            defer requests.close_drain({ move _ => () })
+            let events: std.sync.Channel<Event> = std.sync.Channel.new(0)
+            defer events.close_drain({ move _ => () })
+            scope {
+                let mock: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    mock_canvas(ports, requests, 200, r#"{"mentions":[],"timedOut":true}"#, 400, 1)
+                }
+                let url = mock_url(ports)
+                let mcp = McpServer.new(url, .Some("Fable")).with_keepalive(std.time.millis(60))
+                feed(events, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"mention_wait\",\"arguments\":{\"seconds\":5},\"_meta\":{\"progressToken\":\"tok-1\"}}}\n")
+                feed(events, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"ping\"}\n")
+                let _ = events.send(.Eof)
+                try { serve(mut mcp, events)? } catch { e => std.test.fail_msg(e.message()) }
+                std.tasks.Task.join_ok<()>(move mock)
+            }
+
+            let messages = written()
+            // The ping is answered while the wait is still in flight.
+            let wait_at = position(messages, 11)
+            assert position(messages, 12) < wait_at
+            let count: u64 = 0
+            let last = -1.0
+            for i in 0..messages.len() {
+                if str_at(messages[i], "method") != "notifications/progress" { continue }
+                count += 1
+                assert i < wait_at
+                assert str_at(messages[i], "params.progressToken") == "tok-1"
+                assert str_at(messages[i], "params.message") == "Waiting for a tag"
+                let value = at(messages[i], "params.progress").as_f64() ?? -2.0
+                assert value > last
+                last = value
+            }
+            assert count >= 2
+            assert at(messages[wait_at], "result.isError").as_bool() == .Some(false)
+        }
+    }
+}
+
+test "cancelled_calls_get_no_response" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture } {
+            let ports: std.sync.Channel<u16> = std.sync.Channel.new(0)
+            defer ports.close_drain({ move _ => () })
+            let requests: std.sync.Channel<Captured> = std.sync.Channel.new(0)
+            defer requests.close_drain({ move _ => () })
+            let events: std.sync.Channel<Event> = std.sync.Channel.new(0)
+            defer events.close_drain({ move _ => () })
+            scope {
+                let mock: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    mock_canvas(ports, requests, 200, r#"{"events":[]}"#, 3000, 1)
+                }
+                let url = mock_url(ports)
+                let feeder: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    feed(events, "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"events_wait\",\"arguments\":{\"seconds\":5}}}\n")
+                    std.sys.Clock.sleep(std.time.millis(100))
+                    feed(events, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":21,\"reason\":\"user stopped\"}}\n")
+                    feed(events, "{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"ping\"}\n")
+                    let _ = events.send(.Eof)
+                }
+                let started = std.sys.Clock.now()
+                let mcp = McpServer.new(url, .None)
+                try { serve(mut mcp, events)? } catch { e => std.test.fail_msg(e.message()) }
+                assert std.sys.Clock.now() - started < 2_000_000_000
+                std.tasks.Task.join_ok<()>(move feeder)
+                std.tasks.Task.join_ok<()>(move mock)
+            }
+            let messages = written()
+            assert messages.len() == 1
+            assert at(messages[0], "id").as_i64() == .Some(22)
+        }
+    }
+}

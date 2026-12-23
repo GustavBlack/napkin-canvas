@@ -1,0 +1,120 @@
+/// Helpers for the tests: JSON access and a minimal HTTP/1.1 canvas server.
+namespace mcp
+
+priv fn server() -> McpServer {
+    // Port 9 (discard) is never a canvas server; tests that reach HTTP use a mock instead.
+    McpServer.new("http://127.0.0.1:9", .None)
+}
+
+priv fn rpc(id: i64, method: str, params: str) -> std.json.Value {
+    j("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}")
+}
+
+priv fn call_json(id: i64, name: str, arguments: str) -> std.json.Value {
+    rpc(id, "tools/call", "{\"name\":\"$name\",\"arguments\":$arguments}")
+}
+
+/// The value at a dotted path, `.Null` when any step is missing.
+priv fn at(v: std.json.Value, path: str) -> std.json.Value {
+    let here = v.clone()
+    for part in path.split(".") {
+        match here {
+            .List { items } => {
+                let index = std.num.parse_u64(part) ?? items.len()
+                here = if index < items.len() { items.get(index).clone() } else { .Null }
+            }
+            _ => here = member(here, part) ?? .Null
+        }
+    }
+    here
+}
+
+priv fn str_at(v: std.json.Value, path: str) -> str { at(v, path).as_str() ?? "" }
+
+priv fn error_code(response: std.json.Value) -> i64 { at(response, "error.code").as_i64() ?? 0 }
+
+priv fn result_text(response: std.json.Value) -> str { str_at(response, "result.content.0.text") }
+
+priv struct Captured {
+    request_line: str
+    headers: Vec<(str, str)>
+    body: std.json.Value
+}
+
+priv fn header_of(c: Captured, name: str) -> str {
+    for header in c.headers {
+        if header.0 == name { return header.1.clone() }
+    }
+    ""
+}
+
+// Accepts `count` connections one after another: records each request, waits, then answers.
+priv fn mock_canvas(
+    ports: std.sync.Channel<u16>,
+    requests: std.sync.Channel<Captured>,
+    status: u16,
+    body: str,
+    delay_ms: i64,
+    count: u64,
+)
+    needs { std.sys.Net, std.sys.Clock, std.test.Asserts }
+{
+    try {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let _ = ports.send(std.sys.Net.local_port(listener)?)
+        for _ in 0..count {
+            let stream = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move stream)
+            let got: std.bytes.Bytes = std.bytes.Bytes.new()
+            loop (_n: u64 = 0) {
+                if std.sys.Net.recv(stream, mut got)? == 0 { break }
+                if captured(got.view_of()) is .Some(request) {
+                    let _ = requests.send(request.clone())
+                    break
+                }
+                continue(0)
+            }
+            std.sys.Clock.sleep(std.time.millis(delay_ms))
+            let reply = "HTTP/1.1 $status Mock\r\ncontent-type: application/json\r\ncontent-length: ${body.len()}\r\nconnection: close\r\n\r\n$body"
+            // A cancelled caller has already hung up.
+            std.sys.Net.send(stream, std.bytes.of_str(reply).view_of()) ?? ()
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => std.test.fail_msg("mock canvas: ${os_reason(kind)}")
+    }
+}
+
+priv fn captured(data: [u8]) -> Option<Captured> {
+    let text = std.text.from_utf8_lossy(data)
+    let head_end = try { text.find("\r\n\r\n")? } catch { std.NotFound { .. } => return .None }
+    let head = text[0..head_end].clone()
+    let lines = head.split("\r\n")
+    let headers: Vec<(str, str)> = []
+    let length: u64 = 0
+    for i in 1..lines.len() {
+        let line = lines[i].clone()
+        let colon = try { line.find(":")? } catch { std.NotFound { .. } => continue }
+        let key = ascii_lower(line[0..colon].clone())
+        let value = line[colon + 1..].trim()
+        if key == "content-length" { length = std.num.parse_u64(value) ?? 0 }
+        headers.push((move key, move value))
+    }
+    let from = head_end + 4
+    if data.len() < from + length { return .None }
+    let body: std.json.Value = .Null
+    if parse_json(data[from..from + length]) is .Ok(found) { body = found.clone() }
+    .Some(Captured { request_line: lines[0].clone(), headers: move headers, body: move body })
+}
+
+priv fn mock_url(ports: std.sync.Channel<u16>) -> str needs { std.test.Asserts } {
+    let port: u16 = 0
+    try { port = ports.recv()? } catch { std.sync.ChannelClosed { .. } => std.test.fail_msg("mock canvas did not start") }
+    "http://127.0.0.1:$port"
+}
+
+priv fn next_request(requests: std.sync.Channel<Captured>) -> Captured needs { std.test.Asserts } {
+    let found = Captured { request_line: "", headers: [], body: .Null }
+    try { found = requests.recv()? } catch { std.sync.ChannelClosed { .. } => std.test.fail_msg("no request arrived") }
+    found
+}

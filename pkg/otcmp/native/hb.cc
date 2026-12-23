@@ -1,7 +1,8 @@
 // Answers a file of cases with HarfBuzz itself, a line for a line, in the form `otcmp cases` uses:
 //   clang++ -std=c++17 -O2 -I HARFBUZZ/src native/hb.cc ../sk/lib/libskia.a ... -o hb && ./hb CASES
 // A case: S, path, index, axes, direction, script, language, flags, cluster level, size, features, text, start, end;
-// axes are in 1/65536. Or E, path, index, axes for the bounds of every glyph. Tabs between; text is hexadecimal UTF-8.
+// axes are in 1/65536. G in place of S asks for the direction and script HarfBuzz guesses.
+// Or E, path, index, axes for the bounds of every glyph. Tabs between; text is hexadecimal UTF-8.
 #include <hb-ot.h>
 #include <hb.h>
 
@@ -80,6 +81,14 @@ int main(int argc, char** argv) {
         hb_buffer_set_cluster_level(b, (hb_buffer_cluster_level_t)atoi(a[8].c_str()));
         hb_buffer_set_flags(b, (hb_buffer_flags_t)atoi(a[7].c_str()));
         hb_buffer_add_utf8(b, text.data(), (int)text.size(), start, end - start);
+        if (a[0] == "G") {
+            hb_buffer_guess_segment_properties(b);
+            char t[5] = {0};
+            hb_tag_to_string(hb_script_to_iso15924_tag(hb_buffer_get_script(b)), t);
+            printf("%d %s\n", (int)hb_buffer_get_direction(b), t);
+            hb_buffer_destroy(b);
+            continue;
+        }
         hb_buffer_set_direction(b, (hb_direction_t)atoi(a[4].c_str()));
         hb_buffer_set_script(b, a[5].empty() ? HB_SCRIPT_COMMON : hb_script_from_iso15924_tag(tag(a[5])));
         if (!a[6].empty()) hb_buffer_set_language(b, hb_language_from_string(a[6].c_str(), -1));

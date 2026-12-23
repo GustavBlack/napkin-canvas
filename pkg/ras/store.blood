@@ -1,12 +1,18 @@
-/// What paints point at. Shaders (and later images, filters and pictures) live in a `Store`, and a
+/// What paints point at. Shaders and images (and later filters and pictures) live in a `Store`, and a
 /// paint names them by a small number, so that it stays plain data. 0 is none.
 ///
 /// `sk` hands out handles that count themselves: a layer over this package would keep one `Store` and
 /// give out its numbers.
 namespace ras
 
-pub struct Store { shaders: Vec<ShaderRec> }
-pub fn Store.new() -> Store { Store { shaders: [] } }
+pub struct Store {
+    shaders: Vec<ShaderRec>
+    images: Vec<ImageRec>
+}
+pub fn Store.new() -> Store { Store { shaders: [], images: [] } }
+
+/// Forgets every shader; what still names one draws in its paint's colour.
+pub fn Store.clear_shaders(mut st: Store) { st.shaders.clear() }
 
 @derive(Copy, Eq, Show)
 pub struct Shader { id: u32 }
@@ -17,6 +23,7 @@ const H_COLOR: u8 = 0
 const H_EMPTY: u8 = 1
 /// A place on the canvas, through stages, becomes a colour.
 const H_STAGES: u8 = 2
+const H_IMAGE: u8 = 3
 
 priv struct ShaderRec {
     kind: u8
@@ -27,6 +34,7 @@ priv struct ShaderRec {
     unit: Matrix = IDENTITY
     code: Code
     opaque: bool = false
+    look: Look
 }
 const NO_COLOR: Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
 
@@ -38,14 +46,18 @@ priv fn keep_shader(mut st: Store, move r: ShaderRec) -> Shader {
 pub fn Store.solid(mut st: Store, c: Color) -> Shader {
     if !(finite(c.r) && finite(c.g) && finite(c.b) && finite(c.a)) { return NO_SHADER }
     let q = Color { a: fpin(c.a, 0.0, 1.0), ..c }
-    keep_shader(mut st, ShaderRec { kind: H_COLOR, color: q, code: new_code(), opaque: q.a == 1.0 })
+    keep_shader(mut st, ShaderRec { kind: H_COLOR, color: q, code: new_code(), opaque: q.a == 1.0, look: Look {} })
 }
-priv fn empty_shader(mut st: Store) -> Shader { keep_shader(mut st, ShaderRec { kind: H_EMPTY, code: new_code() }) }
+priv fn empty_shader(mut st: Store) -> Shader { keep_shader(mut st, ShaderRec { kind: H_EMPTY, code: new_code(), look: Look {} }) }
 
-/// Decides how `p` is put into pixels: SkBlitter::Choose and SkRasterPipelineBlitter::Create.
-priv fn set_ink(mut b: Blitter, st: Store, p: Paint, m: Matrix) {
+/// Decides how `p` is put into pixels: SkBlitter::Choose and SkRasterPipelineBlitter::Create. `area` is
+/// what will be drawn, in pixels, and `look` an image that takes the shader's place.
+priv fn set_ink(mut b: Blitter, st: Store, p: Paint, m: Matrix, area: Rect, look0: Look) {
     let id = p.shader.id.to_u64()
     let has = id != 0 && id <= st.shaders.len()
+    let look = look0
+    if look.image.id == 0 && has && st.shaders[id - 1].kind == H_IMAGE { look = st.shaders[id - 1].look }
+    if look.image.id != 0 { has = true }
     let mode = p.blend
     if mode == 3 && !has { return set_solid(mut b, p) }
     let a = fpin(p.color.a, 0.0, 1.0)
@@ -56,54 +68,78 @@ priv fn set_ink(mut b: Blitter, st: Store, p: Paint, m: Matrix) {
         if mode == 6 { return }
         if mode == 1 { return set_solid(mut b, p) }
     }
+    if mode == 0 {
+        start_pipe(mut b)
+        return end_flat(mut b, NO_COLOR, false, 1)
+    }
+    if !has {
+        start_pipe(mut b)
+        return end_flat(mut b, Color { r: p.color.r * a, g: p.color.g * a, b: p.color.b * a, a }, a == 1.0, mode)
+    }
+    if look.image.id != 0 {
+        if !has_image(st, look.image) { return }
+        let .Some(i) = m.concat(look.local).invert() else { return }
+        let alpha = st.images[look.image.id.to_u64() - 1].alpha
+        start_pipe(mut b)
+        put_image(mut b.pipe, st, look, i, area)
+        return end_pipe(mut b, p, a, alpha == OPAQUE && look.tx != TILE_DECAL && look.ty != TILE_DECAL)
+    }
+    let s = st.shaders[id - 1]
+    if s.kind == H_EMPTY { return }
+    start_pipe(mut b)
+    if s.kind == H_COLOR {
+        let c = Color { r: s.color.r * s.color.a, g: s.color.g * s.color.a, b: s.color.b * s.color.a, a: s.color.a }
+        if a != 1.0 { c = Color { r: c.r * a, g: c.g * a, b: c.b * a, a: c.a * a } }
+        return end_flat(mut b, c, false, mode)
+    }
+    let .Some(i) = m.concat(s.local).invert() else { return }
+    put_stage(mut b.pipe.code, S_SEED, [])
+    put_matrix(mut b.pipe.code, s.unit.concat(i))
+    put_code(mut b.pipe.code, s.code)
+    end_pipe(mut b, p, a, s.opaque)
+}
+/// An image pixel on pixel, for paints that need the pipeline.
+priv fn set_sprite(mut b: Blitter, l: Level, opaque: bool, p: Paint) -> bool {
+    b.kind = B_NONE
+    if p.blend == 2 { return false }
+    start_pipe(mut b)
+    b.pipe.up = l
+    put_sampler(mut b.pipe.code, S_LOAD, 0)
+    end_pipe(mut b, p, fpin(p.color.a, 0.0, 1.0), opaque)
+    true
+}
+priv fn start_pipe(mut b: Blitter) {
     b.pipe.code.ops.clear()
     b.pipe.code.k.clear()
     b.pipe.dither = false
     b.pipe.plain = false
-    let opaque = a == 1.0
-    let flat = true
-    let fits = true
-    let c = Color { r: p.color.r * a, g: p.color.g * a, b: p.color.b * a, a }
-    if mode == 0 {
-        mode = 1
-        c = NO_COLOR
-        opaque = false
-    } else if has {
-        let s = st.shaders[id - 1]
-        if s.kind == H_EMPTY { return }
-        if s.kind == H_COLOR {
-            c = Color { r: s.color.r * s.color.a, g: s.color.g * s.color.a, b: s.color.b * s.color.a, a: s.color.a }
-            if a != 1.0 { c = Color { r: c.r * a, g: c.g * a, b: c.b * a, a: c.a * a } }
-        } else {
-            flat = false
-            opaque = opaque && s.opaque
-            let .Some(i) = m.concat(s.local).invert() else { return }
-            put_stage(mut b.pipe.code, S_SEED, [])
-            put_matrix(mut b.pipe.code, s.unit.concat(i))
-            put_code(mut b.pipe.code, s.code)
-            if a != 1.0 { put_stage(mut b.pipe.code, S_FADE, [a]) }
-            if p.dither != 0 {
-                put_stage(mut b.pipe.code, S_DITHER, [])
-                b.pipe.dither = true
-            }
-        }
+}
+/// After the stages of a shader.
+priv fn end_pipe(mut b: Blitter, p: Paint, a: f32, opaque: bool) {
+    if a != 1.0 { put_stage(mut b.pipe.code, S_FADE, [a]) }
+    if p.dither != 0 {
+        put_stage(mut b.pipe.code, S_DITHER, [])
+        b.pipe.dither = true
     }
-    if flat {
-        c = Color { r: fpin(c.r, 0.0, 1.0), g: fpin(c.g, 0.0, 1.0), b: fpin(c.b, 0.0, 1.0), a: fpin(c.a, 0.0, 1.0) }
-        // More colour than alpha is beyond integers
-        fits = c.r <= c.a && c.g <= c.a && c.b <= c.a
-        put_stage(mut b.pipe.code, if fits { S_COLOR } else { S_WILD_COLOR }, [c.r, c.g, c.b, c.a])
-        opaque = c.a == 1.0
-    }
-    if opaque && mode == 3 { mode = 1 }
-    if flat && mode == 1 {
+    b.pipe.blend = if opaque && a == 1.0 && p.blend == 3 { 1 } else { p.blend }
+    b.pipe.low = blends_low(b.pipe.blend)
+    for s in b.pipe.code.ops { if s.op >= S_FLOATS { b.pipe.low = false } }
+    b.kind = B_PIPE
+}
+/// One premultiplied colour everywhere.
+priv fn end_flat(mut b: Blitter, c0: Color, opaque0: bool, mode0: i32) {
+    let c = Color { r: fpin(c0.r, 0.0, 1.0), g: fpin(c0.g, 0.0, 1.0), b: fpin(c0.b, 0.0, 1.0), a: fpin(c0.a, 0.0, 1.0) }
+    // More colour than alpha is beyond integers
+    let fits = c.r <= c.a && c.g <= c.a && c.b <= c.a
+    put_stage(mut b.pipe.code, if fits { S_COLOR } else { S_WILD_COLOR }, [c.r, c.g, c.b, c.a])
+    let mode = if (opaque0 || c.a == 1.0) && mode0 == 3 { 1 } else { mode0 }
+    if mode == 1 {
         b.pipe.plain = true
         b.pipe.plain_px = if fits { to_byte(c.a) << 24 | to_byte(c.b) << 16 | to_byte(c.g) << 8 | to_byte(c.r) } else {
             near_byte(c.a) << 24 | near_byte(c.b) << 16 | near_byte(c.g) << 8 | near_byte(c.r)
         }
     }
     b.pipe.blend = mode
-    b.pipe.low = blends_low(mode)
-    for s in b.pipe.code.ops { if s.op >= S_FLOATS { b.pipe.low = false } }
+    b.pipe.low = fits && blends_low(mode)
     b.kind = B_PIPE
 }

@@ -31,6 +31,10 @@ const S_FADE: u8 = 13
 const S_COLOR: u8 = 14
 const S_RADIUS: u8 = 15
 const S_ANGLE: u8 = 16
+/// Images: pixel on pixel, the nearest pixel, between four.
+const S_LOAD: u8 = 17
+const S_NEAR: u8 = 18
+const S_SMOOTH: u8 = 19
 // Stages in floats only
 const S_FLOATS: u8 = 32
 const S_WILD_COLOR: u8 = 32
@@ -57,6 +61,16 @@ const S_ADD: u8 = 52
 const S_UNSWAP: u8 = 53
 const S_DITHER: u8 = 54
 const S_CONE: u8 = 55
+const S_NEAR_TILED: u8 = 56
+const S_SMOOTH_WIDE: u8 = 57
+const S_SMOOTH_TILED: u8 = 58
+const S_CUBIC: u8 = 59
+const S_CUBIC_TILED: u8 = 60
+const S_MIP_SAVE: u8 = 61
+const S_MIP_NEXT: u8 = 62
+const S_MIP_MIX: u8 = 63
+const S_GAMUT: u8 = 64
+const S_UNIT: u8 = 65
 
 const BLOCK: u64 = 64
 
@@ -73,6 +87,13 @@ priv struct Wide {
     /// Which pixels a tile lets see, and which a cone reaches.
     keep: [simd<bool, 8>; 8]
     cone: [simd<bool, 8>; 8]
+    /// The place, and the larger level's colour, while the smaller one is read.
+    x: [simd<f32, 8>; 8]
+    y: [simd<f32, 8>; 8]
+    mr: [simd<f32, 8>; 8]
+    mg: [simd<f32, 8>; 8]
+    mb: [simd<f32, 8>; 8]
+    ma: [simd<f32, 8>; 8]
 }
 /// Integers from 0 to 255, and the place in floats.
 priv struct Thin {
@@ -102,6 +123,9 @@ priv struct Pipe {
     /// Pixels that need no pipeline: one colour that takes the place of what is there.
     plain: bool
     plain_px: u32
+    /// The image, and the smaller one mixed in.
+    up: Level
+    low_level: Level
     w: Wide
     t: Thin
 }
@@ -109,8 +133,8 @@ priv fn new_pipe() -> Pipe {
     let f: [simd<f32, 8>; 8] = [wsplat(0.0); 8]
     let u: [simd<u16, 16>; 4] = [tsplat(0); 4]
     Pipe {
-        code: new_code(), low: false, blend: 3, dither: false, plain: false, plain_px: 0,
-        w: Wide { r: f, g: f, b: f, a: f, dr: f, dg: f, db: f, da: f, keep: [f[0] < f[0]; 8], cone: [f[0] < f[0]; 8] },
+        code: new_code(), low: false, blend: 3, dither: false, plain: false, plain_px: 0, up: Level {}, low_level: Level {},
+        w: Wide { r: f, g: f, b: f, a: f, dr: f, dg: f, db: f, da: f, keep: [f[0] < f[0]; 8], cone: [f[0] < f[0]; 8], x: f, y: f, mr: f, mg: f, mb: f, ma: f },
         t: Thin { x: f, y: f, r: u, g: u, b: u, a: u, dr: u, dg: u, db: u, da: u, keep: u },
     }
 }
@@ -436,6 +460,39 @@ priv fn wide_stage(mut w: Wide, s: Stage, all: [f32], x: i32, y: i32, m: u64) {
         S_NEGATE => for i in 0..m { w.r[i] = -w.r[i] }
         S_ADD => for i in 0..m { w.r[i] = w.r[i] + wsplat(k[0]) }
         S_UNSWAP => for i in 0..m { w.r[i] = wsplat(1.0) - w.r[i] }
+        S_MIP_SAVE => for i in 0..m {
+            w.x[i] = w.r[i]
+            w.y[i] = w.g[i]
+        }
+        S_MIP_NEXT => for i in 0..m {
+            w.mr[i] = w.r[i]
+            w.mg[i] = w.g[i]
+            w.mb[i] = w.b[i]
+            w.ma[i] = w.a[i]
+            w.r[i] = w.x[i] * wsplat(k[0])
+            w.g[i] = w.y[i] * wsplat(k[1])
+        }
+        S_MIP_MIX => for i in 0..m {
+            let c = wsplat(k[0])
+            w.r[i] = wmad(w.r[i] - w.mr[i], c, w.mr[i])
+            w.g[i] = wmad(w.g[i] - w.mg[i], c, w.mg[i])
+            w.b[i] = wmad(w.b[i] - w.mb[i], c, w.mb[i])
+            w.a[i] = wmad(w.a[i] - w.ma[i], c, w.ma[i])
+        }
+        S_GAMUT => for i in 0..m {
+            let z = wsplat(0.0)
+            let a = wunit(w.a[i])
+            w.a[i] = a
+            w.r[i] = wmin(wmax(w.r[i], z), a)
+            w.g[i] = wmin(wmax(w.g[i], z), a)
+            w.b[i] = wmin(wmax(w.b[i], z), a)
+        }
+        S_UNIT => for i in 0..m {
+            w.r[i] = wunit(w.r[i])
+            w.g[i] = wunit(w.g[i])
+            w.b[i] = wunit(w.b[i])
+            w.a[i] = wunit(w.a[i])
+        }
         S_DITHER => for i in 0..m {
             let d = wsplat(1.0 / 255.0)
             let e = wdither(x + 8 * i.to_i32(), y)
@@ -989,21 +1046,27 @@ priv fn thin_lerp(mut t: Thin, m: u64, one: f32, cov: [u8]) {
 
 /// One row of pixels: all of each when `one` is 1 and `cov` is empty, else as much as `one` or `cov`,
 /// a byte per pixel, say.
-priv fn pipe_row(mut p: Pipe, mut row: [u32], x: i32, y: i32, one: f32, cov: [u8]) {
+priv fn pipe_row(mut p: Pipe, st: Store, mut row: [u32], x: i32, y: i32, one: f32, cov: [u8]) {
     let whole = one == 1.0 && cov.len() == 0
     let at: u64 = 0
     while at < row.len() {
         let e = std.num.min(at + BLOCK, row.len())
         let c = if cov.len() > 0 { cov[at..e] } else { cov }
-        if p.low { thin_block(mut p, mut row[at..e], x + at.to_i32(), y, whole, one, c) } else {
-            wide_block(mut p, mut row[at..e], x + at.to_i32(), y, whole, one, c)
+        if p.low { thin_block(mut p, st, mut row[at..e], x + at.to_i32(), y, whole, one, c) } else {
+            wide_block(mut p, st, mut row[at..e], x + at.to_i32(), y, whole, one, c)
         }
         at = e
     }
 }
-priv fn thin_block(mut p: Pipe, mut row: [u32], x: i32, y: i32, whole: bool, one: f32, cov: [u8]) {
+priv fn thin_block(mut p: Pipe, st: Store, mut row: [u32], x: i32, y: i32, whole: bool, one: f32, cov: [u8]) {
     let m = std.num.min((row.len() + 15) >> 4, 4)
-    for i in 0..p.code.ops.len() { thin_stage(mut p.t, p.code.ops[i], p.code.k, x, y, m) }
+    for i in 0..p.code.ops.len() {
+        let s = p.code.ops[i]
+        if is_sampler(s.op) {
+            let l = if s.n & 1 != 0 { p.low_level } else { p.up }
+            thin_sample(mut p.t, s, level_px(st, l), l, x, y, m)
+        } else { thin_stage(mut p.t, s, p.code.k, x, y, m) }
+    }
     if whole && p.blend == 1 { return thin_store(p.t, mut row, m) }
     let early = !whole && scales_first(p.blend)
     if early { thin_scale(mut p.t, m, one, cov) }
@@ -1012,9 +1075,15 @@ priv fn thin_block(mut p: Pipe, mut row: [u32], x: i32, y: i32, whole: bool, one
     if !whole && !early { thin_lerp(mut p.t, m, one, cov) }
     thin_store(p.t, mut row, m)
 }
-priv fn wide_block(mut p: Pipe, mut row: [u32], x: i32, y: i32, whole: bool, one: f32, cov: [u8]) {
+priv fn wide_block(mut p: Pipe, st: Store, mut row: [u32], x: i32, y: i32, whole: bool, one: f32, cov: [u8]) {
     let m = std.num.min((row.len() + 7) >> 3, 8)
-    for i in 0..p.code.ops.len() { wide_stage(mut p.w, p.code.ops[i], p.code.k, x, y, m) }
+    for i in 0..p.code.ops.len() {
+        let s = p.code.ops[i]
+        if is_sampler(s.op) {
+            let l = if s.n & 1 != 0 { p.low_level } else { p.up }
+            wide_sample(mut p.w, s, level_px(st, l), l, x, y, m)
+        } else { wide_stage(mut p.w, s, p.code.k, x, y, m) }
+    }
     for i in 0..m {
         p.w.r[i] = wunit(p.w.r[i])
         p.w.g[i] = wunit(p.w.g[i])

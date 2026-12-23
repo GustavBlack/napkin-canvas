@@ -50,6 +50,40 @@ priv fn read_text(mut d: Db, text: str, base: str, layer: u32, imports: Map<str,
     d.default_ns = default_ns
 }
 
+/// Where the rule at the cursor has its `{`, or an at-rule its `;`.
+priv fn rule_end(d: Db) -> u32 {
+    if peek(d).kind == .At {
+        return statement_end(d)
+    }
+    let i = d.at
+    while i < d.end && !(d.toks[i.to_u64()].kind == .Open && d.toks[i.to_u64()].ch == '{') {
+        i += d.toks[i.to_u64()].skip + 1
+    }
+    std.num.min(i, d.end)
+}
+/// Whether the rule at the cursor, whose `;` or `{` is at `end`, is one: imports may follow nonsense.
+priv fn counts(mut d: Db, end: u32) -> bool {
+    let block = end < d.end && d.toks[end.to_u64()].kind == .Open
+    if peek(d).kind == .At {
+        return block && peek(d).word != .Nil || peek(d).word == .Namespace
+    }
+    if !block {
+        return false
+    }
+    let old = (d.at, d.end)
+    d.end = end
+    let ok = (try selector_list(mut d, .Plain, NONE, false, 0)) is .Ok(_)
+    d.at = old.0
+    d.end = old.1
+    ok
+}
+priv fn skip_statement(mut d: Db, end: u32) {
+    d.at = end
+    if !done(d) {
+        step(mut d)
+    }
+}
+
 /// `@charset`, `@layer` statements and `@import`, which count only in front of everything else.
 priv fn leading(mut d: Db, layer: u32, imports: Map<str, str>, mut open: Vec<str>) {
     while !done(d) {
@@ -58,11 +92,14 @@ priv fn leading(mut d: Db, layer: u32, imports: Map<str, str>, mut open: Vec<str
             d.at += 1
             continue
         }
+        let end = rule_end(d)
         if t.kind != .At || !(t.word is .Charset | .Import | .Layer) {
-            if skip_void(mut d) { continue }
-            return
+            if counts(mut d, end) {
+                return
+            }
+            skip_statement(mut d, end)
+            continue
         }
-        let end = statement_end(d)
         let block = end < d.end && d.toks[end.to_u64()].kind == .Open
         if block {
             return
@@ -78,37 +115,6 @@ priv fn leading(mut d: Db, layer: u32, imports: Map<str, str>, mut open: Vec<str
         d.end = old
         d.at = std.num.min(end + 1, old)
     }
-}
-
-/// Moves past a statement that is not a valid rule: imports may still follow it.
-priv fn skip_void(mut d: Db) -> bool {
-    let t = peek(d)
-    let from = d.at
-    let old = d.end
-    let stop = from
-    if t.kind == .At {
-        stop = statement_end(d)
-        let block = stop < old && d.toks[stop.to_u64()].kind == .Open
-        if block && t.word != .Nil || !block && t.word == .Namespace {
-            return false
-        }
-    } else {
-        while stop < old && !(d.toks[stop.to_u64()].kind == .Open && d.toks[stop.to_u64()].ch == '{') {
-            stop += d.toks[stop.to_u64()].skip + 1
-        }
-        if stop >= old {
-            return false
-        }
-        d.end = stop
-        let good = (try selector_list(mut d, .Plain, NONE, false, 0)) is .Ok(_)
-        d.end = old
-        d.at = from
-        if good {
-            return false
-        }
-    }
-    d.at = if stop < old { std.num.min(old, stop + d.toks[stop.to_u64()].skip + 1) } else { old }
-    true
 }
 
 /// `@namespace` rules, which come behind the imports and in front of everything else.
@@ -247,11 +253,14 @@ pub fn imports(sheet: Sheet) -> Vec<str> {
             d.at += 1
             continue
         }
+        let end = rule_end(d)
         if t.kind != .At || !(t.word is .Charset | .Import | .Layer) {
-            if skip_void(mut d) { continue }
-            break
+            if counts(mut d, end) {
+                break
+            }
+            skip_statement(mut d, end)
+            continue
         }
-        let end = statement_end(d)
         if end < d.end && d.toks[end.to_u64()].kind == .Open {
             break
         }
@@ -434,21 +443,48 @@ priv fn style_rule(mut d: Db, s: Scope) {
     leave(mut d, w)
 }
 
-/// The prelude of `@container`: a name, then what `Asked` answers.
+/// The prelude of `@container`: names, each with what `Asked` answers.
 priv fn container_query(mut d: Db, outer: u32) -> u32 {
+    let first = NONE
+    let last = NONE
+    let old = d.end
+    loop {
+        d.end = until(d, d.at, old, .Comma)
+        let i = one_container(mut d, outer)
+        if first == NONE {
+            first = i
+        } else {
+            d.queries[last.to_u64()].other = i
+        }
+        last = i
+        d.at = d.end
+        d.end = old
+        if !eat_comma(mut d) {
+            break first
+        }
+    }
+}
+priv fn one_container(mut d: Db, outer: u32) -> u32 {
     let name = NONE
     let t = peek(d)
-    if t.kind == .Ident && !(t.word is .Not | .None | .And | .Or) {
+    if !done(d) && t.kind == .Ident && !(t.word is .Not | .None | .And | .Or) {
         name = intern_tok(mut d, t)
         d.at += 1
     }
-    let tall = false
-    for i in d.at..d.end {
+    let q = Query { outer, name, from: d.at, to: d.end, sized: false, tall: false, styled: false, other: NONE }
+    let i = d.at
+    while i < d.end {
         let k = d.toks[i.to_u64()]
-        tall = tall || (k.kind == .Ident && (k.word is .Height | .MinHeight | .MaxHeight | .BlockSize | .MinBlockSize | .MaxBlockSize | .AspectRatio | .MinAspectRatio | .MaxAspectRatio | .Orientation))
+        if k.kind == .Function {
+            q.styled = q.styled || k.word == .Style
+            i += k.skip + 1
+            continue
+        }
+        q.sized = q.sized || k.kind == .Colon || (k.kind == .Ident && !(k.word is .Not | .And | .Or))
+        q.tall = q.tall || (k.kind == .Ident && (k.word is .Height | .MinHeight | .MaxHeight | .BlockSize | .MinBlockSize | .MaxBlockSize | .AspectRatio | .MinAspectRatio | .MaxAspectRatio | .Orientation))
+        i += 1
     }
-    d.queries.push(Query { outer, name, from: d.at, to: d.end, tall })
-    d.at = d.end
+    d.queries.push(q)
     d.queries.len().to_u32() - 1
 }
 

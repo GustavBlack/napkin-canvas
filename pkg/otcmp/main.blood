@@ -14,13 +14,20 @@ fn run() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, sk.Lib } {
     let path = std.sys.Env.arg(1) ?? ""
     let index = ((std.sys.Env.arg(2) ?? "0").parse_u64() ?? 0).to_u32()
     let bytes = std.sys.Fs.read(path) catch { _ => { say("NOFILE"); return 1 } }
-    let theirs = sk.Face.from_bytes(bytes.view_of(), index.to_i32())
+    // CoreText opens only the first face of a collection, so hand it the face alone.
+    let theirs = sk.Face.from_bytes(bytes.view_of(), 0)
+    if index != 0 {
+        match ot.Face.from_bytes(bytes.clone(), index) {
+            .Some(f) => { let alone = single(f); theirs = sk.Face.from_bytes(alone.view_of(), 0) },
+            .None => {},
+        }
+    }
     match ot.Face.from_bytes(move bytes, index) {
         .None => { say(if theirs.is_none() { "NEITHER" } else { "REFUSED" }); 0 },
         .Some(ours) => {
             if theirs.is_none() { say("ONLYOURS"); return 0 }
             let corpus = read_corpus(std.sys.Env.arg(3) ?? "")
-            if what == "speed" { speed(ours, theirs, corpus) } else { shape(ours, theirs, corpus, (std.sys.Env.arg(4) ?? "3").parse_u64() ?? 3) }
+            if what == "speed" { speed(ours, theirs, corpus) } else if what == "outline" { outline(ours, theirs, (std.sys.Env.arg(4) ?? "3").parse_u64() ?? 3) } else if what == "draw" { draw(ours, theirs) } else { shape(ours, theirs, corpus, (std.sys.Env.arg(4) ?? "3").parse_u64() ?? 3) }
             0
         },
     }
@@ -113,9 +120,12 @@ fn is_rtl(script: u32) -> bool { ot.script_direction(script) == ot.RTL }
 
 /// The places of the design space to try: the default, the ends of every axis, and two between.
 fn places(f: ot.Face) -> Vec<Vec<(u32, f32)>> {
-    let out: Vec<Vec<(u32, f32)>> = [[]]
     let axes = f.axes()
-    if axes.is_empty() { return out }
+    if axes.is_empty() { return [[]] }
+    // CoreText sets an axis for optical size by itself unless told where to be.
+    let rest: Vec<(u32, f32)> = []
+    for a in axes { rest.push((a.tag, a.def)) }
+    let out: Vec<Vec<(u32, f32)>> = [rest.clone()]
     let low: Vec<(u32, f32)> = []
     let high: Vec<(u32, f32)> = []
     let mid: Vec<(u32, f32)> = []
@@ -123,7 +133,11 @@ fn places(f: ot.Face) -> Vec<Vec<(u32, f32)>> {
         low.push((a.tag, a.min))
         high.push((a.tag, a.max))
         mid.push((a.tag, a.def + (a.max - a.def) * 0.37))
-        if axes.len() < 5 { out.push([(a.tag, a.def + (a.min - a.def) * 0.61)]) }
+        if axes.len() < 5 {
+            let one = rest.clone()
+            for k in 0..one.len() { if one[k].0 == a.tag { one[k] = (a.tag, a.def + (a.min - a.def) * 0.61) } }
+            out.push(one)
+        }
     }
     out.push(low)
     out.push(high)
@@ -231,4 +245,152 @@ fn hex(v: u32) -> str {
         if d != 0 || out.len() > 0 || k == 0 { out.push_scalar(if d < 10 { 48 + d } else { 87 + d }) }
     }
     out
+}
+
+fn put32(mut o: Vec<u8>, v: u32) { for k in 0..4u32 { o.push((v >> (24 - k * 8)).to_u8()) } }
+fn single(f: ot.Face) -> Vec<u8> {
+    let tags = f.tables()
+    let n = tags.len()
+    let o: Vec<u8> = []
+    put32(mut o, if f.table(ot.tag("CFF ")).len() > 0 || f.table(ot.tag("CFF2")).len() > 0 { 0x4f54_544f } else { 0x0001_0000 })
+    put32(mut o, n.to_u32() << 16)
+    put32(mut o, 0)
+    let at = 12 + 16 * n
+    for t in tags {
+        let d = f.table(t)
+        put32(mut o, t)
+        put32(mut o, 0)
+        put32(mut o, at.to_u32())
+        put32(mut o, d.len().to_u32())
+        at += (d.len() + 3) / 4 * 4
+    }
+    for t in tags {
+        for b in f.table(t) { o.push(b) }
+        while o.len() % 4 != 0 { o.push(0) }
+    }
+    o
+}
+
+/// Leaves out what goes nowhere, as Skia does with the paths it gets from CoreText, and turns y down.
+fn tidy(o: ot.Outline) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let started = false
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    let p: u64 = 0
+    for v in o.verbs {
+        if v == ot.MOVE { started = false; x = o.points[p]; y = o.points[p + 1]; p += 2; continue }
+        if v == ot.CLOSE { if started { out.push(4.0) }; continue }
+        let n: u64 = if v == ot.LINE { 1 } else if v == ot.QUAD { 2 } else { 3 }
+        let still = true
+        for k in 0..n { if o.points[p + k * 2] != x || o.points[p + k * 2 + 1] != y { still = false } }
+        if !still {
+            if !started { started = true; out.push(0.0); out.push(x); out.push(-y) }
+            out.push(n.to_f32())
+            for k in 0..n { out.push(o.points[p + k * 2]); out.push(-o.points[p + k * 2 + 1]) }
+            x = o.points[p + n * 2 - 2]
+            y = o.points[p + n * 2 - 1]
+        }
+        p += n * 2
+    }
+    out
+}
+fn list(v: Vec<f32>) -> str {
+    let out = ""
+    for x in v { out.push("$x ") }
+    out
+}
+/// Counts glyphs whose outline is the same, near, or different.
+fn outline(f: ot.Face, g: sk.Face, most: u64) needs { std.sys.Stdio, sk.Lib } {
+    let pen = ot.Outline.new()
+    let place: u64 = 0
+    let total: u64 = 0
+    let near: u64 = 0
+    let turned: u64 = 0
+    let bad: u64 = 0
+    let shown: u64 = 0
+    let worst: f32 = 0.0
+    let step = f.glyph_count / 3000 + 1
+    for p in places(f) {
+        let tags: Vec<u32> = []
+        let values: Vec<f32> = []
+        for (a, v) in p { tags.push(a); values.push(v) }
+        let there = if p.is_empty() { g } else { g.with_axes(tags.view_of(), values.view_of()) }
+        let at = f.instance(p.view_of())
+        let font = sk.Font { face: there, size: f.units_per_em.to_f32(), subpixel: 0 }
+        let i: u32 = 0
+        while i < f.glyph_count {
+            let had = f.outline(at, i, mut pen)
+            let a = tidy(pen)
+            let b = font.glyph_path(i.to_u16()).dump()
+            // CoreText gives glyphs that are pictures no outline.
+            if b.is_empty() && f.picture(i, 100).is_some() { i += step; continue }
+            total += 1
+            let off: f32 = if a.len() == b.len() { 0.0 } else { 1.0e9 }
+            if a.len() == b.len() { for k in 0..a.len() { off = std.num.max(off, (a[k] - b[k]).abs()) } }
+            if off > 0.02 && a.len() == b.len() && same_turned(a, b) { turned += 1; off = 0.0 }
+            if off > 0.0 && off <= 0.02 { near += 1; worst = std.num.max(worst, off) }
+            if off > 0.02 {
+                bad += 1
+                if shown < most { shown += 1; say("OUTLINE place$place glyph $i had $had off $off"); say("  ours   ${list(a)}"); say("  theirs ${list(b)}") }
+            }
+            i += if place == 0 { step } else { step * 5 }
+        }
+        place += 1
+    }
+    say("DONE runs $total glyphs $total bad $bad turned $turned near $near worst $worst")
+}
+/// Times reading outlines.
+fn draw(f: ot.Face, g: sk.Face) needs { std.sys.Stdio, sk.Lib } {
+    let pen = ot.Outline.new()
+    let at = f.default_instance()
+    let font = sk.Font { face: g, size: 16.0, subpixel: 0 }
+    let n = std.num.min(f.glyph_count, 2000)
+    let best: [u64; 2] = [~0u64, ~0u64]
+    let sum: u64 = 0
+    for round in 0..7 {
+        let t0 = std.perf.now_ns()
+        for i in 0..n { let p = font.glyph_path(i.to_u16()) }
+        let t1 = std.perf.now_ns()
+        for i in 0..n { if f.outline(at, i, mut pen) { sum += pen.verbs.len() } }
+        let t2 = std.perf.now_ns()
+        best[0] = std.num.min(best[0], t1 - t0)
+        best[1] = std.num.min(best[1], t2 - t1)
+    }
+    say("DRAW theirs ${best[0] / n.to_u64()} ours ${best[1] / n.to_u64()} ns a glyph, ${sum / 7 / n.to_u64()} verbs each")
+}
+
+/// The points of the contour that starts at `at`, the closing one left out, and where it ends.
+fn ring(v: Vec<f32>, at: u64) -> (Vec<[f32; 3]>, u64) {
+    let out: Vec<[f32; 3]> = [[v[at + 1], v[at + 2], 1.0]]
+    let p = at + 3
+    while p < v.len() && v[p] != 0.0 {
+        let n = if v[p] == 4.0 { 0 } else { v[p].to_u64() }
+        for k in 0..n { out.push([v[p + 1 + k * 2], v[p + 2 + k * 2], if k + 1 == n { 1.0 } else { 0.0 }]) }
+        p += 1 + n * 2
+    }
+    if out.len() > 1 { out.truncate(out.len() - 1) }
+    (out, p)
+}
+fn same_turned(a: Vec<f32>, b: Vec<f32>) -> bool {
+    let at: u64 = 0
+    while at < a.len() {
+        if a[at] != 0.0 || b[at] != 0.0 { return false }
+        let (x, end) = ring(a, at)
+        let (y, end2) = ring(b, at)
+        let n = x.len()
+        if end != end2 || y.len() != n { return false }
+        let ok = false
+        for by in 0..n * 2 {
+            let fits = true
+            for k in 0..n {
+                let j = if by < n { (by + k) % n } else { (by + n - k) % n }
+                if (x[k][0] - y[j][0]).abs() > 0.02 || (x[k][1] - y[j][1]).abs() > 0.02 || x[k][2] != y[j][2] { fits = false; break }
+            }
+            if fits { ok = true; break }
+        }
+        if !ok { return false }
+        at = end
+    }
+    true
 }

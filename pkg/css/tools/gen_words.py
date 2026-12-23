@@ -94,7 +94,7 @@ bounding-box visiblepainted visiblefill visiblestroke painted
 aria-hidden on off each-line hanging inline-start inline-end block-start block-end small-caption alternate alternate-reverse
 last-baseline symbolic visiblestroke box fixed-position weight none-font
 loose over auto-phrase manual from-font under filled dot double-circle triangle sesame trim-start trim-end trim-both cap ex ideographic-ink cap-height ch-width ic-width ic-height ex-height light dark clone slice no-autospace space-all space-first inter-word inter-character distribute full-size-kana math-auto stylistic styleset character-variant swash ornaments annotation base-palette override-colors unicode
-avoid avoid-column avoid-page avoid-region recto verso always
+intersection around between overlap-join row-over-column column-over-row avoid avoid-column avoid-page avoid-region recto verso always
 geometricprecision datetime-local textfield searchfield menulist menulist-button listbox progress-bar push-button square-button slider-horizontal base-select antialiased subpixel-antialiased scroll-state anchored block-size min-block-size max-block-size max-inline-size min-inline-size crispedges align clear wrap start text x-start x-end y-start y-end auto-flow border padding content separate ellipsis important infinite bgcolor face cellpadding cellspacing valign hspace vspace nowrap noshade rows cols bordercolor compact marginwidth marginheight frameborder value reversed checkbox radio submit reset range file summary tel email number password date month week time
 """.split()
 
@@ -139,7 +139,10 @@ corner-top-left-shape corner-top-right-shape corner-bottom-right-shape corner-bo
 perspective perspective-origin backface-visibility transform-style clip object-view-box resize overflow-clip-margin
 offset-path offset-distance offset-rotate offset-anchor offset-position
 shape-outside shape-margin shape-image-threshold anchor-name anchor-scope position-anchor position-area
-column-count column-width column-fill column-span column-rule-width column-rule-style column-rule-color
+column-count column-width column-fill column-span
+column-rule-width column-rule-style column-rule-color column-rule-break column-rule-inset-cap-start column-rule-inset-cap-end column-rule-inset-junction-start column-rule-inset-junction-end column-rule-visibility-items
+row-rule-width row-rule-style row-rule-color row-rule-break row-rule-inset-cap-start row-rule-inset-cap-end row-rule-inset-junction-start row-rule-inset-junction-end row-rule-visibility-items
+rule-overlap
 column-height column-wrap break-before break-after break-inside orphans! widows!
 content counter-reset counter-increment counter-set
 -webkit-box-orient -webkit-box-align -webkit-box-pack
@@ -155,7 +158,9 @@ all font font-variant margin padding border border-top border-right border-botto
 border-inline border-block border-inline-start border-inline-end border-inline-width border-inline-style border-inline-color border-block-width border-block-style border-block-color
 margin-inline margin-block padding-inline padding-block inset inset-inline inset-block
 overflow container flex flex-flow gap place-items place-content place-self grid grid-template grid-area grid-row grid-column
-background background-position mask mask-position list-style text-decoration outline white-space text-wrap -webkit-text-stroke marker border-image corner-shape offset animation text-emphasis text-box font-synthesis contain-intrinsic-size columns column-rule
+background background-position mask mask-position list-style text-decoration outline white-space text-wrap -webkit-text-stroke marker border-image corner-shape offset animation text-emphasis text-box font-synthesis contain-intrinsic-size columns
+column-rule row-rule rule rule-width rule-style rule-color rule-break rule-visibility-items
+column-rule-inset column-rule-inset-start column-rule-inset-end column-rule-inset-cap column-rule-inset-junction row-rule-inset row-rule-inset-start row-rule-inset-end row-rule-inset-cap row-rule-inset-junction rule-inset rule-inset-start rule-inset-end rule-inset-cap rule-inset-junction
 """.split()
 
 # Other spellings of a longhand or shorthand.

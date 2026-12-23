@@ -1,0 +1,386 @@
+/// Gap decorations: lines in the gaps between columns, rows, flex items and lines, after css-gaps-1.
+/// Layout notes where gaps are (`GapSet`); `gap_lines` makes lines on the page out of them at the end.
+namespace layout
+
+/// A stretch of a gap between two places where another gap meets it.
+@derive(Copy)
+priv struct GapPart {
+    from: f32
+    to: f32
+    /// An item is in the way.
+    covered: bool = false
+    /// Whether there is an item on each side.
+    before: bool = true
+    after: bool = true
+    /// The place after it has items across on both sides, and one on top.
+    flanked: bool = false
+    blocked: bool = false
+    drawn: bool = false
+}
+
+/// One gap, along its length.
+priv struct Gap {
+    /// Between columns, so upright.
+    upright: bool
+    /// Across it.
+    lo: f32
+    hi: f32
+    /// Which of how many it is, for lists of values.
+    at: u64 = 0
+    of: u64 = 1
+    parts: Vec<GapPart> = []
+    /// Where it starts and ends another gap meets it, this wide; or it ends at an edge, with 0.
+    open_from: f32 = 0.0
+    open_to: f32 = 0.0
+}
+
+/// The gaps of one container, in its border box.
+priv struct GapSet {
+    owner: u32
+    kind: Kind
+    /// The start of rows is on the right.
+    rtl: bool = false
+    gaps: Vec<Gap> = []
+}
+
+priv fn has_gap_rules(e: Eng, s: css.Styles, id: u64) -> bool {
+    if e.boxes[id].anonymous { return false }
+    let i = e.boxes[id].style.to_u64()
+    !s.all[i].gap_rules.is_empty() && (s.all[i].gap_rules[0].sides[0].draws() || s.all[i].gap_rules[0].sides[1].draws())
+}
+
+priv fn note_gaps(mut e: Eng, move set: GapSet) {
+    for i in 0..e.gap_sets.len() {
+        if e.gap_sets[i].owner == set.owner {
+            e.gap_sets[i] = set
+            return
+        }
+    }
+    e.gap_sets.push(set)
+}
+
+/// Gaps in and between the lines of a flex container. `flip_main` and `flip_cross`: positions are
+/// from the other side.
+priv fn flex_gaps(e: Eng, id: u64, items: Vec<FlexItem>, lines: Vec<FlexLine>, row: bool, main: f32, cross: f32, flip_main: bool, flip_cross: bool) -> GapSet {
+    let set = GapSet { owner: id.to_u32(), kind: .Flex, rtl: e.st[id].rtl }
+    let of: u64 = 0
+    for l in lines { of += l.to - l.from - 1 }
+    let (x0, y0) = if row { (left_of(e, id), top_of(e, id)) } else { (top_of(e, id), left_of(e, id)) }
+    let at: u64 = 0
+    let ends: Vec<Vec<(f32, f32)>> = []
+    for k in 0..lines.len() {
+        let l = lines[k]
+        let from = l.at
+        let to = l.at + l.cross
+        let before = if k > 0 { l.at - lines[k - 1].at - lines[k - 1].cross } else { 0.0 }
+        let after = if k + 1 < lines.len() { lines[k + 1].at - to } else { 0.0 }
+        let marks: Vec<(f32, f32)> = []
+        for i in l.from..l.to - 1 {
+            let lo = items[i].till
+            let hi = items[i + 1].since
+            if flip_main {
+                let keep = lo
+                lo = main - hi
+                hi = main - keep
+            }
+            let part = if flip_cross { GapPart { from: y0 + cross - to, to: y0 + cross - from } } else { GapPart { from: y0 + from, to: y0 + to } }
+            let g = Gap { upright: row, lo: x0 + lo, hi: x0 + hi, at, of, parts: [part], open_from: if flip_cross { after } else { before }, open_to: if flip_cross { before } else { after } }
+            set.gaps.push(g)
+            marks.push((lo, hi))
+            at += 1
+        }
+        ends.push(marks)
+    }
+    for k in 1..lines.len() {
+        let lo = lines[k - 1].at + lines[k - 1].cross
+        let hi = lines[k].at
+        if flip_cross {
+            let keep = lo
+            lo = cross - hi
+            hi = cross - keep
+        }
+        let marks = ends[k - 1].clone()
+        marks.append_copy(ends[k])
+        set.gaps.push(Gap { upright: !row, lo: y0 + lo, hi: y0 + hi, at: k - 1, of: lines.len() - 1, parts: parts_between(mut marks, x0, 0.0, main) })
+    }
+    set
+}
+
+/// The stretches of `from..to` between some marks; those that overlap count as one.
+priv fn parts_between(mut marks: Vec<(f32, f32)>, x0: f32, from: f32, to: f32) -> Vec<GapPart> {
+    marks.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let out: Vec<GapPart> = []
+    let at = from
+    let i: u64 = 0
+    while i < marks.len() {
+        let (a, b) = marks[i]
+        i += 1
+        while i < marks.len() && marks[i].0 <= b + HAIR {
+            b = max(b, marks[i].1)
+            i += 1
+        }
+        out.push(GapPart { from: x0 + at, to: x0 + a })
+        at = b
+    }
+    out.push(GapPart { from: x0 + at, to: x0 + to })
+    out
+}
+
+/// Gaps between the tracks of a grid.
+priv fn grid_gaps(e: Eng, id: u64, p: u64, cols: Vec<GTrack>, rows: Vec<GTrack>, w: f32) -> GapSet {
+    let set = GapSet { owner: id.to_u32(), kind: .Grid, rtl: e.st[id].rtl }
+    let xs = shown_tracks(cols)
+    let ys = shown_tracks(rows)
+    let nx = xs.len()
+    let ny = ys.len()
+    if nx == 0 || ny == 0 { return set }
+    // Which items each cell has.
+    let cells: Vec<Vec<u32>> = Vec.with_capacity(nx * ny)
+    for _ in 0..nx * ny { cells.push([]) }
+    for i in 0..e.plans[p].items.len() {
+        let it = e.plans[p].items[i]
+        for y in 0..ny {
+            if ys[y].to_i32() < it.r0 || ys[y].to_i32() >= it.r1 { continue }
+            for x in 0..nx {
+                if xs[x].to_i32() >= it.c0 && xs[x].to_i32() < it.c1 { cells[y * nx + x].push(i.to_u32()) }
+            }
+        }
+    }
+    let left = left_of(e, id)
+    let top = top_of(e, id)
+    for upright in [true, false] {
+        let (n, m) = if upright { (nx, ny) } else { (ny, nx) }
+        for g in 1..n {
+            let one = if upright { cols[xs[g - 1]] } else { rows[ys[g - 1]] }
+            let two = if upright { cols[xs[g]] } else { rows[ys[g]] }
+            let gap = Gap { upright, lo: one.at + one.base, hi: two.at, at: g - 1, of: n - 1 }
+            for k in 0..m {
+                let t = if upright { rows[ys[k]] } else { cols[xs[k]] }
+                let (a, b) = if upright { (k * nx + g - 1, k * nx + g) } else { ((g - 1) * nx + k, g * nx + k) }
+                let part = GapPart { from: t.at, to: t.at + t.base, covered: share_item(cells[a], cells[b]), before: !cells[a].is_empty(), after: !cells[b].is_empty() }
+                if k + 1 < m {
+                    let (c, d) = if upright { (a + nx, b + nx) } else { (a + 1, b + 1) }
+                    part.flanked = share_item(cells[a], cells[c]) && share_item(cells[b], cells[d])
+                    part.blocked = share_item(cells[a], cells[d]) || share_item(cells[b], cells[c])
+                }
+                gap.parts.push(part)
+            }
+            if !upright && set.rtl {
+                let turned: Vec<GapPart> = []
+                for i in 0..m {
+                    let q = gap.parts[m - 1 - i]
+                    let next = if i + 1 < m { gap.parts[m - 2 - i] } else { GapPart { from: 0.0, to: 0.0 } }
+                    turned.push(GapPart { from: w - q.to, to: w - q.from, flanked: next.flanked, blocked: next.blocked, ..q })
+                }
+                gap.parts = turned
+            }
+            if upright && set.rtl {
+                let keep = gap.lo
+                gap.lo = w - gap.hi
+                gap.hi = w - keep
+            }
+            let (dx, dy) = if upright { (left, top) } else { (top, left) }
+            gap.lo += dx
+            gap.hi += dx
+            for q in mut gap.parts {
+                q.from += dy
+                q.to += dy
+            }
+            set.gaps.push(gap)
+        }
+    }
+    set
+}
+
+priv fn shown_tracks(ts: Vec<GTrack>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..ts.len() { if !ts[i].gone { out.push(i) } }
+    out
+}
+priv fn share_item(a: Vec<u32>, b: Vec<u32>) -> bool {
+    for i in a { for j in b { if i == j { return true } } }
+    false
+}
+
+/// Gaps between columns and rows of columns, from the corner of the container, `dx`, `dy` from which
+/// is where the box with the columns goes.
+priv fn column_gaps(e: Eng, k: u64, s: css.Styles) -> GapSet {
+    let box_ = e.strips[k].owner.to_u64()
+    let id = e.boxes[box_].parent.to_u64()
+    let set = GapSet { owner: id.to_u32(), kind: .Block, rtl: e.strips[k].rtl }
+    let n_rows = e.strips[k].rows.len()
+    let up = e.boxes[id].border
+    let cols = e.strips[k].cols.to_u64()
+    let of: u64 = 0
+    for r in 0..n_rows { of += std.num.max(cols, cells_in(e, k, r)) - 1 }
+    let at: u64 = 0
+    let fills = !s.all[e.boxes[box_].style.to_u64()].column_balance
+    for r in 0..n_rows {
+        let row = e.strips[k].rows[r]
+        let n = cells_in(e, k, r)
+        let h = row_height(e, k, r, fills)
+        let (px, py) = cell_place(e, k.to_u32(), row.first)
+        let q = e.strips[k].cells[row.first.to_u64()]
+        let x0 = px - q.x - up.x
+        let y0 = py + q.start - up.y
+        let wrapped = n_rows > r + 1 && !row.ended && e.strips[k].rows[r + 1].up == row.up
+        let came = r > 0 && !e.strips[k].rows[r - 1].ended && e.strips[k].rows[r - 1].up == row.up
+        let last = std.num.max(row.last, row.first) - row.first
+        if h <= 0.0 {
+            at += std.num.max(cols, n) - 1
+            continue
+        }
+        for c in 0..std.num.max(cols, n) - 1 {
+            let a = x0 + column_x(e, k, c.to_u32())
+            let b = x0 + column_x(e, k, c.to_u32() + 1)
+            let (lo, hi) = if set.rtl { (b + e.strips[k].w, a) } else { (a + e.strips[k].w, b) }
+            let part = GapPart { from: y0, to: y0 + h, before: c.to_u32() <= last && row.used > 0.0, after: c.to_u32() + 1 <= last }
+            set.gaps.push(Gap { upright: true, lo, hi, at, of, parts: [part], open_from: if came { e.strips[k].row_gap } else { 0.0 }, open_to: if wrapped { e.strips[k].row_gap } else { 0.0 } })
+            at += 1
+        }
+        if !wrapped { continue }
+        let below = e.strips[k].rows[r + 1]
+        let gap = Gap { upright: false, lo: y0 + h, hi: y0 + h + e.strips[k].row_gap, at: r, of: n_rows - 1 }
+        for i in 0..cols {
+            let c = if set.rtl { cols - 1 - i } else { i }
+            let from = x0 + column_x(e, k, c.to_u32())
+            gap.parts.push(GapPart { from, to: from + e.strips[k].w, before: c.to_u32() <= last && row.used > 0.0, after: c.to_u32() <= below.last - below.first && below.used > 0.0 })
+        }
+        set.gaps.push(gap)
+    }
+    set
+}
+
+priv fn cells_in(e: Eng, k: u64, r: u64) -> u64 {
+    let to = if r + 1 < e.strips[k].rows.len() { e.strips[k].rows[r + 1].first.to_u64() } else { e.strips[k].cells.len() }
+    to - e.strips[k].rows[r].first.to_u64()
+}
+
+/// All lines on the page, those of one container together and in the order they are painted.
+priv fn gap_lines(mut e: Eng, s: css.Styles) -> Vec<GapLine> {
+    let out: Vec<GapLine> = []
+    for k in 0..e.strips.len() {
+        let id = e.boxes[e.strips[k].owner.to_u64()].parent.to_u64()
+        if !e.strips[k].rows.is_empty() && has_gap_rules(e, s, id) {
+            let set = column_gaps(e, k, s)
+            note_gaps(mut e, move set)
+        }
+    }
+    let sets = std.mem.take(mut e.gap_sets)
+    for i in 0..sets.len() { draw_gaps(e.boxes, s, mut sets[i], mut out) }
+    out
+}
+
+priv fn draw_gaps(boxes: Vec<Box>, s: css.Styles, mut set: GapSet, mut out: Vec<GapLine>) {
+    let b = boxes[set.owner.to_u64()]
+    let st = b.style.to_u64()
+    let edges: Vec<css.Edge> = []
+    for g in mut set.gaps {
+        let i: u64 = if g.upright { 0 } else { 1 }
+        let edge = s.all[st].gap_rules[0].sides[i].edge(g.at, g.of, s.all[st].text.color)
+        edges.push(edge)
+        let shown = match s.all[st].gap_rules[0].sides[i].shown {
+            .Normal => if set.kind == .Block && g.upright { css.GapShown.Between } else { css.GapShown.All }
+            v => v
+        }
+        if set.kind == .Flex { shown = .All }
+        for q in mut g.parts {
+            q.drawn = edge.width > 0.0 && !q.covered && match shown {
+                .Around => q.before || q.after
+                .Between => q.before && q.after
+                _ => true
+            }
+        }
+    }
+    let first = s.all[st].gap_rules[0].column_on_top
+    for upright in [!first, first] {
+        for k in 0..set.gaps.len() {
+            if set.gaps[k].upright != upright || edges[k].width <= 0.0 { continue }
+            gap_runs(s, st, set, k, edges, b.border.x, b.border.y, mut out)
+        }
+    }
+}
+
+/// The lines in one gap: its parts, joined as `rule-break` says.
+priv fn gap_runs(s: css.Styles, st: u64, set: GapSet, k: u64, edges: Vec<css.Edge>, x: f32, y: f32, mut out: Vec<GapLine>) {
+    let upright = set.gaps[k].upright
+    let side: u64 = if upright { 0 } else { 1 }
+    let n = set.gaps[k].parts.len()
+    let how = match s.all[st].gap_rules[0].sides[side].breaks {
+        .Normal => match set.kind {
+            .Grid => css.GapBreaks.Normal
+            .Flex => css.GapBreaks.Never
+            _ => if upright { css.GapBreaks.Always } else { css.GapBreaks.Never }
+        }
+        v => v
+    }
+    let i: u64 = 0
+    while i < n {
+        let q = set.gaps[k].parts[i]
+        let through = how == .Never && q.covered
+        if !q.drawn && !through {
+            i += 1
+            continue
+        }
+        let j = i
+        while j + 1 < n {
+            let here = set.gaps[k].parts[j]
+            let next = set.gaps[k].parts[j + 1]
+            let goes_on = match how {
+                .Never => next.drawn || next.covered
+                .Normal => next.drawn && !here.blocked
+                .Always => next.drawn && !here.blocked && here.flanked
+            }
+            if !goes_on { break }
+            j += 1
+        }
+        let from = set.gaps[k].parts[i].from + gap_inset(s, st, set, k, i, true, edges)
+        let to = set.gaps[k].parts[j].to - gap_inset(s, st, set, k, j, false, edges)
+        i = j + 1
+        if to <= from { continue }
+        let mid = (set.gaps[k].lo + set.gaps[k].hi) / 2.0 - edges[k].width / 2.0
+        let rect = if upright { Rect { x: x + mid, y: y + from, w: edges[k].width, h: to - from } } else { Rect { x: x + from, y: y + mid, w: to - from, h: edges[k].width } }
+        out.push(GapLine { owner: set.owner, rect, edge: edges[k], upright })
+    }
+}
+
+/// How far inside the start or end of part `i` its line starts or ends.
+priv fn gap_inset(s: css.Styles, st: u64, set: GapSet, k: u64, i: u64, start: bool, edges: Vec<css.Edge>) -> f32 {
+    let g = set.gaps[k]
+    let n = g.parts.len()
+    // The place where gaps meet, along this one.
+    let a = if start { if i > 0 { g.parts[i - 1].to } else { g.parts[0].from - g.open_from } } else { g.parts[i].to }
+    let b = if start { g.parts[i].from } else { if i + 1 < n { g.parts[i + 1].from } else { g.parts[i].to + g.open_to } }
+    let wide = b - a
+    let inner = if start { i > 0 || g.open_from > 0.0 } else { i + 1 < n || g.open_to > 0.0 }
+    let touched = false
+    let rule: f32 = 0.0
+    if inner {
+        touched = if start { i > 0 && g.parts[i - 1].drawn } else { i + 1 < n && g.parts[i + 1].drawn }
+        // As wide as the place is, going by gaps that overlap there.
+        let lo = g.lo
+        let hi = g.hi
+        for j in 0..set.gaps.len() {
+            let o = set.gaps[j]
+            if o.upright == g.upright || o.hi < a - HAIR || o.lo > b + HAIR || o.hi - o.lo > HAIR && (o.hi <= a + HAIR || o.lo >= b - HAIR) { continue }
+            for q in 0..o.parts.len() {
+                let p = o.parts[q]
+                // The part ends or starts at this gap, or at one that overlaps it there.
+                let ends = p.to <= hi + HAIR && (p.to - lo).abs() <= HAIR || q + 1 < o.parts.len() && p.to <= lo + HAIR && o.parts[q + 1].from >= hi - HAIR || q + 1 == o.parts.len() && o.open_to > 0.0 && p.to <= lo + HAIR && p.to + o.open_to >= hi - HAIR
+                let starts = (p.from - hi).abs() <= HAIR || q > 0 && p.from >= hi - HAIR && o.parts[q - 1].to <= lo + HAIR || q == 0 && o.open_from > 0.0 && p.from >= hi - HAIR && p.from - o.open_from <= lo + HAIR
+                if (ends || starts) && edges[j].width > 0.0 {
+                    rule = max(rule, edges[j].width)
+                    touched = touched || p.drawn
+                }
+            }
+        }
+    }
+    // Rows start on the right there.
+    let first = if !g.upright && set.rtl { !start } else { start }
+    let side: u64 = if g.upright { 0 } else { 1 }
+    let at: u64 = (if touched { 2 } else { 0 }) + if first { 0 } else { 1 }
+    if s.all[st].gap_rules[0].sides[side].joins[at] {
+        return if touched { 0.0 - (wide + rule) / 2.0 } else { 0.0 }
+    }
+    px0(s, s.all[st].gap_rules[0].sides[side].insets[at], if inner { wide } else { 0.0 })
+}

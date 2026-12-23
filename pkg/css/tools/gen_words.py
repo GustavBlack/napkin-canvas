@@ -87,7 +87,7 @@ plaintext isolate-override embed bidi-override
 bounding-box visiblepainted visiblefill visiblestroke painted
 aria-hidden on off each-line hanging inline-start inline-end block-start block-end small-caption alternate alternate-reverse
 last-baseline symbolic visiblestroke box fixed-position weight none-font
-align clear wrap start text x-start x-end y-start y-end auto-flow border padding content separate ellipsis important infinite bgcolor face cellpadding cellspacing valign hspace vspace nowrap noshade rows cols bordercolor compact marginwidth marginheight frameborder value reversed checkbox radio submit reset range file summary tel email number password date month week time
+geometricprecision datetime-local antialiased subpixel-antialiased crispedges align clear wrap start text x-start x-end y-start y-end auto-flow border padding content separate ellipsis important infinite bgcolor face cellpadding cellspacing valign hspace vspace nowrap noshade rows cols bordercolor compact marginwidth marginheight frameborder value reversed checkbox radio submit reset range file summary tel email number password date month week time
 """.split()
 
 TAGS = """
@@ -102,7 +102,7 @@ font-variant-ligatures! font-variant-caps! font-variant-numeric! font-variant-ea
 text-align! text-align-last! text-indent! text-transform! white-space-collapse! text-wrap-mode! text-wrap-style!
 word-break! overflow-wrap! tab-size! text-shadow! -webkit-text-stroke-width! -webkit-text-stroke-color! -webkit-text-fill-color!
 visibility! list-style-type! list-style-position! list-style-image! border-spacing! border-collapse! quotes!
-caption-side! pointer-events! image-rendering! text-underline-offset! text-decoration-skip-ink!
+caption-side! pointer-events! image-rendering! -webkit-font-smoothing! text-underline-offset! text-decoration-skip-ink!
 display position top right bottom left inset-inline-start inset-inline-end z-index float clear box-sizing
 width height min-width min-height max-width max-height aspect-ratio
 margin-top margin-right margin-bottom margin-left margin-inline-start margin-inline-end
@@ -125,8 +125,8 @@ text-decoration-line text-decoration-style text-decoration-color text-decoration
 object-fit object-position content counter-reset counter-increment counter-set
 -webkit-box-orient -webkit-box-align -webkit-box-pack
 fill! fill-opacity! fill-rule! clip-rule! stroke! stroke-width! stroke-opacity! stroke-linecap! stroke-linejoin! stroke-miterlimit! stroke-dasharray! stroke-dashoffset!
-text-anchor! paint-order! marker-start! marker-mid! marker-end! color-interpolation-filters!
-stop-color stop-opacity flood-color flood-opacity lighting-color dominant-baseline! baseline-shift vector-effect
+text-anchor! paint-order! marker-start! marker-mid! marker-end! color-interpolation! shape-rendering! color-interpolation-filters!
+stop-color stop-opacity flood-color flood-opacity lighting-color dominant-baseline! baseline-shift vector-effect transform-box mask-type
 x y cx cy r rx ry d
 """.split()
 
@@ -225,7 +225,7 @@ hanging-punctuation hyphenate-character hyphenate-limit-chars hyphens image-orie
 overflow-anchor overflow-clip-margin overscroll-behavior overscroll-behavior-x overscroll-behavior-y page page-break-after page-break-before page-break-inside perspective perspective-origin position-anchor position-area position-try print-color-adjust -webkit-print-color-adjust resize ruby-align ruby-position
 scroll-behavior scroll-margin scroll-margin-top scroll-margin-right scroll-margin-bottom scroll-margin-left scroll-padding scroll-padding-top scroll-padding-right scroll-padding-bottom scroll-padding-left scroll-snap-align scroll-snap-stop scroll-snap-type scroll-timeline scrollbar-color scrollbar-gutter scrollbar-width shape-image-threshold shape-margin shape-outside shape-rendering speak
 text-box text-box-edge text-box-trim text-combine-upright text-decoration-skip text-emphasis text-emphasis-color text-emphasis-position text-emphasis-style text-orientation text-rendering text-size-adjust -webkit-text-size-adjust text-spacing-trim text-underline-position touch-action transform-box transform-style transition transition-behavior transition-delay transition-duration transition-property transition-timing-function
-unicode-bidi user-select -webkit-user-select -webkit-user-drag -webkit-user-modify view-timeline view-transition-name widows writing-mode zoom -webkit-font-smoothing -webkit-tap-highlight-color -webkit-locale
+unicode-bidi user-select -webkit-user-select -webkit-user-drag -webkit-user-modify view-timeline view-transition-name widows writing-mode zoom -webkit-tap-highlight-color -webkit-locale
 """.split()
 
 COLORS = """
@@ -291,6 +291,12 @@ for p in SHORT:
 out.append(f"priv const P_IGNORED: u16 = {n}")
 table = list(ids.items()) + [(a, ids[b]) for a, b in ALIAS.items()] + [(p, n) for p in uniq(IGNORED) if p not in ids]
 assert len({a for a, _ in table}) == len(table)
+first = ids["fill"]
+own = [(p, 1 << (c - first)) for p, c in ids.items() if first <= c < ids[long[-1][0]] + 1]
+own += [("color", 1 << 56), ("visibility", 1 << 57), ("fill-current", 1 << 58), ("stroke-current", 1 << 59)]
+assert len(own) <= 60
+out.append("// Bits of `Entry.own`.")
+out += [f"pub const {code(p).replace('P_', 'OWN_', 1)}: u64 = {hex(b)}" for p, b in own]
 out.append(f"priv const PROP_COUNT: u64 = {len(table)}")
 out.append(f"priv const PROP_NAMES: [str; {len(table)}] = [\n{strs([a for a, _ in table], 5)}\n]")
 out.append(f"priv const PROP_CODES: [u16; {len(table)}] = [\n" + "\n".join("    " + ", ".join(str(c) for _, c in table[i:i + 20]) + "," for i in range(0, len(table), 20)) + "\n]")

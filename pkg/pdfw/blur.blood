@@ -1,0 +1,120 @@
+/// Shapes with a blurred edge: their coverage as a gray image, which the colour is seen through.
+namespace pdfw
+
+/// Pixels per sigma that are enough: between them the curve is a straight line to the eye.
+priv const FINE: f32 = 6.0
+priv const MAX_SIDE: f32 = 4000.0
+
+priv fn blurred_shape(mut c: Canvas, p: ras.Path, paint: Paint) {
+    let k = std.f32.sqrt(std.f32.abs(c.m.sx * c.m.sy - c.m.kx * c.m.ky))
+    let sigma = paint.blur * k
+    if !(sigma > 0.02) {
+        fill_shape(mut c, p, Paint { blur: 0.0, ..paint })
+        return
+    }
+    let reach = sigma * 3.0
+    let box = c.m.map_rect(p.bounds())
+    let .Some(seen) = box.outset(reach, reach).intersect(c.box) else { return }
+    let fine = std.f32.min(c.dpi / 72.0, FINE / sigma)
+    fine = std.f32.min(fine, MAX_SIDE / std.f32.max(seen.width(), seen.height()))
+    let w = std.f32.max(1.0, std.f32.ceil(seen.width() * fine)).to_i32()
+    let h = std.f32.max(1.0, std.f32.ceil(seen.height() * fine)).to_i32()
+    let pad = std.f32.ceil(reach * fine).to_i32()
+    let place = ras.Matrix.scale(fine, fine).concat(ras.Matrix.translate(pad.to_f32() / fine - seen.l, pad.to_f32() / fine - seen.t))
+    let mask = coverage(p, place.concat(c.m), w + pad * 2, h + pad * 2)
+    let a = blurred(mask, (w + pad * 2).to_u64(), (h + pad * 2).to_u64(), sigma * fine, pad.to_u64())
+    let any = false
+    for v in a { if v != 0 { any = true; break } }
+    if !any { return }
+    let id = c.tinted(w.to_u32(), h.to_u32(), a, paint.color)
+    let at = ras.Rect.xywh(seen.l, seen.t, w.to_f32() / fine, h.to_f32() / fine)
+    sync_clips(mut c, at)
+    leave_text(mut c.top)
+    set_state(mut c.top, mut c.f, paint.color.a, paint.blend)
+    c.top.body.push_str("q ")
+    put_matrix(mut c.top.body, c.to_unit.concat(ras.Matrix { sx: at.width(), sy: -at.height(), tx: at.l, ty: at.b }))
+    c.top.body.push_str("cm ")
+    put_name(mut c.top, R_FORM, id)
+    c.top.body.push_str("Do Q\n")
+    note_ink(mut c, at, seen)
+}
+/// How much of each pixel a shape covers, 0 to 255.
+priv fn coverage(p: ras.Path, m: ras.Matrix, w: i32, h: i32) -> Vec<u8> {
+    let r = ras.Canvas.new(w, h)
+    r.concat(m)
+    r.draw_path(p, ras.Paint.fill(ras.Color { r: 0.0, g: 0.0, b: 0.0 }), ras.Store.new())
+    let n = w.to_u64() * h.to_u64()
+    let o = Vec.zeroed_u8(n)
+    for i in 0..std.num.min(n, r.dev.px.len()) { o[i] = (r.dev.px[i] >> 24).to_u8() }
+    o
+}
+/// A Gaussian over both directions, without the `pad` pixels around.
+priv fn blurred(d: [u8], w: u64, h: u64, sigma: f32, pad: u64) -> Vec<u8> {
+    let half = std.f32.ceil(sigma * 3.0).to_u64()
+    let k: Vec<f32> = []
+    let sum: f32 = 0.0
+    for i in 0..(half * 2 + 1) {
+        let x = i.to_f32() - half.to_f32()
+        let v = std.f32.exp(-x * x / (2.0 * sigma * sigma))
+        k.push(v)
+        sum += v
+    }
+    for i in 0..k.len() { k[i] /= sum }
+    let (iw, ih) = (w - pad * 2, h - pad * 2)
+    // Across, for all rows; then down, for the rows that are kept. Shapes are mostly straight: a row
+    // like the one before it, and a stretch of equal values, need no sums.
+    let wide = Vec.filled(iw * h, 0.0f32)
+    // How many rows up to this one are the same.
+    let alike: Vec<u64> = Vec.filled(h, 1u64)
+    let run: Vec<u32> = Vec.filled(w, 0u32)
+    for y in 0..h {
+        let row = d[(y * w)..(y * w + w)]
+        if y > 0 && row.eq(d[(y * w - w)..(y * w)]) {
+            alike[y] = alike[y - 1] + 1
+            wide.copy_within(y * iw, (y - 1) * iw, iw)
+            continue
+        }
+        // Where the stretch each pixel is in ends.
+        let x = w
+        while x > 0 {
+            x -= 1
+            run[x] = if x + 1 < w && row[x + 1] == row[x] { run[x + 1] } else { x.to_u32() }
+        }
+        if run[0].to_u64() == w - 1 && row[0] == 0 { continue }
+        for x in 0..iw {
+            let at = x + pad
+            let a = if at > half { at - half } else { 0 }
+            let b = std.num.min(at + half, w - 1)
+            if run[a].to_u64() >= b {
+                wide[y * iw + x] = if row[a] == 0 { 0.0 } else { row[a].to_f32() }
+                continue
+            }
+            wide[y * iw + x] = weighed(row[a..b + 1], k.view_of()[(a + half - at)..(b + 1 + half - at)])
+        }
+    }
+    let o = Vec.zeroed_u8(iw * ih)
+    let line = Vec.filled(iw, 0.0f32)
+    let was_even = false
+    for y in 0..ih {
+        let at = y + pad
+        let a = if at > half { at - half } else { 0 }
+        let b = std.num.min(at + half + 1, h)
+        // All rows in reach the same: so is what comes of them, and the next one too.
+        if alike[b - 1] >= b - a {
+            if was_even { o.copy_within(y * iw, (y - 1) * iw, iw) } else { for x in 0..iw { o[y * iw + x] = (wide[at * iw + x] + 0.5).to_u8() } }
+            was_even = true
+            continue
+        }
+        was_even = false
+        for x in 0..iw { line[x] = 0.0 }
+        for i in a..b { add_times(mut line, wide.view_of()[(i * iw)..(i * iw + iw)], k[i + half - at]) }
+        for x in 0..iw { o[y * iw + x] = (line[x] + 0.5).to_u8() }
+    }
+    o
+}
+priv fn weighed(row: [u8], k: [f32]) -> f32 {
+    let v: f32 = 0.0
+    for i in 0..row.len() { v += row[i].to_f32() * k[i] }
+    v
+}
+priv fn add_times(mut line: Vec<f32>, row: [f32], f: f32) { for x in 0..row.len() { line[x] += row[x] * f } }

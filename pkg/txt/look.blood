@@ -26,6 +26,24 @@ pub struct Look {
     overflow_wrap: css.OverflowWrap
     transform: css.TextTransform
     rtl: bool
+    autospace: bool
+    full_width: bool
+    full_kana: bool
+    line_break: css.LineBreak
+    hyphens: css.Hyphens
+    justify: css.Justify
+    emoji: css.FontEmoji = .Normal
+    spacing_trim: css.SpacingTrim
+    /// `text-emphasis`: how far above or below the baseline a line has to reach for the marks, and
+    /// where their own baseline is.
+    mark_up: f32 = 0.0
+    mark_down: f32 = 0.0
+    mark_at: f32 = 0.0
+    /// How far the em box goes. Only set in a text with marks.
+    em_up: f32 = 0.0
+    em_down: f32 = 0.0
+    /// Has something for `mark_style` to do.
+    styled: bool
 }
 
 pub struct LookCache {
@@ -42,6 +60,9 @@ priv const T_CLIG: u32 = 0x636c6967
 @inline
 priv fn floor64(x: f32) -> f32 { std.f32.floor(x * 64.0) / 64.0 }
 @inline
+/// What a line of `w` px holds: Chrome allows it one 64th more.
+priv fn room64(w: f32) -> f32 { floor64(w) + 0.015625 }
+@inline
 priv fn ceil64(x: f64) -> f32 { (std.f64.ceil(x * 64.0) / 64.0).to_f32() }
 @inline
 priv fn round_px(x: f32) -> f32 { std.f32.floor(x + 0.5) }
@@ -55,6 +76,7 @@ priv struct Heights {
 /// Ascent, descent and line gap of an instance, before rounding, and the hack every browser on
 /// macOS has for its three oldest fonts.
 priv fn heights(mut f: Fonts, inst: u32, size: f32) -> Heights needs { sk.Lib } {
+    if size <= 0.0 { return Heights { ascent: 0.0, descent: 0.0, gap: 0.0 } }
     if inst == NONE { return Heights { ascent: size * 0.8, descent: size * 0.2, gap: 0.0 } }
     let i = f.cache.insts[inst.to_u64()]
     let m = metrics_at(mut f.cache, i.face, size * i.scale)
@@ -82,7 +104,7 @@ priv fn is_old_mac(mut f: Fonts, face: sk.Face) -> bool needs { sk.Lib } {
 }
 
 priv fn look_hash(t: css.TextStyle, set: u32) -> u64 {
-    let h = mix_f(mix_f(mix_f(set.to_u64(), t.letter_spacing), t.word_spacing), t.tab_size)
+    let h = mix_f(mix_f(mix_f(set.to_u64(), t.letter_spacing + t.letter_share * t.size), t.word_spacing + t.word_share * t.size), t.tab_size)
     h = match t.line_height {
         .Normal => mix(h, 1)
         .Number(n) => mix_f(mix(h, 2), n)
@@ -111,11 +133,47 @@ priv fn look_hash(t: css.TextStyle, set: u32) -> u64 {
         .Uppercase => 1
         .Lowercase => 2
         .Capitalize => 3
+        .MathAuto => 4
     }
-    let flags = c | (b << 2) | (o << 4) | (x << 6)
+    let flags = c | (b << 2) | (o << 4) | (x << 11)
     if t.wrap is .NoWrap { flags += 256 }
     if t.tab_px { flags += 512 }
     if t.rtl { flags += 1024 }
+    if t.autospace { flags += 1 << 14 }
+    if t.full_width { flags += 1 << 15 }
+    if t.full_kana { flags += 1 << 16 }
+    flags += match t.line_break {
+        .Auto => 0
+        .Loose => 1 << 17
+        .Normal => 2 << 17
+        .Strict => 3 << 17
+        .Anywhere => 4 << 17
+    }
+    flags += match t.hyphens {
+        .Manual => 0
+        .None => 1 << 20
+        .Auto => 2 << 20
+    }
+    flags += match t.justify {
+        .Auto => 0
+        .None => 1 << 22
+        .InterWord => 2 << 22
+        .InterCharacter => 3 << 22
+    }
+    if is_lang(t.lang, "zh") { flags += 1 << 26 }
+    flags += match t.emoji {
+        .Normal => 0
+        .Text => 1 << 27
+        .Emoji => 2 << 27
+        .Unicode => 3 << 27
+    }
+    flags += match t.spacing_trim {
+        .Normal => 0
+        .SpaceAll => 1 << 24
+        .SpaceFirst => 2 << 24
+        .TrimStart => 3 << 24
+    }
+    if !t.emphasis.is_empty() { h = std.hash.wyhash(t.emphasis, if t.emphasis_under { ~h } else { h }) }
     mix(h, flags)
 }
 
@@ -128,12 +186,15 @@ priv fn look_of(mut f: Fonts, t: css.TextStyle) -> u32 needs { sk.Lib } {
     let h = heights(mut f, inst, t.size)
     let x_height = t.size * 0.5
     let space: f32 = 0.0
-    if inst != NONE {
+    if inst != NONE && t.size > 0.0 {
         let i = f.cache.insts[inst.to_u64()]
         x_height = x_height_of(mut f.cache, i.face, t.size * i.scale)
-        space = nominal(mut f, i.face, t.size * i.scale, 0x20, [])
+        // As drawn: a `trak` table does not change tab stops.
+        space = (sk.Font { face: i.face, size: t.size * i.scale, subpixel: 1 }).widths([i.face.glyph(0x20).to_u16()])[0]
     }
-    space += t.letter_spacing + t.word_spacing
+    let letter = t.letter_spacing + t.letter_share * t.size
+    let word = t.word_spacing + t.word_share * t.size
+    space += letter + word
     let auto = t.line_height is .Normal
     let line = match t.line_height {
         .Normal => h.ascent + h.descent + round_px(h.gap)
@@ -141,19 +202,20 @@ priv fn look_of(mut f: Fonts, t: css.TextStyle) -> u32 needs { sk.Lib } {
         .Px(n) => floor64(n)
     }
     let features: Vec<u32> = []
-    if t.letter_spacing != 0.0 { for x in [T_LIGA, 0u32, T_CLIG, 0] { features.push(x) } }
+    if letter != 0.0 { for x in [T_LIGA, 0u32, T_CLIG, 0] { features.push(x) } }
     for v in t.features {
         features.push(v.tag)
         features.push(v.value.to_u32())
     }
+    let marks: (f32, f32, f32) = if t.emphasis.is_empty() || inst == NONE { (0.0, 0.0, 0.0) } else { mark_room(mut f, inst, t.size, h.ascent, h.descent, t.emphasis_under) }
     let k = f.looks.looks.len().to_u32()
     f.looks.looks.push(Look {
         set,
         inst,
         features: feature_index(mut f.looks, move features),
         size: t.size,
-        letter: t.letter_spacing,
-        word: t.word_spacing,
+        letter,
+        word,
         ascent: h.ascent,
         descent: h.descent,
         line,
@@ -167,9 +229,57 @@ priv fn look_of(mut f: Fonts, t: css.TextStyle) -> u32 needs { sk.Lib } {
         overflow_wrap: t.overflow_wrap,
         transform: t.transform,
         rtl: t.rtl,
+        autospace: t.autospace,
+        full_width: t.full_width,
+        full_kana: t.full_kana,
+        line_break: t.line_break,
+        hyphens: t.hyphens,
+        justify: t.justify,
+        spacing_trim: t.spacing_trim,
+        emoji: t.emoji,
+        mark_up: marks.0,
+        mark_down: marks.1,
+        mark_at: marks.2,
+        styled: !(t.word_break is .Normal | .BreakWord) || !(t.line_break is .Auto) || !(t.hyphens is .Manual) || is_lang(t.lang, "zh"),
     })
     f.looks.of.insert(key, k)
     k
+}
+/// The size of emphasis marks.
+priv fn mark_size(size: f32) -> f32 { round_px(size / 2.0) }
+/// `Look.mark_up`, `mark_down` and `mark_at`. The marks stand on the em box of the text, with theirs.
+priv fn mark_room(mut f: Fonts, inst: u32, size: f32, ascent: f32, descent: f32, under: bool) -> (f32, f32, f32) needs { sk.Lib } {
+    let small = mark_size(size)
+    let h = heights(mut f, inst, small)
+    let face = f.cache.insts[inst.to_u64()].face
+    let (up, down) = em_px(face, size, ascent, descent)
+    let m = em_box(face, small, h.ascent, h.descent)
+    if under { (0.0, down + small, down + std.f32.ceil(m.0)) } else { (up + small, 0.0, 0.0 - up - std.f32.ceil(m.1)) }
+}
+/// `em_box` in whole px, no larger than the font's own metrics.
+priv fn em_px(face: sk.Face, size: f32, ascent: f32, descent: f32) -> (f32, f32) needs { sk.Lib } {
+    let e = em_box(face, size, ascent, descent)
+    (std.f32.min(ascent, std.f32.ceil(e.0)), std.f32.min(descent, std.f32.ceil(e.1)))
+}
+/// The part of one em above and below the baseline, by the font's typographic ascent and descent, or
+/// by the ones given where it has none.
+pub fn em_box(face: sk.Face, size: f32, ascent: f32, descent: f32) -> (f32, f32) needs { sk.Lib } {
+    let up = ascent
+    let down = descent
+    let t = face.table(sk.tag("OS/2"))
+    if t.len() >= 72 {
+        let a = be16(t, 68).to_i32()
+        let d = be16(t, 70).to_i32()
+        if a > 32767 { a -= 65536 }
+        if d > 32767 { d -= 65536 }
+        if a - d > 0 {
+            up = a.to_f32()
+            down = 0.0 - d.to_f32()
+        }
+    }
+    if !(up + down > 0.0) { return (0.0, 0.0) }
+    let above = floor64(size * up / (up + down))
+    (above, size - above)
 }
 priv fn feature_index(mut c: LookCache, move list: Vec<u32>) -> u32 {
     for i in 0..c.features.len() { if c.features[i] == list { return i.to_u32() } }
@@ -184,6 +294,7 @@ priv fn x_height_of(mut c: FaceCache, face: sk.Face, size: f32) -> f32 needs { s
 
 /// Unkerned advance of a character.
 priv fn nominal(mut f: Fonts, face: sk.Face, size: f32, cp: u32, features: Vec<u32>) -> f32 needs { sk.Lib } {
+    if size <= 0.0 { return 0.0 }
     let key = mix_f(mix(face.key(), cp.to_u64()), size)
     for v in features { key = mix(key, v.to_u64()) }
     if f.cache.advances.lookup(key) is .Some(w) { return w }

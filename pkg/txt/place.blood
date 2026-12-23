@@ -56,6 +56,11 @@ priv struct Desk {
     held: Vec<(u32, f32, Hold)> = []
     order: Vec<u32> = []
     open: Vec<u32> = []
+    gaps: Vec<u8> = []
+    gap_from: u32 = 0
+    /// `text-emphasis`, for the line just placed and the one before it.
+    spare: Spare = Spare {}
+    last: Spare = Spare {}
 }
 
 /// Above and below the baseline once `line-height` is spread around a font's height.
@@ -81,6 +86,7 @@ priv fn push_node(mut d: Desk, p: Prepared, s: css.Styles, box: u32, parent: u32
     }
     let l = p.looks[look.to_u64()]
     let m = leaded(l.ascent, l.descent, l.line)
+    if l.mark_at != 0.0 { m = (std.f32.max(m.0, l.mark_up), std.f32.max(m.1, l.mark_down)) }
     d.nodes.push(Node { box, parent, look, style, text_up: l.ascent, text_down: l.descent, up: m.0, down: m.1, hold, first })
     (d.nodes.len() - 1).to_u32()
 }
@@ -94,6 +100,7 @@ priv fn align_shift(p: Prepared, s: css.Styles, style: u32, parent: Node, up: f3
         .Super => 0.0 - floor64(size / 3.0 + 1.0)
         .TextTop => up - parent.text_up
         .TextBottom => parent.text_down - down
+        .BaselineMiddle => floor64((up - down) / 2.0)
         .Middle => floor64((up - down) / 2.0) - floor64(p.looks[parent.look.to_u64()].x_height / 2.0 + 0.0078125)
         .Len(l) => {
             let own: f32 = 0.0
@@ -158,6 +165,8 @@ priv fn place_line(p: Prepared, s: css.Styles, mut d: Desk, mut out: Paragraph, 
         }
     }
     let trim = trailing(p, cut)
+    let stays = false
+    for i in trim..cut.to.byte { if p.marks.flags[i.to_u64()] & B_WIDE != 0 { stays = true } }
     let solid = false
     let w: f32 = 0.0
     let full = false
@@ -198,8 +207,10 @@ priv fn place_line(p: Prepared, s: css.Styles, mut d: Desk, mut out: Paragraph, 
                             solid = true
                         }
                     }
-                    if !full && e < b && !vanishes(l) {
-                        d.leaves.push(Leaf { kind: .Text, item: k, a: e, b, w: span_width(p, e, e, b, 0.0), node: at, level: base, hang: true })
+                    // Spaces that would vanish stay after one that does not.
+                    let shown = if vanishes(l) && !stays { e } else { b }
+                    if !full && e < shown {
+                        d.leaves.push(Leaf { kind: .Text, item: k, a: e, b: shown, w: span_width(p, e, e, shown, 0.0), node: at, level: base, hang: true })
                         d.nodes[at.to_u64()].leaves += 1
                         solid = true
                     }
@@ -278,12 +289,17 @@ priv fn place_line(p: Prepared, s: css.Styles, mut d: Desk, mut out: Paragraph, 
         k += 1
     }
     if cut.hyphen && !full {
-        let last = d.leaves.len() - 1
-        let l = d.leaves[last]
-        for i in 0..p.hyphens.len() {
-            if p.hyphens[i].look == p.items[l.item.to_u64()].look {
-                d.leaves.push(Leaf { kind: .Hyphen, item: l.item, a: i.to_u32(), b: l.b, w: ceil64(p.hyphens[i].width.to_f64()), node: l.node, level: l.level })
-                w += d.leaves[last + 1].w
+        // After the text it ends; edges of boxes can follow.
+        let last = d.leaves.len()
+        while last > 0 && !(d.leaves[last - 1].kind is .Text && !d.leaves[last - 1].hang) { last -= 1 }
+        if last > 0 {
+            let l = d.leaves[last - 1]
+            for i in 0..p.hyphens.len() {
+                if p.hyphens[i].look != p.items[l.item.to_u64()].look { continue }
+                let hw = ceil64(p.hyphens[i].width.to_f64())
+                d.leaves.insert(last, Leaf { kind: .Hyphen, item: l.item, a: i.to_u32(), b: l.b, w: hw, node: l.node, level: l.level }) catch { _ => {} }
+                w += hw
+                break
             }
         }
     }
@@ -309,7 +325,14 @@ priv fn place_line(p: Prepared, s: css.Styles, mut d: Desk, mut out: Paragraph, 
         up = m.0
         down = m.1
     }
-    let baseline = slot.y + up
+    let top = slot.y
+    if !p.dots.is_empty() {
+        let r = spare_room(d, p, up, down)
+        // Marks may stand in the room between the lines.
+        if !out.lines.is_empty() { top -= std.f32.min(r.over, d.last.below) + std.f32.min(d.last.under, r.above) }
+        d.spare = r
+    }
+    let baseline = top + up
     order_leaves(mut d, f.rtl)
 
     // Edges go where a box first and last shows.
@@ -321,13 +344,17 @@ priv fn place_line(p: Prepared, s: css.Styles, mut d: Desk, mut out: Paragraph, 
             n = d.nodes[n.to_u64()].parent
         }
     }
-    let room = slot.avail - w
+    // Before a forced break, preserved spaces hang only as far as they do not fit.
+    let kept: f32 = 0.0
+    if cut.forced || cut.to.byte.to_u64() == p.text.len() { for l in d.leaves { if l.hang && !vanishes(p.looks[p.items[l.item.to_u64()].look.to_u64()]) { kept += l.w } } }
+    kept = std.f32.max(std.f32.min(kept, slot.avail - w), 0.0)
+    let room = slot.avail - w - kept
     let spread: f64 = 0.0
     let align = slot.align
     if align is .Justify {
         align = .Start
         if room > 0.0 {
-            let gaps = count_gaps(p, d)
+            let gaps = find_gaps(p, mut d)
             if gaps > 0 {
                 spread = room.to_f64() / gaps.to_f64()
                 room = 0.0
@@ -337,16 +364,23 @@ priv fn place_line(p: Prepared, s: css.Styles, mut d: Desk, mut out: Paragraph, 
     }
     let offset = match align {
         .Start => if f.rtl { room } else { 0.0 }
-        .End => if f.rtl { 0.0 } else { std.f32.max(room, 0.0) }
+        .End => if f.rtl { std.f32.min(room, 0.0) } else { std.f32.max(room, 0.0) }
         .Right => if f.rtl { room } else { std.f32.max(room, 0.0) }
         .Center => if room > 0.0 { floor64(room / 2.0) } else if f.rtl { room } else { 0.0 }
         _ => if f.rtl && room < 0.0 { room } else { 0.0 }
     }
-    let left = slot.left + offset + if f.rtl { 0.0 } else { slot.indent }
+    let left = slot.left + offset + if f.rtl { kept } else { slot.indent }
     let first_run = out.runs.len().to_u32()
+    let first_box = out.fragments.len()
     walk(p, s, mut d, mut out, line, left, baseline, spread, f)
-    out.lines.push(Line { x: left, y: slot.y, w, h: up + down, baseline, runs: first_run, run_count: out.runs.len().to_u32() - first_run })
-    up + down
+    if !solid {
+        for i in first_box..out.fragments.len() {
+            out.fragments[i].y = slot.y
+            out.fragments[i].h = 0.0
+        }
+    }
+    out.lines.push(Line { x: left, y: top, w, h: up + down, baseline, runs: first_run, run_count: out.runs.len().to_u32() - first_run })
+    top + up + down - slot.y
 }
 
 /// Byte from which the line has nothing but spaces that hang or vanish.
@@ -365,7 +399,7 @@ priv fn trailing(p: Prepared, cut: Cut) -> u32 {
                 if !hangs(p.looks[it.look.to_u64()]) { return end }
                 let a = if k == cut.from.item { cut.from.byte } else { it.start }
                 let b = std.num.min(end, it.end)
-                let t = trim_to(p, std.num.min(a, b), b)
+                let t = trim_to(p, p.looks[it.look.to_u64()], cut.from.byte, std.num.min(a, b), b)
                 if t > a { return t }
                 end = std.num.min(end, t)
             }
@@ -388,15 +422,12 @@ priv fn settle(mut d: Desk, p: Prepared, s: css.Styles) -> (f32, f32) {
     let up = d.nodes[0].up
     let down = d.nodes[0].down
     // `top` and `bottom` align with the line the rest makes, and stretch it when they are taller.
-    let held = false
     for n in d.nodes {
         if n.hold is .Parent { continue }
-        held = true
         if n.up + n.down > up + down { if n.hold is .Top { down = n.up + n.down - up } else { up = n.up + n.down - down } }
     }
     for h in d.held {
         if h.2 is .Parent { continue }
-        held = true
         let a = p.atoms[p.items[d.leaves[h.0.to_u64()].item.to_u64()].inst.to_u64()]
         if a.h > up + down { if h.2 is .Top { down = a.h - up } else { up = a.h - down } }
     }
@@ -457,36 +488,101 @@ priv fn order_leaves(mut d: Desk, rtl: bool) {
     }
 }
 
-/// A gap that `text-align: justify` widens: after a space, and between ideographs.
-priv fn is_gap(p: Prepared, at: u32) -> bool {
-    let b: [u8] = p.text
-    let x = b[at.to_u64()]
-    x == ' ' || (x == 0xc2 && b[at.to_u64() + 1] == 0xa0) || (x >= 0xe2 && x <= 0xf0 && is_cjk(decode(b, at.to_u64()).0))
-}
-priv fn is_cjk(c: u32) -> bool { (c >= 0x2e80 && c <= 0x9fff) || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xff00 && c <= 0xffef) || (c >= 0x20000 && c <= 0x3fffd) }
-
-priv fn count_gaps(p: Prepared, d: Desk) -> u32 {
-    let n: u32 = 0
-    let last: u32 = NONE
-    for l in d.leaves {
-        if l.hang || !(l.kind is .Text) { continue }
-        for b in l.a..l.b { if p.marks.flags[b.to_u64()] & B_CLUSTER != 0 && is_gap(p, b) {
-            n += 1
-            last = b
-        } }
-        // Nothing follows the last character.
+/// CJK characters and symbols as Chrome tells them for `text-align: justify`: it puts gaps on both
+/// sides of them.
+priv const WIDE_GAPS: [u32; 60] = [
+    0x2e80, 0x2fdf, 0x2ff0, 0x3029, 0x3031, 0x3098, 0x309b, 0x312f, 0x3190, 0x31ef, 0x3200, 0x9fff, 0xf900, 0xfaff, 0xfe10, 0xfe12,
+    0xfe19, 0xfe19, 0xfe30, 0xfe6f, 0xff00, 0xff0c, 0xff0e, 0xff1a, 0xff1d, 0xff1d, 0xff1f, 0xff9f, 0xffa1, 0xffed, 0x16fe0, 0x16fe3,
+    0x1b000, 0x1b12f, 0x1b170, 0x1b2ff, 0x1f004, 0x1f004, 0x1f0cf, 0x1f0cf, 0x1f100, 0x1f100, 0x1f110, 0x1f129, 0x1f130, 0x1f149, 0x1f150, 0x1f169,
+    0x1f170, 0x1f189, 0x1f18e, 0x1f18e, 0x1f191, 0x1f19a, 0x1f1e6, 0x1f6ff, 0x1f7e0, 0x1faff, 0x20000, 0x3fffd,
+]
+/// The same between U+02C7 and U+2B55.
+priv const SYMBOL_GAPS: [u16; 200] = [
+    0x2c7, 0x2c7, 0x2ca, 0x2cb, 0x2d9, 0x2d9, 0x2020, 0x2021, 0x2030, 0x2030, 0x203b, 0x203c, 0x2042, 0x2042, 0x2047, 0x2049,
+    0x2051, 0x2051, 0x2100, 0x2100, 0x2103, 0x2103, 0x2105, 0x2105, 0x2109, 0x210a, 0x2113, 0x2113, 0x2116, 0x2116, 0x2121, 0x2121,
+    0x212b, 0x212b, 0x213b, 0x213b, 0x2150, 0x2152, 0x2156, 0x215a, 0x2160, 0x216b, 0x2170, 0x217b, 0x217f, 0x217f, 0x2189, 0x2189,
+    0x2194, 0x2195, 0x2307, 0x2307, 0x2312, 0x2312, 0x231a, 0x231b, 0x23be, 0x23cc, 0x23ce, 0x23ce, 0x23e9, 0x23ec, 0x23f0, 0x23f0,
+    0x23f3, 0x23f3, 0x2423, 0x2423, 0x2460, 0x2492, 0x249c, 0x24ff, 0x25a0, 0x25a2, 0x25aa, 0x25ab, 0x25b1, 0x25b3, 0x25b6, 0x25b7,
+    0x25bc, 0x25bd, 0x25c0, 0x25c1, 0x25c6, 0x25c7, 0x25c9, 0x25c9, 0x25cb, 0x25cc, 0x25ce, 0x25d3, 0x25e2, 0x25e6, 0x25ef, 0x25ef,
+    0x25fd, 0x25fe, 0x2600, 0x2603, 0x2605, 0x2606, 0x260e, 0x260e, 0x2614, 0x2617, 0x261d, 0x261d, 0x2620, 0x2620, 0x2640, 0x2640,
+    0x2642, 0x2642, 0x2648, 0x2653, 0x2660, 0x266f, 0x2672, 0x267d, 0x267f, 0x267f, 0x2693, 0x2693, 0x2695, 0x2696, 0x26a0, 0x26a1,
+    0x26a7, 0x26a7, 0x26aa, 0x26ab, 0x26bd, 0x26be, 0x26c4, 0x26c5, 0x26ce, 0x26ce, 0x26d3, 0x26d4, 0x26ea, 0x26ea, 0x26f2, 0x26f3,
+    0x26f5, 0x26f5, 0x26f9, 0x26fa, 0x26fd, 0x26fd, 0x2705, 0x2705, 0x2708, 0x2708, 0x270a, 0x270d, 0x2713, 0x2713, 0x271a, 0x271a,
+    0x2728, 0x2728, 0x273f, 0x2740, 0x2744, 0x2744, 0x274c, 0x274c, 0x274e, 0x274e, 0x2753, 0x2757, 0x2763, 0x2764, 0x2776, 0x277f,
+    0x2795, 0x2797, 0x27a1, 0x27a1, 0x27b0, 0x27b0, 0x27bf, 0x27bf, 0x2b1a, 0x2b1c, 0x2b50, 0x2b50, 0x2b55, 0x2b55, 0xffff, 0xffff,
+    0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff,
+]
+priv fn is_cjk(c: u32) -> bool {
+    if c < 0x2c7 { return false }
+    if c < 0x2e80 {
+        for i in 0..SYMBOL_GAPS.len() / 2 { if c >= SYMBOL_GAPS[i * 2].to_u32() && c <= SYMBOL_GAPS[i * 2 + 1].to_u32() { return true } }
+        return false
     }
-    let end: u32 = 0
-    for l in d.leaves { if l.kind is .Text && !l.hang { end = l.b } }
-    if last != NONE && last.to_u64() + decode(p.text, last.to_u64()).1 == end.to_u64() && !is_space_at(p, last) { n - 1 } else { n }
+    for i in 0..WIDE_GAPS.len() / 2 { if c >= WIDE_GAPS[i * 2] && c <= WIDE_GAPS[i * 2 + 1] { return true } }
+    false
 }
+
+priv const GAP_BEFORE: u8 = 1
+priv const GAP_AFTER: u8 = 2
+/// Fills `d.gaps` with the gaps of a justified line, by byte from `d.gap_from` on, and counts them.
+priv fn find_gaps(p: Prepared, mut d: Desk) -> u32 {
+    d.gaps.clear()
+    let n: u32 = 0
+    // Whether the character before had a gap after it, and where that is.
+    let after = true
+    let boxed = false
+    let last: u32 = NONE
+    d.gap_from = NONE
+    for l in d.leaves { if !l.hang && !l.gone && (l.kind is .Text | .Atom) && d.gap_from == NONE { d.gap_from = l.a } }
+    if d.gap_from == NONE { return 0 }
+    for l in d.leaves {
+        if l.hang || l.gone || !(l.kind is .Text | .Atom) || l.a < d.gap_from { continue }
+        let how = p.looks[p.items[l.item.to_u64()].look.to_u64()].justify
+        while d.gaps.len() < (l.b - d.gap_from).to_u64() { d.gaps.push(0) }
+        for b in l.a..l.b {
+            if p.marks.flags[b.to_u64()] & B_CLUSTER == 0 { continue }
+            let c = decode(p.text, b.to_u64()).0
+            let i = (b - d.gap_from).to_u64()
+            if how is .None {
+                after = false
+            } else if l.kind is .Atom {
+                // Boxes in a row are one letter; the gap after them is part of the text that follows.
+                boxed = true
+                after = false
+            } else if is_ignorable(c) {
+                // Bidi controls and the like stand between no letters.
+            } else if c == ' ' || c == 0xa0 || (how is .InterCharacter && !joins_script(c)) {
+                let ahead = boxed && how is .InterCharacter
+                d.gaps[i] = if ahead { GAP_BEFORE | GAP_AFTER } else { GAP_AFTER }
+                n += if ahead { 2 } else { 1 }
+                after = true
+                boxed = false
+                last = b
+            } else if how is .Auto && is_cjk(c) {
+                d.gaps[i] = if after { GAP_AFTER } else { GAP_BEFORE | GAP_AFTER }
+                n += if after { 1 } else { 2 }
+                after = true
+                last = b
+                boxed = false
+            } else {
+                after = false
+                boxed = false
+            }
+        }
+    }
+    // Nothing follows the last character.
+    if n > 0 && after && last != NONE {
+        let i = (last - d.gap_from).to_u64()
+        d.gaps[i] = d.gaps[i] & GAP_BEFORE
+        n -= 1
+    }
+    n
+}
+priv fn gap_at(d: Desk, b: u32) -> u8 { if b < d.gap_from || (b - d.gap_from).to_u64() >= d.gaps.len() { 0 } else { d.gaps[(b - d.gap_from).to_u64()] } }
 
 /// Goes over the leaves from left to right.
 priv fn walk(p: Prepared, s: css.Styles, mut d: Desk, mut out: Paragraph, line: u32, left: f32, baseline: f32, spread: f64, f: Frame) {
     let pen = left
-    let extra: f64 = 0.0
-    let end: u32 = 0
-    if spread > 0.0 { for l in d.leaves { if l.kind is .Text && !l.hang { end = l.b } } }
     // Open fragments: node and where its border box begins.
     let open: Vec<(u32, f32, bool)> = []
     let path: Vec<u32> = []
@@ -510,7 +606,7 @@ priv fn walk(p: Prepared, s: css.Styles, mut d: Desk, mut out: Paragraph, line: 
             let o = path[path.len() - 1 - open.len()]
             let node = d.nodes[o.to_u64()]
             let b = p.boxes[node.box.to_u64()]
-            let edge = node.from == v.to_u32() && (if b.rtl { node.last } else { node.first })
+            let edge = node.from == v.to_u32() && (if b.rtl { node.last } else { node.first }) && !(if b.rtl { b.cut_end } else { b.cut_start })
             let x = pen
             if edge {
                 x += margin(s, node.style, 3, f.width)
@@ -522,7 +618,7 @@ priv fn walk(p: Prepared, s: css.Styles, mut d: Desk, mut out: Paragraph, line: 
         // Right to left, the spaces after the end are left of the line.
         if leaf.hang && f.rtl { pen -= leaf.w }
         match leaf.kind {
-            .Text => pen = emit_text(p, mut out, leaf, line, pen, baseline + node.shift, spread, end)
+            .Text => pen = emit_text(p, mut out, leaf, line, pen, baseline + node.shift, spread, d)
             .Tab | .Newline => pen = emit_tab(p, mut out, leaf, line, pen, baseline + node.shift)
             .Atom => {
                 let a = p.atoms[p.items[leaf.item.to_u64()].inst.to_u64()]
@@ -585,7 +681,7 @@ priv fn close_fragment(p: Prepared, s: css.Styles, d: Desk, mut out: Paragraph, 
     let node = d.nodes[o.0.to_u64()]
     let b = p.boxes[node.box.to_u64()]
     let done = v == NONE || node.to < v
-    let edge = done && (if b.rtl { node.first } else { node.last })
+    let edge = done && (if b.rtl { node.first } else { node.last }) && !(if b.rtl { b.cut_start } else { b.cut_end })
     let to = pen
     let at = pen
     if edge {
@@ -610,6 +706,7 @@ priv fn emit_extra(p: Prepared, mut out: Paragraph, e: Extra, leaf: Leaf, line: 
         out.xy.push(x + g.dx)
         out.xy.push(g.dy)
         out.clusters.push(0)
+        out.bytes.push(css.NONE)
         x += g.ax
     }
     let it = p.items[leaf.item.to_u64()]
@@ -645,16 +742,25 @@ priv fn blank_in(p: Prepared, piece: u32, at: u32) -> bool {
     false
 }
 
-/// Adds a run for the text of a leaf. `spread` px go to every gap but the one that ends at `end`.
-priv fn emit_text(p: Prepared, mut out: Paragraph, leaf: Leaf, line: u32, pen: f32, y: f32, spread: f64, end: u32) -> f32 {
+/// Adds a run for the text of a leaf. `spread` px go to every gap of the line.
+priv fn emit_text(p: Prepared, mut out: Paragraph, leaf: Leaf, line: u32, pen: f32, y: f32, spread: f64, d: Desk) -> f32 {
     let it = p.items[leaf.item.to_u64()]
     let u = p.used[it.inst.to_u64()]
     let rtl = it.level & 1 == 1
+    let text = out.text.len().to_u32()
+    out.text.push(p.text[leaf.a.to_u64()..leaf.b.to_u64()])
     let g0 = p.glyph_at[leaf.a.to_u64()].to_u64()
     let g1 = p.glyph_at[leaf.b.to_u64()].to_u64()
     let first = out.ids.len().to_u32()
     let stops = out.stops.len().to_u32()
-    let x: f64 = 0.0
+    // A ligature may reach over the edge of the item: its glyph belongs to where it starts.
+    let x: f64 = if rtl {
+        if p.marks.scripts.is_empty() { 0.0 } else { p.x[leaf.b.to_u64()] - p.x[(if g1 < p.glyphs.len() { p.glyphs[g1].byte.to_u64() } else { p.x.len() - 1 })] }
+    } else if g0 < g1 {
+        p.x[p.glyphs[g0].byte.to_u64()] - p.x[leaf.a.to_u64()]
+    } else {
+        0.0
+    }
     let wide = p.x[leaf.b.to_u64()] - p.x[leaf.a.to_u64()]
     let stretch = spread > 0.0 && !leaf.hang
     // Source positions run along with the string; `span` is the stretch the current byte is in.
@@ -668,21 +774,25 @@ priv fn emit_text(p: Prepared, mut out: Paragraph, leaf: Leaf, line: u32, pen: f
     let from = p.x[leaf.a.to_u64()]
     let lead = leaf.lead.to_f64()
     let more: f64 = 0.0
+    let last = leaf.a
     for b in leaf.a..leaf.b {
         while span + 1 < p.spans.len() && p.spans[span + 1].out <= b {
             let s = p.spans[span]
             span += 1
             // White space that was dropped here has its own place, after the space that stayed.
-            let end = s.src + (p.spans[span].out - s.out)
-            if b > leaf.a && end < p.spans[span].src && blank_in(p, it.piece, end) { out.stops.push(Stop { byte: end, x: (p.x[b.to_u64()] - from + more + lead).to_f32() }) }
+            let after = s.src + (p.spans[span].out - s.out)
+            if b > leaf.a && after < p.spans[span].src && blank_in(p, it.piece, after) { out.stops.push(Stop { byte: after, x: (p.x[b.to_u64()] - from + more + lead).to_f32() }) }
         }
         if p.marks.flags[b.to_u64()] & B_CLUSTER == 0 { continue }
+        if stretch && b > leaf.a && gap_at(d, last) & GAP_AFTER != 0 { more += spread }
+        if stretch && gap_at(d, b) & GAP_BEFORE != 0 { more += spread }
+        last = b
         let src = p.spans[span].src + (b - p.spans[span].out)
         // Letters that one letter became have one place.
         if out.stops.len() > stops.to_u64() && out.stops[out.stops.len() - 1].byte == src { continue }
         out.stops.push(Stop { byte: src, x: (p.x[b.to_u64()] - from + more + if b == leaf.a { 0.0 } else { lead }).to_f32() })
-        if stretch && is_gap(p, b) && (b.to_u64() + decode(p.text, b.to_u64()).1 != end.to_u64() || is_space_at(p, b)) { more += spread }
     }
+    if stretch && gap_at(d, last) & GAP_AFTER != 0 { more += spread }
     let total = wide + more + lead
     let src_start = if out.stops.len() > stops.to_u64() { out.stops[stops.to_u64()].byte } else { source_of(p, leaf.a) }
     let src_end = source_end(p, it.piece, leaf.b)
@@ -694,10 +804,11 @@ priv fn emit_text(p: Prepared, mut out: Paragraph, leaf: Leaf, line: u32, pen: f
             g -= 1
             let gl = p.glyphs[g]
             if g == g0 { gl.ax += leaf.lead }
-            // The gap after a space is on its left.
-            if stretch && is_gap(p, gl.byte) { x += spread }
-            put_glyph(p, mut out, gl, x)
+            // The gap after a character is on its left.
+            if stretch && gap_at(d, gl.byte) & GAP_AFTER != 0 && (g + 1 == g1 || p.glyphs[g + 1].byte != gl.byte) { x += spread }
+            put_glyph(p, mut out, gl, x, leaf.a)
             x += gl.ax.to_f64()
+            if stretch && gap_at(d, gl.byte) & GAP_BEFORE != 0 && (g == g0 || p.glyphs[g - 1].byte != gl.byte) { x += spread }
         }
     } else {
         for g in g0..g1 {
@@ -706,9 +817,10 @@ priv fn emit_text(p: Prepared, mut out: Paragraph, leaf: Leaf, line: u32, pen: f
                 gl.dx += leaf.lead
                 gl.ax += leaf.lead
             }
-            put_glyph(p, mut out, gl, x)
+            if stretch && gap_at(d, gl.byte) & GAP_BEFORE != 0 && (g == g0 || p.glyphs[g - 1].byte != gl.byte) { x += spread }
+            put_glyph(p, mut out, gl, x, leaf.a)
             x += gl.ax.to_f64()
-            if stretch && is_gap(p, gl.byte) && (g + 1 == p.glyphs.len() || p.glyphs[g + 1].byte != gl.byte) { x += spread }
+            if stretch && gap_at(d, gl.byte) & GAP_AFTER != 0 && (g + 1 == g1 || p.glyphs[g + 1].byte != gl.byte) { x += spread }
         }
     }
     let w = if stretch { floor64((leaf.w.to_f64() + more).to_f32()) } else { leaf.w }
@@ -732,13 +844,17 @@ priv fn emit_text(p: Prepared, mut out: Paragraph, leaf: Leaf, line: u32, pen: f
         end: src_end,
         stops,
         stop_count: out.stops.len().to_u32() - stops,
+        text,
+        text_end: out.text.len().to_u32(),
     })
+    if p.looks[it.look.to_u64()].mark_at != 0.0 && !leaf.hang { emit_marks(p, mut out, leaf, w) }
     pen + w
 }
 @inline
-priv fn put_glyph(p: Prepared, mut out: Paragraph, g: Glyph, x: f64) {
+priv fn put_glyph(p: Prepared, mut out: Paragraph, g: Glyph, x: f64, from: u32) {
     out.ids.push(g.id)
     out.xy.push(x.to_f32() + g.dx)
     out.xy.push(g.dy)
     out.clusters.push(source_of(p, g.byte))
+    out.bytes.push(if g.byte >= from { g.byte - from } else { css.NONE })
 }

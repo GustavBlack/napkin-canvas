@@ -43,6 +43,11 @@ priv const S_LATN: u32 = 0x4c61746e
 priv fn is_cursive(script: u32) -> bool {
     script == 0x41726162 || script == 0x53797263 || script == 0x4e6b6f6f || script == 0x4d6f6e67 || script == 0x41646c6d || script == 0x4d616e64 || script == 0x526f6867
 }
+/// Letters of those scripts.
+priv fn joins_script(c: u32) -> bool {
+    if c < 0x600 { return false }
+    c <= 0x74f || (c >= 0x750 && c <= 0x77f) || (c >= 0x7c0 && c <= 0x7ff) || (c >= 0x840 && c <= 0x8ff) || (c >= 0x1820 && c <= 0x18af) || (c >= 0xfb50 && c <= 0xfdff) || (c >= 0xfe70 && c <= 0xfefc) || (c >= 0x10d00 && c <= 0x10d3f) || (c >= 0x1e900 && c <= 0x1e95f)
+}
 /// Scripts where a character's advance is its own but for kerning.
 priv fn is_simple(script: u32) -> bool {
     script == S_LATN || script == S_COMMON || script == 0x4379726c || script == 0x4772656b || script == 0x48656272 || script == 0x41726d6e || script == 0x47656f72
@@ -89,7 +94,7 @@ priv fn itemize(mut f: Fonts, raw: Vec<Item>, looks: Vec<Look>, text: str, m: Ma
             let level = if leveled { m.levels[i] } else { 0 }
             let sc = if m.scripts.is_empty() { 0 } else { m.scripts[i] }
             let emoji = c >= 128 || j > i + 1
-            if emoji { emoji = wants_emoji(b, i, j) }
+            if emoji || look.emoji is .Emoji { emoji = wants_emoji(b, i, j, look.emoji) }
             if emoji != bright || sc != script || level != x.level { pool.clear() }
             bright = emoji
             let k = if c < 128 && j == i + 1 && plain {
@@ -124,9 +129,13 @@ priv fn is_ignorable(c: u32) -> bool {
 }
 
 /// Whether a cluster is drawn in colour.
-priv fn wants_emoji(b: [u8], i: u64, j: u64) -> bool {
+priv fn wants_emoji(b: [u8], i: u64, j: u64, how: css.FontEmoji) -> bool {
     let d = decode(b, i)
-    let emoji = emoji_presentation(d.0)
+    let emoji = match how {
+        .Text => false
+        .Emoji => d.0 >= 128 && is_emoji(d.0)
+        _ => emoji_presentation(d.0)
+    }
     let at = i + d.1
     while at < j {
         let e = decode(b, at)
@@ -145,14 +154,27 @@ priv fn cluster_inst(mut f: Fonts, look: Look, text: str, i: u64, j: u64, last: 
     let c = d.0
     if is_ignorable(c) && i + d.1 == j { return if last == NONE { look.inst } else { last } }
     if emoji {
+        // The document's own fonts come first, unless the text insists.
+        if !text[i..j].contains("\u{fe0f}") {
+            let n: u64 = 0
+            while n < f.cache.sets[look.set.to_u64()].insts.len() || grow(mut f, look.set) {
+                let k = f.cache.sets[look.set.to_u64()].insts[n]
+                if f.cache.insts[k.to_u64()].web != NONE && has_char(mut f, k, c) && draws(mut f, k, text, i, j) { return k }
+                n += 1
+            }
+        }
         let k = emoji_inst(mut f, look.set)
         if k != NONE && has_char(mut f, k, c) { return k }
     }
     let more = false
+    let mark: u32 = 0
     let at = i + d.1
     while at < j {
         let e = decode(b, at)
-        if !is_ignorable(e.0) { more = true }
+        if !is_ignorable(e.0) {
+            more = true
+            mark = e.0
+        }
         at += e.1
     }
     let si = look.set.to_u64()
@@ -170,7 +192,14 @@ priv fn cluster_inst(mut f: Fonts, look: Look, text: str, i: u64, j: u64, last: 
     for k in pool { if has_char(mut f, k, c) && (!more || draws(mut f, k, text, i, j)) { return k } }
     let k = system_pick(mut f, look.set, c)
     if k == NONE { return if part == NONE { look.inst } else { part } }
-    if more && part != NONE && !draws(mut f, k, text, i, j) { return part }
+    if more && part != NONE && !draws(mut f, k, text, i, j) {
+        if c != ' ' { return part }
+        // A mark alone on a space.
+        let m = system_pick(mut f, look.set, mark)
+        if m == NONE || !has_char(mut f, m, c) || !draws(mut f, m, text, i, j) { return part }
+        pool.push(m)
+        return m
+    }
     pool.push(k)
     k
 }
@@ -195,6 +224,7 @@ priv fn shape(mut f: Fonts, inst: u32, look: Look, text: str, start: u64, end: u
         for _ in 0..4 { if to < text.len() { to += decode(text, to).1 } }
     }
     let size = look.size * i.scale
+    if size <= 0.0 { return shape_nothing(mut f, text, start, end) }
     let part: view str = text[from..to]
     let h = mix_f(mix(i.face.key(), script.to_u64() * 2 + if rtl { 1 } else { 0 }), size)
     h = mix(h, look.features.to_u64() + (start - from) * 65536 + (to - end) * 16777216)
@@ -233,8 +263,8 @@ priv fn shape(mut f: Fonts, inst: u32, look: Look, text: str, start: u64, end: u
             if next != at + c.1 { continue }
             let d = decode(text, next).0
             if c.0 != ' ' {
-                let own = nominal(mut f, i.face, size, c.0, features)
-                if own != glyphs[g - 1].ax { ends.push(Fix { byte: glyphs[g - 1].cluster, dx: own - glyphs[g - 1].ax }) }
+                let own = first_kern(mut f, i.face, size, c.0, d, features)
+                if own != 0.0 { ends.push(Fix { byte: glyphs[g - 1].cluster, dx: 0.0 - own }) }
             }
             if d != ' ' {
                 let back = second_kern(mut f, i.face, size, c.0, d, features)
@@ -254,6 +284,18 @@ priv fn shape(mut f: Fonts, inst: u32, look: Look, text: str, start: u64, end: u
     let k = f.shapes.list.len().to_u32()
     f.shapes.glyphs += glyphs.len() + 8
     f.shapes.list.push(Shaped { text: part.to_owned(), glyphs, ends, starts, trims })
+    f.shapes.of.insert(h, k)
+    k
+}
+
+/// Text at size 0 takes no room and shows nothing.
+priv fn shape_nothing(mut f: Fonts, text: str, start: u64, end: u64) -> u32 {
+    let part: view str = text[start..end]
+    let h = std.hash.wyhash(part, 1)
+    if f.shapes.of.lookup(h) is .Some(k) { return k }
+    let k = f.shapes.list.len().to_u32()
+    f.shapes.glyphs += 8
+    f.shapes.list.push(Shaped { text: part.to_owned(), glyphs: [], ends: [], starts: [], trims: [] })
     f.shapes.of.insert(h, k)
     k
 }
@@ -283,8 +325,22 @@ priv fn has_han(text: str, start: u64, end: u64) -> bool {
 /// Punctuation that a line may end after.
 priv fn breaks_after(c: u32) -> bool { if c < 128 { c > ' ' && !is_alnum(c) } else { c == 0xad || (c >= 0x2010 && c <= 0x205e) } }
 
+/// What the kerning of two characters adds to the first one's advance.
+priv fn first_kern(mut f: Fonts, face: sk.Face, size: f32, a: u32, b: u32, features: Vec<u32>) -> f32 needs { sk.Lib } {
+    if size <= 0.0 { return 0.0 }
+    let key = mix_f(mix(mix(face.key(), a.to_u64()), b.to_u64() + 0x2000000), size)
+    for v in features { key = mix(key, v.to_u64()) }
+    if f.cache.advances.lookup(key) is .Some(w) { return w }
+    let t = std.text.from_scalar(a)
+    t.push(std.text.from_scalar(b))
+    let g = face.shape(size, t, 0, t.len(), 0, "", false, features)
+    let w = if g.len() == 2 { g[0].ax - nominal(mut f, face, size, a, features) } else { 0.0 }
+    f.cache.advances.insert(key, w)
+    w
+}
 /// HarfBuzz splits the kerning of a `kern` table between both characters: the second one's share.
 priv fn second_kern(mut f: Fonts, face: sk.Face, size: f32, a: u32, b: u32, features: Vec<u32>) -> f32 needs { sk.Lib } {
+    if size <= 0.0 { return 0.0 }
     let key = mix_f(mix(mix(face.key(), a.to_u64()), b.to_u64() + 0x1000000), size)
     for v in features { key = mix(key, v.to_u64()) }
     if f.cache.advances.lookup(key) is .Some(w) { return w }

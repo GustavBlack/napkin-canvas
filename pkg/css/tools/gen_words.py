@@ -32,6 +32,8 @@ italic oblique bold bolder lighter
 xx-small x-small small large x-large xx-large xxx-large smaller larger
 caption icon menu message-box small-caption status-bar
 ultra-condensed extra-condensed condensed semi-condensed semi-expanded expanded extra-expanded ultra-expanded
+horizontal-tb vertical-rl vertical-lr sideways-rl sideways-lr mixed upright sideways lr lr-tb rl rl-tb tb tb-rl digits
+anchor anchor-size self-block self-inline span-left span-right span-top span-bottom span-all x-start x-end y-start y-end span-x-start span-x-end span-y-start span-y-end span-inline-start span-inline-end span-block-start span-block-end span-start span-end self-x-start self-x-end self-y-start self-y-end span-self-x-start span-self-x-end span-self-y-start span-self-y-end self-block-start self-block-end self-inline-start self-inline-end span-self-block-start span-self-block-end span-self-inline-start span-self-inline-end span-self-start span-self-end balance-all
 serif sans-serif monospace cursive fantasy system-ui ui-serif ui-sans-serif ui-monospace ui-rounded emoji fangsong -apple-system blinkmacsystemfont
 common-ligatures no-common-ligatures discretionary-ligatures no-discretionary-ligatures historical-ligatures no-historical-ligatures contextual no-contextual
 small-caps all-small-caps petite-caps all-petite-caps unicase titling-caps
@@ -45,14 +47,18 @@ text-top text-bottom middle
 disc square decimal decimal-leading-zero lower-roman upper-roman lower-alpha upper-alpha lower-latin upper-latin lower-greek disclosure-open disclosure-closed inside outside
 rtl ltr
 underline overline line-through blink from-font skip-ink all
+ease ease-in ease-out ease-in-out step-start step-end cubic-bezier steps running forwards backwards reverse system additive-symbols negative prefix suffix pad fallback cyclic numeric additive extends
 pixelated crisp-edges -webkit-optimize-contrast optimizespeed optimizequality smooth high-quality
 open-quote close-quote no-open-quote no-close-quote
 currentcolor transparent light dark only
-url src var env attr counter counters symbols string type raw-string
+features-opentype features-aat color-colrv0 color-colrv1 color-sbix color-cbdt palettes
+min-device-aspect-ratio max-device-aspect-ratio picker picker-icon checkmark
+rules frame groups rows cols void above below hsides vsides lhs rhs absmiddle absbottom texttop -webkit-baseline-middle
+url src var env attr if else sibling-index sibling-count counter counters symbols string type raw-string
 linear-gradient radial-gradient conic-gradient repeating-linear-gradient repeating-radial-gradient repeating-conic-gradient
 -webkit-linear-gradient -webkit-radial-gradient -webkit-repeating-linear-gradient -webkit-repeating-radial-gradient -webkit-gradient linear radial color-stop
 image-set -webkit-image-set image cross-fade element
-rgb rgba hsla color-mix light-dark r g b h s l w c a x y z
+rgb rgba hsla color-mix light-dark contrast-color r g b h s l w c a x y z
 calc min max clamp mod rem sin cos tan asin acos atan atan2 pow sqrt hypot log exp abs sign up down nearest to-zero e pi infinity -infinity nan calc-size progress size -webkit-calc
 px em ex ch cap ic lh rlh rex rch rcap ric vw vh vi vb vmin vmax svw svh svi svb svmin svmax lvw lvh lvi lvb lvmin lvmax dvw dvh dvi dvb dvmin dvmax cqw cqh cqi cqb cqmin cqmax
 cm mm q in pt pc deg grad rad turn ms hz khz dpi dpcm dppx fr
@@ -65,8 +71,9 @@ width height aspect-ratio device-width device-height device-aspect-ratio orienta
 prefers-color-scheme prefers-reduced-motion prefers-reduced-transparency prefers-contrast prefers-reduced-data no-preference reduce more less custom forced-colors active inverted-colors inverted
 hover pointer any-hover any-pointer coarse fine color-index monochrome color-gamut dynamic-range video-dynamic-range high standard scripting enabled initial-only update fast slow overflow-block overflow-inline paged optional-paged display-mode fullscreen standalone minimal-ui browser p3 scan interlace progressive -webkit-transform-3d
 min-width max-width min-height max-height min-aspect-ratio max-aspect-ratio min-resolution max-resolution min-color max-color min-device-width max-device-width min-device-height max-device-height min-color-index max-color-index min-monochrome max-monochrome
-not and or layer supports selector font-tech font-format
+not and or layer supports selector font-tech font-format at-rule
 media import container font-face property page keyframes -webkit-keyframes -moz-keyframes -o-keyframes counter-style charset namespace scope starting-style font-feature-values font-palette-values view-transition position-try
+squircle scoop notch superellipse from-image preserve-3d flat vline hline line curve arc ccw cw move of by with large small margin-box origin close ray sides reverse
 butt bevel miter miter-clip arcs context-fill context-stroke non-scaling-stroke linearrgb
 markers stroke
 use-script no-change reset-size central hanging mathematical ideographic alphabetic text-after-edge text-before-edge
@@ -87,7 +94,8 @@ plaintext isolate-override embed bidi-override
 bounding-box visiblepainted visiblefill visiblestroke painted
 aria-hidden on off each-line hanging inline-start inline-end block-start block-end small-caption alternate alternate-reverse
 last-baseline symbolic visiblestroke box fixed-position weight none-font
-geometricprecision datetime-local antialiased subpixel-antialiased scroll-state anchored block-size min-block-size max-block-size max-inline-size min-inline-size crispedges align clear wrap start text x-start x-end y-start y-end auto-flow border padding content separate ellipsis important infinite bgcolor face cellpadding cellspacing valign hspace vspace nowrap noshade rows cols bordercolor compact marginwidth marginheight frameborder value reversed checkbox radio submit reset range file summary tel email number password date month week time
+loose over auto-phrase manual from-font under filled dot double-circle triangle sesame trim-start trim-end trim-both cap ex ideographic-ink cap-height ch-width ic-width ic-height ex-height light dark clone slice no-autospace space-all space-first inter-word inter-character distribute full-size-kana math-auto stylistic styleset character-variant swash ornaments annotation base-palette override-colors unicode
+geometricprecision datetime-local textfield searchfield menulist menulist-button listbox progress-bar push-button square-button slider-horizontal base-select antialiased subpixel-antialiased scroll-state anchored block-size min-block-size max-block-size max-inline-size min-inline-size crispedges align clear wrap start text x-start x-end y-start y-end auto-flow border padding content separate ellipsis important infinite bgcolor face cellpadding cellspacing valign hspace vspace nowrap noshade rows cols bordercolor compact marginwidth marginheight frameborder value reversed checkbox radio submit reset range file summary tel email number password date month week time
 """.split()
 
 TAGS = """
@@ -102,8 +110,10 @@ font-variant-ligatures! font-variant-caps! font-variant-numeric! font-variant-ea
 text-align! text-align-last! text-indent! text-transform! white-space-collapse! text-wrap-mode! text-wrap-style!
 word-break! overflow-wrap! tab-size! text-shadow! -webkit-text-stroke-width! -webkit-text-stroke-color! -webkit-text-fill-color!
 visibility! list-style-type! list-style-position! list-style-image! border-spacing! border-collapse! quotes!
-caption-side! pointer-events! image-rendering! -webkit-font-smoothing! text-underline-offset! text-decoration-skip-ink!
-display container-type container-name position top right bottom left inset-inline-start inset-inline-end z-index float clear box-sizing
+writing-mode! text-orientation! text-combine-upright! caption-side! pointer-events! image-rendering! image-orientation! accent-color! -webkit-font-smoothing! text-underline-offset! text-decoration-skip-ink!
+line-break! hyphens! hyphenate-character! text-emphasis-style! text-emphasis-color! text-emphasis-position! text-underline-position! text-box-edge!
+font-size-adjust! font-palette! font-synthesis-weight! font-synthesis-style! font-synthesis-small-caps! font-variant-emoji! text-autospace! text-spacing-trim! text-justify!
+display container-type container-name appearance position top right bottom left inset-inline-start inset-inline-end z-index float clear box-sizing
 width height min-width min-height max-width max-height aspect-ratio
 margin-top margin-right margin-bottom margin-left margin-inline-start margin-inline-end
 padding-top padding-right padding-bottom padding-left padding-inline-start padding-inline-end
@@ -119,11 +129,20 @@ grid-template-columns grid-template-rows grid-template-areas grid-auto-columns g
 grid-row-start grid-column-start grid-row-end grid-column-end table-layout
 background-color background-image background-position-x background-position-y background-size background-repeat background-origin background-clip background-attachment background-blend-mode
 mask-image mask-position-x mask-position-y mask-size mask-repeat mask-origin mask-clip mask-mode mask-composite
-box-shadow outline-width outline-style outline-color outline-offset opacity mix-blend-mode isolation
-filter backdrop-filter translate rotate scale transform transform-origin clip-path will-change contain
-text-decoration-line text-decoration-style text-decoration-color text-decoration-thickness
-object-fit object-position content counter-reset counter-increment counter-set
+box-shadow outline-width outline-style outline-color outline-offset opacity mix-blend-mode isolation zoom
+filter backdrop-filter translate rotate scale transform transform-origin clip-path will-change contain content-visibility contain-intrinsic-width contain-intrinsic-height
+text-decoration-line text-decoration-style text-decoration-color text-decoration-thickness text-decoration-inset
+unicode-bidi text-box-trim box-decoration-break
+object-fit object-position
+border-image-source border-image-slice border-image-width border-image-outset border-image-repeat
+corner-top-left-shape corner-top-right-shape corner-bottom-right-shape corner-bottom-left-shape
+perspective perspective-origin backface-visibility transform-style clip object-view-box resize overflow-clip-margin
+offset-path offset-distance offset-rotate offset-anchor offset-position
+shape-outside shape-margin shape-image-threshold anchor-name anchor-scope position-anchor position-area
+column-count column-width column-fill column-span column-rule-width column-rule-style column-rule-color
+content counter-reset counter-increment counter-set
 -webkit-box-orient -webkit-box-align -webkit-box-pack
+animation-name animation-duration animation-delay animation-iteration-count animation-direction animation-fill-mode animation-play-state animation-timing-function animation-timeline
 fill! fill-opacity! fill-rule! clip-rule! stroke! stroke-width! stroke-opacity! stroke-linecap! stroke-linejoin! stroke-miterlimit! stroke-dasharray! stroke-dashoffset!
 text-anchor! paint-order! marker-start! marker-mid! marker-end! color-interpolation! shape-rendering! color-interpolation-filters!
 stop-color stop-opacity flood-color flood-opacity lighting-color dominant-baseline! baseline-shift vector-effect transform-box mask-type
@@ -135,11 +154,22 @@ all font font-variant margin padding border border-top border-right border-botto
 border-inline border-block border-inline-start border-inline-end border-inline-width border-inline-style border-inline-color border-block-width border-block-style border-block-color
 margin-inline margin-block padding-inline padding-block inset inset-inline inset-block
 overflow container flex flex-flow gap place-items place-content place-self grid grid-template grid-area grid-row grid-column
-background background-position mask mask-position list-style text-decoration outline white-space text-wrap -webkit-text-stroke marker border-image
+background background-position mask mask-position list-style text-decoration outline white-space text-wrap -webkit-text-stroke marker border-image corner-shape offset animation text-emphasis text-box font-synthesis contain-intrinsic-size columns column-rule
 """.split()
 
 # Other spellings of a longhand or shorthand.
 ALIAS = dict(l.split() for l in """
+-webkit-animation animation
+-webkit-animation-name animation-name
+-webkit-animation-duration animation-duration
+-webkit-animation-delay animation-delay
+-webkit-animation-iteration-count animation-iteration-count
+-webkit-animation-direction animation-direction
+-webkit-animation-fill-mode animation-fill-mode
+-webkit-animation-play-state animation-play-state
+-webkit-animation-timing-function animation-timing-function
+contain-intrinsic-inline-size contain-intrinsic-width
+contain-intrinsic-block-size contain-intrinsic-height
 inline-size width
 block-size height
 min-inline-size min-width
@@ -167,6 +197,15 @@ grid-gap gap
 grid-row-gap row-gap
 grid-column-gap column-gap
 font-width font-stretch
+-webkit-hyphens hyphens
+-webkit-box-decoration-break box-decoration-break
+-webkit-hyphenate-character hyphenate-character
+-webkit-line-break line-break
+-webkit-text-emphasis text-emphasis
+-webkit-text-emphasis-style text-emphasis-style
+-webkit-text-emphasis-color text-emphasis-color
+-webkit-text-emphasis-position text-emphasis-position
+-webkit-text-decoration-skip-ink text-decoration-skip-ink
 line-clamp -webkit-line-clamp
 -webkit-background-clip background-clip
 -webkit-background-origin background-origin
@@ -186,6 +225,7 @@ line-clamp -webkit-line-clamp
 -webkit-transform transform
 -webkit-transform-origin transform-origin
 -webkit-box-shadow box-shadow
+-webkit-appearance appearance
 -webkit-box-sizing box-sizing
 -webkit-border-radius border-radius
 -webkit-border-top-left-radius border-top-left-radius
@@ -206,6 +246,11 @@ line-clamp -webkit-line-clamp
 -webkit-justify-content justify-content
 -webkit-opacity opacity
 -webkit-clip-path clip-path
+-webkit-backface-visibility backface-visibility
+-webkit-perspective perspective
+-webkit-perspective-origin perspective-origin
+-webkit-transform-style transform-style
+-webkit-border-image border-image
 -webkit-font-feature-settings font-feature-settings
 -webkit-margin-start margin-inline-start
 -webkit-margin-end margin-inline-end
@@ -218,14 +263,16 @@ line-clamp -webkit-line-clamp
 
 # Properties Chrome has that change nothing here: valid in @supports, dropped otherwise.
 IGNORED = """
-accent-color align-tracks alignment-baseline animation animation-composition animation-delay animation-direction animation-duration animation-fill-mode animation-iteration-count animation-name animation-play-state animation-range animation-timeline animation-timing-function app-region appearance -webkit-appearance backface-visibility -webkit-backface-visibility
-border-image-outset border-image-repeat border-image-slice border-image-source border-image-width break-after break-before break-inside buffered-rendering caret-color caret-shape clip color-interpolation color-rendering column-count column-fill column-rule column-rule-color column-rule-style column-rule-width column-span column-width columns
-contain-intrinsic-block-size contain-intrinsic-height contain-intrinsic-inline-size contain-intrinsic-size contain-intrinsic-width content-visibility corner-shape cursor empty-cells field-sizing font-palette font-size-adjust font-synthesis font-synthesis-weight font-synthesis-style font-synthesis-small-caps font-variant-emoji forced-color-adjust
-hanging-punctuation hyphenate-character hyphenate-limit-chars hyphens image-orientation initial-letter interactivity interpolate-size line-break mask-border mask-type math-depth math-shift math-style object-view-box offset offset-anchor offset-distance offset-path offset-position offset-rotate orphans
-overflow-anchor overflow-clip-margin overscroll-behavior overscroll-behavior-x overscroll-behavior-y page page-break-after page-break-before page-break-inside perspective perspective-origin position-anchor position-area position-try print-color-adjust -webkit-print-color-adjust resize ruby-align ruby-position
-scroll-behavior scroll-margin scroll-margin-top scroll-margin-right scroll-margin-bottom scroll-margin-left scroll-padding scroll-padding-top scroll-padding-right scroll-padding-bottom scroll-padding-left scroll-snap-align scroll-snap-stop scroll-snap-type scroll-timeline scrollbar-color scrollbar-gutter scrollbar-width shape-image-threshold shape-margin shape-outside shape-rendering speak
-text-box text-box-edge text-box-trim text-combine-upright text-decoration-skip text-emphasis text-emphasis-color text-emphasis-position text-emphasis-style text-orientation text-rendering text-size-adjust -webkit-text-size-adjust text-spacing-trim text-underline-position touch-action transform-box transform-style transition transition-behavior transition-delay transition-duration transition-property transition-timing-function
-unicode-bidi user-select -webkit-user-select -webkit-user-drag -webkit-user-modify view-timeline view-transition-name widows writing-mode zoom -webkit-tap-highlight-color -webkit-locale
+align-tracks alignment-baseline animation-composition animation-range app-region break-after break-before break-inside buffered-rendering caret-color
+caret-shape color-interpolation color-rendering
+cursor empty-cells field-sizing font-palette font-size-adjust font-synthesis font-synthesis-weight
+font-synthesis-style font-synthesis-small-caps font-variant-emoji forced-color-adjust hanging-punctuation hyphenate-character hyphenate-limit-chars
+hyphens initial-letter interactivity interpolate-size line-break mask-border mask-type math-depth math-shift math-style orphans overflow-anchor
+overscroll-behavior overscroll-behavior-x overscroll-behavior-y page page-break-after page-break-before page-break-inside
+position-try print-color-adjust -webkit-print-color-adjust ruby-align ruby-position
+scroll-behavior scroll-margin scroll-margin-top scroll-margin-right scroll-margin-bottom scroll-margin-left scroll-padding scroll-padding-top scroll-padding-right scroll-padding-bottom scroll-padding-left scroll-snap-align scroll-snap-stop scroll-snap-type scroll-timeline scrollbar-color scrollbar-gutter scrollbar-width    shape-rendering speak
+text-box text-box-edge text-box-trim  text-decoration-skip text-emphasis text-emphasis-color text-emphasis-position text-emphasis-style  text-rendering text-size-adjust -webkit-text-size-adjust text-spacing-trim text-underline-position touch-action transform-box  transition transition-behavior transition-delay transition-duration transition-property transition-timing-function
+unicode-bidi user-select -webkit-user-select -webkit-user-drag -webkit-user-modify view-timeline view-transition-name widows -webkit-tap-highlight-color -webkit-locale
 """.split()
 
 COLORS = """

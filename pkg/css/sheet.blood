@@ -37,11 +37,51 @@ priv fn read_text(mut d: Db, text: str, base: str, layer: u32, imports: Map<str,
     d.base = d.bases.len().to_u32() - 1
     d.at = r.0
     d.end = r.1
+    let prefixes = std.mem.replace(mut d.prefixes, [])
+    let default_ns = d.default_ns
+    d.default_ns = .None
     leading(mut d, layer, imports, mut open)
+    namespaces(mut d)
     rules(mut d, Scope { parent: NONE, layer, depth: 0 })
     d.at = at
     d.end = end
     d.base = old
+    d.prefixes = move prefixes
+    d.default_ns = default_ns
+}
+
+/// Where the rule at the cursor has its `{`, or an at-rule its `;`.
+priv fn rule_end(d: Db) -> u32 {
+    if peek(d).kind == .At {
+        return statement_end(d)
+    }
+    let i = d.at
+    while i < d.end && !(d.toks[i.to_u64()].kind == .Open && d.toks[i.to_u64()].ch == '{') {
+        i += d.toks[i.to_u64()].skip + 1
+    }
+    std.num.min(i, d.end)
+}
+/// Whether the rule at the cursor, whose `;` or `{` is at `end`, is one: imports may follow nonsense.
+priv fn counts(mut d: Db, end: u32) -> bool {
+    let block = end < d.end && d.toks[end.to_u64()].kind == .Open
+    if peek(d).kind == .At {
+        return block && peek(d).word != .Nil || peek(d).word == .Namespace
+    }
+    if !block {
+        return false
+    }
+    let old = (d.at, d.end)
+    d.end = end
+    let ok = (try selector_list(mut d, .Plain, NONE, false, 0)) is .Ok(_)
+    d.at = old.0
+    d.end = old.1
+    ok
+}
+priv fn skip_statement(mut d: Db, end: u32) {
+    d.at = end
+    if !done(d) {
+        step(mut d)
+    }
 }
 
 /// `@charset`, `@layer` statements and `@import`, which count only in front of everything else.
@@ -52,10 +92,14 @@ priv fn leading(mut d: Db, layer: u32, imports: Map<str, str>, mut open: Vec<str
             d.at += 1
             continue
         }
+        let end = rule_end(d)
         if t.kind != .At || !(t.word is .Charset | .Import | .Layer) {
-            return
+            if counts(mut d, end) {
+                return
+            }
+            skip_statement(mut d, end)
+            continue
         }
-        let end = statement_end(d)
         let block = end < d.end && d.toks[end.to_u64()].kind == .Open
         if block {
             return
@@ -71,6 +115,67 @@ priv fn leading(mut d: Db, layer: u32, imports: Map<str, str>, mut open: Vec<str
         d.end = old
         d.at = std.num.min(end + 1, old)
     }
+}
+
+/// `@namespace` rules, which come behind the imports and in front of everything else.
+priv fn namespaces(mut d: Db) {
+    while !done(d) {
+        let t = peek(d)
+        if t.kind is .Cdo | .Cdc | .Semi {
+            d.at += 1
+            continue
+        }
+        let end = statement_end(d)
+        if t.kind != .At || t.word != .Namespace || (end < d.end && d.toks[end.to_u64()].kind == .Open) {
+            return
+        }
+        let old = d.end
+        d.at += 1
+        d.end = end
+        namespace_rule(mut d) catch { Bad {} => {} }
+        d.end = old
+        d.at = std.num.min(end + 1, old)
+    }
+}
+priv fn namespace_rule(mut d: Db) fails { Bad } {
+    let prefix = NONE
+    let t = peek(d)
+    if t.kind == .Ident {
+        d.at += 1
+        prefix = intern_tok(mut d, t)
+        t = peek(d)
+    }
+    if t.kind == .Function && t.word == .Url {
+        let w = enter(mut d)
+        t = peek(d)
+        d.at += 1
+        close(mut d, w)?
+    } else {
+        d.at += 1
+    }
+    if !(t.kind is .Str | .Url) {
+        fail Bad {}
+    }
+    need_end(d)?
+    let realm: Realm = match std.text.from_utf8_lossy(tok_text(d, t)) {
+        "http://www.w3.org/1999/xhtml" => .Html
+        "http://www.w3.org/2000/svg" => .Svg
+        "http://www.w3.org/1998/Math/MathML" => .MathMl
+        "http://www.w3.org/1999/xlink" => .Xlink
+        "http://www.w3.org/XML/1998/namespace" => .Xml
+        _ => .Other
+    }
+    if prefix == NONE {
+        d.default_ns = .Some(realm)
+        return
+    }
+    for x in mut d.prefixes {
+        if x.0 == prefix {
+            x.1 = realm
+            return
+        }
+    }
+    d.prefixes.push((prefix, realm))
 }
 
 /// Where the at-rule at the cursor has its `;` or `{`.
@@ -148,10 +253,14 @@ pub fn imports(sheet: Sheet) -> Vec<str> {
             d.at += 1
             continue
         }
+        let end = rule_end(d)
         if t.kind != .At || !(t.word is .Charset | .Import | .Layer) {
-            break
+            if counts(mut d, end) {
+                break
+            }
+            skip_statement(mut d, end)
+            continue
         }
-        let end = statement_end(d)
         if end < d.end && d.toks[end.to_u64()].kind == .Open {
             break
         }
@@ -334,21 +443,48 @@ priv fn style_rule(mut d: Db, s: Scope) {
     leave(mut d, w)
 }
 
-/// The prelude of `@container`: a name, then what `Asked` answers.
+/// The prelude of `@container`: names, each with what `Asked` answers.
 priv fn container_query(mut d: Db, outer: u32) -> u32 {
+    let first = NONE
+    let last = NONE
+    let old = d.end
+    loop {
+        d.end = until(d, d.at, old, .Comma)
+        let i = one_container(mut d, outer)
+        if first == NONE {
+            first = i
+        } else {
+            d.queries[last.to_u64()].other = i
+        }
+        last = i
+        d.at = d.end
+        d.end = old
+        if !eat_comma(mut d) {
+            break first
+        }
+    }
+}
+priv fn one_container(mut d: Db, outer: u32) -> u32 {
     let name = NONE
     let t = peek(d)
-    if t.kind == .Ident && !(t.word is .Not | .None | .And | .Or) {
+    if !done(d) && t.kind == .Ident && !(t.word is .Not | .None | .And | .Or) {
         name = intern_tok(mut d, t)
         d.at += 1
     }
-    let tall = false
-    for i in d.at..d.end {
+    let q = Query { outer, name, from: d.at, to: d.end, sized: false, tall: false, styled: false, other: NONE }
+    let i = d.at
+    while i < d.end {
         let k = d.toks[i.to_u64()]
-        tall = tall || (k.kind == .Ident && (k.word is .Height | .MinHeight | .MaxHeight | .BlockSize | .MinBlockSize | .MaxBlockSize | .AspectRatio | .MinAspectRatio | .MaxAspectRatio | .Orientation))
+        if k.kind == .Function {
+            q.styled = q.styled || k.word == .Style
+            i += k.skip + 1
+            continue
+        }
+        q.sized = q.sized || k.kind == .Colon || (k.kind == .Ident && !(k.word is .Not | .And | .Or))
+        q.tall = q.tall || (k.kind == .Ident && (k.word is .Height | .MinHeight | .MaxHeight | .BlockSize | .MinBlockSize | .MaxBlockSize | .AspectRatio | .MinAspectRatio | .MaxAspectRatio | .Orientation))
+        i += 1
     }
-    d.queries.push(Query { outer, name, from: d.at, to: d.end, tall })
-    d.at = d.end
+    d.queries.push(q)
     d.queries.len().to_u32() - 1
 }
 
@@ -389,6 +525,30 @@ priv fn at_rule(mut d: Db, s: Scope) {
                 d.end = old
                 let w = enter(mut d)
                 font_face(mut d)
+                leave(mut d, w)
+                return
+            }
+            .CounterStyle => {
+                let name = counter_name(mut d) catch { Bad {} => "" }
+                let ours = done(d) && !(name == "" || name == "decimal" || name == "disc" || name == "square" || name == "circle" || name == "disclosure-open" || name == "disclosure-closed")
+                d.at = stop
+                d.end = old
+                let w = enter(mut d)
+                if ours {
+                    counter_rule(mut d, name, s.layer)
+                }
+                leave(mut d, w)
+                return
+            }
+            .Keyframes | .WebkitKeyframes | .MozKeyframes | .OKeyframes => {
+                let name = animation_name(mut d) catch { Bad {} => .Nil }
+                let good = done(d)
+                d.at = stop
+                d.end = old
+                let w = enter(mut d)
+                if name is .Ident(i) && good {
+                    keyframes(mut d, i, s.layer)
+                }
                 leave(mut d, w)
                 return
             }
@@ -492,32 +652,49 @@ priv fn font_descriptor(mut d: Db, mut f: FontFace, w: W) fails { Bad } {
         }
         .FontWeight => {
             if kw_here(d) == .Auto {
-                f.weight_min = 1.0
-                f.weight_max = 1000.0
+                d.at += 1
+                f.weight_auto = true
                 return
             }
             let a = font_weight(mut d)?
             let b = if done(d) { a } else { font_weight(mut d)? }
             if a is .Num(x) && b is .Num(y) {
+                f.weight_auto = false
                 f.weight_min = std.f32.min(x, y)
                 f.weight_max = std.f32.max(x, y)
             }
         }
         .FontStretch | .FontWidth => {
+            if eat_kw(mut d, .Auto) {
+                f.stretch_auto = true
+                return
+            }
             let a = font_stretch(mut d)?
             let b = if done(d) { a } else { font_stretch(mut d)? }
             if a is .Num(x) && b is .Num(y) {
+                f.stretch_auto = false
                 f.stretch_min = std.f32.min(x, y)
                 f.stretch_max = std.f32.max(x, y)
             }
         }
         .FontStyle => {
-            f.slant = match take_kw(mut d) {
-                .Normal => .Normal
+            let w = take_kw(mut d)
+            let a: f32 = if w == .Normal { 0.0 } else { 14.0 }
+            let b = a
+            if w == .Oblique && !done(d) {
+                a = angle(mut d, true)?
+                b = if done(d) { a } else { angle(mut d, true)? }
+            }
+            f.slope_auto = w == .Auto
+            f.slant = match w {
+                .Normal | .Auto => .Normal
                 .Italic => .Italic
                 .Oblique => .Oblique
                 _ => fail Bad {}
             }
+            if w == .Auto { return }
+            f.slope_min = std.f32.min(a, b)
+            f.slope_max = std.f32.max(a, b)
         }
         .UnicodeRange => { f.ranges = unicode_ranges(d)? }
         .FontFeatureSettings => { f.features = settings_of(d, tag_list(mut d, true)?) }

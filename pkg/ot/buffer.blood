@@ -1,0 +1,576 @@
+namespace ot
+
+pub const LTR: u32 = 4
+pub const RTL: u32 = 5
+pub const TTB: u32 = 6
+pub const BTT: u32 = 7
+
+@inline(always)
+priv fn horizontal(dir: u32) -> bool { dir < 6 }
+@inline(always)
+priv fn backward(dir: u32) -> bool { (dir & 1) == 1 }
+
+/// How clusters are merged, as in HarfBuzz.
+pub const MONOTONE_GRAPHEMES: u32 = 0
+pub const MONOTONE_CHARACTERS: u32 = 1
+pub const CHARACTERS: u32 = 2
+pub const GRAPHEMES: u32 = 3
+
+/// Buffer flags, as in HarfBuzz.
+pub const BOT: u32 = 1
+pub const EOT: u32 = 2
+pub const PRESERVE_DEFAULT_IGNORABLES: u32 = 4
+pub const REMOVE_DEFAULT_IGNORABLES: u32 = 8
+pub const DO_NOT_INSERT_DOTTED_CIRCLE: u32 = 16
+pub const PRODUCE_UNSAFE_TO_CONCAT: u32 = 64
+pub const PRODUCE_SAFE_TO_INSERT_TATWEEL: u32 = 128
+
+/// Bits of `Shaped.flags`.
+pub const UNSAFE_TO_BREAK: u32 = 1
+pub const UNSAFE_TO_CONCAT: u32 = 2
+pub const SAFE_TO_INSERT_TATWEEL: u32 = 4
+priv const GLYPH_FLAGS: u32 = 7
+
+priv const S_FRACTION_SLASH: u32 = 1
+priv const S_IGNORABLES: u32 = 2
+priv const S_SPACE_FALLBACK: u32 = 4
+priv const S_ATTACHMENT: u32 = 8
+priv const S_CGJ: u32 = 0x10
+priv const S_BROKEN_SYLLABLE: u32 = 0x20
+priv const S_VS_FALLBACK: u32 = 0x40
+priv const S_CONTINUATIONS: u32 = 0x80
+priv const S_SHAPER0: u32 = 0x0100_0000
+
+@derive(Copy)
+struct Info {
+    /// A character, then a glyph.
+    id: u32
+    mask: u32
+    cluster: u32
+    /// GDEF class and what substitution did. While normalizing: the glyph of the character.
+    props: u16
+    /// Ligature id and component.
+    lig: u8
+    syl: u8
+    /// General category, combining class and default-ignorable bits.
+    uni: u16
+    /// For the script shapers.
+    cat: u8
+    pos: u8
+}
+
+@derive(Copy)
+struct Pos {
+    xa: i32
+    ya: i32
+    xo: i32
+    yo: i32
+    chain: i16
+    kind: u8
+}
+
+priv const NO_INFO: Info = Info { id: 0, mask: 0, cluster: 0, props: 0, lig: 0, syl: 0, uni: 0, cat: 0, pos: 0 }
+priv const NO_POS: Pos = Pos { xa: 0, ya: 0, xo: 0, yo: 0, chain: 0, kind: 0 }
+
+/// The glyph run while it is shaped. A substitution pass reads `info` at `idx` and writes the output,
+/// which stays in the front of `info` for as long as it is no longer than what has been read.
+struct Buffer {
+    info: Vec<Info>
+    out: Vec<Info>
+    pos: Vec<Pos>
+    len: u64
+    idx: u64
+    out_len: u64
+    have_out: bool
+    /// The output is in `out`, not in `info`.
+    apart: bool
+    ok: bool
+    ops: i64
+    max_len: u64
+    dir: u32
+    script: u32
+    level: u32
+    flags: u32
+    scratch: u32
+    serial: u8
+    random: u32
+    digest: Digest
+    /// Characters before the text, nearest first, and after it.
+    pre: [u32; 5]
+    npre: u64
+    post: [u32; 5]
+    npost: u64
+    /// The places `cut_syllables` reads.
+    order: Vec<u32>
+}
+
+fn Buffer.new() -> Buffer {
+    Buffer {
+        info: [], out: [], pos: [], len: 0, idx: 0, out_len: 0, have_out: false, apart: false, ok: true,
+        ops: 0, max_len: 0, dir: LTR, script: 0, level: 0, flags: 0, scratch: 0, serial: 0, random: 1,
+        digest: EMPTY_DIGEST, pre: [0, 0, 0, 0, 0], npre: 0, post: [0, 0, 0, 0, 0], npost: 0, order: [],
+    }
+}
+fn Buffer.clear(mut b: Buffer) {
+    b.len = 0
+    b.idx = 0
+    b.out_len = 0
+    b.have_out = false
+    b.apart = false
+    b.ok = true
+    b.scratch = 0
+    b.serial = 0
+    b.random = 1
+    b.npre = 0
+    b.npost = 0
+}
+
+@cold
+fn Buffer.enlarge(mut b: Buffer, n: u64) -> bool {
+    if n > b.max_len { b.ok = false; return false }
+    let want = std.num.max(n, b.info.len() + (b.info.len() >> 1) + 32)
+    while b.info.len() < want { b.info.push(NO_INFO) }
+    while b.out.len() < want { b.out.push(NO_INFO) }
+    true
+}
+@inline(always)
+fn Buffer.ensure(mut b: Buffer, n: u64) -> bool {
+    if n <= b.info.len() && n <= b.out.len() { return true }
+    b.enlarge(n)
+}
+fn Buffer.add(mut b: Buffer, cp: u32, cluster: u32) {
+    if !b.ensure(b.len + 1) { return }
+    b.info[b.len] = Info { id: cp, cluster, ..NO_INFO }
+    b.len += 1
+}
+
+@inline(always)
+fn Buffer.cur(b: Buffer) -> Info { b.info[b.idx] }
+@inline(always)
+fn Buffer.out_at(b: Buffer, i: u64) -> Info { if b.apart { b.out[i] } else { b.info[i] } }
+@inline(always)
+fn Buffer.set_out(mut b: Buffer, i: u64, v: Info) { if b.apart { b.out[i] = v } else { b.info[i] = v } }
+@inline(always)
+fn Buffer.back_len(b: Buffer) -> u64 { if b.have_out { b.out_len } else { b.idx } }
+@inline(always)
+fn Buffer.ahead_len(b: Buffer) -> u64 { b.len - b.idx }
+
+/// Room for `n_out` more glyphs of output when `n_in` more of the input are used up.
+fn Buffer.room(mut b: Buffer, n_in: u64, n_out: u64) -> bool {
+    if !b.ensure(b.out_len + n_out) { return false }
+    if !b.apart && b.out_len + n_out > b.idx + n_in {
+        b.apart = true
+        if b.out_len > 0 { std.slice.copy_from(mut b.out.slice_mut(0, b.out_len), b.info.view_of()[0..b.out_len]) }
+    }
+    true
+}
+
+fn Buffer.clear_output(mut b: Buffer) {
+    b.have_out = true
+    b.apart = false
+    b.idx = 0
+    b.out_len = 0
+}
+fn Buffer.clear_positions(mut b: Buffer) {
+    b.have_out = false
+    b.apart = false
+    b.out_len = 0
+    b.pos.clear()
+    for _ in 0..b.len { b.pos.push(NO_POS) }
+}
+fn Buffer.sync(mut b: Buffer) -> bool {
+    let ok = b.ok && b.next_n(b.len - b.idx)
+    if ok {
+        if b.apart { std.mem.swap(mut b.info, mut b.out) }
+        b.len = b.out_len
+    }
+    b.have_out = false
+    b.apart = false
+    b.out_len = 0
+    b.idx = 0
+    ok
+}
+
+/// Puts the glyph at `idx` out and goes on.
+@inline(always)
+fn Buffer.next(mut b: Buffer) {
+    if b.have_out {
+        if b.apart {
+            if !b.ensure(b.out_len + 1) { return }
+            b.out[b.out_len] = b.info[b.idx]
+        } else if b.out_len != b.idx {
+            b.info[b.out_len] = b.info[b.idx]
+        }
+        b.out_len += 1
+    }
+    b.idx += 1
+}
+fn Buffer.next_n(mut b: Buffer, n: u64) -> bool {
+    if b.have_out {
+        if b.apart {
+            if !b.ensure(b.out_len + n) { return false }
+            if n > 0 { std.slice.copy_from(mut b.out.slice_mut(b.out_len, b.out_len + n), b.info.view_of()[b.idx..b.idx + n]) }
+        } else if b.out_len != b.idx && n > 0 {
+            b.info.copy_within(b.out_len, b.idx, n)
+        }
+        b.out_len += n
+    }
+    b.idx += n
+    true
+}
+
+/// Moves the cursor to a place in the output, taking glyphs back from it when that is behind.
+fn Buffer.move_to(mut b: Buffer, i: u64) -> bool {
+    if !b.have_out {
+        b.idx = std.num.min(i, b.len)
+        return true
+    }
+    if !b.ok || i > b.out_len + (b.len - b.idx) { return false }
+    if b.out_len < i {
+        let n = i - b.out_len
+        if !b.room(n, n) { return false }
+        b.ops -= n.to_i64()
+        if b.ops < 0 { b.ok = false; return false }
+        return b.next_n(n)
+    }
+    if b.out_len > i {
+        let n = b.out_len - i
+        if b.idx < n && !b.shift_forward(n - b.idx) { return false }
+        b.ops -= n.to_i64()
+        if b.ops < 0 { b.ok = false; return false }
+        b.idx -= n
+        b.out_len -= n
+        if b.apart {
+            std.slice.copy_from(mut b.info.slice_mut(b.idx, b.idx + n), b.out.view_of()[b.out_len..b.out_len + n])
+        } else if b.idx != b.out_len {
+            b.info.copy_within(b.idx, b.out_len, n)
+        }
+    }
+    true
+}
+fn Buffer.shift_forward(mut b: Buffer, n: u64) -> bool {
+    if !b.ensure(b.len + n) { return false }
+    let rest = b.len - b.idx
+    b.ops -= rest.to_i64()
+    if b.ops < 0 { b.ok = false; return false }
+    if rest > 0 { b.info.copy_within(b.idx + n, b.idx, rest) }
+    b.len += n
+    b.idx += n
+    true
+}
+
+/// Puts out `g` in place of the glyph at `idx`.
+@inline
+fn Buffer.replace_glyph(mut b: Buffer, g: u32) {
+    if b.have_out {
+        if b.apart || b.out_len != b.idx {
+            if !b.ensure(b.out_len + 1) { return }
+            let i = b.info[b.idx]
+            i.id = g
+            b.set_out(b.out_len, i)
+        } else {
+            b.info[b.idx].id = g
+        }
+        b.out_len += 1
+    } else {
+        b.info[b.idx].id = g
+    }
+    b.idx += 1
+}
+/// Puts out a copy of the glyph at `idx` as `g`, without going on.
+fn Buffer.output_glyph(mut b: Buffer, g: u32) {
+    if !b.room(0, 1) { return }
+    let i = if b.idx < b.len { b.info[b.idx] } else if b.out_len > 0 { b.out_at(b.out_len - 1) } else { NO_INFO }
+    i.id = g
+    b.set_out(b.out_len, i)
+    b.out_len += 1
+}
+fn Buffer.output_info(mut b: Buffer, i: Info) {
+    if !b.room(0, 1) { return }
+    b.set_out(b.out_len, i)
+    b.out_len += 1
+}
+/// `n_in` glyphs become the characters `ids`.
+fn Buffer.replace_glyphs(mut b: Buffer, n_in: u64, ids: [u32]) {
+    if !b.room(n_in, ids.len()) { return }
+    b.merge_clusters(b.idx, b.idx + n_in)
+    let orig = if b.idx < b.len { b.info[b.idx] } else if b.out_len > 0 { b.out_at(b.out_len - 1) } else { NO_INFO }
+    for g in ids {
+        orig.id = g
+        b.set_out(b.out_len, orig)
+        b.out_len += 1
+    }
+    b.idx += n_in
+}
+
+fn Buffer.reverse_range(mut b: Buffer, from: u64, to: u64) {
+    let i = from
+    let j = to
+    let positions = b.pos.len() >= to
+    while i + 1 < j {
+        j -= 1
+        let a = b.info[i]
+        b.info[i] = b.info[j]
+        b.info[j] = a
+        if positions {
+            let p = b.pos[i]
+            b.pos[i] = b.pos[j]
+            b.pos[j] = p
+        }
+        i += 1
+    }
+}
+fn Buffer.reverse(mut b: Buffer) { b.reverse_range(0, b.len) }
+/// Turns the text around but keeps every grapheme's characters in order.
+fn Buffer.reverse_graphemes(mut b: Buffer) {
+    let merge = b.level == MONOTONE_CHARACTERS
+    let start: u64 = 0
+    let i: u64 = 1
+    if b.len == 0 { return }
+    b.pos.clear()
+    while i <= b.len {
+        if i == b.len || (b.info[i].uni & U_CONTINUATION) == 0 {
+            if merge { b.merge_clusters(start, i) }
+            b.reverse_range(start, i)
+            start = i
+        }
+        i += 1
+    }
+    b.reverse()
+}
+
+priv fn monotone(level: u32) -> bool { level < 2 }
+priv fn graphemes(level: u32) -> bool { level == 0 || level == 3 }
+
+@inline
+priv fn set_cluster(mut i: Info, cluster: u32, mask: u32) {
+    if i.cluster != cluster { i.mask = (i.mask & ~GLYPH_FLAGS) | (mask & GLYPH_FLAGS) }
+    i.cluster = cluster
+}
+
+fn Buffer.merge_clusters(mut b: Buffer, start: u64, end: u64) {
+    if end < start + 2 { return }
+    if !monotone(b.level) { b.unsafe_to_break(start, end); return }
+    b.merge(start, end)
+}
+fn Buffer.merge_grapheme_clusters(mut b: Buffer, start: u64, end: u64) {
+    if end < start + 2 { return }
+    if !graphemes(b.level) { b.unsafe_to_break(start, end); return }
+    b.merge(start, end)
+}
+fn Buffer.merge(mut b: Buffer, from: u64, to: u64) {
+    let start = from
+    let end = std.num.min(to, b.len)
+    if start >= end { return }
+    b.ops -= (end - start).to_i64()
+    if b.ops < 0 { b.ok = false }
+    let cluster = b.info[start].cluster
+    for i in start + 1..end { cluster = std.num.min(cluster, b.info[i].cluster) }
+    if cluster != b.info[end - 1].cluster {
+        while end < b.len && b.info[end - 1].cluster == b.info[end].cluster { end += 1 }
+    }
+    if cluster != b.info[start].cluster {
+        while b.idx < start && b.info[start - 1].cluster == b.info[start].cluster { start -= 1 }
+    }
+    let was = b.info[start].cluster
+    if b.idx == start && was != cluster {
+        let i = b.out_len
+        while i > 0 && b.out_at(i - 1).cluster == was {
+            if b.apart { set_cluster(mut b.out[i - 1], cluster, 0) } else { set_cluster(mut b.info[i - 1], cluster, 0) }
+            i -= 1
+        }
+    }
+    for i in start..end { set_cluster(mut b.info[i], cluster, 0) }
+}
+fn Buffer.merge_out_clusters(mut b: Buffer, start: u64, end: u64) {
+    if end >= start + 2 && monotone(b.level) && end <= b.out_len { b.merge_out(start, end) }
+}
+fn Buffer.merge_out(mut b: Buffer, from: u64, to: u64) {
+    let start = from
+    let end = to
+    b.ops -= (end - start).to_i64()
+    if b.ops < 0 { b.ok = false }
+    let cluster = b.out_at(start).cluster
+    for i in start + 1..end { cluster = std.num.min(cluster, b.out_at(i).cluster) }
+    while start > 0 && b.out_at(start - 1).cluster == b.out_at(start).cluster { start -= 1 }
+    while end < b.out_len && b.out_at(end - 1).cluster == b.out_at(end).cluster { end += 1 }
+    if end == b.out_len {
+        let last = b.out_at(end - 1).cluster
+        let i = b.idx
+        while i < b.len && b.info[i].cluster == last {
+            set_cluster(mut b.info[i], cluster, 0)
+            i += 1
+        }
+    }
+    for i in start..end {
+        if b.apart { set_cluster(mut b.out[i], cluster, 0) } else { set_cluster(mut b.info[i], cluster, 0) }
+    }
+}
+
+/// Drops the glyph at `idx`; its cluster goes to a neighbour.
+fn Buffer.delete_glyph(mut b: Buffer) {
+    let cur = b.info[b.idx]
+    let cluster = cur.cluster
+    if (b.idx + 1 < b.len && cluster == b.info[b.idx + 1].cluster) || (b.out_len > 0 && cluster == b.out_at(b.out_len - 1).cluster) {
+        b.idx += 1
+        return
+    }
+    if b.out_len > 0 {
+        let old = b.out_at(b.out_len - 1).cluster
+        if cluster < old {
+            let i = b.out_len
+            while i > 0 && b.out_at(i - 1).cluster == old {
+                if b.apart { set_cluster(mut b.out[i - 1], cluster, cur.mask) } else { set_cluster(mut b.info[i - 1], cluster, cur.mask) }
+                i -= 1
+            }
+        }
+    } else if b.idx + 1 < b.len {
+        b.merge_clusters(b.idx, b.idx + 2)
+    }
+    b.idx += 1
+}
+priv const DROP_IGNORABLE: u32 = 0
+priv const DROP_AAT_DELETED: u32 = 1
+fn Buffer.delete_glyphs(mut b: Buffer, which: u32) {
+    let j: u64 = 0
+    let n = b.len
+    for i in 0..n {
+        let g = b.info[i]
+        let drop = if which == DROP_IGNORABLE { is_ignorable(g) } else { is_aat_deleted(g) }
+        if drop {
+            if i + 1 < n && g.cluster == b.info[i + 1].cluster { continue }
+            if j > 0 {
+                let old = b.info[j - 1].cluster
+                if g.cluster < old {
+                    let k = j
+                    while k > 0 && b.info[k - 1].cluster == old { set_cluster(mut b.info[k - 1], g.cluster, g.mask); k -= 1 }
+                }
+                continue
+            }
+            if i + 1 < n { b.merge_clusters(i, i + 2) }
+            continue
+        }
+        if j != i {
+            b.info[j] = b.info[i]
+            if i < b.pos.len() { b.pos[j] = b.pos[i] }
+        }
+        j += 1
+    }
+    b.len = j
+}
+
+fn Buffer.set_masks(mut b: Buffer, value: u32, mask: u32, start: u32, end: u32) {
+    if mask == 0 { return }
+    let v = value & mask
+    for i in 0..b.len {
+        let c = b.info[i].cluster
+        if (start == 0 && end == NONE) || (start <= c && c < end) { b.info[i].mask = (b.info[i].mask & ~mask) | v }
+    }
+}
+
+fn Buffer.min_cluster(b: Buffer, out: bool, start: u64, end: u64, so_far: u32) -> u32 {
+    if start >= end { return so_far }
+    let c = so_far
+    if b.level == CHARACTERS {
+        for i in start..end { c = std.num.min(c, if out { b.out_at(i).cluster } else { b.info[i].cluster }) }
+        return c
+    }
+    if out {
+        std.num.min(c, std.num.min(b.out_at(start).cluster, b.out_at(end - 1).cluster))
+    } else {
+        std.num.min(c, std.num.min(b.info[start].cluster, b.info[end - 1].cluster))
+    }
+}
+@inline(always)
+fn Buffer.cluster_at(b: Buffer, out: bool, i: u64) -> u32 { if out { b.out[i].cluster } else { b.info[i].cluster } }
+fn Buffer.flag_others(mut b: Buffer, out: bool, start: u64, end: u64, cluster: u32, mask: u32) {
+    if start >= end { return }
+    b.ops -= (end - start).to_i64()
+    if b.ops < 0 { b.ok = false }
+    let in_out = out && b.apart
+    // At a cluster that ends or starts the run, look only as far as the others go, as HarfBuzz does;
+    // it shows where clusters are not in order.
+    let from = start
+    let to = end
+    if b.level == GRAPHEMES {
+        if b.cluster_at(in_out, start) == cluster {
+            while from < to && b.cluster_at(in_out, to - 1) != cluster { to -= 1 }
+            from = to
+            to = end
+        } else if b.cluster_at(in_out, end - 1) == cluster {
+            while from < to && b.cluster_at(in_out, from) != cluster { from += 1 }
+            to = from
+            from = start
+        }
+    }
+    for i in from..to {
+        if b.cluster_at(in_out, i) != cluster { if in_out { b.out[i].mask |= mask } else { b.info[i].mask |= mask } }
+    }
+}
+fn Buffer.set_flags(mut b: Buffer, mask: u32, start: u64, to: u64, interior: bool, from_out: bool) {
+    // A run that ends before it starts is left alone too: HarfBuzz subtracts and wraps.
+    if to != NIL && (to < start || to - start > 255) { return }
+    let end = std.num.min(to, b.len)
+    if !from_out || !b.have_out {
+        if interior {
+            if end < start + 2 { return }
+            let c = b.min_cluster(false, start, end, NONE)
+            b.flag_others(false, start, end, c, mask)
+        } else {
+            for i in start..end { b.info[i].mask |= mask }
+        }
+        return
+    }
+    if interior {
+        let c = b.min_cluster(true, start, b.out_len, b.min_cluster(false, b.idx, end, NONE))
+        b.flag_others(true, start, b.out_len, c, mask)
+        b.flag_others(false, b.idx, end, c, mask)
+        return
+    }
+    for i in start..b.out_len { if b.apart { b.out[i].mask |= mask } else { b.info[i].mask |= mask } }
+    for i in b.idx..end { b.info[i].mask |= mask }
+}
+fn Buffer.unsafe_to_break(mut b: Buffer, start: u64, end: u64) { b.set_flags(UNSAFE_TO_BREAK | UNSAFE_TO_CONCAT, start, end, true, false) }
+fn Buffer.unsafe_to_break_out(mut b: Buffer, start: u64, end: u64) { b.set_flags(UNSAFE_TO_BREAK | UNSAFE_TO_CONCAT, start, end, true, true) }
+@inline(always)
+fn Buffer.unsafe_to_concat(mut b: Buffer, start: u64, end: u64) {
+    if (b.flags & PRODUCE_UNSAFE_TO_CONCAT) != 0 { b.set_flags(UNSAFE_TO_CONCAT, start, end, false, false) }
+}
+@inline(always)
+fn Buffer.unsafe_to_concat_out(mut b: Buffer, start: u64, end: u64) {
+    if (b.flags & PRODUCE_UNSAFE_TO_CONCAT) != 0 { b.set_flags(UNSAFE_TO_CONCAT, start, end, false, true) }
+}
+fn Buffer.safe_to_insert_tatweel(mut b: Buffer, start: u64, end: u64) {
+    if (b.flags & PRODUCE_SAFE_TO_INSERT_TATWEEL) == 0 { b.unsafe_to_break(start, end); return }
+    b.set_flags(SAFE_TO_INSERT_TATWEEL, start, end, true, false)
+}
+
+/// The end of the run of glyphs from `start` that share its syllable.
+fn Buffer.next_syllable(b: Buffer, start: u64) -> u64 {
+    let end = std.num.min(b.len, start + 64)
+    let s = b.info[start].syl
+    let i = start + 1
+    while i < end && b.info[i].syl == s { i += 1 }
+    i
+}
+/// Stable sort of a range by `pos` or combining class, merging the clusters it moves things across.
+fn Buffer.sort_by_key(mut b: Buffer, start: u64, end: u64, by_class: bool) {
+    let i = start + 1
+    while i < end {
+        let j = i
+        let key = if by_class { combining_class(b.info[i]) } else { b.info[i].pos.to_u32() }
+        while j > start && (if by_class { combining_class(b.info[j - 1]) } else { b.info[j - 1].pos.to_u32() }) > key { j -= 1 }
+        if j < i {
+            b.merge_clusters(j, i + 1)
+            let t = b.info[i]
+            b.info.copy_within(j + 1, j, i - j)
+            b.info[j] = t
+        }
+        i += 1
+    }
+}
+fn Buffer.update_digest(mut b: Buffer) {
+    let d = EMPTY_DIGEST
+    for i in 0..b.len { d.add(b.info[i].id) }
+    b.digest = d
+}

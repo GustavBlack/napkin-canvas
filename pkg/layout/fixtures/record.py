@@ -57,12 +57,16 @@ def main():
             [CHROME, "--headless=new", "--disable-gpu", "--no-first-run", "--hide-scrollbars",
              "--allow-file-access-from-files", "--force-device-scale-factor=1", f"--user-data-dir={tmp}/profile",
              "--window-size=1920,1080", f"--virtual-time-budget={4000 + 400 * len(pages)}", "--dump-dom", host.as_uri()],
-            check=True, capture_output=True, text=True, timeout=300)
+            capture_output=True, text=True, timeout=300)  # its exit code is about shutting down, not the page
         m = re.search(r'<script type="application/json" id="__out">(.*?)</script>', r.stdout, re.S)
         if not m:
-            sys.exit("Chrome gave no boxes")
+            sys.exit(f"Chrome gave no boxes (exit {r.returncode})\n{r.stderr[-2000:]}")
+        got = json.loads(m.group(1))
+        missing = [p["name"] for p in pages if p["name"] not in got]
+        if missing:
+            sys.exit(f"Chrome gave no boxes for {', '.join(missing)}")
         (HERE / "boxes").mkdir(exist_ok=True)
-        for name, text in json.loads(m.group(1)).items():
+        for name, text in got.items():
             (HERE / "boxes" / f"{name}.txt").write_text(text, encoding="utf-8")
         print(f"{len(pages)} pages")
     finally:

@@ -1,0 +1,281 @@
+/// Cuts text into syllables, and what the shapers that work on them share. Khmer and Myanmar too.
+namespace ot
+
+/// A state machine over the categories in `Info.cat`, as Ragel made it for HarfBuzz.
+@derive(Copy)
+struct Cutter { start: u8, broken: u8, ops: [u8], keys: [u8], spans: [u8], offsets: [u16], indices: [u8], targets: [u8], eof: [u16] }
+
+/// Numbers the syllables: the kind in the lower four bits of `Info.syl`, a serial above. With `skip`
+/// only the places in `Buffer.order` are read, and what lies between goes with the syllable before.
+priv fn cut_syllables(mut b: Buffer, m: Cutter, skip: bool) {
+    let n = if skip { b.order.len() } else { b.len }
+    let cs = m.start.to_u64()
+    let ts: u64 = 0
+    let te: u64 = 0
+    let act: u8 = 0
+    let serial: u8 = 1
+    let p: u64 = 0
+    // Every pass either reads a glyph, or ends a syllable and goes back to where it ended.
+    while true {
+        let t: u64 = 0
+        if p < n {
+            if cs == m.start.to_u64() { ts = p }
+            let c = b.info[if skip { b.order[p].to_u64() } else { p }].cat
+            let span = m.spans[cs].to_u64()
+            let lo = m.keys[cs * 2]
+            let k = if span > 0 && lo <= c && c <= m.keys[cs * 2 + 1] { (c - lo).to_u64() } else { span }
+            t = m.indices[m.offsets[cs].to_u64() + k].to_u64()
+        } else {
+            let e = m.eof[cs].to_u64()
+            if e == 0 { return }
+            t = e - 1
+        }
+        cs = m.targets[t].to_u64()
+        let op = m.ops[t]
+        let kind = op & 15
+        match op >> 4 {
+            0 => { p += 1; continue },
+            1 => { te = p + 1; p += 1; continue },
+            6 => { te = p + 1; act = kind; p += 1; continue },
+            2 => te = p + 1,
+            3 => te = p,
+            5 => kind = act,
+            _ => {},
+        }
+        let from = if !skip { ts } else if ts < n { b.order[ts].to_u64() } else { b.len }
+        let to = if !skip { te } else if te < n { b.order[te].to_u64() } else { b.len }
+        for i in from..to { b.info[i].syl = (serial << 4) | kind }
+        serial = if serial == 15 { 1 } else { serial + 1 }
+        if kind == m.broken { b.scratch |= S_BROKEN_SYLLABLE }
+        if te <= ts && p >= n { return }
+        p = te
+    }
+}
+priv fn keep_syllables_whole(mut b: Buffer) {
+    let start: u64 = 0
+    while start < b.len {
+        let end = b.next_syllable(start)
+        b.unsafe_to_break(start, end)
+        start = end
+    }
+}
+
+/// Puts a dotted circle into broken syllables, after a `repha` when there is such a category.
+priv fn insert_dotted_circles(f: Face, mut e: Eng, broken: u8, cat: u8, repha: u8, pos: u8) -> bool {
+    if (e.b.flags & DO_NOT_INSERT_DOTTED_CIRCLE) != 0 || (e.b.scratch & S_BROKEN_SYLLABLE) == 0 { return false }
+    let g = e.glyph(f, 0x25cc)
+    if g == 0 { return false }
+    e.b.clear_output()
+    let last: u8 = 0
+    while e.b.idx < e.b.len && e.b.ok {
+        let c = e.b.cur()
+        if last != c.syl && (c.syl & 15) == broken {
+            last = c.syl
+            if repha != 0 {
+                while e.b.idx < e.b.len && e.b.ok && e.b.cur().syl == last && e.b.cur().cat == repha { e.b.next() }
+            }
+            e.b.output_info(Info { id: g, cluster: c.cluster, mask: c.mask, syl: c.syl, cat, pos, ..NO_INFO })
+        } else {
+            e.b.next()
+        }
+    }
+    let _ = e.b.sync()
+    true
+}
+
+/// Parts a vowel letter and a vowel sign that together look like another letter.
+priv fn vowel_constraints(mut b: Buffer) {
+    if (b.flags & DO_NOT_INSERT_DOTTED_CIRCLE) != 0 { return }
+    let from: u64 = 0
+    let n = VOWEL_CONSTRAINTS.len() / 4
+    while from < n && VOWEL_CONSTRAINTS[from * 4] != b.script { from += 1 }
+    if from == n { return }
+    let end = from
+    while end < n && VOWEL_CONSTRAINTS[end * 4] == b.script { end += 1 }
+    let any = false
+    for i in 1..b.len { if vowel_rule(b, from, end, i - 1) != 0 { any = true; break } }
+    if !any { return }
+    b.clear_output()
+    let count = b.len
+    while b.idx + 1 < count && b.ok {
+        let k = vowel_rule(b, from, end, b.idx)
+        if k == 2 { b.next() }
+        b.next()
+        if k != 0 {
+            b.output_glyph(0x25cc)
+            if b.out_len > 0 {
+                let i = b.out_at(b.out_len - 1)
+                i.uni &= ~U_CONTINUATION
+                b.set_out(b.out_len - 1, i)
+            }
+            b.next()
+        }
+    }
+    let _ = b.sync()
+}
+/// How many letters stay before the circle, 0 for no circle.
+priv fn vowel_rule(b: Buffer, from: u64, end: u64, at: u64) -> u64 {
+    let u = b.info[at].id
+    for r in from..end {
+        if VOWEL_CONSTRAINTS[r * 4 + 1] != u || VOWEL_CONSTRAINTS[r * 4 + 2] != b.info[at + 1].id { continue }
+        let third = VOWEL_CONSTRAINTS[r * 4 + 3]
+        if third == 0 { return 1 }
+        if at + 2 < b.len && b.info[at + 2].id == third { return 2 }
+    }
+    0
+}
+
+/// The bit of a category or position; those past 31 have none.
+@inline(always)
+priv fn flag_of(c: u8) -> u32 { if c < 32 { 1u32 << c.to_u32() } else { 0 } }
+@inline(always)
+priv fn cat_in(i: Info, set: u32) -> bool { (i.props & LIGATED) == 0 && (flag_of(i.cat) & set) != 0 }
+
+/// Moves the glyph at `from` to `to`, on either side of it.
+fn Buffer.shift(mut b: Buffer, from: u64, to: u64) {
+    let i = b.info[from]
+    if from < to { b.info.copy_within(from, from + 1, to - from) } else if to < from { b.info.copy_within(to + 1, to, from - to) }
+    b.info[to] = i
+}
+/// Turns a run of left matras around, but keeps what belongs to each after it.
+fn Buffer.flip_matras(mut b: Buffer, first: u64, last: u64, matras: u32) {
+    b.reverse_range(first, last + 1)
+    let i = first
+    for j in first..last + 1 {
+        if (flag_of(b.info[j].cat) & matras) != 0 { b.reverse_range(i, j + 1); i = j + 1 }
+    }
+}
+
+// ---- Khmer
+
+priv const KH_PREF: u64 = 0
+priv const KH_CFAR: u64 = 1
+priv const KH_POST: u64 = 2
+
+priv fn khmer_features(mut w: Wishes) {
+    w.pause(0, P_KHMER_SYLLABLES)
+    w.pause(0, P_KHMER_REORDER)
+    w.enable(0x6c6f636c, F_SYLLABLE)
+    w.enable(0x63636d70, F_SYLLABLE)
+    for t in [0x70726566u32, 0x626c7766, 0x61627666, 0x70737466, 0x63666172] { w.add(t, F_MANUAL_JOINERS | F_SYLLABLE, 1) }
+    w.pause(0, P_CLEAR_SYLLABLES)
+    for t in [0x70726573u32, 0x61627673, 0x626c7773, 0x70737473] { w.enable(t, F_MANUAL_JOINERS) }
+}
+priv fn prepare_khmer(mut p: Plan) {
+    p.masks[KH_PREF] = p.one_mask(0x70726566)
+    p.masks[KH_CFAR] = p.one_mask(0x63666172)
+    p.masks[KH_POST] = p.one_mask(0x626c7766) | p.one_mask(0x61627666) | p.one_mask(0x70737466)
+}
+priv fn split_khmer(u: u32) -> Option<(u32, u32)> {
+    match u { 0x17be | 0x17bf | 0x17c0 | 0x17c4 | 0x17c5 => .Some((0x17c1, u)), _ => decompose_char(u) }
+}
+priv fn khmer_masks(mut b: Buffer) { for i in 0..b.len { b.info[i].cat = indic_cat(b.info[i].id) } }
+priv fn khmer_syllables(mut b: Buffer) {
+    cut_syllables(mut b, Cutter {
+        start: KHMER_START, broken: KHMER_BROKEN_CLUSTER, ops: KHMER_OPS, keys: KHMER_KEYS, spans: KHMER_SPANS, offsets: KHMER_OFFSETS,
+        indices: KHMER_INDICES, targets: KHMER_TARGETS, eof: KHMER_EOF,
+    }, false)
+    keep_syllables_whole(mut b)
+}
+priv fn khmer_reorder(f: Face, p: Plan, mut e: Eng) -> bool {
+    let added = insert_dotted_circles(f, mut e, KHMER_BROKEN_CLUSTER, KC_DOTTEDCIRCLE, 0, 0)
+    let start: u64 = 0
+    while start < e.b.len {
+        let end = e.b.next_syllable(start)
+        if (e.b.info[start].syl & 15) != KHMER_NON_KHMER_CLUSTER { reorder_khmer(p, mut e.b, start, end) }
+        start = end
+    }
+    added
+}
+priv fn reorder_khmer(p: Plan, mut b: Buffer, start: u64, end: u64) {
+    for i in start + 1..end { b.info[i].mask |= p.masks[KH_POST] }
+    let coengs: u32 = 0
+    for i in start + 1..end {
+        let c = b.info[i].cat
+        if c == KC_H && coengs <= 2 && i + 1 < end {
+            coengs += 1
+            if b.info[i + 1].cat != KC_RA { continue }
+            // Coeng and Ro go to the front.
+            b.info[i].mask |= p.masks[KH_PREF]
+            b.info[i + 1].mask |= p.masks[KH_PREF]
+            b.merge_clusters(start, i + 2)
+            b.shift(i, start)
+            b.shift(i + 1, start + 1)
+            for j in i + 2..end { b.info[j].mask |= p.masks[KH_CFAR] }
+            coengs = 2
+        } else if c == KC_VPRE {
+            b.merge_clusters(start, i + 1)
+            b.shift(i, start)
+        }
+    }
+}
+
+// ---- Myanmar
+
+priv fn myanmar_features(mut w: Wishes) {
+    w.pause(0, P_MYANMAR_SYLLABLES)
+    w.enable(0x6c6f636c, F_SYLLABLE)
+    w.enable(0x63636d70, F_SYLLABLE)
+    w.pause(0, P_MYANMAR_REORDER)
+    for t in [0x72706866u32, 0x70726566, 0x626c7766, 0x70737466] {
+        w.enable(t, F_MANUAL_ZWJ | F_SYLLABLE)
+        w.pause(0, 0)
+    }
+    w.pause(0, P_CLEAR_SYLLABLES)
+    for t in [0x70726573u32, 0x61627673, 0x626c7773, 0x70737473] { w.enable(t, F_MANUAL_ZWJ) }
+}
+priv fn myanmar_masks(mut b: Buffer) { for i in 0..b.len { b.info[i].cat = indic_cat(b.info[i].id) } }
+priv fn myanmar_syllables(mut b: Buffer) {
+    cut_syllables(mut b, Cutter {
+        start: MYANMAR_START, broken: MYANMAR_BROKEN_CLUSTER, ops: MYANMAR_OPS, keys: MYANMAR_KEYS, spans: MYANMAR_SPANS, offsets: MYANMAR_OFFSETS,
+        indices: MYANMAR_INDICES, targets: MYANMAR_TARGETS, eof: MYANMAR_EOF,
+    }, false)
+    keep_syllables_whole(mut b)
+}
+priv fn myanmar_reorder(f: Face, mut e: Eng) -> bool {
+    let added = insert_dotted_circles(f, mut e, MYANMAR_BROKEN_CLUSTER, MC_DOTTEDCIRCLE, 0, 0)
+    let start: u64 = 0
+    while start < e.b.len {
+        let end = e.b.next_syllable(start)
+        if (e.b.info[start].syl & 15) != MYANMAR_NON_MYANMAR_CLUSTER { reorder_myanmar(mut e.b, start, end) }
+        start = end
+    }
+    added
+}
+priv fn reorder_myanmar(mut b: Buffer, start: u64, end: u64) {
+    let consonants = flag_of(MC_C) | flag_of(MC_CS) | flag_of(MC_RA) | flag_of(MC_IV) | flag_of(MC_GB) | flag_of(MC_DOTTEDCIRCLE)
+    let reph = start + 3 <= end && b.info[start].cat == MC_RA && b.info[start + 1].cat == MC_AS && b.info[start + 2].cat == MC_H
+    let base = start
+    for i in (if reph { start + 3 } else { start })..end { if cat_in(b.info[i], consonants) { base = i; break } }
+    let i = start
+    if reph { while i < start + 3 { b.info[i].pos = POS_AFTER_MAIN; i += 1 } }
+    while i < base { b.info[i].pos = POS_PRE_C; i += 1 }
+    if i < end { b.info[i].pos = POS_BASE_C; i += 1 }
+    let pos = POS_AFTER_MAIN
+    while i < end {
+        let c = b.info[i].cat
+        let own = pos
+        if c == MC_MR {
+            own = POS_PRE_C
+        } else if c == MC_VPRE {
+            own = POS_PRE_M
+        } else if c == MC_VS {
+            own = b.info[i - 1].pos
+        } else if pos == POS_AFTER_MAIN && c == MC_VBLW {
+            pos = POS_BELOW_C
+            own = pos
+        } else if pos == POS_BELOW_C && c == MC_A {
+            own = POS_BEFORE_SUB
+        } else if pos == POS_BELOW_C && c != MC_VBLW {
+            pos = POS_AFTER_SUB
+            own = pos
+        }
+        b.info[i].pos = own
+        i += 1
+    }
+    b.sort_by_key(start, end, false)
+    let first = end
+    let last = end
+    for k in start..end { if b.info[k].pos == POS_PRE_M { if first == end { first = k }; last = k } }
+    if first < last { b.flip_matras(first, last, flag_of(MC_VPRE)) }
+}

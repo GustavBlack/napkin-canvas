@@ -45,7 +45,7 @@ def prepare(folder):
         return print("already prepared")
     n = 0
     roots = "|".join(p.name for p in folder.iterdir() if p.is_dir() and not p.name.startswith("."))
-    absolute = re.compile(r"""((?:href|src|data)\s*=\s*["']?|url\(\s*["']?|@import\s+["'])/(?=(?:%s)/)""" % roots)
+    absolute = re.compile(r"""((?:href|src|srcset|data)\s*=\s*["']?|url\(\s*["']?|@import\s+["'])/(?=(?:%s)/)""" % roots)
     for f in folder.rglob("*"):
         if f.suffix not in PAGES + (".css", ".svg") or not f.is_file() or f.is_symlink():
             continue
@@ -198,6 +198,8 @@ def survive(o):
             print("FAIL", name, r)
     slow = sorted(((r[2] / 2000, n) for n, r in got.items() if isinstance(r, tuple)), reverse=True)
     print("slowest:", *(f"{ms:.0f} ms {n}" for ms, n in slow[:15]), sep="\n  ")
+    refused = [n for n, r in got.items() if isinstance(r, tuple) and r[0] == 999]
+    print("refused, with an error and no picture:", *refused, sep="\n  ")
     drawn = sum(isinstance(r, tuple) and r[0] != 999 for r in got.values())
     unsteady = [n for n, r in got.items() if isinstance(r, tuple) and r[0] not in (0, 999)]
     print(f"{drawn} of {len(pages)} pages drawn; {len(unsteady)} not the same twice", *unsteady[:10])

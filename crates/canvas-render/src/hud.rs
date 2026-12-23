@@ -383,18 +383,31 @@ pub(crate) fn draw_panel(canvas: &Canvas, theme: &Theme, r: SkRect, radius: f32)
     canvas.draw_rrect(rr, &stroke(c4(theme.hud_border), 1.0));
 }
 
-/// The logo mark, `size` px square, with its top left corner at `(x, y)`.
+/// The logo mark, `size` px square, with its top left corner at `(x, y)`: an N and a full
+/// stop in red marker on a paper napkin. The app icon (`packaging/macos/icon.svg`) is the
+/// same drawing.
 pub(crate) fn draw_logo(canvas: &Canvas, theme: &Theme, x: f32, y: f32, size: f32) {
     let k = size / 18.0;
-    let white = Color4f::new(1.0, 1.0, 1.0, 1.0);
-    let square = SkRect::from_xywh(x, y, size, size);
-    canvas.draw_rrect(
-        RRect::new_rect_xy(square, 5.0 * k, 5.0 * k),
-        &fill(c4(theme.accent)),
-    );
-    let bar = |bx: f32, w: f32, h: f32| SkRect::from_xywh(x + bx * k, y + 4.5 * k, w * k, h * k);
-    canvas.draw_rect(bar(4.5, 5.0, 9.0), &fill(white));
-    canvas.draw_rect(bar(10.5, 3.0, 4.0), &fill(with_alpha(white, 0.8)));
+    let paper = Color4f::new(0.953, 0.937, 0.902, 1.0);
+    let marker = Color4f::new(0.933, 0.263, 0.149, 1.0);
+    let napkin = RRect::new_rect_xy(SkRect::from_xywh(x, y, size, size), 4.2 * k, 4.2 * k);
+    canvas.draw_rrect(napkin, &fill(paper));
+    if !is_dark(theme) {
+        // Paper on a pale toolbar needs an edge.
+        let edge = Color4f::new(0.0, 0.0, 0.0, 0.14);
+        canvas.draw_rrect(napkin, &stroke(edge, 1.0));
+    }
+    let at = |px: f32, py: f32| (x + px * k, y + py * k);
+    let mut n = PathBuilder::new();
+    n.move_to(at(4.3, 13.3))
+        .line_to(at(4.3, 4.8))
+        .line_to(at(11.5, 13.3))
+        .line_to(at(11.5, 4.7));
+    let mut pen = stroke(marker, 2.0 * k);
+    pen.set_stroke_cap(Cap::Round);
+    pen.set_stroke_join(Join::Round);
+    canvas.draw_path(&n.detach(), &pen);
+    canvas.draw_circle(at(14.2, 13.2), 1.2 * k, &fill(marker));
 }
 
 /// A keyboard shortcut as macOS writes it (`⌘O`), or spelled out when the UI font has no

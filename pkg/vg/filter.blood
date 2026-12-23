@@ -7,6 +7,8 @@ struct Step {
     f: sk.Filter
     linear: bool
     r: sk.Rect
+    /// Shows `currentcolor`, which pages must not be able to measure.
+    tainted: bool = false
 }
 
 /// What the primitives of one `<filter>` share.
@@ -60,13 +62,15 @@ priv fn argb(c: sk.Color) -> u32 {
 /// A computed `filter` list on something whose box is given; `.None` when it hides the element.
 priv fn filters_of(x: Cx, ops: Vec<css.FilterOp>, box: Option<sk.Rect>, e: Env, mut f: txt.Fonts) -> Option<sk.Filter> needs { sk.Lib } {
     let cur = sk.NO_FILTER
+    let tainted = false
     for op in ops {
+        if op is .DropShadow(h) { tainted = tainted || h.current }
         match op {
             .Url(i) => {
                 let u: view str = x.s.urls[i.to_u64()]
                 let at = find_ref(x, u)
                 if at == dom.NONE || !is_svg(x, at) || tag_of(x, at) != "filter" { continue }
-                let .Some(g) = filter_graph(x, at, box, 0.0, 0.0, cur, Env { vw: e.vw, vh: e.vh, depth: e.depth }, mut f) else { return .None }
+                let .Some(g) = filter_graph(x, at, box, 0.0, 0.0, cur, tainted, Env { vw: e.vw, vh: e.vh, depth: e.depth }, mut f) else { return .None }
                 cur = g
             }
             _ => { cur = filter_function(op, cur) }
@@ -142,7 +146,7 @@ priv fn hue_rotation(degrees: f32) -> [f32; 20] {
 // ---- <filter>
 
 /// The graph of a `<filter>` applied after `input`; `.None` when it leaves nothing of the element.
-priv fn filter_graph(x: Cx, id: u32, box: Option<sk.Rect>, ox: f32, oy: f32, input: sk.Filter, e: Env, mut f: txt.Fonts) -> Option<sk.Filter> needs { sk.Lib } {
+priv fn filter_graph(x: Cx, id: u32, box: Option<sk.Rect>, ox: f32, oy: f32, input: sk.Filter, tainted: bool, e: Env, mut f: txt.Fonts) -> Option<sk.Filter> needs { sk.Lib } {
     let env = env_at(x, id, e)
     let area = box ?? sk.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
     let region_in_box = word(x, id, "filterUnits") != "userSpaceOnUse"
@@ -153,7 +157,7 @@ priv fn filter_graph(x: Cx, id: u32, box: Option<sk.Rect>, ox: f32, oy: f32, inp
         r.y += oy
     }
     if !(r.w > 0.0) || !(r.h > 0.0) { return .None }
-    let source = Step { f: sk.Filter.crop(r, input), linear: false, r }
+    let source = Step { f: sk.Filter.crop(r, input), linear: false, r, tainted }
     let only_alpha: [f32; 20] = [
         0.0, 0.0, 0.0, 0.0, 0.0,
         0.0, 0.0, 0.0, 0.0, 0.0,
@@ -162,7 +166,7 @@ priv fn filter_graph(x: Cx, id: u32, box: Option<sk.Rect>, ox: f32, oy: f32, inp
     ]
     let g = Graph {
         source,
-        alpha: Step { f: color_matrix(only_alpha, source.f, []), linear: false, r },
+        alpha: Step { f: color_matrix(only_alpha, source.f, []), linear: false, r, tainted },
         extent: r,
         box: area,
         in_box: word(x, id, "primitiveUnits") == "objectBoundingBox",
@@ -173,6 +177,7 @@ priv fn filter_graph(x: Cx, id: u32, box: Option<sk.Rect>, ox: f32, oy: f32, inp
     while k != dom.NONE {
         if is_svg(x, k) {
             if primitive(x, k, g, env, mut f) is .Some(s) {
+                s.tainted = is_tainted(x, k, g)
                 g.steps.push(s)
                 g.names.push(word(x, k, "result").to_owned())
             }
@@ -182,6 +187,27 @@ priv fn filter_graph(x: Cx, id: u32, box: Option<sk.Rect>, ox: f32, oy: f32, inp
     let n = g.steps.len()
     if n == 0 { return .None }
     .Some(to_space(g.steps[n - 1], false))
+}
+
+/// Whether the result of a primitive depends on `currentcolor`.
+priv fn is_tainted(x: Cx, id: u32, g: Graph) -> bool {
+    let st = svg_style_of(x, id)
+    match tag_of(x, id) {
+        "feFlood" => st.flood_current
+        "feTurbulence" | "feImage" => false
+        "feDropShadow" => st.flood_current || input_of(x, id, "in", g).tainted
+        "feDiffuseLighting" | "feSpecularLighting" => st.lighting_current || input_of(x, id, "in", g).tainted
+        "feBlend" | "feComposite" | "feDisplacementMap" => input_of(x, id, "in", g).tainted || input_of(x, id, "in2", g).tainted
+        "feMerge" => {
+            let k = first_child(x, id)
+            while k != dom.NONE {
+                if is_svg(x, k) && tag_of(x, k) == "feMergeNode" && input_of(x, k, "in", g).tainted { return true }
+                k = next_of(x, k)
+            }
+            false
+        }
+        _ => input_of(x, id, "in", g).tainted
+    }
 }
 
 /// The input an attribute names: an earlier result, a source, or by default what came before.
@@ -199,7 +225,9 @@ priv fn input_of(x: Cx, id: u32, name: str, g: Graph) -> Step {
 }
 
 /// The primitive's subregion, from its own attributes over `base`, inside the filter's region.
-priv fn subregion(x: Cx, id: u32, base: sk.Rect, g: Graph, e: Env) -> sk.Rect {
+priv fn subregion(x: Cx, id: u32, base: sk.Rect, g: Graph, e: Env) -> sk.Rect { meet(asked_region(x, id, base, g, e), g.extent) }
+/// The same where it leaves the filter's region.
+priv fn asked_region(x: Cx, id: u32, base: sk.Rect, g: Graph, e: Env) -> sk.Rect {
     let r = base
     let b = g.box
     if attr(x, id, "x") is .Some(v) {
@@ -214,7 +242,7 @@ priv fn subregion(x: Cx, id: u32, base: sk.Rect, g: Graph, e: Env) -> sk.Rect {
     if attr(x, id, "height") is .Some(v) {
         if length(v) is .Some(l) { r.h = if g.in_box { l.v * b.h } else { resolve(x, id, l, .Y, e) } }
     }
-    meet(r, g.extent)
+    r
 }
 
 priv fn union_of(a: sk.Rect, b: sk.Rect) -> sk.Rect { join(.Some(a), .Some(b)) ?? a }
@@ -241,7 +269,7 @@ priv fn primitive(x: Cx, id: u32, g: Graph, e: Env, mut f: txt.Fonts) -> Option<
             match tag {
                 "feFlood" => .Some(Step { f: solid(to_sk(st.flood_color, st.flood_opacity), crop), linear: false, r })
                 "feTurbulence" => .Some(Step { f: turbulence(x, id, r, g), linear, r })
-                _ => .Some(Step { f: image_step(x, id, r, e, mut f), linear: false, r })
+                _ => .Some(Step { f: image_step(x, id, r, asked_region(x, id, g.extent, g, e), e, mut f), linear: false, r })
             }
         }
         "feGaussianBlur" => {
@@ -335,6 +363,7 @@ priv fn primitive(x: Cx, id: u32, g: Graph, e: Env, mut f: txt.Fonts) -> Option<
             let b = input_of(x, id, "in2", g)
             let r = subregion(x, id, union_of(a.r, b.r), g, e)
             let crop: [f32; 4] = crop_of(r)
+            if b.tainted { return .Some(a) }
             let k = attr_number(x, id, "scale", 0.0) * (if g.in_box { std.f32.sqrt((sx * sx + sy * sy) / 2.0) } else { 1.0 })
             let moved = sk.Filter.displace(channel(word(x, id, "xChannelSelector")), channel(word(x, id, "yChannelSelector")), k, to_space(b, linear), to_space(a, linear), crop)
             .Some(Step { f: moved, linear, r })
@@ -541,7 +570,7 @@ priv fn light_point(x: Cx, id: u32, a: str, b: str, c: str, g: Graph) -> (f32, f
 }
 
 /// `feImage`: a picture file fitted into the subregion, or an element drawn at its corner.
-priv fn image_step(x: Cx, id: u32, r: sk.Rect, e: Env, mut f: txt.Fonts) -> sk.Filter needs { sk.Lib } {
+priv fn image_step(x: Cx, id: u32, r: sk.Rect, whole: sk.Rect, e: Env, mut f: txt.Fonts) -> sk.Filter needs { sk.Lib } {
     let crop: [f32; 4] = crop_of(r)
     if e.depth >= MAX_DEPTH || !(r.w > 0.0) || !(r.h > 0.0) { return nothing(crop) }
     let link: str = (href(x, id) ?? "").to_owned()
@@ -552,11 +581,11 @@ priv fn image_step(x: Cx, id: u32, r: sk.Rect, e: Env, mut f: txt.Fonts) -> sk.F
         if link.trim_view().starts_with("#") {
             let at = find_ref(x, link)
             if at != dom.NONE && is_svg(x, at) && draws(tag_of(x, at)) {
-                c.translate(r.x, r.y)
+                c.translate(whole.x, whole.y)
                 node(c, x, at, svg_style_of(x, parent_of(x, at)), env_at(x, at, e), mut f)
             }
         } else {
-            draw_link(c, x, id, link, r, 1.0, e, mut f)
+            draw_link(c, x, id, link, whole, 1.0, e, mut f)
         }
         rec.finish()
     }

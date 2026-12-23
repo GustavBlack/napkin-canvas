@@ -1004,6 +1004,49 @@ NK int64_t nk_text_breaks(const char* t, size_t n, int32_t kind) {
     return give(v.data(), v.size() * 4);
 }
 
+// Where the system's dictionary of language `lang` lets the word `t` be hyphenated: UTF-8 offsets as u32.
+// Nothing outside macOS.
+NK int64_t nk_text_hyphens(const char* t, size_t n, const char* lang, size_t nl) {
+    std::vector<uint32_t> v;
+#ifdef __APPLE__
+    static std::mutex lock;
+    static std::unordered_map<std::string, CFLocaleRef> locales;
+    std::lock_guard<std::mutex> guard(lock);
+    std::string key(lang, nl);
+    auto it = locales.find(key);
+    if (it == locales.end()) {
+        CFLocaleRef made = nullptr;
+        if (CFStringRef id = CFStringCreateWithBytes(nullptr, reinterpret_cast<const UInt8*>(lang), static_cast<CFIndex>(nl), kCFStringEncodingUTF8, false)) {
+            made = CFLocaleCreate(nullptr, id);
+            CFRelease(id);
+        }
+        if (made && !CFStringIsHyphenationAvailableForLocale(made)) {
+            CFRelease(made);
+            made = nullptr;
+        }
+        it = locales.emplace(key, made).first;
+    }
+    CFStringRef word = it->second ? CFStringCreateWithBytes(nullptr, reinterpret_cast<const UInt8*>(t), static_cast<CFIndex>(n), kCFStringEncodingUTF8, false) : nullptr;
+    if (word) {
+        // Asked from every index: going back from one answer to the next skips some.
+        CFIndex len = CFStringGetLength(word), last = len;
+        for (CFIndex at = len; at > 1; at--) {
+            CFIndex next = CFStringGetHyphenationLocationBeforeIndex(word, at, CFRangeMake(0, len), 0, it->second, nullptr);
+            if (next == kCFNotFound || next <= 0 || next >= last) continue;
+            CFIndex bytes = 0;
+            CFStringGetBytes(word, CFRangeMake(0, next), kCFStringEncodingUTF8, 0, false, nullptr, 0, &bytes);
+            v.push_back(static_cast<uint32_t>(bytes));
+            last = next;
+        }
+        CFRelease(word);
+    }
+#else
+    (void)t, (void)n, (void)lang, (void)nl;
+#endif
+    std::reverse(v.begin(), v.end());
+    return give(v.data(), v.size() * 4);
+}
+
 // ---- PDF
 
 struct NkPdf {

@@ -663,10 +663,11 @@ test "slow and idle connections make room when the server is full" {
 }
 
 test "seats go in order: idle, slow head, stalled body, never a busy one" {
+    let crowd = Crowd.new()
     let seats = Vec.new_linear<Seat>()
-    for _ in 0..4 { seats.push_linear(Seat.new()) }
+    for _ in 0..4 { seats.push_linear(Seat.new(crowd)) }
     assert make_room(seats, 10000) is .Full
-    assert seats[0].enter(.Body, 1000) && seats[1].enter(.Head, 3000) && seats[2].enter(.Head, 2000) && seats[3].enter(.Idle, 9999)
+    assert seats[0].enter(.Body, 1000) && seats[1].enter(.Head, 3000) && seats[2].enter(.Head, 2000) && seats[3].enter(.Idle, 9700)
     let order: str = ""
     for _ in 0..4 {
         assert make_room(seats, 10000) is .Made
@@ -682,10 +683,66 @@ test "seats go in order: idle, slow head, stalled body, never a busy one" {
     // What has only just begun is left in peace, a moving upload too.
     assert seats[0].enter(.Head, 9900)
     assert make_room(seats, 10000) is .Soon
+    assert seats[0].leave() && seats[0].enter(.Idle, 9900)
+    assert make_room(seats, 10000) is .Soon
     assert seats[0].leave() && seats[0].enter(.Body, 9500)
     assert make_room(seats, 10000) is .Soon
     assert !seats[0].is_taken()
+    assert !seats[0].is_crowded(10000)
+    crowd.gather(10000)
+    assert seats[0].is_crowded(10999) && !seats[0].is_crowded(11000)
     std.Vec.drain_with(move seats, { move seat => seat.release() })
+    crowd.release()
+}
+
+test "more busy clients than places all get their answers" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let left = std.sync.Shared.new_atomic<u32>(0)
+        let config: Config = Config.new(4524)
+        config.max_connections = 3
+        let server: Server = bound(config)
+        let port: u16 = server.port()
+        let stop: Stop = server.stop_handle()
+        let served = std.sync.Atomic.new<u64>(0)
+        provide { web.Handler = Demo(left) } {
+            scope {
+                let running = fork { server.serve() }
+                scope {
+                    let clients = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                    for _ in 0..12 { clients.push_linear(fork { ask_on_and_on(port, 10, served) }) }
+                    std.Vec.drain_with(move clients, { move t => std.tasks.Task.join_ok(move t) })
+                }
+                stop.stop()
+                std.tasks.Task.join_ok(move running)
+            }
+        }
+        assert served.load(std.sync.Ordering.SeqCst) == 120
+        stop.release()
+        server.close()
+        std.sync.Shared.release_atomic(move left)
+    }
+}
+
+/// Asks `count` times, on one connection for as long as the server keeps it.
+priv fn ask_on_and_on(port: u16, count: u64, served: std.sync.Atomic<u64>) needs { std.sys.Net, std.tasks.Tasks } {
+    let done: u64 = 0
+    let _ = try {
+        while done < count {
+            let fd: std.os.Fd = open_to(port)?
+            defer std.sys.Net.close_quiet(move fd)
+            let kept: bool = true
+            while kept && done < count {
+                send_text(fd, "GET /go HTTP/1.1\r\n\r\n")?
+                let reply: str = read_until(fd, "GET /go 0 0")?
+                // Without an answer the request was lost.
+                if !reply.contains("200 OK") { return }
+                done += 1
+                let _ = served.fetch_add(1, std.sync.Ordering.SeqCst)
+                kept = !reply.contains("connection: close")
+                std.tasks.sleep(std.time.millis(5)) ?? ()
+            }
+        }
+    }
 }
 
 test "a 20 MB body arrives whole" {

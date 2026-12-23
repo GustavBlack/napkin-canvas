@@ -16,7 +16,7 @@ clip scroll overlay collapse
 row row-reverse column column-reverse nowrap wrap wrap-reverse balance pretty stable
 flex-start flex-end self-start self-end space-between space-around space-evenly anchor-center legacy
 min-content max-content fit-content -webkit-fit-content -webkit-max-content -webkit-min-content -webkit-fill-available -moz-available
-content-box border-box padding-box margin-box fill-box stroke-box view-box no-clip border-area text -webkit-text
+content-box border-box padding-box margin-box fill-box stroke-box view-box half-border-box no-clip border-area text -webkit-text
 subgrid masonry auto-fill auto-fit dense span
 solid dashed dotted double groove ridge inset outset wavy
 thin medium thick
@@ -38,7 +38,7 @@ serif sans-serif monospace cursive fantasy system-ui ui-serif ui-sans-serif ui-m
 common-ligatures no-common-ligatures discretionary-ligatures no-discretionary-ligatures historical-ligatures no-historical-ligatures contextual no-contextual
 small-caps all-small-caps petite-caps all-petite-caps unicase titling-caps
 lining-nums oldstyle-nums proportional-nums tabular-nums diagonal-fractions stacked-fractions ordinal slashed-zero
-jis78 jis83 jis90 jis04 simplified traditional full-width proportional-width historical-forms sub super
+jis78 jis83 jis90 jis04 simplified traditional full-width proportional-width historical-forms sub super stylistic styleset character-variant swash ornaments annotation
 justify match-parent -webkit-center -webkit-left -webkit-right -webkit-match-parent
 uppercase lowercase capitalize full-size-kana
 pre pre-wrap pre-line break-spaces preserve preserve-breaks preserve-spaces
@@ -95,6 +95,7 @@ bounding-box visiblepainted visiblefill visiblestroke painted
 aria-hidden on off each-line hanging inline-start inline-end block-start block-end small-caption alternate alternate-reverse
 last-baseline symbolic visiblestroke box fixed-position weight none-font
 loose over auto-phrase manual from-font under filled dot double-circle triangle sesame trim-start trim-end trim-both cap ex ideographic-ink cap-height ch-width ic-width ic-height ex-height light dark clone slice no-autospace space-all space-first inter-word inter-character distribute full-size-kana math-auto stylistic styleset character-variant swash ornaments annotation base-palette override-colors unicode
+intersection around between overlap-join row-over-column column-over-row avoid avoid-column avoid-page avoid-region recto verso always
 geometricprecision datetime-local textfield searchfield menulist menulist-button listbox progress-bar push-button square-button slider-horizontal base-select antialiased subpixel-antialiased scroll-state anchored block-size min-block-size max-block-size max-inline-size min-inline-size crispedges align clear wrap start text x-start x-end y-start y-end auto-flow border padding content separate ellipsis important infinite bgcolor face cellpadding cellspacing valign hspace vspace nowrap noshade rows cols bordercolor compact marginwidth marginheight frameborder value reversed checkbox radio submit reset range file summary tel email number password date month week time
 """.split()
 
@@ -130,7 +131,7 @@ grid-row-start grid-column-start grid-row-end grid-column-end table-layout
 background-color background-image background-position-x background-position-y background-size background-repeat background-origin background-clip background-attachment background-blend-mode
 mask-image mask-position-x mask-position-y mask-size mask-repeat mask-origin mask-clip mask-mode mask-composite
 box-shadow outline-width outline-style outline-color outline-offset opacity mix-blend-mode isolation zoom
-filter backdrop-filter translate rotate scale transform transform-origin clip-path will-change contain content-visibility contain-intrinsic-width contain-intrinsic-height
+filter backdrop-filter translate rotate scale transform transform-origin clip-path border-shape will-change contain content-visibility contain-intrinsic-width contain-intrinsic-height
 text-decoration-line text-decoration-style text-decoration-color text-decoration-thickness text-decoration-inset
 unicode-bidi text-box-trim box-decoration-break
 object-fit object-position
@@ -139,7 +140,11 @@ corner-top-left-shape corner-top-right-shape corner-bottom-right-shape corner-bo
 perspective perspective-origin backface-visibility transform-style clip object-view-box resize overflow-clip-margin
 offset-path offset-distance offset-rotate offset-anchor offset-position
 shape-outside shape-margin shape-image-threshold anchor-name anchor-scope position-anchor position-area
-column-count column-width column-fill column-span column-rule-width column-rule-style column-rule-color
+column-count column-width column-fill column-span
+column-rule-width column-rule-style column-rule-color column-rule-break column-rule-inset-cap-start column-rule-inset-cap-end column-rule-inset-junction-start column-rule-inset-junction-end column-rule-visibility-items
+row-rule-width row-rule-style row-rule-color row-rule-break row-rule-inset-cap-start row-rule-inset-cap-end row-rule-inset-junction-start row-rule-inset-junction-end row-rule-visibility-items
+rule-overlap
+column-height column-wrap break-before break-after break-inside orphans! widows!
 content counter-reset counter-increment counter-set
 -webkit-box-orient -webkit-box-align -webkit-box-pack
 animation-name animation-duration animation-delay animation-iteration-count animation-direction animation-fill-mode animation-play-state animation-timing-function animation-timeline
@@ -154,7 +159,9 @@ all font font-variant margin padding border border-top border-right border-botto
 border-inline border-block border-inline-start border-inline-end border-inline-width border-inline-style border-inline-color border-block-width border-block-style border-block-color
 margin-inline margin-block padding-inline padding-block inset inset-inline inset-block
 overflow container flex flex-flow gap place-items place-content place-self grid grid-template grid-area grid-row grid-column
-background background-position mask mask-position list-style text-decoration outline white-space text-wrap -webkit-text-stroke marker border-image corner-shape offset animation text-emphasis text-box font-synthesis contain-intrinsic-size columns column-rule
+background background-position mask mask-position list-style text-decoration outline white-space text-wrap -webkit-text-stroke marker border-image corner-shape offset animation text-emphasis text-box font-synthesis contain-intrinsic-size columns
+column-rule row-rule rule rule-width rule-style rule-color rule-break rule-visibility-items
+column-rule-inset column-rule-inset-start column-rule-inset-end column-rule-inset-cap column-rule-inset-junction row-rule-inset row-rule-inset-start row-rule-inset-end row-rule-inset-cap row-rule-inset-junction rule-inset rule-inset-start rule-inset-end rule-inset-cap rule-inset-junction
 """.split()
 
 # Other spellings of a longhand or shorthand.
@@ -193,6 +200,9 @@ border-block-end-color border-bottom-color
 overflow-inline overflow-x
 overflow-block overflow-y
 word-wrap overflow-wrap
+page-break-before break-before
+page-break-after break-after
+page-break-inside break-inside
 grid-gap gap
 grid-row-gap row-gap
 grid-column-gap column-gap
@@ -206,7 +216,6 @@ font-width font-stretch
 -webkit-text-emphasis-color text-emphasis-color
 -webkit-text-emphasis-position text-emphasis-position
 -webkit-text-decoration-skip-ink text-decoration-skip-ink
-line-clamp -webkit-line-clamp
 -webkit-background-clip background-clip
 -webkit-background-origin background-origin
 -webkit-background-size background-size
@@ -263,16 +272,16 @@ line-clamp -webkit-line-clamp
 
 # Properties Chrome has that change nothing here: valid in @supports, dropped otherwise.
 IGNORED = """
-align-tracks alignment-baseline animation-composition animation-range app-region break-after break-before break-inside buffered-rendering caret-color
+align-tracks alignment-baseline animation-composition animation-range app-region buffered-rendering caret-color
 caret-shape color-interpolation color-rendering
 cursor empty-cells field-sizing font-palette font-size-adjust font-synthesis font-synthesis-weight
 font-synthesis-style font-synthesis-small-caps font-variant-emoji forced-color-adjust hanging-punctuation hyphenate-character hyphenate-limit-chars
-hyphens initial-letter interactivity interpolate-size line-break mask-border mask-type math-depth math-shift math-style orphans overflow-anchor
-overscroll-behavior overscroll-behavior-x overscroll-behavior-y page page-break-after page-break-before page-break-inside
+hyphens initial-letter interactivity interpolate-size line-break mask-border mask-type math-depth math-shift math-style overflow-anchor
+overscroll-behavior overscroll-behavior-x overscroll-behavior-y page
 position-try print-color-adjust -webkit-print-color-adjust ruby-align ruby-position
 scroll-behavior scroll-margin scroll-margin-top scroll-margin-right scroll-margin-bottom scroll-margin-left scroll-padding scroll-padding-top scroll-padding-right scroll-padding-bottom scroll-padding-left scroll-snap-align scroll-snap-stop scroll-snap-type scroll-timeline scrollbar-color scrollbar-gutter scrollbar-width    shape-rendering speak
 text-box text-box-edge text-box-trim  text-decoration-skip text-emphasis text-emphasis-color text-emphasis-position text-emphasis-style  text-rendering text-size-adjust -webkit-text-size-adjust text-spacing-trim text-underline-position touch-action transform-box  transition transition-behavior transition-delay transition-duration transition-property transition-timing-function
-unicode-bidi user-select -webkit-user-select -webkit-user-drag -webkit-user-modify view-timeline view-transition-name widows -webkit-tap-highlight-color -webkit-locale
+unicode-bidi user-select -webkit-user-select -webkit-user-drag -webkit-user-modify view-timeline view-transition-name -webkit-tap-highlight-color -webkit-locale
 """.split()
 
 COLORS = """
@@ -301,6 +310,7 @@ names = ["Nil"] + [camel(w) for w in words[1:]]
 dup = {n for n in names if names.count(n) > 1}
 assert not dup, dup
 size = 4096
+assert len(words) < 1600, "ua.blood numbers its own blocks from there"
 out = ["""namespace css
 
 // Written by tools/gen_words.py.
@@ -336,7 +346,12 @@ out.append(f"priv const LONGHANDS: u16 = {n}")
 for p in SHORT:
     ids[p] = n; out.append(f"priv const {code(p)}: u16 = {n}"); n += 1
 out.append(f"priv const P_IGNORED: u16 = {n}")
-table = list(ids.items()) + [(a, ids[b]) for a, b in ALIAS.items()] + [(p, n) for p in uniq(IGNORED) if p not in ids]
+# Names that go by the writing mode carry a bit; the horizontal property is the rest of the code.
+FLOW = 0x8000
+out.append("/// On the code of a property that is named by the direction of lines and blocks: which side or\n/// axis it means has to be worked out, with the rest as the answer for horizontal lines.")
+out.append(f"priv const FLOW: u16 = {FLOW}")
+flows = lambda a: a.startswith(("contain-intrinsic-inline", "contain-intrinsic-block", "overflow-inline", "overflow-block")) or "-block-" in a or a.endswith(("inline-size", "block-size"))
+table = list(ids.items()) + [(a, ids[b] | (FLOW if flows(a) else 0)) for a, b in ALIAS.items()] + [(p, n) for p in uniq(IGNORED) if p not in ids]
 assert len({a for a, _ in table}) == len(table)
 first = ids["fill"]
 own = [(p, 1 << (c - first)) for p, c in ids.items() if first <= c < ids[long[-1][0]] + 1]

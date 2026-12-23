@@ -41,15 +41,21 @@ priv fn is_opaque(px: [u8]) -> bool {
     true
 }
 
-/// Drops the alpha channel in place first: a quarter less to filter and compress.
+/// Drops the alpha channel first: a quarter less to filter and compress.
 priv fn encode_opaque(move px: Vec<u8>, w: u32, h: u32) -> Vec<u8> {
-    let n = w.to_u64() * h.to_u64()
+    let rgb = drop_alpha(mut px)
+    encode_png_pixels(px.view_range(0, rgb), w, h, 3)
+}
+
+/// Turns RGBA into RGB in place and returns how many bytes that takes.
+priv fn drop_alpha(mut px: Vec<u8>) -> u64 {
+    let n = px.len() / 4
     for i in 0..n {
         px[i * 3] = px[i * 4]
         px[i * 3 + 1] = px[i * 4 + 1]
         px[i * 3 + 2] = px[i * 4 + 2]
     }
-    encode_png_pixels(px.view_range(0, n * 3), w, h, 3)
+    n * 3
 }
 
 priv fn shot_scale(scale: f32) -> f32 {
@@ -77,25 +83,51 @@ pub fn render_picture_png(picture: sk.Picture, viewport: [u32; 2], scale: f32, c
     if viewport[0] == 0 || viewport[1] == 0 { fail RenderError.EmptyViewport { width: viewport[0], height: viewport[1] } }
     let k = shot_scale(scale)
     let part = shot_region(viewport, crop)?
-    let s = raster_surface(pixel_edge(part.w * k), pixel_edge(part.h * k))?
+    let (w, h) = (pixel_edge(part.w * k), pixel_edge(part.h * k))
+    let s = shot_surface(w, h)?
     let c = s.canvas()
     c.clear(ARTBOARD_BACKDROP)
     c.scale(k, k)
     c.translate(-part.x, -part.y)
     c.clip_rect(0.0, 0.0, viewport[0].to_f32(), viewport[1].to_f32())
     c.draw_picture(picture)
-    finish_shot(s)?
+    finish_shot(s, w, h)?
 }
 
-/// Encodes an opaque surface and frees it.
-priv fn finish_shot(s: sk.Surface) -> ShotResult needs { sk.Lib } fails { RenderError } {
-    let image = s.snapshot()
+/// A surface for [[render.finish_shot]].
+priv fn shot_surface(w: i32, h: i32) -> sk.Surface needs { sk.Lib } fails { RenderError } {
+    let s = sk.Surface.mapped(w, h, text_contrast(), text_gamma())
+    if s.is_none() { fail RenderError.Surface { width: w, height: h } }
+    s
+}
+
+/// Bytes of a surface read at a time.
+priv const BAND_BYTES: u64 = 1024 * 1024
+
+/// Encodes an opaque surface and frees it. It is read in bands, so there is never a second copy of
+/// a large picture.
+priv fn finish_shot(s: sk.Surface, w: i32, h: i32) -> ShotResult needs { sk.Lib } fails { RenderError } {
+    let p = PngWriter.new(w.to_u32(), h.to_u32(), 3)
+    let read = each_band(s, w, h, { rgb => p.rows(rgb) })
+    let png = p.finish({ mut raw => { let _ = each_band(s, w, h, { rgb => push_unfiltered(mut raw, rgb, w.to_u64() * 3) }) } })
     s.free()
-    let (w, h) = (image.width(), image.height())
-    let px = image.pixels(0, 0, w, h)
-    image.free()
-    if w <= 0 || h <= 0 || px.len() < w.to_u64() * h.to_u64() * 4 { fail RenderError.Encode("PNG") }
-    ShotResult { png: encode_opaque(px, w.to_u32(), h.to_u32()), width: w.to_u32(), height: h.to_u32() }
+    if !read { fail RenderError.Encode("PNG") }
+    ShotResult { png, width: w.to_u32(), height: h.to_u32() }
+}
+
+/// Gives the surface's RGB rows, some at a time. False when it cannot be read.
+priv fn each_band(s: sk.Surface, w: i32, h: i32, take: |[u8]| -> ()) -> bool needs { sk.Lib } {
+    let rows = std.num.max(BAND_BYTES / (w.to_u64() * 4), 1).to_i32()
+    let y: i32 = 0
+    while y < h {
+        let n = std.num.min(rows, h - y)
+        let px = s.pixels(0, y, w, n)
+        if px.is_empty() { return false }
+        let rgb = drop_alpha(mut px)
+        take(px.view_range(0, rgb))
+        y += n
+    }
+    true
 }
 
 /// Renders an artboard to PNG on white, as a browser shows a page with no background.
@@ -104,7 +136,8 @@ pub fn render_artboard_png(mut c: ArtboardCache, d: doc.ArtboardDoc, scale: f32,
     // A whole shot at the document's own scale paints straight into the surface.
     if crop.is_none() && (k - d.scale).abs() < 0.000001 {
         if d.viewport[0] == 0 || d.viewport[1] == 0 { fail RenderError.EmptyViewport { width: d.viewport[0], height: d.viewport[1] } }
-        let s = raster_surface(pixel_edge(d.viewport[0].to_f32() * k), pixel_edge(d.viewport[1].to_f32() * k))?
+        let (w, h) = (pixel_edge(d.viewport[0].to_f32() * k), pixel_edge(d.viewport[1].to_f32() * k))
+        let s = shot_surface(w, h)?
         let canvas = s.canvas()
         canvas.clear(ARTBOARD_BACKDROP)
         canvas.scale(k, k)
@@ -113,7 +146,7 @@ pub fn render_artboard_png(mut c: ArtboardCache, d: doc.ArtboardDoc, scale: f32,
             s.free()
             fail why
         }
-        return finish_shot(s)?
+        return finish_shot(s, w, h)?
     }
     let picture = record_doc_picture(mut c.engine, d, false)?
     let shot = try { render_picture_png(picture, d.viewport, k, crop)? }

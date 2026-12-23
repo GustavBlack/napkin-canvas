@@ -5,6 +5,7 @@
 //   pooled   Path, Shader, Filter, ColorFilter: freed by nk_pool_end, so painting code never frees.
 // Typefaces are interned for the life of the process.
 
+#include <thread>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -997,6 +998,8 @@ NK int64_t nk_face_position(Face* f) {
     return give(v.data(), v.size() * 4);
 }
 NK Face* nk_face_numbered(uint32_t id) { return face_numbered(id); }
+// A tenth of a millisecond for others.
+NK void nk_nap() { std::this_thread::sleep_for(std::chrono::microseconds(100)); }
 NK uint32_t nk_face_id(Face* f) { return f->tf->uniqueID(); }
 NK int32_t nk_face_upem(Face* f) { return f->upem; }
 NK int32_t nk_face_glyph(Face* f, int32_t cp) { return f->tf->unicharToGlyph(cp); }

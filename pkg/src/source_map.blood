@@ -1106,20 +1106,66 @@ priv fn css_ident(s: str) -> str {
     out
 }
 
+/// What `segment` says about an element, and where to look for others it may fit.
+priv struct Segment {
+    text: str
+    classes: Vec<str>
+    /// 0 when it does not say.
+    nth: u64
+    /// The shortest list in `Buckets` that has every element it fits.
+    bucket: u64 = 0
+}
+
+/// Elements by tag, by tag and class, and by tag and place among those of that tag.
+priv struct Buckets {
+    index: Map<str, u64> = Map.new()
+    lists: Vec<Vec<u64>> = []
+}
+
+priv fn put_bucket(mut b: Buckets, key: str, i: u64) {
+    match b.index.lookup(key) {
+        .Some(k) => b.lists[k].push(i)
+        .None => {
+            b.index.insert(key.clone(), b.lists.len())
+            b.lists.push([i])
+        }
+    }
+}
+
+priv fn shortest_bucket(b: Buckets, tag: str, g: Segment) -> u64 {
+    let best = b.index.lookup(tag) ?? 0
+    for c in g.classes {
+        let k = b.index.lookup("$tag.$c") ?? best
+        if b.lists[k].len() < b.lists[best].len() { best = k }
+    }
+    if g.nth > 0 {
+        let k = b.index.lookup("$tag:${g.nth}") ?? best
+        if b.lists[k].len() < b.lists[best].len() { best = k }
+    }
+    best
+}
+
 priv fn build_selectors(elems: [SourceElement], tree: Tree) -> Vec<str> {
     let n: u64 = elems.len()
     let id_counts: Map<str, u64> = Map.new()
-    let by_tag: Map<str, Vec<u64>> = Map.new()
+    let buckets = Buckets {}
+    let segments: Vec<Segment> = Vec.with_capacity(n)
     for i in 0..n {
         if elems[i].id_attr is .Some(id) && !id.is_empty() {
             let count: u64 = (id_counts.lookup(id) ?? 0) + 1
             id_counts.insert(id.clone(), count)
         }
-        by_tag.push_entry(elems[i].tag.clone(), i)
+        let tag = std.text.ascii_lower_str(elems[i].tag)
+        put_bucket(mut buckets, tag, i)
+        put_bucket(mut buckets, "$tag:${tree.nth_of_type[i]}", i)
+        for k in 0..elems[i].classes.len() {
+            if !in_list(elems[i].classes.view_of()[0..k], elems[i].classes[k]) { put_bucket(mut buckets, "$tag.${elems[i].classes[k]}", i) }
+        }
     }
-    let segments: Vec<str> = []
     for i in 0..n {
-        segments.push(segment(elems, tree, i))
+        let g = segment(elems, tree, i, buckets)
+        g.bucket = shortest_bucket(buckets, std.text.ascii_lower_str(elems[i].tag), g)
+        segments.push(g)
     }
     let out: Vec<str> = []
     for i in 0..n {
@@ -1128,7 +1174,8 @@ priv fn build_selectors(elems: [SourceElement], tree: Tree) -> Vec<str> {
             continue
         }
         // Innermost segment first.
-        let chain: Vec<str> = [segments[i].clone()]
+        let chain: Vec<str> = [segments[i].text.clone()]
+        let depth: u64 = 1
         let cur: Option<u64> = elems[i].parent
         while cur is .Some(p) {
             if p >= n { break }
@@ -1136,10 +1183,11 @@ priv fn build_selectors(elems: [SourceElement], tree: Tree) -> Vec<str> {
                 chain.push(anchor.clone())
                 break
             }
-            if in_list(STRUCTURAL_ELEMENTS, elems[p].tag) && is_unique(chain, i, elems, tree, by_tag) {
+            if in_list(STRUCTURAL_ELEMENTS, elems[p].tag) && is_unique(i, depth, elems, tree, segments, buckets) {
                 break
             }
-            chain.push(segments[p].clone())
+            chain.push(segments[p].text.clone())
+            depth += 1
             cur = elems[p].parent
         }
         out.push(join_chain(chain))
@@ -1166,22 +1214,50 @@ priv fn join_chain(chain: [str]) -> str {
     out
 }
 
-/// Whether the selector spelled by `chain` matches element `i` and nothing else.
-priv fn is_unique(chain: [str], i: u64, elems: [SourceElement], tree: Tree, by_tag: Map<str, Vec<u64>>) -> bool {
-    let .Some(list) = parse_selector_list(join_chain(chain)) else { return false }
-    let .Some(candidates) = by_tag.get_view(elems[i].tag) else { return false }
-    let hits: u64 = 0
-    for c in candidates.view_of() {
-        if matches_any(list, c, elems, tree) {
-            hits += 1
-            if hits > 1 || c != i { return false }
-        }
+/// Whether the segments of element `i` and those of the `depth - 1` elements around it fit no other
+/// element. Starts from the segment that fits the fewest and looks up and down from there.
+priv fn is_unique(i: u64, depth: u64, elems: [SourceElement], tree: Tree, segments: [Segment], buckets: Buckets) -> bool {
+    let around: Vec<u64> = [i]
+    while around.len() < depth {
+        let .Some(p) = elems[around[around.len() - 1]].parent else { return false }
+        around.push(p)
     }
-    hits == 1
+    let rare: u64 = 0
+    for k in 1..depth {
+        if buckets.lists[segments[around[k]].bucket].len() < buckets.lists[segments[around[rare]].bucket].len() { rare = k }
+    }
+    let found: Vec<u64> = []
+    for c in buckets.lists[segments[around[rare]].bucket] {
+        let at: Option<u64> = .Some(c)
+        let k = rare
+        while k < depth {
+            let .Some(x) = at else { break }
+            if x >= elems.len() || !fits(elems, tree, segments, around[k], x) { break }
+            at = elems[x].parent
+            k += 1
+        }
+        if k == depth { found.push(c) }
+    }
+    while rare > 0 {
+        rare -= 1
+        let next: Vec<u64> = []
+        for x in found {
+            for c in tree.children[x] {
+                if fits(elems, tree, segments, around[rare], c) { next.push(c) }
+            }
+        }
+        found = next
+    }
+    found.len() == 1 && found[0] == i
+}
+
+/// Whether what the segment of `of` says is true of `x`.
+priv fn fits(elems: [SourceElement], tree: Tree, segments: [Segment], of: u64, x: u64) -> bool {
+    of == x || (segments[of].nth == 0 || segments[of].nth == tree.nth_of_type[x]) && std.text.eq_ignore_ascii_case(elems[of].tag, elems[x].tag) && has_all(elems[x].classes, segments[of].classes)
 }
 
 /// `tag.class1.class2[:nth-of-type(N)]`, with `:nth-of-type` only when siblings are ambiguous.
-priv fn segment(elems: [SourceElement], tree: Tree, i: u64) -> str {
+priv fn segment(elems: [SourceElement], tree: Tree, i: u64, buckets: Buckets) -> Segment {
     let classes: Vec<str> = []
     for c in elems[i].classes {
         if !classes.contains(c) { classes.push(c.clone()) }
@@ -1192,25 +1268,29 @@ priv fn segment(elems: [SourceElement], tree: Tree, i: u64) -> str {
         out.push(".")
         out.push(css_ident(c))
     }
-    let ambiguous: bool = match elems[i].parent {
-        .Some(p) => if p < elems.len() {
-            has_twin(elems, tree.children[p], i, classes)
-        } else {
-            has_twin(elems, tree.roots, i, classes)
-        },
-        .None => has_twin(elems, tree.roots, i, classes),
+    let sibs: view Vec<u64> = match elems[i].parent {
+        .Some(p) => if p < elems.len() { tree.children[p] } else { tree.roots },
+        .None => tree.roots,
     }
+    let ambiguous = tree.type_count[i] > 1 && has_twin(elems, sibs.view_of(), i, classes, buckets)
     if ambiguous {
         out.push(":nth-of-type(")
         out.push_u64(tree.nth_of_type[i])
         out.push(")")
     }
-    out
+    Segment { text: out, classes, nth: if ambiguous { tree.nth_of_type[i] } else { 0 } }
 }
 
-priv fn has_twin(elems: [SourceElement], sibs: [u64], i: u64, classes: [str]) -> bool {
-    for j in sibs {
-        if j != i && elems[j].tag == elems[i].tag && has_all(elems[j].classes, classes) { return true }
+/// Whether a sibling has the tag and all `classes` too. Looks through the fewest it can.
+priv fn has_twin(elems: [SourceElement], sibs: [u64], i: u64, classes: [str], buckets: Buckets) -> bool {
+    if classes.len() == 0 { return true }
+    let tag = std.text.ascii_lower_str(elems[i].tag)
+    let least = sibs
+    for c in classes {
+        if buckets.index.lookup("$tag.$c") is .Some(k) && buckets.lists[k].len() < least.len() { least = buckets.lists[k].view_of() }
+    }
+    for j in least {
+        if j != i && elems[j].parent == elems[i].parent && elems[j].tag == elems[i].tag && has_all(elems[j].classes, classes) { return true }
     }
     false
 }

@@ -1,0 +1,726 @@
+/// `<text>`: characters are gathered from the tree, shaped a run at a time by `txt.line`, and then
+/// placed one grapheme cluster at a time as SVG 2 chapter 11.5 lays down.
+namespace vg
+
+/// One character that `x`, `y`, `dx`, `dy` and `rotate` can address. NaN where nothing is given.
+@derive(Copy)
+struct Letter {
+    cp: u32
+    /// Index into `Words.parts`.
+    part: u32
+    x: f32 = NAN
+    y: f32 = NAN
+    dx: f32 = 0.0
+    dy: f32 = 0.0
+    rotate: f32 = 0.0
+}
+
+/// The `<text>` or an element inside it, and the letters it holds.
+struct Part {
+    id: u32
+    up: u32
+    st: css.SvgStyle
+    e: Env
+    first: u64
+    end: u64
+    /// Index of the `<textPath>` it is or is in, or `NONE`.
+    path: u32
+    /// `baseline-shift` of it alone, up; `sub` and `super` are -1 and 1 in `half`.
+    shift: f32
+    half: f32
+}
+
+/// A grapheme cluster.
+@derive(Copy)
+struct Cell {
+    letter: u32
+    part: u32
+    x: f32
+    y: f32
+    wide: f32
+    /// Horizontal scale of the glyphs, and their turn in degrees.
+    sx: f32 = 1.0
+    turn: f32 = 0.0
+    glyph: u32
+    glyphs: u32
+    font: u32
+    /// First of an anchored chunk.
+    chunk: bool = false
+    rtl: bool = false
+    gone: bool = false
+}
+
+@derive(Copy)
+struct Face {
+    font: sk.Font
+    ascent: f32
+    descent: f32
+}
+
+struct Words {
+    letters: Vec<Letter> = []
+    parts: Vec<Part> = []
+    cells: Vec<Cell> = []
+    fonts: Vec<Face> = []
+    ids: Vec<u16> = []
+    /// Per glyph, relative to its cell.
+    xy: Vec<f32> = []
+}
+
+// ---- gathering
+
+priv fn preserves(x: Cx, id: u32) -> bool {
+    if style_of(x, id).text.collapse is .Preserve | .BreakSpaces { return true }
+    let k = id
+    while k != dom.NONE && is_svg(x, k) {
+        if attr(x, k, "xml:space") is .Some(v) { return v == "preserve" }
+        if tag_of(x, k) == "text" { return false }
+        k = parent_of(x, k)
+    }
+    false
+}
+
+priv fn gather(x: Cx, id: u32, up: u32, move st: css.SvgStyle, e: Env, path: u32, mut w: Words, mut space: bool) {
+    let me = w.parts.len()
+    let word_of = decl(x, id, "baseline-shift") ?? word(x, id, "baseline-shift")
+    let half: f32 = if up == dom.NONE { 0.0 } else if word_of == "sub" { -1.0 } else if word_of == "super" { 1.0 } else { 0.0 }
+    let shift = if up == dom.NONE || half != 0.0 { 0.0 } else { x.s.px(st.baseline_shift, font_size(x, id)) ?? 0.0 }
+    let on = if tag_of(x, id) == "textPath" { me.to_u32() } else { path }
+    w.parts.push(Part { id, up, st, e, first: w.letters.len(), end: 0, path: on, shift, half })
+    let keep = preserves(x, id)
+    let k = first_child(x, id)
+    while k != dom.NONE {
+        if x.t.nodes[k.to_u64()].kind == .Text {
+            let it = std.text.chars(x.t.nodes[k.to_u64()].text)
+            for cp in it {
+                let blank = cp == ' ' || cp == 10 || cp == 9 || cp == 13
+                if blank && !keep && space { continue }
+                space = blank && !keep
+                w.letters.push(Letter { cp: if blank { ' ' } else { cp }, part: me.to_u32() })
+            }
+        } else if is_svg(x, k) && !(style_of(x, k).outside is .None) {
+            match tag_of(x, k) {
+                "tspan" | "a" | "textPath" => {
+                    let env = e
+                    let own = if e.used { inherit(x, k, w.parts[me].st, mut env) } else { svg_style_of(x, k).to_owned() }
+                    gather(x, k, me.to_u32(), own, env, on, mut w, mut space)
+                }
+                _ => {}
+            }
+        }
+        k = next_of(x, k)
+    }
+    w.parts[me].end = w.letters.len()
+}
+
+/// `baseline-shift` of a part and those around it. `sub` and `super` are half the height of the font.
+priv fn raised(x: Cx, w: Words, part: u32, k: Face) -> f32 {
+    let size = font_size(x, w.parts[part.to_u64()].id)
+    let out: f32 = 0.0
+    let at = part
+    while at != dom.NONE {
+        let p: view Part = w.parts[at.to_u64()]
+        out += p.shift
+        if p.half != 0.0 && size > 0.0 { out += p.half * (k.ascent + k.descent) / 2.0 * font_size(x, p.id) / size }
+        at = p.up
+    }
+    out
+}
+
+/// Hands the positioning lists of every part to its letters; inner elements win.
+priv fn address(x: Cx, mut w: Words) {
+    for p in 0..w.parts.len() {
+        let id = w.parts[p].id
+        let e = w.parts[p].e
+        let from = w.parts[p].first
+        let end = w.parts[p].end
+        if tag_of(x, id) == "textPath" { continue }
+        for (name, axis) in [("x", Axis.X), ("y", Axis.Y), ("dx", Axis.X), ("dy", Axis.Y)] {
+            let .Some(list) = attr(x, id, name) else { continue }
+            let at = from
+            for l in lengths(list) {
+                if at >= end { break }
+                let v = resolve(x, id, l, axis, e)
+                match name {
+                    "x" => { w.letters[at].x = v }
+                    "y" => { w.letters[at].y = v }
+                    "dx" => { w.letters[at].dx = v }
+                    _ => { w.letters[at].dy = v }
+                }
+                at += 1
+            }
+        }
+        if attr(x, id, "rotate") is .Some(list) {
+            let turns = numbers(list)
+            if !turns.is_empty() {
+                for i in from..end { w.letters[i].rotate = turns[std.num.min(i - from, turns.len() - 1)] }
+            }
+        }
+    }
+}
+
+// ---- shaping
+
+/// Text style of an element in a copy: what nobody below the `<use>` sets comes from the `<use>`.
+priv fn copied_style(x: Cx, id: u32, e: Env) -> css.Style {
+    let out: css.Style = style_of(x, id).to_owned()
+    let from = style_of(x, e.use_node)
+    let edge = style_of(x, e.use_edge)
+    if out.text.size == edge.text.size { out.text.size = from.text.size }
+    if out.text.weight == edge.text.weight { out.text.weight = from.text.weight }
+    if out.text.slant == edge.text.slant { out.text.slant = from.text.slant }
+    if out.text.letter_spacing == edge.text.letter_spacing { out.text.letter_spacing = from.text.letter_spacing }
+    if out.text.word_spacing == edge.text.word_spacing { out.text.word_spacing = from.text.word_spacing }
+    if out.text.families == edge.text.families { out.text.families = from.text.families.clone() }
+    out
+}
+
+priv fn shape_run(x: Cx, part: Part, text: str, mut f: txt.Fonts) -> txt.Paragraph needs { sk.Lib } {
+    if part.e.used && part.e.use_node != dom.NONE {
+        let own = css.Styles { entries: [], all: [copied_style(x, part.id, part.e)], svg: [], calcs: [], matrices: [], urls: [] }
+        return txt.line(mut f, own, 0, text)
+    }
+    let i = x.s.entry(part.id).style
+    if i.to_u64() >= x.s.all.len() { return txt.Paragraph {} }
+    txt.line(mut f, x.s, i, text)
+}
+
+/// The baseline `dominant-baseline` or `alignment-baseline` asks for, as a distance down.
+priv fn baseline_of(x: Cx, part: Part, k: Face) -> f32 needs { sk.Lib } {
+    let own = decl(x, part.id, "alignment-baseline") ?? word(x, part.id, "alignment-baseline")
+    let which: str = if own.is_empty() || own == "auto" || own == "baseline" || tag_of(x, part.id) == "text" { part.st.dominant_baseline.clone() } else { own.to_owned() }
+    match which {
+        "middle" => k.font.metrics().x_height / 2.0
+        "central" => (k.ascent - k.descent) / 2.0
+        "hanging" => k.ascent * 0.8
+        "mathematical" => k.ascent * 0.5
+        "text-before-edge" | "text-top" | "before-edge" => k.ascent
+        "text-after-edge" | "text-bottom" | "after-edge" | "ideographic" => - k.descent
+        _ => 0.0
+    }
+}
+
+priv fn face_index(mut w: Words, r: txt.Run) -> u32 needs { sk.Lib } {
+    let font = r.font()
+    for i in 0..w.fonts.len() {
+        let q = w.fonts[i].font
+        if q.face.key() == font.face.key() && q.size == font.size && q.skew_x == font.skew_x && q.embolden == font.embolden { return i.to_u32() }
+    }
+    w.fonts.push(Face { font, ascent: r.ascent, descent: r.descent })
+    (w.fonts.len() - 1).to_u32()
+}
+
+/// Shapes `letters[from..end]`, which share a part, and adds their cells with `x` from the start of
+/// the run. Returns the width.
+priv fn shape_letters(x: Cx, from: u64, end: u64, mut w: Words, mut f: txt.Fonts) -> f32 needs { sk.Lib } {
+    let text = std.bytes.Bytes.with_capacity(end - from)
+    let at: Vec<u32> = []
+    for i in from..end {
+        let cp = w.letters[i].cp
+        // Spaces that are still here count, whatever is next to them.
+        if cp == ' ' && (i == from || i + 1 == end || w.letters[i - 1].cp == ' ') { cp = 0xa0 }
+        let n = text.len()
+        push_utf8(mut text, cp)
+        for _ in n..text.len() { at.push(i.to_u32()) }
+    }
+    at.push(end.to_u32())
+    let part = w.letters[from].part
+    let line = std.text.from_utf8_lossy(text.view_of())
+    let p = shape_run(x, w.parts[part.to_u64()], line, mut f)
+    for r in p.runs {
+        let font = face_index(mut w, r)
+        let first = w.cells.len()
+        let from_stop = r.stops.to_u64()
+        let n = r.stop_count.to_u64()
+        for k in 1..n {
+            let a = p.stops[from_stop + k - 1]
+            let b = p.stops[from_stop + k]
+            let left = std.f32.min(a.x, b.x)
+            let start = std.num.min(a.byte, b.byte)
+            let stop = std.num.max(a.byte, b.byte)
+            let cell = Cell { letter: at[start.to_u64()], part, x: r.x + left, y: 0.0, wide: std.f32.abs(b.x - a.x), glyph: w.ids.len().to_u32(), glyphs: 0, font, rtl: r.rtl }
+            for g in r.glyphs.to_u64()..(r.glyphs + r.count).to_u64() {
+                if p.clusters[g] < start || p.clusters[g] >= stop { continue }
+                w.ids.push(p.ids[g])
+                w.xy.push(p.xy[g * 2] - left)
+                w.xy.push(p.xy[g * 2 + 1])
+                cell.glyphs += 1
+            }
+            w.cells.push(cell)
+        }
+        // Reading order may be backwards on the line, but letters are addressed in text order.
+        if n > 1 && w.cells[first].letter > w.cells[w.cells.len() - 1].letter {
+            let i = first
+            let j = w.cells.len() - 1
+            while i < j {
+                let t = w.cells[i]
+                w.cells[i] = w.cells[j]
+                w.cells[j] = t
+                i += 1
+                j -= 1
+            }
+        }
+    }
+    p.width
+}
+
+priv fn push_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xc0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 63)).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte((0xe0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 63)).to_u8())
+        out.push_byte((0x80 | (cp & 63)).to_u8())
+    } else {
+        out.push_byte((0xf0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 63)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 63)).to_u8())
+        out.push_byte((0x80 | (cp & 63)).to_u8())
+    }
+}
+
+// ---- placing
+
+/// Everything about a `<text>` but its paint.
+priv fn words(x: Cx, id: u32, st: css.SvgStyle, e: Env, mut f: txt.Fonts) -> Words needs { sk.Lib } {
+    let w = Words {}
+    let space = true
+    gather(x, id, dom.NONE, st.clone(), e, dom.NONE, mut w, mut space)
+    if space && !w.letters.is_empty() {
+        let _ = try w.letters.pop()
+        for i in 0..w.parts.len() {
+            w.parts[i].end = std.num.min(w.parts[i].end, w.letters.len())
+            w.parts[i].first = std.num.min(w.parts[i].first, w.parts[i].end)
+        }
+    }
+    if w.letters.is_empty() { return w }
+    address(x, mut w)
+
+    let px: f32 = 0.0
+    let py: f32 = 0.0
+    let path: u32 = dom.NONE
+    let from: u64 = 0
+    while from < w.letters.len() {
+        let l = w.letters[from]
+        let part = w.parts[l.part.to_u64()].path
+        let fresh = from == 0
+        if part != path {
+            // On a path the text starts over at its start; after it, at its end.
+            let to: [f32; 2] = [0.0, 0.0]
+            if part == dom.NONE { to = path_end(x, w.parts[path.to_u64()]) }
+            px = to[0]
+            py = to[1]
+            path = part
+            fresh = true
+        }
+        let end = from + 1
+        while end < w.letters.len() {
+            let n = w.letters[end]
+            if n.part != l.part || !n.x.is_nan() || !n.y.is_nan() { break }
+            end += 1
+        }
+        if !l.x.is_nan() {
+            px = l.x
+            fresh = true
+        }
+        // On a path only `dy` moves text off it.
+        if !l.y.is_nan() && part == dom.NONE {
+            py = l.y
+            fresh = true
+        }
+        let first = w.cells.len()
+        let wide = shape_letters(x, from, end, mut w, mut f)
+        let done = from
+        for i in first..w.cells.len() {
+            let c = w.cells[i]
+            // Offsets of letters without a cell of their own count too.
+            while done <= c.letter.to_u64() {
+                px += w.letters[done].dx
+                py += w.letters[done].dy
+                done += 1
+            }
+            c.x += px
+            let k = w.fonts[c.font.to_u64()]
+            c.y = py - raised(x, w, c.part, k) + baseline_of(x, w.parts[c.part.to_u64()], k)
+            c.turn = w.letters[c.letter.to_u64()].rotate
+            c.chunk = i == first && fresh
+            w.cells[i] = c
+        }
+        while done < end {
+            px += w.letters[done].dx
+            py += w.letters[done].dy
+            done += 1
+        }
+        px += wide
+        from = end
+    }
+    let i = w.parts.len()
+    while i > 0 {
+        i -= 1
+        stretch(x, i, mut w)
+    }
+    anchor(mut w)
+    along_paths(x, mut w)
+    w
+}
+
+/// `textLength` of one part.
+priv fn stretch(x: Cx, part: u64, mut w: Words) {
+    let id = w.parts[part].id
+    let .Some(want) = attr_length(x, id, "textLength", .X, w.parts[part].e) else { return }
+    if want < 0.0 { return }
+    let from: u64 = 0
+    while from < w.cells.len() && w.cells[from].letter.to_u64() < w.parts[part].first { from += 1 }
+    let end = from
+    let low = std.f32.INFINITY
+    let high = - std.f32.INFINITY
+    while end < w.cells.len() && w.cells[end].letter.to_u64() < w.parts[part].end {
+        low = std.f32.min(low, w.cells[end].x)
+        high = std.f32.max(high, w.cells[end].x + w.cells[end].wide)
+        end += 1
+    }
+    if end == from { return }
+    // How far the text after it moves.
+    let more = want - (high - low)
+    if word(x, id, "lengthAdjust") == "spacingAndGlyphs" {
+        if high - low <= 0.0 { return }
+        let k = want / (high - low)
+        for i in from..end {
+            w.cells[i].x = low + (w.cells[i].x - low) * k
+            w.cells[i].wide *= k
+            w.cells[i].sx *= k
+        }
+    } else {
+        let n = end - from
+        if n < 2 { return }
+        for i in from..end {
+            let at = if w.cells[i].rtl { end - 1 - i } else { i - from }
+            w.cells[i].x += more * at.to_f32() / (n - 1).to_f32()
+        }
+        // The last character has its gap too.
+        more *= n.to_f32() / (n - 1).to_f32()
+    }
+    for i in end..w.cells.len() {
+        if w.cells[i].chunk { break }
+        w.cells[i].x += more
+    }
+}
+
+/// `text-anchor`, chunk by chunk.
+priv fn anchor(mut w: Words) {
+    let from: u64 = 0
+    while from < w.cells.len() {
+        let low = w.cells[from].x
+        let high = low + w.cells[from].wide
+        let end = from + 1
+        while end < w.cells.len() && !w.cells[end].chunk {
+            low = std.f32.min(low, w.cells[end].x)
+            high = std.f32.max(high, w.cells[end].x + w.cells[end].wide)
+            end += 1
+        }
+        let l = w.letters[w.cells[from].letter.to_u64()]
+        let how = w.parts[w.cells[from].part.to_u64()].st.text_anchor
+        if w.cells[from].rtl { how = 2 - how }
+        let origin = if l.x.is_nan() { low } else { l.x + l.dx }
+        let by = match how {
+            0 => origin - low
+            1 => origin - (low + high) / 2.0
+            _ => origin - high
+        }
+        if by != 0.0 {
+            for i in from..end { w.cells[i].x += by }
+        }
+        from = end
+    }
+}
+
+// ---- text on a path
+
+priv fn path_under(x: Cx, part: Part) -> Option<sk.Path> needs { sk.Lib } {
+    let at = find_href(x, part.id)
+    if at == dom.NONE || !is_svg(x, at) || !is_shape(tag_of(x, at)) { return .None }
+    let g = geo_of(x, at, part.e)
+    if g is .None { return .None }
+    let p = geo_path(g)
+    let st = style_of(x, at)
+    if st.transforms.is_empty() { return .Some(p) }
+    .Some(p.transformed(transform_ops(x, st.transforms, part.e.vw, part.e.vh)))
+}
+
+priv fn path_end(x: Cx, part: Part) -> [f32; 2] needs { sk.Lib } {
+    let .Some(p) = path_under(x, part) else { return [0.0, 0.0] }
+    let .Some(q) = p.at(p.length()) else { return [0.0, 0.0] }
+    [q[0], q[1]]
+}
+
+priv fn along_paths(x: Cx, mut w: Words) needs { sk.Lib } {
+    for k in 0..w.parts.len() {
+        if tag_of(x, w.parts[k].id) != "textPath" { continue }
+        let under = path_under(x, w.parts[k])
+        let long: f32 = if under is .Some(p) { p.length() } else { 0.0 }
+        let start: f32 = 0.0
+        if length(word(x, w.parts[k].id, "startOffset")) is .Some(l) {
+            start = if l.unit == Unit.Pct { l.v * long } else { resolve(x, w.parts[k].id, l, .X, w.parts[k].e) }
+            // A user agent scales offsets by the length the author says the path has.
+            let on = find_href(x, w.parts[k].id)
+            if l.unit != Unit.Pct && on != dom.NONE {
+                let says = attr_number(x, on, "pathLength", 0.0)
+                if says > 0.0 { start = start * long / says }
+            }
+        }
+        for i in 0..w.cells.len() {
+            let c = w.cells[i]
+            if w.parts[c.part.to_u64()].path != k.to_u32() { continue }
+            let mid = c.x + c.wide / 2.0 + start
+            c.gone = true
+            if under is .Some(p) && mid >= 0.0 && mid <= long {
+                if p.at(mid) is .Some(q) {
+                    c.gone = false
+                    c.x = q[0] - q[2] * c.wide / 2.0 - q[3] * c.y
+                    c.y = q[1] - q[3] * c.wide / 2.0 + q[2] * c.y
+                    c.turn += (std.f64.atan2(q[3].to_f64(), q[2].to_f64()) * 180.0 / std.f64.PI).to_f32()
+                }
+            }
+            w.cells[i] = c
+        }
+    }
+}
+
+// ---- drawing
+
+priv fn cell_map(c: Cell) -> [f32; 6] {
+    let m = mul(move_by(c.x, c.y), turn(c.turn))
+    if c.sx == 1.0 { return m }
+    mul(m, [c.sx, 0.0, 0.0, 1.0, 0.0, 0.0])
+}
+
+priv fn cell_box(w: Words, c: Cell) -> sk.Rect {
+    let k = w.fonts[c.font.to_u64()]
+    let r = sk.Rect { x: 0.0, y: - k.ascent, w: if c.sx == 0.0 { 0.0 } else { c.wide / c.sx }, h: k.ascent + k.descent }
+    map_rect(cell_map(c), r)
+}
+
+priv fn words_box(w: Words) -> Option<sk.Rect> {
+    let out: Option<sk.Rect> = .None
+    for c in w.cells {
+        if !c.gone { out = join(out, .Some(cell_box(w, c))) }
+    }
+    out
+}
+
+/// Outlines of `cells[from..end]`.
+priv fn cells_path(w: Words, from: u64, end: u64) -> sk.Path needs { sk.Lib } {
+    let out = sk.Path.new()
+    for i in from..end {
+        let c = w.cells[i]
+        if c.gone { continue }
+        let m = cell_map(c)
+        for g in c.glyph.to_u64()..(c.glyph + c.glyphs).to_u64() {
+            out.add(w.fonts[c.font.to_u64()].font.glyph_path(w.ids[g]), mul(m, move_by(w.xy[g * 2], w.xy[g * 2 + 1])))
+        }
+    }
+    out
+}
+
+priv fn straight(c: Cell) -> bool { c.turn == 0.0 && c.sx == 1.0 }
+
+/// Draws the straight cells of one part, a line of glyphs at a time.
+priv fn draw_straight(c: sk.Canvas, w: Words, from: u64, end: u64, p: sk.Paint) needs { sk.Lib } {
+    let i = from
+    while i < end {
+        let a = w.cells[i]
+        if a.gone || !straight(a) {
+            i += 1
+            continue
+        }
+        let ids: Vec<u16> = []
+        let xy: Vec<f32> = []
+        while i < end && !w.cells[i].gone && straight(w.cells[i]) && w.cells[i].font == a.font {
+            let q = w.cells[i]
+            for g in q.glyph.to_u64()..(q.glyph + q.glyphs).to_u64() {
+                ids.push(w.ids[g])
+                xy.push(q.x + w.xy[g * 2])
+                xy.push(q.y + w.xy[g * 2 + 1])
+            }
+            i += 1
+        }
+        c.draw_glyphs(ids, xy, 0.0, 0.0, w.fonts[a.font.to_u64()].font, p)
+    }
+}
+
+/// Fills or strokes the cells of part `k`.
+priv fn coat(c: sk.Canvas, x: Cx, w: Words, k: u64, from: u64, end: u64, box: Option<sk.Rect>, paint: css.SvgPaint, alpha: f32, s: Option<Stroke>, mut f: txt.Fonts) needs { sk.Lib } {
+    let e = w.parts[k].e
+    if w.parts[k].st.non_scaling_stroke && s.is_some() && invertible(e.m) && !is_identity(e.m) {
+        let .Some(q) = s else { return }
+        if brush(x, paint, alpha, box, e.m, e, mut f) is .Paint(p) {
+            let n = c.save()
+            c.concat(inverse(e.m))
+            c.draw_path(cells_path(w, from, end).transformed(e.m), stroked(p, q))
+            c.restore_to(n)
+        }
+        return
+    }
+    match brush(x, paint, alpha, box, sk.IDENTITY, e, mut f) {
+        .None => {}
+        .Tiles { pic, w: tw, h: th, m, alpha: a } => {
+            let n = c.save()
+            let p = cells_path(w, from, end)
+            if s is .Some(q) { p = p.outline(stroked(sk.Paint.fill(sk.BLACK), q)) }
+            c.clip_path(p)
+            draw_tiles(c, x, pic, tw, th, m, a)
+            c.restore_to(n)
+            pic.free()
+        }
+        .Paint(plain) => {
+            let whole = if s is .Some(q) { stroked(plain, q) } else { plain }
+            draw_straight(c, w, from, end, whole)
+            for i in from..end {
+                let a = w.cells[i]
+                let m = cell_map(a)
+                if a.gone || straight(a) || !invertible(m) { continue }
+                let p = whole
+                if !(paint is .Color(_)) {
+                    // The gradient stays put while the glyph turns.
+                    if brush(x, paint, alpha, box, inverse(m), e, mut f) is .Paint(own) { p = if s is .Some(q) { stroked(own, q) } else { own } }
+                }
+                let n = c.save()
+                c.concat(m)
+                let g = a.glyph.to_u64()
+                let to = (a.glyph + a.glyphs).to_u64()
+                c.draw_glyphs(w.ids.slice(g, to), w.xy.slice(g * 2, to * 2), 0.0, 0.0, w.fonts[a.font.to_u64()].font, p)
+                c.restore_to(n)
+            }
+        }
+    }
+}
+
+priv fn text(c: sk.Canvas, x: Cx, id: u32, st: css.SvgStyle, e: Env, mut f: txt.Fonts) needs { sk.Lib } {
+    let mark = sk.pool_begin()
+    defer sk.pool_end(mark)
+    let w = words(x, id, st, e, mut f)
+    let box = words_box(w)
+    let from: u64 = 0
+    while from < w.cells.len() {
+        let k = w.cells[from].part.to_u64()
+        let end = from + 1
+        while end < w.cells.len() && w.cells[end].part == w.cells[from].part { end += 1 }
+        if !is_hidden(x, w.parts[k].id, w.parts[k].e) {
+            decorate(c, x, w, k, from, end, true, box, mut f)
+            for step in order_of(w.parts[k].st.paint_order) {
+                match step {
+                    0 => coat(c, x, w, k, from, end, box, w.parts[k].st.fill, w.parts[k].st.fill_opacity, .None, mut f)
+                    1 => {
+                        if stroke_of(x, w.parts[k].id, w.parts[k].st, w.parts[k].e, 0.0) is .Some(s) {
+                            coat(c, x, w, k, from, end, box, w.parts[k].st.stroke, w.parts[k].st.stroke_opacity, .Some(s), mut f)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            decorate(c, x, w, k, from, end, false, box, mut f)
+        }
+        from = end
+    }
+}
+
+/// `text-decoration` of a part and those around it, over the cells of `k`: under the text or over it.
+/// The line takes the paint of the element that asks for it.
+priv fn decorate(c: sk.Canvas, x: Cx, w: Words, k: u64, from: u64, end: u64, under: bool, box: Option<sk.Rect>, mut f: txt.Fonts) needs { sk.Lib } {
+    let at = k.to_u32()
+    while at != dom.NONE {
+        let part: view Part = w.parts[at.to_u64()]
+        let d = style_of(x, part.id).decoration
+        let any = if under { d.underline || d.overline } else { d.line_through }
+        if any {
+            let p = decoration_path(w, d, font_size(x, part.id), under, from, end, scale_of(part.e.m) * x.target.scale)
+            if brush(x, part.st.fill, part.st.fill_opacity, box, sk.IDENTITY, part.e, mut f) is .Paint(q) { c.draw_path(p, q) }
+            if stroke_of(x, part.id, part.st, part.e, 0.0) is .Some(s) {
+                if brush(x, part.st.stroke, part.st.stroke_opacity, box, sk.IDENTITY, part.e, mut f) is .Paint(q) { c.draw_path(p, stroked(q, s)) }
+            }
+        }
+        at = part.up
+    }
+}
+
+/// `scale` is device px per user unit: lines are whole pixels thick and start on one.
+priv fn decoration_path(w: Words, d: css.Decoration, size: f32, under: bool, from: u64, end: u64, scale: f32) -> sk.Path needs { sk.Lib } {
+    let out = sk.Path.new()
+    let u = if scale > 0.0 { scale } else { 1.0 }
+    let full = std.f32.max(1.0, (d.thickness ?? size / 10.0) * u)
+    let thick = std.f32.floor(full) / u
+    let i = from
+    while i < end {
+        let a = w.cells[i]
+        if a.gone {
+            i += 1
+            continue
+        }
+        let k = w.fonts[a.font.to_u64()]
+        let j = i + 1
+        let wide = if a.sx == 0.0 { 0.0 } else { a.wide / a.sx }
+        let snap: f32 = 0.0
+        if straight(a) {
+            while j < end && straight(w.cells[j]) && !w.cells[j].gone && w.cells[j].y == a.y && w.cells[j].font == a.font {
+                wide = w.cells[j].x + w.cells[j].wide - a.x
+                j += 1
+            }
+            snap = a.y
+        }
+        let m = cell_map(a)
+        if under && d.underline {
+            let top = on_pixel(snap + (d.offset ?? std.f32.max(1.0, std.f32.ceil(full / 2.0)) / u), u) - snap
+            let at: f32 = 0.0
+            if d.skip_ink && straight(a) {
+                for (l, r) in ink_gaps(w, i, j, a.x, a.y, top, thick, full / u) {
+                    let to = on_pixel(a.x + l, u) - a.x
+                    if to > at { add_bar(out, at, top, to - at, thick, m) }
+                    at = std.f32.max(at, on_pixel(a.x + r, u) - a.x)
+                }
+            }
+            if wide > at { add_bar(out, at, top, wide - at, thick, m) }
+        }
+        if under && d.overline { add_bar(out, 0.0, on_pixel(snap - k.ascent - thick, u) - snap, wide, thick, m) }
+        if !under && d.line_through { add_bar(out, 0.0, on_pixel(snap - k.ascent / 3.0 - full / u / 2.0, u) - snap, wide, thick, m) }
+        i = j
+    }
+    out
+}
+priv fn on_pixel(v: f32, scale: f32) -> f32 { std.f32.floor(v * scale + 0.5) / scale }
+priv fn add_bar(out: sk.Path, x: f32, y: f32, w: f32, h: f32, m: [f32; 6]) needs { sk.Lib } {
+    let r = sk.Path.new()
+    r.add_rect(x, y, w, h)
+    out.add(r, m)
+}
+
+/// Stretches from `x0` where glyphs cross an underline, widened by `around`.
+priv fn ink_gaps(w: Words, from: u64, end: u64, x0: f32, y0: f32, top: f32, thick: f32, around: f32) -> Vec<(f32, f32)> needs { sk.Lib } {
+    let out: Vec<(f32, f32)> = []
+    for i in from..end {
+        let p = cells_path(w, i, i + 1)
+        let b = p.bounds()
+        if b.y + b.h <= y0 + top { continue }
+        let band = sk.Path.new()
+        band.add_rect(b.x - 1.0, y0 + top, b.w + 2.0, thick)
+        let .Some(cut) = p.intersect(band) else { continue }
+        if cut.is_empty() { continue }
+        let r = cut.bounds()
+        out.push((r.x - x0 - around, r.x + r.w - x0 + around))
+    }
+    out
+}
+
+priv fn text_bounds(x: Cx, id: u32, e: Env, mut f: txt.Fonts) -> Option<sk.Rect> needs { sk.Lib } {
+    let mark = sk.pool_begin()
+    defer sk.pool_end(mark)
+    words_box(words(x, id, svg_style_of(x, id), e, mut f))
+}
+
+/// The outline of a `<text>`, for clip paths.
+priv fn text_path(x: Cx, id: u32, st: css.SvgStyle, e: Env, mut f: txt.Fonts) -> sk.Path needs { sk.Lib } {
+    let w = words(x, id, st, e, mut f)
+    cells_path(w, 0, w.cells.len())
+}

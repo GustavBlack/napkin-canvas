@@ -1,0 +1,180 @@
+/// The one window and its event loop, and who has it: the home screen or a board.
+///
+/// Opening a board from the home screen puts it in the same window. Going back leaves that board,
+/// with its agent server, running behind the home screen, so agents keep their connection while the
+/// person looks around; it closes when another board takes its place.
+namespace app
+
+/// First size of the window, in points.
+priv const WINDOW_W: f64 = 1440.0
+priv const WINDOW_H: f64 = 900.0
+
+/// Everything the main thread draws and changes. It sits in a box while the loop waits, so that the
+/// live-resize handler can draw it.
+priv linear struct Screens {
+    frames: Frames
+    ui: render.Ui
+    home: Home
+    at_home: bool = true
+    /// The live-resize handler took wake-ups off the queue; what they were for is still waiting.
+    missed_wake: bool = false
+}
+
+/// What the event loop ended for.
+priv enum Turn {
+    /// Nothing yet.
+    Stay
+    Open(model.BoardRecord)
+    Quit
+}
+
+/// The address AppKit's resize loop calls.
+pub extern service LiveResize {
+    @c_symbol("nk_app_live")
+    fn handler() -> std.ffi.CFn<fn(u64) -> ()>
+}
+
+@c_fn("nk_app_live")
+pub fn app_live(state: u64) needs { mac.Sys, mac.Waker, sk.Lib } {
+    let woken = false
+    let draw = false
+    while mac.next_event(0) is .Some(event) { if event is .Woken { woken = true } else { draw = true } }
+    // Not there when AppKit runs a loop of its own inside one of our calls.
+    if std.hot.try_box_take<Screens>(state) is .Some(s) {
+        if woken { s.missed_wake = true }
+        if draw { s.home.draw(mut s.frames, mut s.ui) }
+        std.hot.box_put<Screens>(state, move s)
+    }
+}
+
+/// What the program provides for the app. `std.sys.Env` must be `std.sys.Env.Snapshot`: the server's
+/// threads read the environment too, and only the snapshot may be read there.
+pub bundle AppHost = {
+    AppServices,
+    server.ServeServices,
+    LiveResize,
+    std.sys.Unix,
+}
+
+/// Runs the app until its window closes: on a board already served, or on the home screen.
+priv fn run(config: HomeConfig) needs { AppHost } fails { AppError } {
+    mac.open(mac.WindowConfig { app_name: "Napkin Canvas", title: "Napkin Canvas", width: WINDOW_W, height: WINDOW_H }) catch {
+        why => fail AppError.Window("$why")
+    }
+    let frames = Frames.new() catch {
+        why => {
+            mac.close()
+            fail why
+        }
+    }
+    let list = model.BoardList.for_user()
+    let theme = config.theme ?? if mac.system_theme() == .Light { render.ThemeMode.Light } else { render.ThemeMode.Dark }
+    let exe = std.sys.Process.self_path() ?? "napkin"
+    let connect = connect_commands(program_for_terminal(exe, std.sys.Env.var("PATH") ?? ""), config.port)
+    let loader = std.sync.Shared.new(Loader.new())
+    let previews: Option<Previews> = .None
+    if list is .Some(known) { previews = .Some(Previews { dir: "${known.home()}/previews", home: model.home_dir() ?? "" }) }
+    let qa = Qa.new(std.sys.Env.var("NAPKIN_QA_SOCK") ?? "")
+    let screens = Screens { frames: move frames, ui: render.Ui.new(), home: Home.new(list, loader.share(), connect, theme) }
+    screens.home.enter(mac.ModifiersState.from_bits(0), theme, .None)
+    let state = match move std.hot.try_box_new<Screens>(move screens) {
+        .Ok(handle) => handle
+        .Err(refused) => {
+            let Screens { frames: f, ui, home, .. } = move refused
+            home.free()
+            std.sync.Shared.release_with(move loader, { move l => l.release() })
+            ui.free()
+            f.free()
+            qa.release()
+            mac.close()
+            fail AppError.Window("out of memory")
+        }
+    }
+    mac.set_live_handler(LiveResize.handler(), state)
+    scope {
+        let loading = fork { load_boards(loader, previews) }
+        let listening = fork { qa.listen() }
+        let _ = pump(state, qa)
+        std.sync.Shared.with(loader, { l => l.close() })
+        qa.close()
+        loading.join_ok()
+        listening.join_ok()
+    }
+    qa.release()
+    let Screens { frames: last, ui, home, .. } = std.hot.box_into_inner<Screens>(state)
+    home.free()
+    std.sync.Shared.release_with(move loader, { move l => l.release() })
+    ui.free()
+    last.free()
+    mac.close()
+}
+
+priv fn load_boards(loader: std.sync.Shared<Loader>, previews: Option<Previews>) needs { mac.Waker, sk.Lib, std.sys.Clock, std.sys.Fs } {
+    std.sync.Shared.with(loader, { l => l.run(previews, || mac.wake()) })
+}
+
+/// Handles events until the board in the window has to change or the app has to end.
+priv fn pump(state: u64, qa: Qa) -> Turn needs { AppServices } {
+    loop {
+        let wait = mac.FOREVER
+        let before = std.hot.box_take<Screens>(state)
+        let now = mac.now_ns()
+        if before.home.next_deadline(now) is .Some(at) { wait = at.saturating_sub(now) }
+        if before.missed_wake { wait = 0 }
+        std.hot.box_put<Screens>(state, move before)
+
+        let event = mac.next_event(wait)
+
+        let s = std.hot.box_take<Screens>(state)
+        let turn: Turn = match event {
+            .Some(e) => s.on_event(e, qa)
+            .None => {
+                mac.request_redraw()
+                if std.mem.take(mut s.missed_wake) { s.on_wake(qa) } else { .Stay }
+            }
+        }
+        std.hot.box_put<Screens>(state, move s)
+        if !(turn is .Stay) { return turn }
+    }
+}
+
+fn Screens.on_event(mut s: Screens, event: mac.Event, qa: Qa) -> Turn needs { AppServices } {
+    match event {
+        .Woken => return s.on_wake(qa)
+        .CloseRequested | .QuitRequested => return .Quit
+        .RedrawRequested => s.home.redraw(mut s.frames, mut s.ui)
+        .OpenFiles(paths) => if paths.len() > 0 { s.open_from_system(paths[paths.len() - 1]) }
+        _ => s.home.on_event(mut s.ui, event)
+    }
+    s.follow_up()
+}
+
+/// Something finished on another thread, or a test has a command.
+fn Screens.on_wake(mut s: Screens, qa: Qa) -> Turn needs { AppServices } {
+    s.home.on_wake()
+    while qa.asked.try_recv() is .Ok(command) {
+        if command.op == "quit" {
+            let _ = qa.answers.send("{\"ok\":true}")
+            return .Quit
+        }
+        let answer = s.home.on_qa(mut s.frames, mut s.ui, command)
+        let _ = qa.answers.send(answer)
+    }
+    s.follow_up()
+}
+
+/// Opens a folder the system handed over: dropped on the Dock icon, or `Open With`.
+fn Screens.open_from_system(mut s: Screens, path: str) needs { AppServices } {
+    s.home.open_folder(if is_file(path) { std.path.parent(path) ?? path.clone() } else { path })
+}
+
+/// Does what the screen in front asked for.
+fn Screens.follow_up(mut s: Screens) -> Turn needs { AppServices } {
+    match s.home.request {
+        .Some(.Open(record)) => .Open(record.clone())
+        _ => .Stay
+    }
+}
+
+/// Opens the home screen; returns when the window closes.
+pub fn run_home(config: HomeConfig) needs { AppHost } fails { AppError } { run(config)? }

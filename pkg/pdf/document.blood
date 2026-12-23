@@ -1,0 +1,98 @@
+/// A parsed file whose objects can be edited: unchanged bytes stay in the file they came from.
+namespace pdf
+
+/// Bytes that lie in the source file, or that a pass made.
+priv enum Piece {
+    Absent
+    At { from: u64, to: u64 }
+    Own(Vec<u8>)
+}
+
+@inline
+priv fn piece_bytes(src: [u8], p: Piece) -> [u8] from { src, p } {
+    match p {
+        .Absent => src[..0],
+        .At { from, to } => src[from..to],
+        .Own(v) => v.view_of(),
+    }
+}
+
+priv struct PdfObj {
+    id: u64
+    /// Object dictionary or value body (for streams, everything before `stream`).
+    body: Piece
+    /// Direct-length raw stream payload, if any.
+    stream: Piece
+}
+
+priv struct ParsedPdf {
+    header_to: u64
+    count: u64
+    objs: Vec<PdfObj>
+    /// Dictionary bytes of the trailer (starting with `<<` and ending with `>>`).
+    trailer_dict: Vec<u8>
+}
+
+/// `.None` for encrypted files, incremental updates, xref streams, and anything
+/// [[pdf.split_pdf]] refuses.
+priv fn parse_pdf(pdf: [u8]) -> Option<ParsedPdf> {
+    let parts = split_pdf(pdf)?
+    let trailer = trim(pdf[skip_pdf_ws(pdf, parts.trailer_from + 7)..parts.trailer_to])
+    for e in parse_dict_entries(trailer)? {
+        let key = trailer[e.key_from..e.key_to]
+        if key.eq(b"/Encrypt") || key.eq(b"/Prev") || key.eq(b"/XRefStm") { return .None }
+    }
+
+    let objs: Vec<PdfObj> = Vec.with_capacity(parts.objects.len())
+    for o in parts.objects {
+        let raw = pdf[o.from..o.to]
+        let start = object_body(raw, o.id)?
+        match locate_object_stream(raw, start) {
+            .Malformed => return .None,
+            .Stream(s) => {
+                let body = Piece.At { from: o.from + s.dict_from, to: o.from + s.dict_to }
+                objs.push(PdfObj { id: o.id, body, stream: .At { from: o.from + s.from, to: o.from + s.to } })
+            },
+            .Plain => {
+                let (from, to) = plain_body(raw, start)?
+                objs.push(PdfObj { id: o.id, body: .At { from: o.from + from, to: o.from + to }, stream: .Absent })
+            },
+        }
+    }
+    .Some(ParsedPdf { header_to: parts.header_to, count: parts.count, objs, trailer_dict: trailer.to_vec() })
+}
+
+/// The value between `start` and the `endobj` that closes `raw`.
+priv fn plain_body(raw: [u8], start: u64) -> Option<(u64, u64)> {
+    let (from, to) = trimmed(raw, start, raw.len())
+    if to - from < 6 || !at(raw, to - 6, b"endobj") { return .None }
+    let end = to - 6
+    if end > from && !is_pdf_boundary(raw[end - 1]) { return .None }
+    .Some(trimmed(raw, from, end))
+}
+
+priv fn write_pdf(src: [u8], doc: ParsedPdf) -> Vec<u8> {
+    let size = doc.header_to + doc.objs.len() * 64 + doc.count * 20 + 256
+    for o in doc.objs { size += piece_bytes(src, o.body).len() + piece_bytes(src, o.stream).len() }
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_bytes(src[..doc.header_to])
+    end_line(mut out)
+    let offsets: Vec<u64> = Vec.filled(doc.count, NO_OBJECT)
+    for o in doc.objs {
+        offsets[o.id] = out.len()
+        out.push_u64(o.id)
+        out.push_str(" 0 obj\n")
+        out.push_bytes(piece_bytes(src, o.body))
+        if !(o.stream is .Absent) {
+            out.push_str("\nstream\n")
+            out.push_bytes(piece_bytes(src, o.stream))
+            out.push_str("\nendstream")
+        }
+        out.push_str("\nendobj\n")
+    }
+    let trailer = std.bytes.Bytes.new()
+    trailer.push_str("trailer\n")
+    trailer.push_bytes(doc.trailer_dict)
+    finish_pdf(mut out, offsets, trailer)
+    out.into_vec()
+}

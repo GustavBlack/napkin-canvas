@@ -1,0 +1,410 @@
+namespace css
+
+// Custom properties: the environments elements see, and `var()` and `env()` put in their place.
+
+/// What one element sets, in front of what it inherits. Most elements share their parent's.
+@derive(Copy)
+priv struct EnvNode {
+    parent: u32
+    at: u32
+    n: u32
+    /// How many nodes are above it.
+    depth: u32
+}
+@derive(Copy, Eq)
+priv enum VarState { Waiting, Busy, Good, Bad }
+@derive(Copy)
+priv struct Var {
+    name: u32
+    /// Tokens, references already replaced.
+    from: u32
+    to: u32
+    state: VarState
+}
+
+priv fn registered(d: Db, name: u32) -> Option<u64> {
+    for i in 0..d.registered.len() {
+        if d.registered[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Index into `vars` of what `name` is in environment `env`, or `NONE`.
+priv fn find_var(e: Eng, env: u32, name: u32) -> u32 {
+    let at = env
+    while at != NONE {
+        let n = e.envs[at.to_u64()]
+        for i in n.at..n.at + n.n {
+            if e.vars[i.to_u64()].name == name {
+                return i
+            }
+        }
+        at = n.parent
+    }
+    NONE
+}
+
+/// The environment of an element whose winning custom declarations are `own` (indices into
+/// `Db.customs`).
+priv fn make_env(mut e: Eng, parent: u32, own: Vec<u32>) -> u32 {
+    let resets: Vec<u32> = []
+    for i in 0..e.d.registered.len() {
+        if !e.d.registered[i].inherits && find_var(e, parent, e.d.registered[i].name) != NONE {
+            resets.push(e.d.registered[i].name)
+        }
+    }
+    if own.len() == 0 && resets.len() == 0 {
+        return parent
+    }
+    let id = e.envs.len().to_u32()
+    let at = e.vars.len().to_u32()
+    let from: Vec<u32> = []
+    for c in own {
+        let x = e.d.customs[c.to_u64()]
+        let r = registered(e.d, x.name)
+        let inherits = if r is .Some(i) { e.d.registered[i].inherits } else { true }
+        match x.wide {
+            .Nil => {
+                e.vars.push(Var { name: x.name, from: x.from, to: x.to, state: if x.has_var { .Waiting } else { .Good } })
+                from.push(c)
+            }
+            .Initial => add_initial(mut e, x.name, r)
+            .Inherit => if !inherits && find_var(e, parent, x.name) != NONE {
+                let v = e.vars[find_var(e, parent, x.name).to_u64()]
+                e.vars.push(v)
+            }
+            _ => if !inherits {
+                add_initial(mut e, x.name, r)
+            }
+        }
+    }
+    for name in resets {
+        let set = false
+        for i in at.to_u64()..e.vars.len() {
+            set = set || e.vars[i].name == name
+        }
+        if !set {
+            add_initial(mut e, name, registered(e.d, name))
+        }
+    }
+    let n = e.vars.len().to_u32() - at
+    let depth = e.envs[parent.to_u64()].depth + 1
+    e.envs.push(EnvNode { parent, at, n, depth })
+    let stack: Vec<u32> = []
+    for i in at..at + n {
+        settle(mut e, id, i, mut stack)
+    }
+    for i in at..at + n {
+        check_registered(mut e, i, parent)
+    }
+    // A long chain is copied into one node, so that looking up stays quick.
+    if depth > 6 {
+        flatten(mut e, id)
+    }
+    id
+}
+priv fn add_initial(mut e: Eng, name: u32, r: Option<u64>) {
+    if r is .Some(i) && e.d.registered[i].has_initial {
+        e.vars.push(Var { name, from: e.d.registered[i].from, to: e.d.registered[i].to, state: .Good })
+    } else {
+        e.vars.push(Var { name, from: 0, to: 0, state: .Bad })
+    }
+}
+priv fn flatten(mut e: Eng, id: u32) {
+    let at = e.vars.len().to_u32()
+    let node = id
+    while node != NONE {
+        let n = e.envs[node.to_u64()]
+        for i in n.at..n.at + n.n {
+            let v = e.vars[i.to_u64()]
+            let seen = false
+            for k in at.to_u64()..e.vars.len() {
+                seen = seen || e.vars[k].name == v.name
+            }
+            if !seen {
+                e.vars.push(v)
+            }
+        }
+        node = n.parent
+    }
+    e.envs[id.to_u64()] = EnvNode { parent: NONE, at, n: e.vars.len().to_u32() - at, depth: 0 }
+}
+
+/// Replaces the references of variable `i`. What takes part in a cycle becomes invalid.
+priv fn settle(mut e: Eng, env: u32, i: u32, mut stack: Vec<u32>) {
+    let v = e.vars[i.to_u64()]
+    if v.state == .Busy {
+        for k in 0..stack.len() {
+            let at = stack.len() - 1 - k
+            e.vars[stack[at].to_u64()].state = .Bad
+            if stack[at] == i {
+                break
+            }
+        }
+        return
+    }
+    if v.state != .Waiting {
+        return
+    }
+    if stack.len() > 400 {
+        e.vars[i.to_u64()].state = .Bad
+        return
+    }
+    e.vars[i.to_u64()].state = .Busy
+    stack.push(i)
+    let out: Vec<Tok> = []
+    let ok = expand(mut e, env, v.from, v.to, mut out, mut stack, 0)
+    let _ = stack.try_pop()
+    if ok && e.vars[i.to_u64()].state == .Busy {
+        let r = keep_tokens(mut e.d, out)
+        e.vars[i.to_u64()] = Var { name: v.name, from: r.0, to: r.1, state: .Good }
+    } else {
+        e.vars[i.to_u64()].state = .Bad
+    }
+}
+
+/// Stores tokens put together from several places, with their closers found again.
+priv fn keep_tokens(mut d: Db, toks: Vec<Tok>) -> (u32, u32) {
+    let from = d.toks.len()
+    let open: Vec<u64> = []
+    for k in 0..toks.len() {
+        let t = toks[k]
+        if t.kind is .Function | .Open {
+            open.push(k)
+            t.skip = 0
+        }
+        d.toks.push(t)
+        if t.kind == .Close && open.len() > 0 {
+            let o = open[open.len() - 1]
+            d.toks[from + o].skip = (k - o).to_u32()
+            let _ = open.try_pop()
+        }
+    }
+    for o in open {
+        d.toks[from + o].skip = (toks.len() - o).to_u32()
+    }
+    (from.to_u32(), d.toks.len().to_u32())
+}
+
+/// Copies `from..to` to `out` with every reference replaced; false when one has nothing to stand for.
+priv fn expand(mut e: Eng, env: u32, from: u32, to: u32, mut out: Vec<Tok>, mut stack: Vec<u32>, depth: u32) -> bool {
+    if depth > 32 {
+        return false
+    }
+    let i = from
+    while i < to {
+        let t = e.d.toks[i.to_u64()]
+        if t.kind != .Function || !(t.word is .Var | .Env) {
+            out.push(t)
+            i += 1
+            continue
+        }
+        if out.len() > 200000 {
+            return false
+        }
+        let close = std.num.min(i + t.skip, to)
+        let name = i + 1
+        let comma = name + 1
+        while comma < close && e.d.toks[comma.to_u64()].kind != .Comma {
+            comma += e.d.toks[comma.to_u64()].skip + 1
+        }
+        let first = out.len()
+        let done = false
+        if t.word == .Var {
+            let n = intern_tok(mut e.d, e.d.toks[name.to_u64()])
+            let k = find_var(e, env, n)
+            if k != NONE {
+                settle(mut e, env, k, mut stack)
+                let v = e.vars[k.to_u64()]
+                if v.state == .Good {
+                    for x in v.from..v.to {
+                        let tok = e.d.toks[x.to_u64()]
+                        out.push(tok)
+                    }
+                    done = true
+                }
+            } else if registered(e.d, n) is .Some(r) && e.d.registered[r].has_initial {
+                for x in e.d.registered[r].from..e.d.registered[r].to {
+                    let tok = e.d.toks[x.to_u64()]
+                    out.push(tok)
+                }
+                done = true
+            }
+        } else if e.d.toks[name.to_u64()].word is .SafeAreaInsetTop | .SafeAreaInsetRight | .SafeAreaInsetBottom | .SafeAreaInsetLeft {
+            out.push(Tok { kind: .Dimension, flags: 0, ch: 0, word: .Px, start: 0, end: 0, num: 0.0, skip: 0 })
+            done = true
+        }
+        if !done {
+            if comma >= close || !expand(mut e, env, comma + 1, close, mut out, mut stack, depth + 1) {
+                return false
+            }
+        }
+        if first < out.len() {
+            out[first].flags |= t.flags & F_SPACE
+        }
+        // What follows must not grow together with what was put in.
+        if close + 1 < to {
+            let next = e.d.toks[(close + 1).to_u64()]
+            next.flags |= F_SPACE
+            if !(next.kind == .Function && (next.word is .Var | .Env)) && next.kind is .Ident | .Number | .Dimension | .Percent | .Function {
+                out.push(next)
+                i = close + 2
+                continue
+            }
+        }
+        i = close + 1
+    }
+    true
+}
+
+/// A registered property holds a value of its syntax, or else what it inherits or starts with.
+priv fn check_registered(mut e: Eng, i: u32, parent: u32) {
+    let v = e.vars[i.to_u64()]
+    let .Some(r) = registered(e.d, v.name) else { return }
+    if v.state == .Good {
+        let syntax = e.d.registered[r].syntax.clone()
+        let at = e.d.at
+        let end = e.d.end
+        e.d.at = v.from
+        e.d.end = v.to
+        let ok = fits_syntax(mut e.d, syntax)
+        e.d.at = at
+        e.d.end = end
+        if ok {
+            return
+        }
+    }
+    if e.d.registered[r].inherits {
+        let k = find_var(e, parent, v.name)
+        if k != NONE {
+            e.vars[i.to_u64()] = e.vars[k.to_u64()]
+            return
+        }
+    }
+    if e.d.registered[r].has_initial {
+        e.vars[i.to_u64()] = Var { name: v.name, from: e.d.registered[r].from, to: e.d.registered[r].to, state: .Good }
+    } else {
+        e.vars[i.to_u64()].state = .Bad
+    }
+}
+priv fn fits_syntax(mut d: Db, syntax: str) -> bool {
+    if std.text.trim(syntax) == "*" {
+        return true
+    }
+    let from = d.at
+    for part in syntax.split("|") {
+        let s = std.text.trim(part)
+        let many = s.ends_with("+") || s.ends_with("#")
+        let commas = s.ends_with("#")
+        let one = if many { s[0..s.len() - 1].clone() } else { s.clone() }
+        d.at = from
+        let ok = true
+        loop {
+            if !fits_one(mut d, one) {
+                ok = false
+                break
+            }
+            if done(d) || !many || (commas && !eat_comma(mut d)) {
+                break
+            }
+        }
+        if ok && done(d) {
+            return true
+        }
+    }
+    false
+}
+priv fn fits_one(mut d: Db, s: str) -> bool {
+    match s {
+        "<length>" => length_or(mut d, false, true) is .Some(_)
+        "<length-percentage>" => length_or(mut d, true, true) is .Some(_)
+        "<percentage>" => {
+            let ok = peek(d).kind == .Percent
+            d.at += 1
+            ok
+        }
+        "<number>" => (try number(mut d)) is .Ok(_)
+        "<integer>" => (try integer(mut d)) is .Ok(_)
+        "<angle>" => (try angle(mut d, false)) is .Ok(_)
+        "<color>" => (try color(mut d)) is .Ok(_)
+        "<image>" => (try picture(mut d)) is .Ok(_)
+        "<url>" => (try url_value(mut d)) is .Ok(_)
+        "<transform-function>" | "<transform-list>" => (try transforms(mut d)) is .Ok(_)
+        "<string>" => (try string_value(mut d)) is .Ok(_)
+        "<custom-ident>" => (try custom_ident(mut d)) is .Ok(_)
+        "<time>" | "<resolution>" => {
+            let ok = peek(d).kind == .Dimension
+            d.at += 1
+            ok
+        }
+        _ => {
+            let t = peek(d)
+            let ok = t.kind == .Ident && std.slice.eq(tok_text(d, t), s)
+            d.at += 1
+            ok
+        }
+    }
+}
+
+/// The value of property `p` out of a declaration with references, or `.Nil` when it comes to
+/// nothing. `rtl` is for the logical properties of a shorthand.
+priv fn settle_pending(mut e: Eng, i: u32, p: u16, rtl: bool) -> V {
+    let k = i.to_u64()
+    let q = e.d.pending[k]
+    if q.memo_env != e.env {
+        let out: Vec<Tok> = []
+        let stack: Vec<u32> = []
+        let from = e.d.decls.len().to_u32()
+        if expand(mut e, e.env, q.from, q.to, mut out, mut stack, 0) {
+            let r = keep_tokens(mut e.d, out)
+            let old = (e.d.at, e.d.end, e.d.base)
+            e.d.at = r.0
+            e.d.end = r.1
+            e.d.base = q.base
+            if !done(e.d) {
+                declare(mut e.d, q.prop, false) catch { Bad {} => { e.d.decls.truncate(from.to_u64()) } }
+            }
+            e.d.at = old.0
+            e.d.end = old.1
+            e.d.base = old.2
+        }
+        q.memo_env = e.env
+        q.memo_from = from
+        q.memo_to = e.d.decls.len().to_u32()
+        e.d.pending[k] = q
+    }
+    let j = q.memo_to
+    while j > q.memo_from {
+        j -= 1
+        let c = e.d.decls[j.to_u64()]
+        if c.prop == p || physical(c.prop, rtl) == p {
+            return c.v
+        }
+    }
+    .Nil
+}
+
+/// The physical longhand a logical one stands for.
+priv fn physical(p: u16, rtl: bool) -> u16 {
+    match p {
+        P_INSET_INLINE_START => if rtl { P_RIGHT } else { P_LEFT }
+        P_INSET_INLINE_END => if rtl { P_LEFT } else { P_RIGHT }
+        P_MARGIN_INLINE_START => if rtl { P_MARGIN_RIGHT } else { P_MARGIN_LEFT }
+        P_MARGIN_INLINE_END => if rtl { P_MARGIN_LEFT } else { P_MARGIN_RIGHT }
+        P_PADDING_INLINE_START => if rtl { P_PADDING_RIGHT } else { P_PADDING_LEFT }
+        P_PADDING_INLINE_END => if rtl { P_PADDING_LEFT } else { P_PADDING_RIGHT }
+        P_BORDER_INLINE_START_WIDTH => if rtl { P_BORDER_RIGHT_WIDTH } else { P_BORDER_LEFT_WIDTH }
+        P_BORDER_INLINE_END_WIDTH => if rtl { P_BORDER_LEFT_WIDTH } else { P_BORDER_RIGHT_WIDTH }
+        P_BORDER_INLINE_START_STYLE => if rtl { P_BORDER_RIGHT_STYLE } else { P_BORDER_LEFT_STYLE }
+        P_BORDER_INLINE_END_STYLE => if rtl { P_BORDER_LEFT_STYLE } else { P_BORDER_RIGHT_STYLE }
+        P_BORDER_INLINE_START_COLOR => if rtl { P_BORDER_RIGHT_COLOR } else { P_BORDER_LEFT_COLOR }
+        P_BORDER_INLINE_END_COLOR => if rtl { P_BORDER_LEFT_COLOR } else { P_BORDER_RIGHT_COLOR }
+        P_BORDER_START_START_RADIUS => if rtl { P_BORDER_TOP_RIGHT_RADIUS } else { P_BORDER_TOP_LEFT_RADIUS }
+        P_BORDER_START_END_RADIUS => if rtl { P_BORDER_TOP_LEFT_RADIUS } else { P_BORDER_TOP_RIGHT_RADIUS }
+        P_BORDER_END_END_RADIUS => if rtl { P_BORDER_BOTTOM_LEFT_RADIUS } else { P_BORDER_BOTTOM_RIGHT_RADIUS }
+        P_BORDER_END_START_RADIUS => if rtl { P_BORDER_BOTTOM_RIGHT_RADIUS } else { P_BORDER_BOTTOM_LEFT_RADIUS }
+        _ => p
+    }
+}

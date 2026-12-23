@@ -48,6 +48,8 @@ pub struct Want {
 priv struct SystemFamily {
     name: str
     styles: Vec<sk.FaceStyle>
+    /// The weight each style is matched by.
+    weights: Vec<i32>
 }
 
 /// What survives from one document to the next.
@@ -67,6 +69,7 @@ pub struct FaceCache {
     advances: Map<u64, f32> = Map.new()
     old_mac: Map<u64, bool> = Map.new()
     ascii: Map<u64, bool> = Map.new()
+    emoji: Map<u64, bool> = Map.new()
 }
 
 @inline
@@ -172,6 +175,8 @@ priv fn move_axes(mut c: FaceCache, face: sk.Face, weight: f32, stretch: f32, sl
 priv const T_WGHT: u32 = 0x77676874
 priv const T_WDTH: u32 = 0x77647468
 priv const T_OPSZ: u32 = 0x6f70737a
+priv const T_WIDE: u32 = 0x57445448
+priv const PINGFANG_DISPLAY: f32 = 414.0
 priv const T_SLNT: u32 = 0x736c6e74
 priv const T_ITAL: u32 = 0x6974616c
 
@@ -241,7 +246,8 @@ priv fn system_family(mut c: FaceCache, name: str) -> u32 needs { sk.Lib } {
         let probe = sk.Face.find(name, 400, 5, 0)
         if !probe.is_none() && (!(std.os.target() is .MacOs) || std.text.eq_fold(probe.family(), name)) {
             k = c.known.len().to_u32()
-            c.known.push(SystemFamily { name: name.clone(), styles })
+            let weights = own_weights(name, styles)
+            c.known.push(SystemFamily { name: name.clone(), styles, weights })
         }
     }
     if k == NONE && std.os.target() is .MacOs && name.contains("-") {
@@ -249,12 +255,27 @@ priv fn system_family(mut c: FaceCache, name: str) -> u32 needs { sk.Lib } {
         if !face.is_none() {
             k = c.known.len().to_u32()
             let st = face.style()
-            c.known.push(SystemFamily { name: name.clone(), styles: [st] })
+            c.known.push(SystemFamily { name: name.clone(), styles: [st], weights: [st.weight] })
             c.found.insert(found_key(k, st), face)
         }
     }
     c.families.insert(name.clone(), k)
     k
+}
+/// On macOS the `OS/2` table counts, not CoreText's idea of the weight.
+priv fn own_weights(name: str, styles: Vec<sk.FaceStyle>) -> Vec<i32> needs { sk.Lib } {
+    let out: Vec<i32> = []
+    for s in styles {
+        let w = s.weight
+        if styles.len() > 1 && std.os.target() is .MacOs {
+            let face = sk.Face.find(name, s.weight, s.width, s.slant)
+            // The named places of a variable font share one table.
+            let v = if face.axes().is_empty() { be16(face.table(sk.tag("OS/2")), 4).to_i32() } else { 0 }
+            if v >= 1 && v <= 1000 { w = v }
+        }
+        out.push(w)
+    }
+    out
 }
 priv fn found_key(family: u32, s: sk.FaceStyle) -> u64 { mix(mix(family.to_u64(), s.weight.to_u64()), (s.width * 4 + s.slant).to_u64()) }
 
@@ -292,12 +313,16 @@ priv fn system_inst(mut f: Fonts, family: str, w: Want, variations: Vec<css.Sett
     if k == NONE { return .None }
     let best: f64 = 1.0e30
     let pick = sk.FaceStyle { weight: 400, width: 5, slant: 0 }
-    for s in f.cache.known[k.to_u64()].styles {
+    let own = pick.weight
+    for i in 0..f.cache.known[k.to_u64()].styles.len() {
+        let s = f.cache.known[k.to_u64()].styles[i]
+        let weight = f.cache.known[k.to_u64()].weights[i]
         let wide = WIDTHS[std.num.clamp(s.width, 1, 9).to_u64()]
-        let r = rank(stretch_rank(w.stretch, wide, wide), slant_rank(w.slant, s.slant), weight_rank(w.weight, s.weight.to_f32(), s.weight.to_f32()))
+        let r = rank(stretch_rank(w.stretch, wide, wide), slant_rank(w.slant, s.slant), weight_rank(w.weight, weight.to_f32(), weight.to_f32()))
         if r < best {
             best = r
             pick = s
+            own = weight
         }
     }
     let key = found_key(k, pick)
@@ -310,7 +335,7 @@ priv fn system_inst(mut f: Fonts, family: str, w: Want, variations: Vec<css.Sett
         }
     }
     if face.is_none() { return .None }
-    .Some(add_inst(mut f.cache, dress(mut f.cache, face, pick, w, variations), []))
+    .Some(add_inst(mut f.cache, dress(mut f.cache, face, sk.FaceStyle { weight: own, ..pick }, w, variations), []))
 }
 
 /// Moves a system face along its axes and synthesizes what it lacks.
@@ -329,8 +354,47 @@ priv fn dress(mut c: FaceCache, face: sk.Face, have: sk.FaceStyle, w: Want, vari
     }
 }
 
+/// Languages that Chrome on macOS has fonts of their own for.
+@derive(Copy, Eq)
+priv enum Area { None, Japan, China, Taiwan, Korea }
+
+priv fn area_of(lang: str) -> Area {
+    if lang.len() < 2 || !(std.os.target() is .MacOs) { return .None }
+    let l = std.text.ascii_lower_str(lang)
+    let first = l[..l.find("-") ?? l.len()]
+    match first {
+        "ja" => .Japan
+        "ko" => .Korea
+        "zh" => if l.contains("hant") || l.contains("-tw") || l.contains("-hk") || l.contains("-mo") { Area.Taiwan } else { Area.China }
+        _ => .None
+    }
+}
+/// What draws text when no family exists, and what a family lacks before the system's own pick.
+priv fn standard_name(a: Area) -> str {
+    match a {
+        .None => generic_name(.Serif, a)
+        _ => generic_name(.SansSerif, a)
+    }
+}
+
 /// The family Chrome's settings give a generic one; "" for those it does not know.
-priv fn generic_name(g: css.Generic) -> str {
+priv fn generic_name(g: css.Generic, a: Area) -> str {
+    if !(a is .None) {
+        let own = match (g, a) {
+            (.Serif, .Japan) => "Hiragino Mincho ProN"
+            (.Serif, .China) => "Songti SC"
+            (.Serif, .Taiwan) => "Songti TC"
+            (.Serif, .Korea) => "AppleMyungjo"
+            (.SansSerif, .Japan) => "Hiragino Kaku Gothic ProN"
+            (.SansSerif, .China) => "PingFang SC"
+            (.SansSerif, .Taiwan) => "PingFang TC"
+            (.SansSerif, .Korea) => "Apple SD Gothic Neo"
+            (.Cursive, .China) => "Kaiti SC"
+            (.Cursive, .Taiwan) => "Kaiti TC"
+            _ => ""
+        }
+        if !own.is_empty() { return own }
+    }
     if std.os.target() is .MacOs {
         match g {
             .Serif => "Times"
@@ -360,6 +424,7 @@ priv fn generic_name(g: css.Generic) -> str {
 /// the list is used up.
 priv fn grow(mut f: Fonts, set: u32) -> bool needs { sk.Lib } {
     let si = set.to_u64()
+    let area = area_of(f.cache.sets[si].lang)
     while f.cache.sets[si].next <= f.cache.sets[si].families.len() {
         let i = f.cache.sets[si].next
         f.cache.sets[si].next = i + 1
@@ -368,7 +433,7 @@ priv fn grow(mut f: Fonts, set: u32) -> bool needs { sk.Lib } {
         if i == f.cache.sets[si].families.len() {
             if !f.cache.sets[si].insts.is_empty() { return false }
             // Nothing in the list exists: the browser's standard font.
-            if system_inst(mut f, generic_name(.Serif), w, variations) is .Some(k) {
+            if system_inst(mut f, standard_name(area), w, variations) is .Some(k) {
                 f.cache.sets[si].insts.push(k)
                 return true
             }
@@ -380,7 +445,7 @@ priv fn grow(mut f: Fonts, set: u32) -> bool needs { sk.Lib } {
         }
         let name = match f.cache.sets[si].families[i] {
             .Name(n) => n.clone()
-            .Generic(g) => generic_name(g)
+            .Generic(g) => generic_name(g, area)
         }
         if name.is_empty() { continue }
         if f.cache.sets[si].families[i] is .Name(_) {
@@ -389,7 +454,7 @@ priv fn grow(mut f: Fonts, set: u32) -> bool needs { sk.Lib } {
                 for k in web { f.cache.sets[si].insts.push(k) }
                 return true
             }
-            if std.text.eq_fold(name, "BlinkMacSystemFont") || std.text.eq_fold(name, "system-ui") { name = generic_name(.SystemUi) }
+            if std.text.eq_fold(name, "BlinkMacSystemFont") || std.text.eq_fold(name, "system-ui") { name = generic_name(.SystemUi, area) }
         }
         if system_inst(mut f, name, w, variations) is .Some(k) {
             f.cache.sets[si].insts.push(k)
@@ -436,6 +501,17 @@ priv fn generic_number(g: css.Generic) -> u64 {
     }
 }
 
+priv fn is_blank_char(cp: u32) -> bool { cp == 0xa0 || (cp >= 0x2000 && cp <= 0x200a) || cp == 0x202f || cp == 0x205f }
+/// Hyphens that a font without them draws with its hyphen-minus.
+priv fn is_hyphen(cp: u32) -> bool { cp == 0x2010 || cp == 0x2011 }
+
+priv fn is_emoji_face(mut c: FaceCache, face: sk.Face) -> bool needs { sk.Lib } {
+    if c.emoji.lookup(face.key()) is .Some(x) { return x }
+    let x = std.os.target() is .MacOs && face.family().contains("Apple Color Emoji")
+    c.emoji.insert(face.key(), x)
+    x
+}
+
 /// Whether an instance has a character, its `unicode-range` included.
 priv fn has_char(mut f: Fonts, inst: u32, cp: u32) -> bool needs { sk.Lib } {
     let i = f.cache.insts[inst.to_u64()]
@@ -443,8 +519,8 @@ priv fn has_char(mut f: Fonts, inst: u32, cp: u32) -> bool needs { sk.Lib } {
     if i.ascii && cp < 127 && cp >= 32 { return true }
     let key = mix(i.face.key(), cp.to_u64())
     if f.cache.covers.lookup(key) is .Some(b) { return b }
-    // HarfBuzz draws a no-break space with the space when there is none.
-    let b = i.face.glyph(cp) != 0 || (cp == 0xa0 && i.face.glyph(0x20) != 0)
+    // HarfBuzz makes the other spaces out of the space.
+    let b = i.face.glyph(cp) != 0 || (is_blank_char(cp) && i.face.glyph(0x20) != 0) || (is_hyphen(cp) && i.face.glyph(0x2d) != 0)
     f.cache.covers.insert(key, b)
     b
 }
@@ -471,30 +547,27 @@ priv fn primary(mut f: Fonts, set: u32) -> u32 needs { sk.Lib } {
     if f.cache.sets[si].insts.is_empty() { NONE } else { f.cache.sets[si].insts[0] }
 }
 
-/// The instance for a cluster that begins with `cp`. `emoji` asks for the colour font first.
-priv fn inst_for(mut f: Fonts, set: u32, cp: u32, emoji: bool) -> u32 needs { sk.Lib } {
+/// What the system draws `cp` with, or `NONE` when nothing has it.
+priv fn system_pick(mut f: Fonts, set: u32, cp: u32) -> u32 needs { sk.Lib } {
     let si = set.to_u64()
-    if emoji {
-        let k = emoji_inst(mut f, set)
-        if k != NONE && has_char(mut f, k, cp) { return k }
-    }
-    let i: u64 = 0
-    while true {
-        if i == f.cache.sets[si].insts.len() && !grow(mut f, set) { break }
-        let k = f.cache.sets[si].insts[i]
-        if has_char(mut f, k, cp) { return k }
-        i += 1
-    }
     if f.cache.sets[si].others.lookup(cp) is .Some(k) { return k }
     let first = primary(mut f, set)
-    let k = first
     let w = f.cache.sets[si].want
     let lang = f.cache.sets[si].lang.clone()
-    let family = if first == NONE { "" } else { f.cache.insts[first.to_u64()].face.family() }
-    let face = sk.Face.for_char(family, w.weight.to_i32(), skia_width(w.stretch), slant_number(w.slant), lang, cp)
-    if !face.is_none() && face.glyph(cp) != 0 {
-        k = other_inst(mut f, set, face)
+    let area = area_of(lang)
+    if std.os.target() is .MacOs {
+        if system_inst(mut f, standard_name(area), w, []) is .Some(k) {
+            if has_char(mut f, k, cp) {
+                f.cache.sets[si].others.insert(cp, k)
+                return k
+            }
+        }
     }
+    let family = if first == NONE { "" } else { f.cache.insts[first.to_u64()].face.family() }
+    // The system font has a cascade of its own, found only under this name.
+    if family.starts_with(".SF") { family = generic_name(.SystemUi, .None) }
+    let face = sk.Face.for_char(family, w.weight.to_i32(), skia_width(w.stretch), slant_number(w.slant), lang, cp)
+    let k = if !face.is_none() && face.glyph(cp) != 0 && face.family() != ".LastResort" { other_inst(mut f, set, face) } else { NONE }
     f.cache.sets[si].others.insert(cp, k)
     k
 }
@@ -502,7 +575,13 @@ priv fn inst_for(mut f: Fonts, set: u32, cp: u32, emoji: bool) -> u32 needs { sk
 priv fn other_inst(mut f: Fonts, set: u32, face: sk.Face) -> u32 needs { sk.Lib } {
     let si = set.to_u64()
     let w = f.cache.sets[si].want
-    let i = dress(mut f.cache, face, face.style(), w, [])
+    // The system has already set the weight, on axes with numbers of their own.
+    let at: Vec<css.Setting> = []
+    for p in face.position() { if p.0 != T_OPSZ { at.push(css.Setting { tag: p.0, value: p.1 }) } }
+    // PingFang as the system font sets it is narrower from 20 px on.
+    if w.size >= 20.0 && face.family().starts_with(".PingFang UI") { at.push(css.Setting { tag: T_WIDE, value: PINGFANG_DISPLAY }) }
+    let i = dress(mut f.cache, face, face.style(), w, at)
+    if !at.is_empty() { i.bold = false }
     for k in f.cache.sets[si].others.values_view() {
         if k == NONE { continue }
         let o = f.cache.insts[k.to_u64()]

@@ -1,0 +1,217 @@
+/// Dictionaries: cutting them into entries, building them, and bringing them to one canonical form.
+namespace pdf
+
+/// One entry of a dictionary: where its key (slash included) and its value lie.
+@derive(Copy, Eq)
+priv struct DictSpan {
+    pub key_from: u64
+    pub key_to: u64
+    pub from: u64
+    pub to: u64
+}
+
+/// The index just past the value that starts at `start` (after whitespace and comments). Nested
+/// arrays and dictionaries are only matched by their brackets.
+priv fn skip_pdf_value(bytes: [u8], start: u64) -> Option<u64> {
+    let i = skip_pdf_ws(bytes, start)
+    while byte_is(bytes, i, '%') { i = skip_pdf_ws(bytes, skip_pdf_opaque(bytes, i)?) }
+    if i >= bytes.len() { return .None }
+    let first = bytes[i]
+    if first == '[' || at(bytes, i, b"<<") { return closing_bracket(bytes, i) }
+    if skip_pdf_opaque(bytes, i) is .Some(next) { return .Some(next) }
+    if is_digit(first) {
+        if parse_indirect_ref(bytes, i) is .Some((_, end)) { return .Some(end) }
+    }
+    if is_pdf_delim(first) { return .None }
+    .Some(word_end(bytes, i + 1))
+}
+
+/// The index after the bracket that closes the array or dictionary opening at `i`. Only brackets of
+/// the same kind are counted.
+priv fn closing_bracket(bytes: [u8], i: u64) -> Option<u64> {
+    let array = bytes[i] == '['
+    let j = if array { i + 1 } else { i + 2 }
+    let depth: u64 = 1
+    while j < bytes.len() && depth > 0 {
+        if skip_pdf_opaque(bytes, j) is .Some(next) {
+            j = next
+            continue
+        }
+        let c = bytes[j]
+        if c == '<' || (c == '>' && byte_is(bytes, j + 1, '>')) {
+            if !array {
+                if c == '<' { depth += 1 } else { depth -= 1 }
+            }
+            j += 2
+            continue
+        }
+        if array {
+            if c == '[' { depth += 1 } else if c == ']' { depth -= 1 }
+        }
+        j += 1
+    }
+    if depth == 0 { .Some(j) } else { .None }
+}
+
+/// The entries of `dict` in order, or `.None` when it is anything but one well-formed dictionary.
+priv fn parse_dict_entries(dict: [u8]) -> Option<Vec<DictSpan>> {
+    let (from, n) = trimmed(dict, 0, dict.len())
+    if !at(dict[..n], from, b"<<") { return .None }
+    let b = dict[..n]
+    let entries: Vec<DictSpan> = []
+    let i = from + 2
+    while i < n {
+        i = skip_pdf_ws(b, i)
+        if byte_is(b, i, '%') {
+            i = skip_pdf_opaque(b, i)?
+            continue
+        }
+        if at(b, i, b">>") { return if skip_pdf_ws(b, i + 2) == n { .Some(entries) } else { .None } }
+        if !byte_is(b, i, '/') { return .None }
+        let key_to = skip_pdf_opaque(b, i)?
+        let start = skip_pdf_ws(b, key_to)
+        let end = skip_pdf_value(b, start)?
+        let (value_from, value_to) = trimmed(b, start, end)
+        entries.push(DictSpan { key_from: i, key_to, from: value_from, to: value_to })
+        i = end
+    }
+    .None
+}
+
+/// The value of the first entry `key` (slash included).
+priv fn find_dict_entry(dict: [u8], entries: [DictSpan], key: [u8]) -> Option<[u8]> from { dict } {
+    for e in entries {
+        if dict[e.key_from..e.key_to].eq(key) { return .Some(dict[e.from..e.to]) }
+    }
+    .None
+}
+
+/// Whether the first entry `key` has exactly the value `value`.
+priv fn entry_is(dict: [u8], entries: [DictSpan], key: [u8], value: [u8]) -> bool {
+    if find_dict_entry(dict, entries, key) is .Some(v) { v.eq(value) } else { false }
+}
+
+/// Appends one entry, with a space only where key and value would run together.
+priv fn push_entry(mut out: std.bytes.Bytes, key: [u8], value: [u8]) {
+    out.push_bytes(key)
+    if value.len() > 0 && !is_pdf_delim(value[0]) { out.push_byte(' ') }
+    out.push_bytes(value)
+}
+
+/// A dictionary taken apart for editing.
+pub struct DictEntries { entries: Vec<(Vec<u8>, Vec<u8>)> }
+
+pub fn DictEntries.from_spans(dict: [u8], spans: [DictSpan]) -> DictEntries {
+    let entries: Vec<(Vec<u8>, Vec<u8>)> = Vec.with_capacity(spans.len() + 2)
+    for s in spans { entries.push((dict[s.key_from..s.key_to].to_vec(), dict[s.from..s.to].to_vec())) }
+    DictEntries { entries }
+}
+
+/// Replaces the first entry `key`, or adds one at the end.
+pub fn DictEntries.set(mut d: DictEntries, key: [u8], value: [u8]) {
+    for i in 0..d.entries.len() {
+        if d.entries[i].0.view_of().eq(key) {
+            d.entries[i].1 = value.to_vec()
+            return
+        }
+    }
+    d.entries.push((key.to_vec(), value.to_vec()))
+}
+
+pub fn DictEntries.set_number(mut d: DictEntries, key: [u8], value: u64) {
+    let text = std.bytes.Bytes.new()
+    text.push_u64(value)
+    d.set(key, text)
+}
+
+pub fn DictEntries.remove(mut d: DictEntries, key: [u8]) {
+    d.entries.retain { e => !e.0.view_of().eq(key) }
+}
+
+pub fn DictEntries.build(d: DictEntries) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(d.entries.len() * 16 + 4)
+    out.push_str("<<")
+    for e in d.entries { push_entry(mut out, e.0, e.1) }
+    out.push_str(">>")
+    out.into_vec()
+}
+
+/// Removes comments and collapses insignificant inter-token whitespace outside strings and `/Name`
+/// tokens, preserving a single ASCII space whenever two adjacent tokens are both non-delimiters
+/// (so `/Length 42`, `1 0 R`, and `true false` remain strictly valid per PDF 32000-1 §7.2.2).
+priv fn compact_pdf_tokens(bytes: [u8], mut out: std.bytes.Bytes) {
+    let n = bytes.len()
+    let start = out.len()
+    let i: u64 = 0
+    let pending_ws = false
+    while i < n {
+        let c = bytes[i]
+        if is_pdf_ws(c) {
+            pending_ws = true
+            i += 1
+            continue
+        }
+        if c == '%' {
+            pending_ws = true
+            i = skip_pdf_opaque(bytes, i) ?? n
+            continue
+        }
+        let delim = is_pdf_delim(c)
+        if pending_ws && !delim && out.len() > start && !is_pdf_delim(out.byte(out.len() - 1)) { out.push_byte(' ') }
+        pending_ws = false
+        let end = if !delim {
+            word_end(bytes, i + 1)
+        } else if skip_pdf_opaque(bytes, i) is .Some(next) {
+            next
+        } else if c == '<' {
+            i + 2
+        } else {
+            i + 1
+        }
+        out.push_bytes(bytes[i..end])
+        i = end
+    }
+}
+
+/// Dictionaries nested deeper than this are compared as they are written.
+priv const CANONICAL_DEPTH: u64 = 8
+
+/// Produces a key-order-insensitive canonical byte key for a compacted PDF object body (used only
+/// for equivalence comparison, never written directly to the output file).
+priv fn canonicalize_pdf_value(bytes: [u8], depth: u64, mut out: std.bytes.Bytes) {
+    if depth >= CANONICAL_DEPTH || !at(bytes, 0, b"<<") {
+        out.push_bytes(bytes)
+        return
+    }
+    let .Some(spans) = parse_dict_entries(bytes) else {
+        out.push_bytes(bytes)
+        return
+    }
+    // Values in canonical form, one after another, so the entries can be sorted by them.
+    let values = std.bytes.Bytes.new()
+    let canon: Vec<DictSpan> = Vec.with_capacity(spans.len())
+    for s in spans {
+        let from = values.len()
+        canonicalize_pdf_value(bytes[s.from..s.to], depth + 1, mut values)
+        canon.push(DictSpan { from, to: values.len(), ..s })
+    }
+    let v = values.view_of()
+    canon.sort_by { a, b =>
+        match bytes[a.key_from..a.key_to].cmp(bytes[b.key_from..b.key_to]) {
+            .Equal => v[a.from..a.to].cmp(v[b.from..b.to]),
+            other => other,
+        }
+    }
+    out.push_str("<<")
+    for e in canon { push_entry(mut out, bytes[e.key_from..e.key_to], v[e.from..e.to]) }
+    out.push_str(">>")
+}
+
+/// The filter a `/Filter` value stands for, alone or as an array of one.
+priv fn parse_filter(value: Option<[u8]>) -> FormFilter {
+    let .Some(raw) = value else { return .None }
+    let v = trim(raw)
+    if v.eq(b"/FlateDecode") { return .Flate }
+    if v.len() >= 2 && v[0] == '[' && v[v.len() - 1] == ']' && trim(v[1..v.len() - 1]).eq(b"/FlateDecode") { return .Flate }
+    .Unsupported
+}

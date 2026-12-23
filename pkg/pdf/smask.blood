@@ -1,0 +1,374 @@
+/// The macOS Quartz fix for soft masks: every `ExtGState /SMask` form gets a `/BBox` inside the
+/// unit square.
+namespace pdf
+
+/// Maximum decompressed `/SMask` Form XObject stream size (bytes) normalized in memory.
+priv const MAX_SMASK_FORM_STREAM_BYTES: u64 = 4_194_304
+
+/// Scans `dict_bytes` (an object dictionary region, never a stream payload) for every
+/// `ExtGState`-style `/SMask << ... /G <id> 0 R ... >>` dictionary (indirect or inline) and
+/// records the referenced transparency-group Form XObject object IDs in `out`.
+/// Image-level `/SMask <img_id> 0 R` references and `/SMask /None` are ignored.
+priv fn collect_smask_form_ids(dict_bytes: [u8], mut out: Set<u64>) {
+    let i: u64 = 0
+    while i < dict_bytes.len() {
+        if skip_pdf_opaque(dict_bytes, i) is .Some(next) {
+            if dict_bytes[i] == '/' && dict_bytes[i..next].eq(b"/SMask") {
+                let v = skip_pdf_ws(dict_bytes, next)
+                if at(dict_bytes, v, b"<<") { collect_groups(dict_bytes, v + 2, mut out) }
+            }
+            i = next
+        } else if dict_bytes[i] == '<' {
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Records every `/G <id> 0 R` at the top level of the dictionary whose content starts at `i`.
+priv fn collect_groups(b: [u8], i: u64, mut out: Set<u64>) {
+    let j = i
+    let depth: u64 = 1
+    while j < b.len() && depth > 0 {
+        if skip_pdf_opaque(b, j) is .Some(next) {
+            if depth == 1 && b[j..next].eq(b"/G") {
+                if parse_indirect_ref(b, skip_pdf_ws(b, next)) is .Some((id, _)) { let _ = out.insert(id) }
+            }
+            j = next
+        } else if at(b, j, b"<<") {
+            depth += 1
+            j += 2
+        } else if at(b, j, b">>") {
+            depth -= 1
+            j += 2
+        } else {
+            j += 1
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum FormFilter { None, Flate, Unsupported }
+
+@derive(Copy, Eq)
+priv struct Bbox {
+    pub x0: f64
+    pub y0: f64
+    pub x1: f64
+    pub y1: f64
+}
+
+priv struct SmaskFormDictInfo {
+    pub is_form: bool = false
+    pub has_matrix: bool = false
+    pub has_decode_parms: bool = false
+    /// True if `/Resources` is indirect or declares a `/Pattern` subdictionary.
+    /// Patterns inside a Form XObject resolve against the Form's initial coordinate space
+    /// (PDF 32000-1 §8.7.2), so prepending a compensating `cm` would skew them.
+    pub has_pattern_or_indirect_resources: bool = false
+    pub filter: FormFilter = .None
+    /// The box, and where its whole entry (key included) starts and ends.
+    pub bbox: Option<(Bbox, u64, u64)> = .None
+    pub length_span: Option<(u64, u64)> = .None
+}
+
+/// The four numbers of the array that opens at `v`, and the index after it.
+priv fn four_numbers(dict: [u8], v: u64) -> Option<(Bbox, u64)> {
+    let p = skip_pdf_ws(dict, v + 1)
+    let c: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    for k in 0..4 {
+        let (num, next) = parse_pdf_f64(dict, p)?
+        c[k] = num
+        p = skip_pdf_ws(dict, next)
+    }
+    if !byte_is(dict, p, ']') { return .None }
+    .Some((Bbox { x0: c[0], y0: c[1], x1: c[2], y1: c[3] }, p + 1))
+}
+
+/// The filter named by the value at `v`: a name, or an array of one name.
+priv fn filter_at(dict: [u8], v: u64) -> FormFilter {
+    if skip_pdf_opaque(dict, v) is .Some(end) {
+        return if dict[v..end].eq(b"/FlateDecode") { .Flate } else { .Unsupported }
+    }
+    if !byte_is(dict, v, '[') { return .Unsupported }
+    let from = skip_pdf_ws(dict, v + 1)
+    let .Some(to) = skip_pdf_opaque(dict, from) else { return .Unsupported }
+    if dict[from..to].eq(b"/FlateDecode") && byte_is(dict, skip_pdf_ws(dict, to), ']') { .Flate } else { .Unsupported }
+}
+
+priv fn inspect_smask_form_dict(dict: [u8]) -> Option<SmaskFormDictInfo> {
+    let info = SmaskFormDictInfo {}
+    let i: u64 = 0
+    let depth: u64 = 0
+    let in_resources = false
+    while i < dict.len() {
+        if skip_pdf_opaque(dict, i) is .Some(next) {
+            let name = dict[i..next]
+            if depth == 1 {
+                let v = skip_pdf_ws(dict, next)
+                if name.eq(b"/Subtype") {
+                    if skip_pdf_opaque(dict, v) is .Some(end) {
+                        info.is_form = dict[v..end].eq(b"/Form")
+                        i = end
+                        continue
+                    }
+                } else if name.eq(b"/Matrix") {
+                    info.has_matrix = true
+                } else if name.eq(b"/DecodeParms") {
+                    info.has_decode_parms = true
+                } else if name.eq(b"/Resources") {
+                    if at(dict, v, b"<<") {
+                        in_resources = true
+                        depth += 1
+                        i = v + 2
+                        continue
+                    }
+                    info.has_pattern_or_indirect_resources = true
+                } else if name.eq(b"/Filter") {
+                    info.filter = filter_at(dict, v)
+                } else if name.eq(b"/BBox") && byte_is(dict, v, '[') {
+                    if four_numbers(dict, v) is .Some((bbox, end)) {
+                        info.bbox = .Some((bbox, i, end))
+                        i = end
+                        continue
+                    }
+                } else if name.eq(b"/Length") {
+                    let (_, end) = parse_ascii_usize(dict, v)?
+                    if !ends_token(dict, end) || parse_indirect_ref(dict, v).is_some() { return .None }
+                    info.length_span = .Some((v, end))
+                    i = end
+                    continue
+                }
+            } else if in_resources && depth == 2 && name.eq(b"/Pattern") {
+                info.has_pattern_or_indirect_resources = true
+            }
+            i = next
+        } else if at(dict, i, b"<<") {
+            depth += 1
+            i += 2
+        } else if at(dict, i, b">>") {
+            if depth == 0 { return .None }
+            depth -= 1
+            if depth == 1 { in_resources = false }
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    .Some(info)
+}
+
+/// A soft mask's new `/BBox` and `/Matrix` entries, and its new stream.
+priv struct Lifted {
+    entries: std.bytes.Bytes
+    stream: std.bytes.Bytes
+}
+
+/// The tokens of a content stream as `(from, to)`; `.None` when it holds anything but names,
+/// strings, comments and plain words.
+priv fn plain_tokens(stream: [u8]) -> Option<Vec<(u64, u64)>> {
+    let toks: Vec<(u64, u64)> = []
+    let i = skip_pdf_ws(stream, 0)
+    while i < stream.len() {
+        let end = if skip_pdf_opaque(stream, i) is .Some(next) {
+            next
+        } else if is_pdf_delim(stream[i]) {
+            return .None
+        } else {
+            word_end(stream, i)
+        }
+        toks.push((i, end))
+        i = skip_pdf_ws(stream, end)
+    }
+    .Some(toks)
+}
+
+/// Token `i`, or nothing past the last one.
+@inline
+priv fn token(stream: [u8], toks: [(u64, u64)], i: u64) -> [u8] from { stream } {
+    if i < toks.len() { stream[toks[i].0..toks[i].1] } else { stream[..0] }
+}
+
+/// The number written in all of `text`.
+priv fn whole_number(text: [u8]) -> Option<f64> {
+    let (v, end) = parse_pdf_f64(text, 0)?
+    if end == text.len() { .Some(v) } else { .None }
+}
+
+/// Whether the tokens from `from` only set colors and graphics states before a single `/Name Do`,
+/// closed by `Q` when `has_q`.
+priv fn draws_one_image(stream: [u8], toks: [(u64, u64)], from: u64, has_q: bool) -> bool {
+    let n = toks.len()
+    let numbers: u64 = 0
+    let after_name = false
+    for t in from..n {
+        let word = token(stream, toks, t)
+        if word[0] == '/' && numbers == 0 && !after_name {
+            after_name = true
+        } else if !after_name && whole_number(word).is_some() {
+            numbers += 1
+        } else if after_name && word.eq(b"gs") {
+            after_name = false
+        } else if after_name && word.eq(b"Do") {
+            return if has_q { t + 2 == n && token(stream, toks, t + 1).eq(b"Q") } else { t + 1 == n }
+        } else if numbers == 3 && (word.eq(b"RG") || word.eq(b"rg")) {
+            numbers = 0
+        } else if numbers == 1 && (word.eq(b"G") || word.eq(b"g")) {
+            numbers = 0
+        } else {
+            return false
+        }
+    }
+    false
+}
+
+@inline
+priv fn near(a: f64, b: f64) -> bool { (a - b).abs() <= 1e-3 }
+
+/// Fast path for Skia's single-image `box-shadow` `/SMask` Form stream:
+/// `q <w> 0 0 <-h> <x0> <y1> cm [color/gstate ops] /X<n> Do Q` (also accepts positive `h` with `y0`
+/// and optional `q`/`Q`). When matched, `cm` has been lifted verbatim into the Form's `/Matrix`
+/// with zero rounding error.
+priv fn try_lift_unit_image_cm(stream: [u8], bbox: Bbox) -> Option<Lifted> {
+    let w = bbox.x1 - bbox.x0
+    let h = bbox.y1 - bbox.y0
+    let toks = plain_tokens(stream)?
+    let has_q = token(stream, toks, 0).eq(b"q")
+    let t: u64 = if has_q { 1 } else { 0 }
+
+    // Expect `a b c d e f cm`.
+    if !token(stream, toks, t + 6).eq(b"cm") { return .None }
+    let m: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for k in 0..6 { m[k] = whole_number(token(stream, toks, t + k))? }
+    let flipped_y = near(m[3], -h) && near(m[5], bbox.y1)
+    let upright_y = near(m[3], h) && near(m[5], bbox.y0)
+    if m[1] != 0.0 || m[2] != 0.0 || !near(m[0], w) || !near(m[4], bbox.x0) || !(flipped_y || upright_y) { return .None }
+    if !draws_one_image(stream, toks, t + 7, has_q) { return .None }
+
+    let entries = std.bytes.Bytes.new()
+    entries.push_str("/BBox [0 0 1 1]\n/Matrix [")
+    entries.push_bytes(token(stream, toks, t))
+    entries.push_str(" 0 0 ")
+    entries.push_bytes(token(stream, toks, t + 3))
+    entries.push_byte(' ')
+    entries.push_bytes(token(stream, toks, t + 4))
+    entries.push_byte(' ')
+    entries.push_bytes(token(stream, toks, t + 5))
+    entries.push_byte(']')
+    let rest = std.bytes.Bytes.with_capacity(stream.len())
+    rest.push_bytes(stream[..toks[t].0])
+    rest.push_bytes(stream[skip_pdf_ws(stream, toks[t + 6].1)..])
+    .Some(Lifted { entries, stream: rest })
+}
+
+/// The smallest power of two that is at least `span`, and at least 1: scaling by it, and by its
+/// inverse, is exact.
+priv fn power_of_two_over(span: f64) -> f64 {
+    let m = 1.0
+    while m < span { m *= 2.0 }
+    m
+}
+
+/// Any other stream: its drawing is scaled down by a power of two, which keeps aspect ratio,
+/// angles and stroke widths intact, and `/Matrix` scales it back.
+priv fn scale_into_unit(stream: [u8], bbox: Bbox) -> Lifted {
+    let w = bbox.x1 - bbox.x0
+    let h = bbox.y1 - bbox.y0
+    let m = power_of_two_over(w.max(h))
+    let inv = 1.0 / m
+
+    let entries = std.bytes.Bytes.new()
+    entries.push_str("/BBox [0 0 ")
+    push_pdf_number(mut entries, (w * inv).min(1.0), 15)
+    entries.push_byte(' ')
+    push_pdf_number(mut entries, (h * inv).min(1.0), 15)
+    entries.push_str("]\n/Matrix [")
+    push_pdf_number(mut entries, m, 15)
+    entries.push_str(" 0 0 ")
+    push_pdf_number(mut entries, m, 15)
+    entries.push_byte(' ')
+    push_pdf_number(mut entries, bbox.x0, 15)
+    entries.push_byte(' ')
+    push_pdf_number(mut entries, bbox.y0, 15)
+    entries.push_byte(']')
+
+    let wrapped = std.bytes.Bytes.with_capacity(stream.len() + 64)
+    wrapped.push_str("q\n")
+    push_pdf_number(mut wrapped, inv, 15)
+    wrapped.push_str(" 0 0 ")
+    push_pdf_number(mut wrapped, inv, 15)
+    wrapped.push_byte(' ')
+    push_pdf_number(mut wrapped, -bbox.x0 * inv, 15)
+    wrapped.push_byte(' ')
+    push_pdf_number(mut wrapped, -bbox.y0 * inv, 15)
+    wrapped.push_str(" cm\n")
+    wrapped.push_bytes(stream)
+    end_line(mut wrapped)
+    wrapped.push_str("Q\n")
+    Lifted { entries, stream: wrapped }
+}
+
+/// An object written anew: all its bytes, and where its stream lies in them.
+priv struct Rewritten {
+    pub raw: std.bytes.Bytes
+    pub from: u64
+    pub to: u64
+}
+
+/// Normalizes a Skia-emitted `ExtGState /SMask` Form XObject so its `/BBox` lies inside
+/// `[0, 1] × [0, 1]`, compensating via `/Matrix` (and either lifting the image `cm` verbatim or
+/// prepending an exact power-of-two inverse `cm` in the stream).
+///
+/// Workaround for a macOS Quartz (`CGPDFDocument` / `PDFKit`) bug where an `ExtGState /SMask`
+/// Form's untransformed `/BBox` is clipped against the page's 72-dpi `/MediaBox` instead of the
+/// transformed device bounds. At a raster DPI over 72 (e.g. 150 DPI, or Chromium's 300 DPI),
+/// Skia emits `/BBox` in high-DPI raster space (`0..2000 × 0..1125` on a `960×540` pt slide),
+/// shearing shadows mid-card or collapsing off-range masks to solid axis-aligned rectangles.
+/// Because the transform is mathematically an identity (PDF 32000-1 §8.10.1), compliant viewers
+/// (Ghostscript, MuPDF, PDFium) render the output bit-identically.
+priv fn normalize_smask_form_object(raw: [u8], stream_start: u64, stream_end: u64) -> Option<Rewritten> {
+    let info = inspect_smask_form_dict(raw[..stream_start])?
+    if !info.is_form || info.has_matrix || info.has_decode_parms || info.filter == .Unsupported { return .None }
+    let (bbox, bbox_start, bbox_end) = info.bbox?
+    let (len_start, len_end) = info.length_span?
+    let w = bbox.x1 - bbox.x0
+    let h = bbox.y1 - bbox.y0
+    if !w.is_finite() || !h.is_finite() || w < 1e-3 || h < 1e-3 || w.max(h) > 1_048_576.0 { return .None }
+    if bbox.x0 >= 0.0 && bbox.y0 >= 0.0 && bbox.x1 <= 1.0 && bbox.y1 <= 1.0 { return .None }
+
+    let deflated = info.filter == .Flate
+    let decoded: Vec<u8> = []
+    if deflated { decoded = inflate_zlib(raw[stream_start..stream_end], MAX_SMASK_FORM_STREAM_BYTES)? }
+    let stream: [u8] = if deflated { decoded.view_of() } else { raw[stream_start..stream_end] }
+
+    let lifted = match move try_lift_unit_image_cm(stream, bbox) {
+        .Some(fast) => fast,
+        .None => {
+            if info.has_pattern_or_indirect_resources { return .None }
+            scale_into_unit(stream, bbox)
+        },
+    }
+    let payload = if deflated { deflate_zlib_fast(lifted.stream) } else { lifted.stream.view_of().to_vec() }
+
+    // Splice `/BBox` and `/Length` in ascending byte order (independent of dict key order).
+    let out = std.bytes.Bytes.with_capacity(stream_start + payload.len() + 256)
+    if bbox_start < len_start {
+        out.push_bytes(raw[..bbox_start])
+        out.push_bytes(lifted.entries)
+        out.push_bytes(raw[bbox_end..len_start])
+        out.push_u64(payload.len())
+        out.push_bytes(raw[len_end..stream_start])
+    } else {
+        out.push_bytes(raw[..len_start])
+        out.push_u64(payload.len())
+        out.push_bytes(raw[len_end..bbox_start])
+        out.push_bytes(lifted.entries)
+        out.push_bytes(raw[bbox_end..stream_start])
+    }
+    let from = out.len()
+    out.push_bytes(payload)
+    let to = out.len()
+    out.push_bytes(raw[stream_end..])
+    .Some(Rewritten { raw: out, from, to })
+}

@@ -8,6 +8,8 @@ https://github.com/user-attachments/assets/ee520c3b-8c3b-4321-8a9a-51d27f8f57fb
 
 <sub>55 s, 1080p, with sound ([the file](docs/napkin-canvas.mp4)). The window in the film is one recording of the app with Claude Opus 5.6 as the agent: it joins a new board and writes the six files in [`examples/tideline`](examples/tideline) (shown at about 4× speed), then answers a note pinned to a headline (its 3.5 s wait is shown at 1.5×). The four comparisons are from [Benchmarks](#benchmarks): they are measured against Chromium, the engine Paper Desktop runs on, not against Paper itself.</sub>
 
+**If you are an agent:** [For agents](#for-agents) is the short path to using this. To change the code, read [AGENTS.md](AGENTS.md).
+
 ## Samples
 
 Every picture here is a plain `.html` file in this repository, drawn by Napkin Canvas itself (`napkin shot`). No JavaScript and no image files: the curves, maps and icons are inline SVG.
@@ -89,6 +91,7 @@ A frame costs the same with 200 slides on the board as with 20, and an agent tha
 - [Quickstart](#quickstart)
 - [The `napkin` CLI](#the-napkin-cli)
 - [Using the canvas](#using-the-canvas)
+- [For agents](#for-agents)
 - [Multi-agent collaboration](#multi-agent-collaboration)
 - [Connecting agents (MCP)](#connecting-agents-mcp)
 - [HTTP API](#http-api)
@@ -299,6 +302,63 @@ Double-click an artboard, or select it and press `Enter`, to work inside it like
 | `Esc` | Step out one level: text edit, then element, then Edit mode |
 
 Every edit is a surgical byte-range patch on the `.html` file: the text run, the `style` attribute or the element itself. Untouched markup, attribute order, entities and indentation stay byte-identical. Undo restores the exact original bytes.
+
+---
+
+## For agents
+
+This section is written for the agent, not the person. If you are an agent and someone asked you to make slides, pages or screens with Napkin Canvas, this is all you need to start.
+
+**The idea.** You do not draw on the board through an API. You write ordinary `.html` files into the board's folder with your own file tools, and each file shows up as an artboard well under a second after you save it. The canvas is where you look at what you made and where the person tells you what to change.
+
+**Find the board.** `napkin boards` lists the boards on this machine and their folders. The person's app serves the open board at `http://127.0.0.1:4318` unless they tell you another port. If nothing is running, start one yourself: `napkin serve DIR` (no window) or `napkin open DIR`.
+
+**The loop.** Every step works through MCP (`artboard_shot`) or the shell (`napkin shot`). Use whichever you have.
+
+| Step | MCP tool | Shell |
+|---|---|---|
+| 1. Say who you are | `agent_join` | `napkin api agent.join '{}' --agent Claude` |
+| 2. Write or edit a file | your own file tools | your own file tools |
+| 3. Check the layout | `artboard_inspect` | `napkin inspect FILE --selector .title` |
+| 4. Look at it | `artboard_shot` | `napkin shot FILE -o /tmp/shot.png` |
+| 5. Wait to be told what to change | `mention_wait` | `napkin api mention.wait '{"seconds": 100}' --agent Claude` |
+| 6. Change one element | `artboard_patch`, then `mention_reply` | `napkin patch FILE --selector .title --text "…"` |
+
+Do step 4 after every visual change, before you say you are done. Step 3 returns `overflows` (content that spills or is clipped) and `netFailures` (files that did not load): both should be empty.
+
+**An artboard file.** A normal HTML document, laid out at 1920×1080 unless it says otherwise:
+
+```html
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="canvas-viewport" content="1440x900">
+  <link rel="stylesheet" href="./tokens.css">
+</head>
+<body>
+  <main class="artboard">…</main>
+</body>
+</html>
+```
+
+**What trips agents up.**
+
+- **Cards have codes, not file names.** Tools take `cardId`: the code on the card's face (`1A`, `1B`) or its id. `02-landing.html` is refused. Call `artboard_list` once after writing a file; it maps `relPath` to `code`.
+- **`agent_claim` and `agent_release` call the same thing `targetId`.**
+- **Ask for small answers.** `artboard_inspect` with no `selector` returns every element (about 19,000 characters for a simple page): pass `selector` or `limit`, or use `artboard_tree` to get your bearings. `fonts_list` with no `query` returns every font on the machine (about 29,000 characters). `artboard_shot` with `scale: 0.5` is enough for a first look at a whole slide.
+- **No JavaScript runs.** A chart has to be inline SVG or an image you generate first.
+- **Nothing is fetched from the web during render.** A Google Fonts `<link>` or a remote image shows up in `netFailures` and does not draw. Use `font_install` for fonts and save images next to the file.
+- **It is not Chrome.** Flexbox, grid, custom properties, gradients, shadows, masks, filters and 2D transforms work. 3D transforms, `position: sticky`, subgrid, CSS counters and CSS rules that style SVG content do not. Look at the screenshot and do not assume.
+- **One file per save, then look.** Write an artboard, check that its card is there, look at it, then start the next. If a card is not there a few seconds after the save, do not save again: read `board_get` and report what you see.
+- **Use one name.** Pass the same `agent` name on every call. It labels your cursor and your claims, and it is how the person tags you (`@Claude`). `@agent` means any agent: the first to pick the note up holds it.
+- **Claim before you edit a shared board, release after.** A claim held by someone else fails and names the holder. Never edit a file another agent has claimed.
+- **A stale revision means someone else edited the file.** `artboard_patch` refuses and says so. Inspect again, then retry.
+- **MCP is optional.** The 36 tool definitions take roughly 16,000 tokens of context. If that is too much, drop the MCP server and use `napkin api`, `napkin shot`, `napkin inspect` and `napkin patch`: nothing is available only through MCP. `napkin api OP --fields` prints what an operation takes.
+
+**Load the skill.** [`skills/napkin-canvas/SKILL.md`](skills/napkin-canvas/SKILL.md) is the longer version of this section: every tool, what renders and what does not, and the PDF options. Copy the folder to where your agent keeps skills, for example `cp -R skills/napkin-canvas ~/.claude/skills/` for Claude Code.
+
+**Working on this repository** and not with it? Read [AGENTS.md](AGENTS.md).
 
 ---
 

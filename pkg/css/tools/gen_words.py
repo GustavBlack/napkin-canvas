@@ -87,7 +87,7 @@ plaintext isolate-override embed bidi-override
 bounding-box visiblepainted visiblefill visiblestroke painted
 aria-hidden on off each-line hanging inline-start inline-end block-start block-end small-caption alternate alternate-reverse
 last-baseline symbolic visiblestroke box fixed-position weight none-font
-geometricprecision datetime-local antialiased subpixel-antialiased crispedges align clear wrap start text x-start x-end y-start y-end auto-flow border padding content separate ellipsis important infinite bgcolor face cellpadding cellspacing valign hspace vspace nowrap noshade rows cols bordercolor compact marginwidth marginheight frameborder value reversed checkbox radio submit reset range file summary tel email number password date month week time
+geometricprecision datetime-local antialiased subpixel-antialiased scroll-state anchored block-size min-block-size max-block-size max-inline-size min-inline-size crispedges align clear wrap start text x-start x-end y-start y-end auto-flow border padding content separate ellipsis important infinite bgcolor face cellpadding cellspacing valign hspace vspace nowrap noshade rows cols bordercolor compact marginwidth marginheight frameborder value reversed checkbox radio submit reset range file summary tel email number password date month week time
 """.split()
 
 TAGS = """
@@ -103,7 +103,7 @@ text-align! text-align-last! text-indent! text-transform! white-space-collapse! 
 word-break! overflow-wrap! tab-size! text-shadow! -webkit-text-stroke-width! -webkit-text-stroke-color! -webkit-text-fill-color!
 visibility! list-style-type! list-style-position! list-style-image! border-spacing! border-collapse! quotes!
 caption-side! pointer-events! image-rendering! -webkit-font-smoothing! text-underline-offset! text-decoration-skip-ink!
-display position top right bottom left inset-inline-start inset-inline-end z-index float clear box-sizing
+display container-type container-name position top right bottom left inset-inline-start inset-inline-end z-index float clear box-sizing
 width height min-width min-height max-width max-height aspect-ratio
 margin-top margin-right margin-bottom margin-left margin-inline-start margin-inline-end
 padding-top padding-right padding-bottom padding-left padding-inline-start padding-inline-end
@@ -134,7 +134,7 @@ SHORT = """
 all font font-variant margin padding border border-top border-right border-bottom border-left border-width border-style border-color border-radius
 border-inline border-block border-inline-start border-inline-end border-inline-width border-inline-style border-inline-color border-block-width border-block-style border-block-color
 margin-inline margin-block padding-inline padding-block inset inset-inline inset-block
-overflow flex flex-flow gap place-items place-content place-self grid grid-template grid-area grid-row grid-column
+overflow container flex flex-flow gap place-items place-content place-self grid grid-template grid-area grid-row grid-column
 background background-position mask mask-position list-style text-decoration outline white-space text-wrap -webkit-text-stroke marker border-image
 """.split()
 
@@ -220,7 +220,7 @@ line-clamp -webkit-line-clamp
 IGNORED = """
 accent-color align-tracks alignment-baseline animation animation-composition animation-delay animation-direction animation-duration animation-fill-mode animation-iteration-count animation-name animation-play-state animation-range animation-timeline animation-timing-function app-region appearance -webkit-appearance backface-visibility -webkit-backface-visibility
 border-image-outset border-image-repeat border-image-slice border-image-source border-image-width break-after break-before break-inside buffered-rendering caret-color caret-shape clip color-interpolation color-rendering column-count column-fill column-rule column-rule-color column-rule-style column-rule-width column-span column-width columns
-contain-intrinsic-block-size contain-intrinsic-height contain-intrinsic-inline-size contain-intrinsic-size contain-intrinsic-width container container-name container-type content-visibility corner-shape cursor empty-cells field-sizing font-palette font-size-adjust font-synthesis font-synthesis-weight font-synthesis-style font-synthesis-small-caps font-variant-emoji forced-color-adjust
+contain-intrinsic-block-size contain-intrinsic-height contain-intrinsic-inline-size contain-intrinsic-size contain-intrinsic-width content-visibility corner-shape cursor empty-cells field-sizing font-palette font-size-adjust font-synthesis font-synthesis-weight font-synthesis-style font-synthesis-small-caps font-variant-emoji forced-color-adjust
 hanging-punctuation hyphenate-character hyphenate-limit-chars hyphens image-orientation initial-letter interactivity interpolate-size line-break mask-border mask-type math-depth math-shift math-style object-view-box offset offset-anchor offset-distance offset-path offset-position offset-rotate orphans
 overflow-anchor overflow-clip-margin overscroll-behavior overscroll-behavior-x overscroll-behavior-y page page-break-after page-break-before page-break-inside perspective perspective-origin position-anchor position-area position-try print-color-adjust -webkit-print-color-adjust resize ruby-align ruby-position
 scroll-behavior scroll-margin scroll-margin-top scroll-margin-right scroll-margin-bottom scroll-margin-left scroll-padding scroll-padding-top scroll-padding-right scroll-padding-bottom scroll-padding-left scroll-snap-align scroll-snap-stop scroll-snap-type scroll-timeline scrollbar-color scrollbar-gutter scrollbar-width shape-image-threshold shape-margin shape-outside shape-rendering speak

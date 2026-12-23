@@ -75,6 +75,13 @@ priv struct Walk {
     entries: Vec<Shared> = []
     keys: Vec<u32> = []
     unlayered: u32 = 0
+    /// Per element, the nearest query container at or above it; empty when nobody asks.
+    near: Vec<u32> = []
+    /// The container above a container.
+    above: Vec<u32> = []
+    sizes: Map<u32, (f32, f32)> = Map.new()
+    /// Answers by query and container.
+    answers: Map<u64, bool> = Map.new()
 }
 @derive(Copy)
 priv struct Shared {
@@ -84,13 +91,13 @@ priv struct Shared {
     next: u32
 }
 
-priv fn collect(d: Db, t: dom.Tree, doc: Doc, mut w: Walk, e: u32) {
+priv fn collect(mut g: Eng, t: dom.Tree, doc: Doc, mut w: Walk, e: u32) {
     for i in 0..5 {
         w.hits[i].clear()
     }
     let el = doc.elems[e.to_u64()]
     if el.id != NONE {
-        chain(d, t, doc, mut w, w.index.heads[(el.id * 3).to_u64()], e)
+        chain(mut g, t, doc, mut w, w.index.heads[(el.id * 3).to_u64()], e)
     }
     for k in el.cls..el.cls + el.cls_n {
         let c = doc.classes[k.to_u64()]
@@ -99,25 +106,30 @@ priv fn collect(d: Db, t: dom.Tree, doc: Doc, mut w: Walk, e: u32) {
             twice = twice || doc.classes[j.to_u64()] == c
         }
         if !twice {
-            chain(d, t, doc, mut w, w.index.heads[(c * 3 + 1).to_u64()], e)
+            chain(mut g, t, doc, mut w, w.index.heads[(c * 3 + 1).to_u64()], e)
         }
     }
     if el.tag != NONE {
-        chain(d, t, doc, mut w, w.index.heads[(el.tag * 3 + 2).to_u64()], e)
+        chain(mut g, t, doc, mut w, w.index.heads[(el.tag * 3 + 2).to_u64()], e)
     }
-    chain(d, t, doc, mut w, w.index.rest, e)
+    chain(mut g, t, doc, mut w, w.index.rest, e)
     for i in 0..5 {
         sort_matches(mut w.hits[i])
     }
 }
-priv fn chain(d: Db, t: dom.Tree, doc: Doc, mut w: Walk, head: u32, e: u32) {
+priv fn chain(mut g: Eng, t: dom.Tree, doc: Doc, mut w: Walk, head: u32, e: u32) {
     let at = head
     while at != NONE {
         let l = w.index.links[at.to_u64()]
-        let s = d.sels[l.sel.to_u64()]
-        if matches(d, t, doc, s, e, NONE) {
-            let r = d.rules[l.rule.to_u64()]
-            let rank = d.layers[r.layer.to_u64()].rank
+        let s = g.d.sels[l.sel.to_u64()]
+        if matches(g.d, t, doc, s, e, NONE) {
+            let r = g.d.rules[l.rule.to_u64()]
+            // A pseudo-element may ask its own element, which has no style yet: `pseudo_style` does.
+            if r.query != NONE && s.pseudo == .None && !answer(mut g, mut w, r.query, near_above(doc, w, e)) {
+                at = l.next
+                continue
+            }
+            let rank = g.d.layers[r.layer.to_u64()].rank
             let key = (rank.to_u64() << 52) | (s.spec.to_u64() << 22) | l.rule.to_u64()
             let slot = pseudo_slot(s.pseudo)
             w.hits[slot].push(Match { key, rule: l.rule })
@@ -232,6 +244,10 @@ priv fn style_for(mut e: Eng, mut w: Walk, runs: Vec<Run>, t: Target) -> u32 {
     let key: Vec<u32> = Vec.with_capacity(runs.len() + 3)
     key.push(t.parent)
     key.push(t.lang)
+    if e.d.any_cq {
+        key.push(std.f32.to_bits(e.cq[0]))
+        key.push(std.f32.to_bits(e.cq[1]))
+    }
     key.push((if t.svg { 1 } else { 0 }) | (if t.outer { 2 } else { 0 }) | (pseudo_slot(t.pseudo).to_u32() << 2))
     for r in runs {
         key.push((r.from << 1) | (if r.important { 1 } else { 0 }))
@@ -322,7 +338,14 @@ pub fn compute(t: dom.Tree, input: Input) -> Styles {
     let w = Walk { index, ua: Vec.filled(UA_COUNT, nothing), unlayered: d.layers[0].rank }
     let f = Flow { list_item: intern(mut d, "list-item") }
     let scheme = page_scheme(mut d, t, doc)
-    let e = Eng { d, out, aux: [], units: input.units.clone(), envs: [EnvNode { parent: NONE, at: 0, n: 0, depth: 0 }], vars: [], page_scheme: scheme }
+    let e = Eng { d, out, aux: [], units: input.units.clone(), envs: [EnvNode { parent: NONE, at: 0, n: 0, depth: 0 }], vars: [], page_scheme: scheme, cq: [input.env.width / 100.0, input.env.height / 100.0] }
+    if e.d.queries.len() > 0 || e.d.any_cq {
+        w.near = Vec.filled(t.nodes.len(), NONE)
+        w.above = Vec.filled(t.nodes.len(), NONE)
+        for c in input.containers {
+            w.sizes.insert(c.node, (c.width, c.height))
+        }
+    }
     walk(mut e, t, doc, mut w, mut f)
     e.out.fonts = std.mem.take(mut e.d.fonts)
     let Eng { out: styles, .. } = e
@@ -376,10 +399,98 @@ priv fn walk(mut e: Eng, t: dom.Tree, doc: Doc, mut w: Walk, mut f: Flow) {
     }
 }
 
+/// The nearest query container above an element.
+priv fn near_above(doc: Doc, w: Walk, e: u32) -> u32 {
+    let up = doc.elems[e.to_u64()].parent
+    if up == NONE || w.near.len() == 0 { NONE } else { w.near[up.to_u64()] }
+}
+
+/// The content box of a container, which is asked for when it is not known.
+priv fn size_of(mut e: Eng, w: Walk, c: u32) -> Option<(f32, f32)> {
+    if !e.out.containers.contains(c) {
+        e.out.containers.push(c)
+    }
+    w.sizes.get_cloned(c)
+}
+
+/// Sets what `cqw` and `cqh` are below the container `near`.
+priv fn enter_container(mut e: Eng, mut w: Walk, near: u32) {
+    if !e.d.any_cq {
+        return
+    }
+    let wide = false
+    let tall = false
+    let at = near
+    e.cq = [e.d.env.width / 100.0, e.d.env.height / 100.0]
+    while at != NONE && !(wide && tall) {
+        let kind = e.out.all[e.out.entries[at.to_u64()].style.to_u64()].container
+        let size = size_of(mut e, w, at)
+        if !wide {
+            wide = true
+            if size is .Some(s) { e.cq[0] = s.0 / 100.0 }
+        }
+        if !tall && kind == .Size {
+            tall = true
+            if size is .Some(s) { e.cq[1] = s.1 / 100.0 }
+        }
+        at = w.above[at.to_u64()]
+    }
+}
+
+/// Whether a `@container` and those around it hold below the container `near`.
+priv fn answer(mut e: Eng, mut w: Walk, query: u32, near: u32) -> bool {
+    let k = query
+    while k != NONE {
+        let q = e.d.queries[k.to_u64()]
+        let at = near
+        while at != NONE {
+            let style = e.out.entries[at.to_u64()].style.to_u64()
+            if (!q.tall || e.out.all[style].container == .Size) && (q.name == NONE || has_name(e.d, e.aux[style].names, q.name)) {
+                break
+            }
+            at = w.above[at.to_u64()]
+        }
+        if at == NONE || !ask(mut e, mut w, k, q, at) {
+            return false
+        }
+        k = q.outer
+    }
+    true
+}
+priv fn has_name(d: Db, names: V, name: u32) -> bool {
+    let .List { at, n } = names else { return names is .Ident(i) && i == name }
+    for i in at..at + n {
+        if d.vals[i.to_u64()] is .Ident(x) && x == name {
+            return true
+        }
+    }
+    false
+}
+priv fn ask(mut e: Eng, mut w: Walk, k: u32, q: Query, at: u32) -> bool {
+    let key = (k.to_u64() << 32) | at.to_u64()
+    if w.answers.get_cloned(key) is .Some(b) {
+        return b
+    }
+    let ok = false
+    if size_of(mut e, w, at) is .Some(s) {
+        let em = e.out.all[e.out.entries[at.to_u64()].style.to_u64()].text.size
+        let rem = if e.root == NONE { em } else { e.out.all[e.root.to_u64()].text.size }
+        e.d.asked = .Some(Asked { w: s.0, h: s.1, em, rem })
+        e.d.at = q.from
+        e.d.end = q.to
+        ok = done(e.d) || (condition(mut e.d, false) == .Yes && done(e.d))
+        e.d.asked = .None
+    }
+    w.answers.insert(key, ok)
+    ok
+}
+
 /// Styles of an element and of its pseudo-elements.
 priv fn open(mut e: Eng, t: dom.Tree, doc: Doc, mut w: Walk, at: u32) {
     let i = at.to_u64()
-    collect(e.d, t, doc, mut w, at)
+    collect(mut e, t, doc, mut w, at)
+    let above = near_above(doc, w, at)
+    enter_container(mut e, mut w, above)
     let up = doc.elems[i].parent
     let parent = if up == NONE { NONE } else { e.out.entries[up.to_u64()].style }
     let svg = t.nodes[i].ns == .Svg
@@ -423,21 +534,39 @@ priv fn open(mut e: Eng, t: dom.Tree, doc: Doc, mut w: Walk, at: u32) {
         e.root = style
     }
     let entry = Entry { style, svg: if svg { e.aux[style.to_u64()].svg } else { NONE }, own: if svg { e.aux[style.to_u64()].own } else { 0 } }
+    e.out.entries[i] = entry
+    if w.near.len() > 0 {
+        w.above[i] = above
+        w.near[i] = if e.out.all[style.to_u64()].container == .None { above } else { at }
+        enter_container(mut e, mut w, w.near[i])
+    }
     if w.hits[1].len() > 0 || t.nodes[i].tag == "q" {
-        entry.before = pseudo_style(mut e, mut w, style, .Before, if t.nodes[i].tag == "q" { UA_OPEN_QUOTE } else { 0 })
+        entry.before = pseudo_style(mut e, mut w, at, style, .Before, if t.nodes[i].tag == "q" { UA_OPEN_QUOTE } else { 0 })
     }
     if w.hits[2].len() > 0 || t.nodes[i].tag == "q" {
-        entry.after = pseudo_style(mut e, mut w, style, .After, if t.nodes[i].tag == "q" { UA_CLOSE_QUOTE } else { 0 })
+        entry.after = pseudo_style(mut e, mut w, at, style, .After, if t.nodes[i].tag == "q" { UA_CLOSE_QUOTE } else { 0 })
     }
     if e.out.all[style.to_u64()].outside == .ListItem {
-        entry.marker = pseudo_style(mut e, mut w, style, .Marker, UA_MARKER)
+        entry.marker = pseudo_style(mut e, mut w, at, style, .Marker, UA_MARKER)
     }
     if (t.nodes[i].tag == "input" || t.nodes[i].tag == "textarea") && has_attr(t, at, "placeholder") {
-        entry.placeholder = pseudo_style(mut e, mut w, style, .Placeholder, UA_PLACEHOLDER)
+        entry.placeholder = pseudo_style(mut e, mut w, at, style, .Placeholder, UA_PLACEHOLDER)
     }
     e.out.entries[i] = entry
 }
-priv fn pseudo_style(mut e: Eng, mut w: Walk, parent: u32, which: Pseudo, block: u64) -> u32 {
+priv fn pseudo_style(mut e: Eng, mut w: Walk, el: u32, parent: u32, which: Pseudo, block: u64) -> u32 {
+    if e.d.queries.len() > 0 {
+        let kept: Vec<Match> = []
+        let slot = pseudo_slot(which)
+        for i in 0..w.hits[slot].len() {
+            let m = w.hits[slot][i]
+            let q = e.d.rules[m.rule.to_u64()].query
+            if q == NONE || answer(mut e, mut w, q, w.near[el.to_u64()]) {
+                kept.push(m)
+            }
+        }
+        w.hits[slot] = kept
+    }
     let runs: Vec<Run> = []
     if block > 0 {
         let r = ua_run(mut e.d, mut w, block.to_u32())

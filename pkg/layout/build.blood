@@ -298,6 +298,12 @@ priv fn add_box(mut e: Eng, s: css.Styles, src: Src, disp: Disp, level: Level, p
         memos: [Memo {}, Memo {}, Memo {}, Memo {}, Memo {}, Memo {}],
     })
     e.st.push(st)
+    let around = if parent == NONE { e.page } else { e.nd[parent.to_u64()].mode }
+    let own = if parent == NONE || disp is .Replaced | .Inline | .Group | .Row | .Column { around } else { frame_of(s.all[i].text.mode) }
+    // A positioned box has nothing around it that its size goes by.
+    let outer = if level != .Abs { around } else if disp == .Replaced { FLAT } else { own }
+    if own != 0 && level != .Abs || own != 0 && disp != .Replaced { e.nd[id].centred = txt.is_centred(s.all[i].text) }
+    if own != 0 || outer != 0 { set_frames(mut e, id, if level == .Abs { outer } else { own }, outer) }
     if e.nd[id].pct_h {
         let up = id.to_u32()
         while up != NONE && !e.nd[up.to_u64()].deep {
@@ -332,6 +338,22 @@ priv fn add_box(mut e: Eng, s: css.Styles, src: Src, disp: Disp, level: Level, p
     id
 }
 
+priv fn set_frames(mut e: Eng, id: u64, own: u8, outer: u8) {
+    e.nd[id].mode = own
+    e.nd[id].outer = outer
+    face(mut e, id, outer)
+    if own != FLAT {
+        let w = e.nd[id].hold_w
+        e.nd[id].hold_w = e.nd[id].hold_h
+        e.nd[id].hold_h = w
+    }
+    e.nd[id].pct_h = is_pct(e.st[id].height) || is_pct(e.st[id].min_h) || is_pct(e.st[id].max_h)
+    if own != outer {
+        e.nd[id].root = true
+        e.nd[id].pct_h = true
+    }
+}
+
 /// An anonymous box: the parent's text style, nothing else.
 priv fn add_anonymous(mut e: Eng, parent: u64, disp: Disp, level: Level) -> u64 {
     let id = e.boxes.len()
@@ -354,6 +376,11 @@ priv fn add_anonymous(mut e: Eng, parent: u64, disp: Disp, level: Level) -> u64 
         memos: [Memo {}, Memo {}, Memo {}, Memo {}, Memo {}, Memo {}],
     })
     e.st.push(Ls { rtl })
+    let mode = e.nd[parent].mode
+    e.nd[id].mode = mode
+    e.nd[id].outer = mode
+    e.nd[id].facing = mode
+    e.nd[id].centred = e.nd[parent].centred
     e.boxes[parent].children.push(id.to_u32())
     id
 }
@@ -624,7 +651,7 @@ priv fn flow_element(mut e: Eng, mut doc: Doc, t: dom.Tree, s: css.Styles, mut f
 /// Margin, border and padding on the side an inline box starts or ends with.
 priv fn span_edge(s: css.Styles, style: u32, start: bool) -> f32 {
     let i = style.to_u64()
-    let side: u64 = if s.all[i].text.rtl == start { 1 } else { 3 }
+    let side = SIDES[frame_of(s.all[i].text.mode).to_u64()][if s.all[i].text.rtl == start { 1 } else { 3 }]
     px0(s, s.all[i].margin[side], 0.0) + s.all[i].border[side].width + max(0.0, px0(s, s.all[i].padding[side], 0.0))
 }
 
@@ -645,7 +672,7 @@ priv fn holder(f: Flow) -> u64 {
 priv fn open_span(mut e: Eng, s: css.Styles, mut f: Flow, src: Src, head: u32) {
     let id = add_box(mut e, s, src, .Inline, .Span, holder(f).to_u32())
     e.nd[id].origin = f.lines
-    let edge = if head == NONE { span_edge(s, src.style, true) } else { std.f32.NAN }
+    let edge = if head == NONE || s.all[src.style.to_u64()].clone_edges { span_edge(s, src.style, true) } else { std.f32.NAN }
     f.pieces.push(.Open { style: src.style, id: id.to_u32(), edge })
     f.solid = f.solid || !edge.is_nan() && edge != 0.0
     if head != NONE {
@@ -735,7 +762,8 @@ priv fn end_run(mut e: Eng, s: css.Styles, mut fonts: txt.Fonts, mut f: Flow) ne
     for i in 0..n {
         let at = n - 1 - i
         if f.open[at].id != NONE {
-            f.pieces.push(.Close { id: f.open[at].id, edge: std.f32.NAN })
+            let st = f.open[at].src.style
+            f.pieces.push(.Close { id: f.open[at].id, edge: if s.all[st.to_u64()].clone_edges { span_edge(s, st, false) } else { std.f32.NAN } })
             f.open[at].id = NONE
         }
     }
@@ -921,7 +949,7 @@ priv fn fill_items(mut e: Eng, mut doc: Doc, t: dom.Tree, s: css.Styles, mut fon
 }
 
 /// Marks what a box's layout depends on from below.
-priv fn summarize(mut e: Eng) {
+priv fn summarize(mut e: Eng, s: css.Styles) {
     let n = e.boxes.len()
     for i in 0..n {
         let id = n - 1 - i
@@ -940,5 +968,38 @@ priv fn summarize(mut e: Eng) {
         if e.boxes[p].anonymous && e.nd[id].pct_h {
             e.nd[p].pct_h = true
         }
+    }
+    for id in 0..n {
+        if e.boxes[id].anonymous || !(e.nd[id].disp is .Block | .Columns | .Lines) { continue }
+        let st = s.all[e.boxes[id].style.to_u64()]
+        if st.trim_start { trim_line(mut e, id, true) }
+        if st.trim_end { trim_line(mut e, id, false) }
+    }
+}
+
+/// Marks the box with the first or last line of `id`, which `text-box-trim` shortens: of its first or
+/// last child in the flow and so on. Borders and padding of the boxes inside are in the way.
+priv fn trim_line(mut e: Eng, id: u64, start: bool) {
+    let at = id
+    while e.nd[at].disp is .Block | .Columns {
+        let next = NONE
+        let n = e.boxes[at].children.len()
+        for i in 0..n {
+            let c = e.boxes[at].children[if start { i } else { n - 1 - i }]
+            if e.nd[c.to_u64()].level != .Flow || e.nd[c.to_u64()].disp == .Marker { continue }
+            // Beside a block that interrupts an inline box, what is left of that is no line.
+            if next == NONE || e.nd[next.to_u64()].empty && e.nd[c.to_u64()].span != NONE { next = c }
+            if !e.nd[next.to_u64()].empty { break }
+        }
+        if next == NONE { return }
+        at = next.to_u64()
+        let k: u64 = if start { 0 } else { 2 }
+        if e.boxes[at].border_w[k] != 0.0 || e.st[at].padding[k] != .Px(0.0) { return }
+    }
+    if e.nd[at].disp != .Lines { return }
+    loop {
+        if start { e.nd[at].trim_start = true } else { e.nd[at].trim_end = true }
+        if at == id { return }
+        at = e.boxes[at].parent.to_u64()
     }
 }

@@ -16,7 +16,7 @@ clip scroll overlay collapse
 row row-reverse column column-reverse nowrap wrap wrap-reverse balance pretty stable
 flex-start flex-end self-start self-end space-between space-around space-evenly anchor-center legacy
 min-content max-content fit-content -webkit-fit-content -webkit-max-content -webkit-min-content -webkit-fill-available -moz-available
-content-box border-box padding-box margin-box fill-box stroke-box view-box no-clip border-area text -webkit-text
+content-box border-box padding-box margin-box fill-box stroke-box view-box half-border-box no-clip border-area text -webkit-text
 subgrid masonry auto-fill auto-fit dense span
 solid dashed dotted double groove ridge inset outset wavy
 thin medium thick
@@ -38,7 +38,7 @@ serif sans-serif monospace cursive fantasy system-ui ui-serif ui-sans-serif ui-m
 common-ligatures no-common-ligatures discretionary-ligatures no-discretionary-ligatures historical-ligatures no-historical-ligatures contextual no-contextual
 small-caps all-small-caps petite-caps all-petite-caps unicase titling-caps
 lining-nums oldstyle-nums proportional-nums tabular-nums diagonal-fractions stacked-fractions ordinal slashed-zero
-jis78 jis83 jis90 jis04 simplified traditional full-width proportional-width historical-forms sub super
+jis78 jis83 jis90 jis04 simplified traditional full-width proportional-width historical-forms sub super stylistic styleset character-variant swash ornaments annotation
 justify match-parent -webkit-center -webkit-left -webkit-right -webkit-match-parent
 uppercase lowercase capitalize full-size-kana
 pre pre-wrap pre-line break-spaces preserve preserve-breaks preserve-spaces
@@ -131,7 +131,7 @@ grid-row-start grid-column-start grid-row-end grid-column-end table-layout
 background-color background-image background-position-x background-position-y background-size background-repeat background-origin background-clip background-attachment background-blend-mode
 mask-image mask-position-x mask-position-y mask-size mask-repeat mask-origin mask-clip mask-mode mask-composite
 box-shadow outline-width outline-style outline-color outline-offset opacity mix-blend-mode isolation zoom
-filter backdrop-filter translate rotate scale transform transform-origin clip-path will-change contain content-visibility contain-intrinsic-width contain-intrinsic-height
+filter backdrop-filter translate rotate scale transform transform-origin clip-path border-shape will-change contain content-visibility contain-intrinsic-width contain-intrinsic-height
 text-decoration-line text-decoration-style text-decoration-color text-decoration-thickness text-decoration-inset
 unicode-bidi text-box-trim box-decoration-break
 object-fit object-position
@@ -216,7 +216,6 @@ font-width font-stretch
 -webkit-text-emphasis-color text-emphasis-color
 -webkit-text-emphasis-position text-emphasis-position
 -webkit-text-decoration-skip-ink text-decoration-skip-ink
-line-clamp -webkit-line-clamp
 -webkit-background-clip background-clip
 -webkit-background-origin background-origin
 -webkit-background-size background-size
@@ -347,7 +346,12 @@ out.append(f"priv const LONGHANDS: u16 = {n}")
 for p in SHORT:
     ids[p] = n; out.append(f"priv const {code(p)}: u16 = {n}"); n += 1
 out.append(f"priv const P_IGNORED: u16 = {n}")
-table = list(ids.items()) + [(a, ids[b]) for a, b in ALIAS.items()] + [(p, n) for p in uniq(IGNORED) if p not in ids]
+# Names that go by the writing mode carry a bit; the horizontal property is the rest of the code.
+FLOW = 0x8000
+out.append("/// On the code of a property that is named by the direction of lines and blocks: which side or\n/// axis it means has to be worked out, with the rest as the answer for horizontal lines.")
+out.append(f"priv const FLOW: u16 = {FLOW}")
+flows = lambda a: a.startswith(("contain-intrinsic-inline", "contain-intrinsic-block", "overflow-inline", "overflow-block")) or "-block-" in a or a.endswith(("inline-size", "block-size"))
+table = list(ids.items()) + [(a, ids[b] | (FLOW if flows(a) else 0)) for a, b in ALIAS.items()] + [(p, n) for p in uniq(IGNORED) if p not in ids]
 assert len({a for a, _ in table}) == len(table)
 first = ids["fill"]
 own = [(p, 1 << (c - first)) for p, c in ids.items() if first <= c < ids[long[-1][0]] + 1]

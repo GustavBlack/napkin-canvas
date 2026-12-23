@@ -42,6 +42,32 @@ This branch (`blood-rewrite`) replaces the Rust workspace in `crates/` with Bloo
    and `NAPKIN_HOME`, on copies of files. Do not write anywhere else under `/Users/rassulw/canvas-rs`.
 6. **Comments are rare** and say why, never what. No history, no "ported from".
 
+## The engine
+
+`dom.parse` → `css` computes `css.Styles` → `txt` lays out inline content → `layout` makes
+`layout.Layout` → `paint` (with `vg` for SVG) draws on an `sk.Canvas`. The types they share are in
+`pkg/{css,txt,layout,vg}/types.blood`: that is the contract. Adding a field with a default is fine
+(say so in your report); renaming or reshaping one is not, because others are coding against it.
+
+- **What is right:** the CSS and HTML specifications, as Chromium draws them. The Rust binary is the
+  first reference because it is at hand, but it stands on Blitz, which has gaps (no `position:
+  sticky`, subgrid, counters, 3D transforms or CSS-styled SVG). Where Blitz and the specification
+  differ, follow the specification and note it.
+- **How to compare:** `napkin shot page.html -o out.png` for pixels and `napkin inspect page.html`
+  for the box of every element, from the reference binary. Within 0.5 px per box is the aim.
+  Chromium, when you need it: `npx playwright` may be installed; do not download browsers.
+- **Sources to read:** the crates the Rust version uses are in
+  `~/.cargo/registry/src/index.crates.io-*/` (`taffy-0.16.1`, `parley-0.14.0`, `parley_engine-0.14.0`,
+  `fontique-0.14.0`, `blitz-dom-0.3.0-beta.7`, `blitz-paint-0.3.0-beta.7`, `usvg-0.51.0`,
+  `anyrender_skia-0.14.0`), all MIT or Apache-2.0: port algorithms from them freely. `stylo` is
+  MPL-2.0: do not copy from it, write from the specification.
+- `pkg/sk/lib` is not in git. Run `pkg/sk/native/build.sh` once per worktree (downloads are cached).
+- Everything that draws or measures `needs { sk.Lib }`; tests write `provide { sk.Lib } { .. }`.
+  A foreign handle passed or returned as 0 traps, which is why `sk` wraps them; use its functions,
+  never `sk.Lib` directly.
+- Other packages arrive on branches `bw/NAME`. When you need one that has commits, `git merge bw/NAME`
+  into your branch: packages do not overlap, so it is clean.
+
 ## Blood in practice
 
 - `export PATH="$HOME/.blood/bin:$PATH"`. Read `$BLOOD_SRC/skills/blood/SKILL.md`, then

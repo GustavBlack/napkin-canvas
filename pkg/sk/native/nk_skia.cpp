@@ -17,6 +17,11 @@
 #include <unordered_map>
 #include <vector>
 
+#ifdef __APPLE__
+#include <malloc/malloc.h>
+#else
+#include <malloc.h>
+#endif
 #include "include/codec/SkCodec.h"
 #include "include/core/SkAnnotation.h"
 #include "include/core/SkBitmap.h"
@@ -1072,6 +1077,12 @@ NK int64_t nk_pdf_finish(NkPdf* p) {
     delete p;
     return n;
 }
+// Drops an unfinished file without writing the rest of it.
+NK void nk_pdf_abort(NkPdf* p) {
+    p->doc->abort();
+    p->doc.reset();
+    delete p;
+}
 
 // ---- GPU (Metal)
 
@@ -1123,3 +1134,11 @@ NK void* nk_gpu_upload(void*, void*, int32_t) { return nullptr; }
 
 NK uint64_t nk_live_pool() { return pool().paths.size() + pool().flats.size(); }
 NK void nk_purge() { SkGraphics::PurgeAllCaches(); }
+// Freed memory the allocator keeps for later goes back to the system.
+NK void nk_trim() {
+#ifdef __APPLE__
+    malloc_zone_pressure_relief(nullptr, 0);
+#elif defined(__GLIBC__)
+    malloc_trim(0);
+#endif
+}

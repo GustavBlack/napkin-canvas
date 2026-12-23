@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM rust:bookworm AS builder
+FROM debian:bookworm AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
@@ -9,16 +9,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     libfontconfig1-dev \
     libfreetype6-dev \
-    libssl-dev \
-    pkg-config \
-    python3 \
+    xz-utils \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
-COPY . .
+COPY workspace.blood ./
+RUN curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh \
+    && sh install.sh --version "$(sed -n 's/.*toolchain: "\(.*\)"/\1/p' workspace.blood)" \
+    && rm install.sh
 
-RUN cargo build --release -p canvas-cli --no-default-features
+COPY . .
+RUN scripts/build.sh
 
 FROM debian:bookworm-slim AS runtime
 
@@ -31,6 +33,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     fonts-noto-core \
     libfontconfig1 \
     libfreetype6 \
+    libstdc++6 \
     && fc-cache -f \
     && rm -rf /var/lib/apt/lists/*
 
@@ -47,8 +50,7 @@ WORKDIR /data
 ENV NAPKIN_HOST=0.0.0.0 \
     NAPKIN_PORT=4318 \
     NAPKIN_DATA_DIR=/data/.canvas-data \
-    NAPKIN_PROJECT=default \
-    RUST_LOG=info
+    NAPKIN_PROJECT=default
 
 VOLUME ["/data"]
 EXPOSE 4318

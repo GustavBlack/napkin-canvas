@@ -1,0 +1,225 @@
+/// SVG path data to a path. Broken data gives the part before the error, as the specification asks.
+namespace vg
+
+/// One drawn piece with its directions at both ends, for markers.
+@derive(Copy)
+struct Seg {
+    kind: SegKind
+    x0: f32
+    y0: f32
+    x1: f32
+    y1: f32
+    /// Direction leaving the start and arriving at the end; 0, 0 for a point.
+    ax: f32
+    ay: f32
+    bx: f32
+    by: f32
+}
+@derive(Copy, Eq)
+enum SegKind { Move, Line, Close }
+
+priv fn seg(kind: SegKind, x0: f32, y0: f32, x1: f32, y1: f32) -> Seg {
+    Seg { kind, x0, y0, x1, y1, ax: x1 - x0, ay: y1 - y0, bx: x1 - x0, by: y1 - y0 }
+}
+
+/// Directions of a curve from its control points: a control on top of an end has none to give.
+priv fn curve_seg(x0: f32, y0: f32, ax: f32, ay: f32, bx: f32, by: f32, x: f32, y: f32) -> Seg {
+    let s = seg(.Line, x0, y0, x, y)
+    if ax != x0 || ay != y0 {
+        s.ax = ax - x0
+        s.ay = ay - y0
+    } else if bx != x0 || by != y0 {
+        s.ax = bx - x0
+        s.ay = by - y0
+    }
+    if bx != x || by != y {
+        s.bx = x - bx
+        s.by = y - by
+    } else if ax != x || ay != y {
+        s.bx = x - ax
+        s.by = y - ay
+    }
+    s
+}
+
+/// Tangents of an elliptical arc, by way of its centre.
+priv fn arc_seg(x0: f32, y0: f32, rx0: f32, ry0: f32, rotation: f32, large: bool, sweep: bool, x: f32, y: f32) -> Seg {
+    let s = seg(.Line, x0, y0, x, y)
+    let rx = std.f32.abs(rx0).to_f64()
+    let ry = std.f32.abs(ry0).to_f64()
+    if rx == 0.0 || ry == 0.0 || (x0 == x && y0 == y) { return s }
+    let phi = rotation.to_f64() * std.f64.PI / 180.0
+    let co = std.f64.cos(phi)
+    let si = std.f64.sin(phi)
+    let hx = (x0 - x).to_f64() / 2.0
+    let hy = (y0 - y).to_f64() / 2.0
+    let px = co * hx + si * hy
+    let py = co * hy - si * hx
+    let over = px * px / (rx * rx) + py * py / (ry * ry)
+    let k = if over > 1.0 { std.f64.sqrt(over) } else { 1.0 }
+    let a = rx * k
+    let b = ry * k
+    let q = a * a * py * py + b * b * px * px
+    let root = if q > 0.0 { std.f64.sqrt(std.f64.max(0.0, a * a * b * b / q - 1.0)) } else { 0.0 }
+    let sign = if large == sweep { - root } else { root }
+    let cx = sign * a * py / b
+    let cy = 0.0 - sign * b * px / a
+    // The tangent at an angle on the ellipse, clockwise when `sweep`.
+    let turn: f64 = if sweep { 1.0 } else { - 1.0 }
+    let u0 = (0.0 - (py - cy)) * a / b * turn
+    let v0 = (px - cx) * b / a * turn
+    let u1 = (0.0 - ((0.0 - py) - cy)) * a / b * turn
+    let v1 = ((0.0 - px) - cx) * b / a * turn
+    s.ax = (co * u0 - si * v0).to_f32()
+    s.ay = (si * u0 + co * v0).to_f32()
+    s.bx = (co * u1 - si * v1).to_f32()
+    s.by = (si * u1 + co * v1).to_f32()
+    s
+}
+
+priv fn arc_flag(b: [u8], at: u64) -> Option<bool> {
+    if at >= b.len() { return .None }
+    if b[at] == '0' { return .Some(false) }
+    if b[at] == '1' { return .Some(true) }
+    .None
+}
+
+/// Adds path data to `p`, and its pieces to `segs` when `want` is set.
+priv fn path_data(d: str, p: sk.Path, want: bool, mut segs: Vec<Seg>) needs { sk.Lib } {
+    let b: [u8] = d
+    let n = b.len()
+    let at = skip_ws(b, 0)
+    if at >= n || (b[at] != 'M' && b[at] != 'm') { return }
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    let sx: f32 = 0.0
+    let sy: f32 = 0.0
+    // Last control point, and whether it was a cubic's (1) or a quadratic's (2).
+    let kx: f32 = 0.0
+    let ky: f32 = 0.0
+    let had: u32 = 0
+    let closed = false
+    let v: [f32; 7] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let cmd: u8 = 0
+    while at < n {
+        let ch = b[at]
+        let is_cmd = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+        if is_cmd {
+            cmd = ch
+            at = skip_ws(b, at + 1)
+        } else if cmd == 'z' || cmd == 'Z' {
+            return
+        } else if cmd == 'm' {
+            cmd = 'l'
+        } else if cmd == 'M' {
+            cmd = 'L'
+        }
+        let rel = cmd >= 'a'
+        let kind: u8 = if rel { cmd - 32 } else { cmd }
+        let need: u64 = match kind {
+            'M' | 'L' | 'T' => 2
+            'H' | 'V' => 1
+            'C' => 6
+            'S' | 'Q' => 4
+            'A' => 7
+            'Z' => 0
+            _ => { return }
+        }
+        for i in 0..need {
+            if i > 0 { at = skip_sep(b, at) }
+            if kind == 'A' && (i == 3 || i == 4) {
+                let .Some(f) = arc_flag(b, at) else { return }
+                v[i] = if f { 1.0 } else { 0.0 }
+                at += 1
+                continue
+            }
+            let q = num_at(b, at)
+            if q.end == at || !std.f32.is_finite(q.v) { return }
+            v[i] = q.v
+            at = q.end
+        }
+        if kind == 'Z' {
+            p.close()
+            if want { segs.push(seg(.Close, x, y, sx, sy)) }
+            x = sx
+            y = sy
+            had = 0
+            closed = true
+            at = skip_ws(b, at)
+            continue
+        }
+        at = skip_sep(b, at)
+        let ox: f32 = if rel { x } else { 0.0 }
+        let oy: f32 = if rel { y } else { 0.0 }
+        if kind == 'M' {
+            x = v[0] + ox
+            y = v[1] + oy
+            sx = x
+            sy = y
+            p.move_to(x, y)
+            if want { segs.push(seg(.Move, x, y, x, y)) }
+            had = 0
+            closed = false
+            continue
+        }
+        if closed {
+            p.move_to(x, y)
+            if want { segs.push(seg(.Move, x, y, x, y)) }
+            closed = false
+        }
+        match kind {
+            'L' | 'H' | 'V' => {
+                let ex = if kind == 'V' { x } else { v[0] + ox }
+                let ey = if kind == 'V' { v[0] + oy } else if kind == 'H' { y } else { v[1] + oy }
+                p.line_to(ex, ey)
+                if want { segs.push(seg(.Line, x, y, ex, ey)) }
+                x = ex
+                y = ey
+                had = 0
+            }
+            'C' | 'S' => {
+                let i: u64 = if kind == 'C' { 2 } else { 0 }
+                let ax = if kind == 'C' { v[0] + ox } else if had == 1 { 2.0 * x - kx } else { x }
+                let ay = if kind == 'C' { v[1] + oy } else if had == 1 { 2.0 * y - ky } else { y }
+                let bx = v[i] + ox
+                let by = v[i + 1] + oy
+                let ex = v[i + 2] + ox
+                let ey = v[i + 3] + oy
+                p.cubic_to(ax, ay, bx, by, ex, ey)
+                if want { segs.push(curve_seg(x, y, ax, ay, bx, by, ex, ey)) }
+                kx = bx
+                ky = by
+                x = ex
+                y = ey
+                had = 1
+            }
+            'Q' | 'T' => {
+                let i: u64 = if kind == 'Q' { 2 } else { 0 }
+                let ax = if kind == 'Q' { v[0] + ox } else if had == 2 { 2.0 * x - kx } else { x }
+                let ay = if kind == 'Q' { v[1] + oy } else if had == 2 { 2.0 * y - ky } else { y }
+                let ex = v[i] + ox
+                let ey = v[i + 1] + oy
+                p.quad_to(ax, ay, ex, ey)
+                if want { segs.push(curve_seg(x, y, ax, ay, ax, ay, ex, ey)) }
+                kx = ax
+                ky = ay
+                x = ex
+                y = ey
+                had = 2
+            }
+            _ => {
+                let ex = v[5] + ox
+                let ey = v[6] + oy
+                if v[0] == 0.0 || v[1] == 0.0 {
+                    p.line_to(ex, ey)
+                } else if ex != x || ey != y {
+                    p.arc_svg(std.f32.abs(v[0]), std.f32.abs(v[1]), v[2], v[3] != 0.0, v[4] != 0.0, ex, ey)
+                }
+                if want { segs.push(arc_seg(x, y, v[0], v[1], v[2], v[3] != 0.0, v[4] != 0.0, ex, ey)) }
+                x = ex
+                y = ey
+                had = 0
+            }
+        }
+    }
+}

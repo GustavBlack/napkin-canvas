@@ -1,53 +1,72 @@
 # Napkin Canvas Architecture
 
-A native 120fps Rust + Metal/Skia infinite HTML/CSS/SVG design canvas built for humans and multi-agent coding swarms.
+A native canvas for HTML artboards, written in [Blood](https://blood-lang.org). One program holds the macOS app, a headless server, an MCP bridge and the file commands. It has its own HTML and CSS engine; there is no browser and no JavaScript runtime in it.
 
-## Core Design Principles
+## Core design principles
 
-1. **Plain HTML/CSS/SVG files on disk are the source of truth** — zero proprietary cloud DB, zero lossy design-to-code handoff, full git diffability.
-2. **Native GPU rendering on Apple Silicon Metal via Skia + Blitz (`stylo` + `taffy` + `parley` + `usvg`)** — zero Electron, zero Chromium, zero V8. Every artboard compiles to a cached GPU/vector display list (`SkPicture` + cached Skia `Image`), so panning/zooming 100+ slides runs at locked 120fps.
-3. **Lossless bidirectional editing** — direct text editing & component style/position tweaks patch exact byte spans in the `.html` source file (1-line git diffs; agent formatting stays untouched).
-4. **Real-time multi-agent local collaboration** — multiple local agents connect over HTTP/SSE/MCP/CLI simultaneously, see live agent cursors, colored badges, advisory artboard/element claims, live human selection, element-pinned `@agent` / `@Name` mentions with single-claim locking + `mention.wait`, and instant ~10ms Skia screenshots + vector-text PDF export.
+1. **Plain HTML, CSS and SVG files on disk are the source of truth.** No proprietary document, no cloud database, no design-to-code handoff.
+2. **Pages are drawn once and shown many times.** An artboard is parsed, styled, laid out and recorded into a Skia picture when its file changes. A frame only places pictures and textures, so it costs the same with 200 slides on the board as with 20.
+3. **Editing is lossless in both directions.** Typing over text or nudging a box patches exact byte spans in the `.html` file. Everything else in the file stays byte-identical.
+4. **Several agents work on one board with the person.** They connect over HTTP, SSE, MCP or the command line, and see each other's cursors, claims and `@agent` mentions.
 
-## Workspace Crates & Ownership
+## What is ours and what is not
 
-- `crates/canvas-model`: Pure Rust data model (zero GUI/Skia/Blitz deps).
-  - `Card` (`Artboard`, `Image`, `Note`, `Idea`, `Shape`, `Ink`, `Text`, `Area`), `Edge`, `Board`, `AreaInfo`, `ElementPin`, `AgentPresence`, `Claim`, `HumanSelection`, `Mention`, `BoardEvent`.
-  - Board algorithms:
-    - Atomic `board.json` persistence (`Store`)
-    - The list of boards this machine has opened and where each is saved (`boards`: `~/.napkin/boards.json`, read by `napkin boards`, the app's home screen and its board menu)
-    - Non-overlapping auto-placement (`placement`), Area auto-grow + neighbor push (`room`), `beside`, sheet grouping, card codes (`1A`, `1B`, `2A`)
-    - `@agent` / `@Name` mention extraction, single-claim locking, `mention.reply`, `mention.done`, `about` linking + element-pin metadata
-    - Camera math (`Camera`, `to_world`, `zoom_at`, `fit`, `nudged`, `widened`, `intersects`, `bounds`), orthogonal lane-routed `wire` & `arrow` geometry, undo/redo history stack
-- `crates/canvas-html`: Lossless source-mapped HTML/CSS engine.
-  - `SourceMap`: Byte-span parser mapping HTML elements, opening tags, `style="..."` attributes, and text nodes to exact `(start, end)` UTF-8 byte offsets + CSS-like selectors + 1-based line numbers.
-  - `FileNetProvider`: Synchronous `blitz_traits::net::NetProvider` loading `file://` stylesheets, images, SVGs, fonts, and `data:` URIs straight from disk.
-  - `ArtboardDoc`: Wraps `blitz_html::HtmlDocument` (`BaseDocument`) + `SourceMap` + viewport (`[w, h]`) + content SHA-256 revision.
-  - `inspect()` & `hit_test(x, y)`: Native Taffy bounding-box hit-testing returning `ElementHit` (`node_id`, `tag`, `id_attr`, `classes`, `selector`, `box_rect`, `text`, `byte_span`, `line`, `style_attr_span`, `computed_summary`).
-  - `patch`: Surgical byte-range mutators (`patch_text`, `patch_inline_style`, `nudge_element`, `resize_element`, `set_visibility`, `delete_element`) writing exact minimal diffs back to disk without reformatting untouched HTML.
-  - `InlineTextEditor`: Stateful text editing buffer (grapheme-safe Latin + Cyrillic editing, caret movement, selection, clipboard, IME preedit) with live preview mutation and clean commit-to-disk.
-- `crates/canvas-render`: Skia (Metal GPU + CPU headless) + Blitz painting & export.
-  - `ArtboardCache`: Caches compiled `skia_safe::Picture` + high-DPI raster `skia_safe::Image` per artboard keyed by `(path, revision, width, height)`. Re-paints only dirty artboards via `blitz_paint::paint_scene` + `anyrender_skia::SkiaScenePainter`.
-  - `CanvasScene`: Draws the entire infinite canvas onto any `&skia_safe::Canvas`:
-    - Light/dark theme palette
-    - Adaptive dot grid
-    - Areas (dashed border + top name tab), Artboard cards (elevation shadow, title header + code badge, crisp `SkPicture` / GPU image), Image cards, Notes, sticky Ideas (with colored `@agent` tags), Shapes, Ink strokes, lane-routed Wires & Arrows
-    - Artboard Edit mode overlays: hover highlight box + tag/size pill, selected element blue frame + 8 resize handles + spacing distance guides, inline text caret & selection highlight
-    - Multi-agent presence overlays: smooth live named agent cursors, active card/element glow rings + agent badges, claim lock chips, top-right connected agent avatar strip
-    - Minimap + floating bottom toolbar + top-left project pill + right mini-inspector when an element is selected
-  - `export`:
-    - `render_artboard_png(&mut ArtboardDoc, scale, crop_rect) -> Result<Vec<u8>>` (~10ms via Skia raster surface)
-    - `export_deck_pdf(docs: &mut [&mut ArtboardDoc], out_path: &Path) -> Result<()>` (native vector-text multi-page PDF via `skia_safe::pdf::new_document`)
-- `crates/canvas-watch`: Debounced filesystem watcher (`notify`) with self-write suppression (`mark_self_write(path, hash)`) and auto-discovery of `.html`/`.htm` artboards + shared `.css`/asset dependency invalidation.
-- `crates/canvas-server`: Local Axum HTTP + SSE server (`127.0.0.1:4318`) with real-time multi-agent coordination:
-  - Endpoints: `POST /api/<op>?project=NAME`, `GET /api/events?project=NAME` (SSE), `GET /health`, `GET /media/<project>/<file>`.
-  - Operations: `board.get`, `card.add`, `card.update`, `card.delete`, `connect`, `disconnect`, `board.restore`, `show`, `draw`, `mentions`, `mention.reply`, `mention.done`, `mention.wait`, `artboard.list`, `artboard.open`, `artboard.inspect`, `artboard.patch`, `artboard.shot`, `export.pdf`, `selection.get`, `selection.set`, `agent.join`, `agent.cursor`, `agent.claim`, `agent.release`, `agent.broadcast`, `agents.list`, `events.wait`.
-- `crates/canvas-mcp`: Zero-bloat Rust stdio MCP server (JSON-RPC 2.0 over stdin/stdout) exposing all operations as snake_case MCP tools with JSON schemas, base64 PNG image content for `artboard_shot` / `selection_get`, and progress keepalives for `mention_wait` / `events_wait`.
-- `crates/canvas-app`: Native macOS 120fps Metal application (`winit` + direct `skia_safe::gpu::DirectContext` Metal backend + embedded `canvas-server` + `canvas-watch`).
-  - `shell`: the event loop and the one window, lent to the home screen or to a board. A board left for the home screen keeps running, server included, until another takes its place
-  - `home`: the home screen (list, filter, selection, New board dialog). Its `Loader` thread is the only thing that touches boards' folders, so a slow disk or a macOS permission prompt never blocks a frame. Painted by `canvas_render::home`
-  - `previews`: one PNG per board in `~/.napkin/previews`, remade when an artboard or any file it loads changes. Nothing is written into boards' folders
-  - Full trackpad 2-finger pan + pinch-to-zoom + Cmd+scroll zoom-at-cursor
-  - Board tools: Select (`V`), Hand (`H`), Area (`A`), Note (`N`), Idea (`I`), Connect (`C`), Pen (`P`), Shape (`S`), Fit (`Shift+1`), Fit Selection (`Shift+2`), 100% (`Shift+0`), Undo (`Cmd+Z`), Redo (`Cmd+Shift+Z`), Export PDF (`Cmd+E`), Theme toggle (`Cmd+Shift+L`)
-  - Artboard Edit mode: double-click an HTML artboard (or press `Enter`) to inspect/select DOM elements, drag to nudge, resize via handles, double-click text for live inline Parley editing (Latin + Cyrillic IME), press `Cmd+Shift+C` to copy `file:line`, press `M` to drop an element-pinned `@agent` note!
-- `crates/canvas-cli`: Single `napkin` binary unifying `open`, `serve`, `mcp`, `shot`, `pdf`, `inspect`, `patch`, and `api`.
+Written in Blood, in `pkg/`: the HTML parser, CSS, text layout, page layout, SVG, painting, PDF post-processing, the board, the server, MCP, the app and the command line.
+
+Two things are used through a thin C interface:
+
+- **Skia and HarfBuzz** (`pkg/sk`): rasterizing on the CPU and on Metal, reading fonts, shaping runs of text, encoding JPEG and WebP, writing PDF. The wrapper is one C++ file, `pkg/sk/native/nk_skia.cpp`, over prebuilt static libraries that `pkg/sk/native/build.sh` downloads and checks.
+- **AppKit and Metal** (`pkg/mac`): the window, input events, input methods, menus, dialogs and the clipboard, in one Objective-C file.
+
+HTTPS requests that the program itself makes (Google Fonts, a remote server) go through the system's `curl`.
+
+## Packages
+
+From the bottom up. A package may use only those above it in this table.
+
+| Package | What it owns |
+|---|---|
+| `model` | The board as data: cards, edges, areas, element pins, presence, claims, mentions, card codes (`1A`, `1B`), placement, camera and wire geometry, undo, the atomic `board.json` store and the list of boards in `~/.napkin`. No drawing and no foreign code |
+| `src` | One HTML file as bytes: the map from every element, text run and `style` attribute to its byte span and line, the patches (text, style, nudge, resize, hide, delete) and the inline text editor |
+| `sk`, `mac` | The two wrappers above |
+| `dom` | HTML5 tokenizer and tree builder, and the node arena |
+| `css` | Style sheets, selectors, the cascade, custom properties, `calc()`, colours, counters, media and container queries; computes one `Styles` per element |
+| `txt` | Font matching and fallback, shaping, bidirectional text, line breaking, inline boxes and decorations |
+| `layout` | Boxes: block, float, inline, flex, grid, table, positioned, and scroll areas |
+| `vg` | SVG: shapes, paths, gradients, patterns, masks, clips, filters, text, `<use>`, images |
+| `paint` | Draws a layout on a Skia canvas: stacking order, backgrounds, borders, shadows, filters, blending, transforms |
+| `doc` | One loaded artboard: files and `data:` URLs (never the network), fonts, the engine run, inspect, hit testing, and the overflow report |
+| `pdf` | Makes the PDF that Skia writes valid, small and the same in every viewer |
+| `render` | The picture and texture caches, PNG and PDF export, and all of the interface: the board, tool bars, panels and the home screen |
+| `watcher` | Finds artboards in a folder and reports changes, and tells the program's own writes from outside ones |
+| `web` | HTTP and SSE: connections, limits, streams |
+| `server` | Every operation an agent or the Web UI can call, presence, events and long polls, and the Web UI's files |
+| `mcp` | The stdio MCP bridge: tool names, schemas, descriptions and the `initialize` instructions |
+| `app` | The macOS app: event loop, input, Edit mode, home screen, saving, Metal frames |
+| `napkin` | The `napkin` binary and its commands |
+| `reftest` | A development tool: compares pairs of pages by their pixels, for `tools/wpt.py` |
+
+## How a page is drawn
+
+`dom.parse` makes a tree. `css` computes styles for it, `layout` makes boxes and asks `txt` for the lines of text inside them, and `paint` (with `vg` for SVG) draws the result on a Skia canvas. `doc.ArtboardDoc` holds all of this for one file. `doc.Engine` holds what outlives a file: fonts, decoded images and shaped words. There is one engine per thread, and nothing in it is shared.
+
+The specifications are the design, and Chrome is the judge where they leave room. Glyphs are drawn with Chrome's own settings for macOS.
+
+`render.ArtboardCache` keeps a picture for each artboard, a small texture for the zoomed-out board, and full-size textures for the ones on screen. In the app, worker threads paint textures and the thread that draws frames only places them.
+
+## Memory
+
+Blood frees its own values. Pictures, images, surfaces and fonts belong to Skia, so whoever owns one calls `free` on it, and the documentation comment of a function that returns one says who that is. `sk.live_pool()` counts what is alive; the tests use it to check that a frame leaves nothing behind.
+
+## The server
+
+`POST /api/<op>?project=NAME`, `GET /api/events?project=NAME` (SSE), `GET /media/<project>/<file>`, `GET /health`, and the Web UI at `/`. It binds `127.0.0.1` unless told otherwise, and refuses a public address without a token.
+
+Operations: `board.get`, `card.add`, `card.update`, `card.delete`, `connect`, `disconnect`, `board.restore`, `show`, `draw`, `mentions`, `mention.reply`, `mention.done`, `mention.wait`, `artboard.list`, `artboard.open`, `artboard.create`, `artboard.duplicate`, `artboard.inspect`, `artboard.tree`, `artboard.patch`, `artboard.shot`, `export.pdf`, `fonts.list`, `font.install`, `projects.list`, `projects.create`, `file.read`, `file.write`, `selection.get`, `selection.set`, `agent.join`, `agent.cursor`, `agent.claim`, `agent.release`, `agent.broadcast`, `agents.list`, `events.wait`.
+
+## The app
+
+- `shell` is the event loop and the one window, lent to the home screen or to a board. A board left for the home screen keeps running, server included, until another takes its place.
+- `home` is the home screen. A loader thread is the only thing that touches boards' folders, so a slow disk or a macOS permission prompt never holds up a frame.
+- `previews` keeps one PNG per board in `~/.napkin/previews`, remade when an artboard or a file it loads changes. Nothing is written into the boards' folders.
+- `input` turns pointer and keyboard events into changes, and `edit_mode` turns those inside an artboard into patches of its file.

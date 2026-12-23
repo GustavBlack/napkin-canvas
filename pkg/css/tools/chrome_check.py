@@ -16,8 +16,9 @@ SCRATCH = ROOT / ".scratch"
 PROPS = re.findall(r'"([-a-z]+)"', re.search(r"PAGE_PROPS: \[str; \d+\] = \[(.*?)\n\]", (HERE.parent / "pages_tests.blood").read_text(), re.S)[1])
 
 # The root is not displayed while values are read, so that they are computed and not used ones. A
-# page with containers has to be laid out, and there the properties that show used values are left out.
+# page with containers or animations has to be laid out, and there the properties that show used values are left out.
 JS="""<script id="__ref">addEventListener('load',async()=>{const P=%s;const out=[];
+for(const a of document.getAnimations({subtree:true})){if(!(a.timeline instanceof DocumentTimeline)){a.cancel();continue}if(a.playState==='paused')continue;const t=a.effect.getComputedTiming();if(t.endTime===Infinity){a.pause();a.currentTime=Math.max(0,t.delay)}else a.finish()}await new Promise(requestAnimationFrame);
 const TF=new Map();for(const e of document.querySelectorAll('*')){const c=getComputedStyle(e);if(c.translate==='none'&&c.rotate==='none'&&c.scale==='none')TF.set(e,c.transform)}
 const LIVE=%d;if(!LIVE)document.documentElement.style.setProperty('display','none','important');const CQ=[];if(LIVE){let k=0;for(const e of document.querySelectorAll('*')){if(e.id==='__ref'||e.id==='__base')continue;const c=getComputedStyle(e);if(c.containerType!=='normal')CQ.push([k,parseFloat(c.width)-(c.boxSizing==='border-box'?parseFloat(c.paddingLeft)+parseFloat(c.paddingRight)+parseFloat(c.borderLeftWidth)+parseFloat(c.borderRightWidth):0),parseFloat(c.height)-(c.boxSizing==='border-box'?parseFloat(c.paddingTop)+parseFloat(c.paddingBottom)+parseFloat(c.borderTopWidth)+parseFloat(c.borderBottomWidth):0)].join(':'));k++}}
 const one=(e,ps)=>{const c=getComputedStyle(e,ps||null);const o={n:e.localName+(ps||'')};for(const p of P)o[p]=c.getPropertyValue(p);o.content=c.content;o.transform=ps?'skip':(TF.get(e)??'skip');
@@ -29,7 +30,7 @@ document.documentElement.append(s)})</script>"""
 
 
 def live(src):
-    return 1 if re.search(r"@container|\dcq[a-z]", src) else 0
+    return 1 if re.search(r"@container|\dcq[a-z]|@keyframes", src) else 0
 
 
 USED=set('width height margin-top margin-right margin-bottom margin-left top right bottom left grid-template-columns grid-template-rows min-width min-height transform transform-origin inset perspective-origin line-height padding-top padding-right padding-bottom padding-left border-top-width'.split())-{'padding-top','padding-left','border-top-width','margin-top','line-height'}

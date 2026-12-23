@@ -1,0 +1,449 @@
+/// The one window and its event loop, and who has it: the home screen or a board.
+///
+/// Opening a board from the home screen puts it in the same window. Going back leaves that board,
+/// with its agent server, running behind the home screen, so agents keep their connection while the
+/// person looks around; it closes when another board takes its place.
+namespace app
+
+/// First size of the window, in points.
+priv const WINDOW_W: f64 = 1440.0
+priv const WINDOW_H: f64 = 900.0
+/// Presses right after a board opens are the second half of a double click on its card.
+priv const DOUBLE_CLICK_TAIL_NS: u64 = 500_000_000
+/// How long the last edits get to reach the disk before it is said that they have not.
+priv const LAST_SAVE_MS: i64 = 3_000
+
+/// Everything the main thread draws and changes. It sits in a box while the loop waits, so that the
+/// live-resize handler can draw it.
+pub struct Screens {
+    frames: Frames
+    ui: render.Ui
+    home: Home
+    /// The open board, if there is one.
+    board: Vec<BoardView> = Vec.new_linear<BoardView>()
+    /// Whether the home screen has the window.
+    at_home: bool = true
+    ignore_presses_until: u64 = 0
+    /// When to draw next if nothing happens.
+    tick: Option<u64> = .None
+    /// The live-resize handler took wake-ups off the queue; what they were for is still waiting.
+    missed_wake: bool = false
+    /// A test asked for something that opens a board, and waits to see it.
+    answer_owed: bool = false
+}
+
+/// What the event loop ended for.
+priv enum Turn {
+    /// Nothing yet.
+    Stay
+    Open(model.BoardRecord)
+    Quit
+}
+
+/// A board whose server has its port and waits to serve.
+priv struct Opened {
+    running: server.CanvasServer
+    config: AppConfig
+    /// What to tell the person once it shows.
+    note: Option<str> = .None
+}
+
+/// The address AppKit's resize loop calls.
+pub extern service LiveResize {
+    @c_symbol("nk_app_live")
+    fn handler() -> std.ffi.CFn<fn(u64) -> ()>
+}
+
+@c_fn("nk_app_live")
+pub fn app_live(state: u64) needs { mac.Sys, mac.Waker, sk.Lib } {
+    let woken = false
+    let draw = false
+    while mac.next_event(0) is .Some(event) { if event is .Woken { woken = true } else { draw = true } }
+    // Not there when AppKit runs a loop of its own inside one of our calls.
+    if std.hot.try_box_take<Screens>(state) is .Some(s) {
+        if woken { s.missed_wake = true }
+        if draw { s.draw() }
+        std.hot.box_put<Screens>(state, move s)
+    }
+}
+
+/// What the program provides for the app. `std.sys.Env` must be `std.sys.Env.Snapshot`: the server's
+/// threads read the environment too, and only the snapshot may be read there.
+pub bundle AppHost = {
+    AppServices,
+    server.ServeServices,
+    LiveResize,
+    std.sys.Unix,
+}
+
+/// Opens the window for `config.workspace_dir`, with the agent server at `http://{host}:{port}`.
+/// Returns when the window closes. Call it on the main thread.
+pub fn run_app(config: AppConfig) needs { AppHost } fails { AppError } {
+    // Before the window, so that a board that cannot be opened is said in the terminal.
+    let running = serve_board(config)?
+    let home = HomeConfig { host: config.host.clone(), port: config.port, theme: .Some(config.theme) }
+    let loader = std.sync.Shared.new(Loader.new())
+    match move (try open_window(home, loader.share())) {
+        .Ok(screens) => run(home, move loader, move screens, .Some(Opened { running: move running, config: config.clone() }))?
+        .Err(why) => {
+            running.close()
+            std.sync.Shared.release_with(move loader, { move l => l.release() })
+            fail why
+        }
+    }
+}
+
+/// Opens the window on the home screen: the boards on this machine's list, to open one or make a new
+/// one. Returns when the window closes. Call it on the main thread.
+pub fn run_home(config: HomeConfig) needs { AppHost } fails { AppError } {
+    let loader = std.sync.Shared.new(Loader.new())
+    match move (try open_window(config, loader.share())) {
+        .Ok(screens) => {
+            let theme = screens.home.theme
+            screens.home.enter(mac.ModifiersState.from_bits(0), theme, .None)
+            run(config, move loader, move screens, .None)?
+        }
+        .Err(why) => {
+            std.sync.Shared.release_with(move loader, { move l => l.release() })
+            fail why
+        }
+    }
+}
+
+priv fn open_window(config: HomeConfig, move loader: std.sync.Shared<Loader>) -> Screens needs { AppServices } fails { AppError } {
+    if (try mac.open(mac.WindowConfig { app_name: "Napkin Canvas", title: "Napkin Canvas", width: WINDOW_W, height: WINDOW_H })) is .Err(why) {
+        std.sync.Shared.release_with(move loader, { move l => l.release() })
+        fail AppError.Window("$why")
+    }
+    match move (try Frames.new()) {
+        .Ok(frames) => {
+            let system: render.ThemeMode = if mac.system_theme() == .Light { .Light } else { .Dark }
+            let program = program_for_terminal(std.sys.Process.self_path() ?? "napkin", std.sys.Env.var("PATH") ?? "")
+            let home = Home.new(model.BoardList.for_user(), move loader, connect_commands(program, config.port), config.theme ?? system)
+            Screens { frames: move frames, ui: render.Ui.new(), home: move home }
+        }
+        .Err(why) => {
+            std.sync.Shared.release_with(move loader, { move l => l.release() })
+            mac.close()
+            fail why
+        }
+    }
+}
+
+/// Runs the window until it closes: on `first`, or on the home screen.
+priv fn run(config: HomeConfig, move loader: std.sync.Shared<Loader>, move screens: Screens, move first: Option<Opened>) needs { AppHost } fails { AppError } {
+    let previews: Option<Previews> = .None
+    if model.BoardList.for_user() is .Some(known) { previews = .Some(Previews { dir: "${known.home()}/previews", home: model.home_dir() ?? "" }) }
+    let qa = Qa.new(std.sys.Env.var("NAPKIN_QA_SOCK") ?? "")
+    let state = match move std.hot.try_box_new<Screens>(move screens) {
+        .Ok(handle) => handle
+        .Err(left) => {
+            left.free()
+            if move first is .Some(opened) {
+                let Opened { running, .. } = move opened
+                running.close()
+            }
+            std.sync.Shared.release_with(move loader, { move l => l.release() })
+            qa.release()
+            mac.close()
+            fail AppError.Window("out of memory")
+        }
+    }
+    mac.set_live_handler(LiveResize.handler(), state)
+    scope {
+        let loading = fork { load_boards(loader, previews) }
+        let listening = fork { qa.listen() }
+        let next: Option<Opened> = move first
+        loop {
+            let turn = match move next {
+                .Some(opened) => show_until_closed(state, qa, move opened)
+                .None => pump(state, qa)
+            }
+            if turn is .Open(record) { next = open_board(state, record, config) } else { break }
+        }
+        std.sync.Shared.with(loader, { l => l.close() })
+        qa.close()
+        loading.join_ok()
+        listening.join_ok()
+    }
+    qa.release()
+    std.hot.box_into_inner<Screens>(state).free()
+    std.sync.Shared.release_with(move loader, { move l => l.release() })
+    mac.close()
+}
+
+fn Screens.free(move s: Screens) needs { sk.Lib } {
+    let Screens { frames, ui, home, board, .. } = move s
+    Vec.drain_with(move board, { move view => view.free() })
+    home.free()
+    ui.free()
+    frames.free()
+}
+
+priv fn load_boards(loader: std.sync.Shared<Loader>, previews: Option<Previews>) needs { mac.Waker, sk.Lib, std.sys.Clock, std.sys.Fs } {
+    std.sync.Shared.with(loader, { l => l.run(previews, || mac.wake()) })
+}
+
+// ---- opening a board
+
+priv fn serve_board(config: AppConfig) -> server.CanvasServer needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random } fails { AppError } {
+    server.CanvasServer.new(server.ServerConfig {
+        host: config.host.clone(), port: config.port, data_dir: config.data_dir.clone(), workspace_dir: .Some(config.workspace_dir.clone()),
+        default_project: config.project.clone(),
+    }) catch { why => fail AppError.Server(why) }
+}
+
+/// Whether a server can listen on `port`. Asked before a board is opened, so that a port taken by
+/// another window sends this one to a free port instead of failing.
+priv fn port_is_free(host: str, port: u16) -> bool needs { std.sys.Net } {
+    if port == 0 { return true }
+    let wanted = web.Config.new(port)
+    wanted.host = host.clone()
+    match move (try web.Server.bind(wanted)) {
+        .Ok(taken) => {
+            taken.close()
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+/// Starts the server of the board picked on the home screen. The one before it is closed by now:
+/// both want the same port. `None` when it cannot be opened, which the home screen then says.
+priv fn open_board(state: u64, record: model.BoardRecord, home: HomeConfig) -> Option<Opened> needs { AppHost } {
+    let port: u16 = if port_is_free(home.host, home.port) { home.port } else { 0 }
+    let s = std.hot.box_take<Screens>(state)
+    let config = AppConfig {
+        workspace_dir: record.folder.clone(), data_dir: record.data_dir.clone(), project: record.project.clone(), host: home.host.clone(), port,
+        theme: s.home.theme,
+    }
+    let opened: Option<Opened> = match move (try serve_board(config)) {
+        .Ok(running) => {
+            // The board works the same without being on the list.
+            if model.BoardList.for_user() is .Some(list) {
+                if (try list.note_opened(record.folder, record.data_dir, record.project)) is .Err(why) { warn("the board is not on the list: ${io_text(why)}") }
+            }
+            let note: Option<str> = if port != home.port {
+                .Some("Port ${home.port} is taken by another window. Agents reach this board at ${running.url()}")
+            } else if running.state.discovered_artboards().is_empty() {
+                .Some("Empty so far. Your agent's .html files go in ${model.display_path(record.folder)}")
+            } else {
+                .None
+            }
+            .Some(Opened { running: move running, config, note })
+        }
+        .Err(why) => {
+            s.home.close_behind()
+            s.home.show_toast("Cannot open ${record.name()}: $why")
+            .None
+        }
+    }
+    std.hot.box_put<Screens>(state, move s)
+    opened
+}
+
+/// Serves a board and shows it, until another takes its place or the app ends. Everything the person
+/// did is on disk when this returns.
+priv fn show_until_closed(state: u64, qa: Qa, move opened: Opened) -> Turn needs { AppHost } {
+    let Opened { running, config, note } = move opened
+    let links = Links.new()
+    // Before the board is read, so that nothing said in between is missed.
+    let events = running.state.collab.subscribe(config.project)
+    let s = std.hot.box_take<Screens>(state)
+    let shown = match move (try BoardView.new(running, config, links.share())) {
+        .Ok(view) => {
+            s.board.push_linear(move view)
+            s.show_board(true)
+            if note is .Some(text) { s.tell(text) }
+            true
+        }
+        .Err(why) => {
+            s.home.enter(mac.ModifiersState.from_bits(0), config.theme, .None)
+            s.home.show_toast("Cannot open the board: $why")
+            false
+        }
+    }
+    std.hot.box_put<Screens>(state, move s)
+
+    let home = model.home_dir() ?? ""
+    let folder = running.state.workspace.clone() ?? config.workspace_dir.clone()
+    let painters = render.raster_threads(std.os.cpu_count())
+    let stopper = running.stopper()
+    let turn: Turn = .Quit
+    if shown {
+        scope {
+            let serving = fork { running.serve() }
+            let saving = fork { save_edits(links, running.state, config.project, folder, home) }
+            let hearing = fork { hear_events(links, running.state, config.project, events) }
+            let painting = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..painters { painting.push_linear(fork { paint_artboards(links) }) }
+            turn = pump(state, qa)
+            close_board(state)
+            std.sync.Shared.with(links.pool, { p => p.close() })
+            // Heard after `heard` is closed, this ends `hear_events`.
+            std.sync.Shared.with(links.heard, { c => c.close() })
+            let _ = running.state.collab.publish(config.project, .Ping { timestamp_ms: 0 })
+            stopper.stop()
+            saving.join_ok()
+            hearing.join_ok()
+            Vec.drain_with(move painting, { move t => std.tasks.Task.join_ok(move t) })
+            serving.join_ok()
+        }
+    } else {
+        turn = pump(state, qa)
+    }
+    stopper.release()
+    events.close()
+    links.release()
+    running.close()
+    turn
+}
+
+/// Keeps what is being typed, waits for the last edits to be on disk and lets go of the board.
+priv fn close_board(state: u64) needs { AppServices } {
+    let s = std.hot.box_take<Screens>(state)
+    if s.has_board() && !s.board[0].finish(mut s.ui, std.time.millis(LAST_SAVE_MS)) { warn("the board was still being saved when the canvas closed") }
+    Vec.drain_with(std.mem.replace(mut s.board, Vec.new_linear<BoardView>()), { move view => view.free() })
+    std.hot.box_put<Screens>(state, move s)
+}
+
+// ---- the event loop
+
+/// Handles events until the board in the window has to change or the app has to end.
+priv fn pump(state: u64, qa: Qa) -> Turn needs { AppServices } {
+    loop {
+        let before = std.hot.box_take<Screens>(state)
+        if before.answer_owed {
+            before.answer_owed = false
+            let _ = qa.answers.send(before.on_qa(QaCommand { op: "state" }))
+        }
+        let wait = if before.missed_wake { 0 } else { before.time_to_wait(mac.now_ns()) }
+        std.hot.box_put<Screens>(state, move before)
+
+        let event = mac.next_event(wait)
+
+        let s = std.hot.box_take<Screens>(state)
+        let turn: Turn = if event is .Some(e) { s.on_event(e, qa) } else { .Stay }
+        if turn is .Stay && std.mem.replace(mut s.missed_wake, false) { turn = s.on_wake(qa) }
+        if s.tick is .Some(at) && mac.now_ns() >= at {
+            s.tick = .None
+            mac.request_redraw()
+        }
+        std.hot.box_put<Screens>(state, move s)
+        if !(turn is .Stay) { return turn }
+    }
+}
+
+/// How long to wait for an event before a frame is due anyway.
+fn Screens.time_to_wait(mut s: Screens, now: u64) -> u64 {
+    let due: Option<u64> = if s.at_home { s.home.next_deadline(now) } else { s.board[0].next_deadline(now) }
+    // Kept when it was sooner: a caret goes on blinking while the pointer moves.
+    if due is .Some(at) && !(s.tick is .Some(sooner) && sooner <= at) { s.tick = .Some(at) }
+    if s.tick is .Some(at) { at.saturating_sub(now) } else { mac.FOREVER }
+}
+
+fn Screens.on_event(mut s: Screens, event: mac.Event, qa: Qa) -> Turn needs { AppServices } {
+    match event {
+        .Woken => return s.on_wake(qa)
+        .CloseRequested | .QuitRequested => return .Quit
+        .RedrawRequested => s.redraw()
+        .OpenFiles(paths) => if paths.len() > 0 { s.open_from_system(paths[paths.len() - 1]) }
+        _ => {
+            if s.at_home {
+                s.home.on_event(mut s.ui, event)
+            } else if !(event is .PointerButton { .. } && mac.now_ns() < s.ignore_presses_until) {
+                s.board[0].on_event(mut s.ui, event)
+            }
+        }
+    }
+    s.follow_up()
+}
+
+/// Something finished on another thread, or a test has a command.
+fn Screens.on_wake(mut s: Screens, qa: Qa) -> Turn needs { AppServices } {
+    // The board behind the home screen goes on receiving what agents do to it.
+    if s.has_board() { s.board[0].on_wake(mut s.ui) }
+    s.home.on_wake()
+    while qa.asked.try_recv() is .Ok(command) {
+        if command.op == "quit" {
+            let _ = qa.answers.send("{\"ok\":true}")
+            return .Quit
+        }
+        let was_home = s.at_home
+        let answer = s.on_qa(command)
+        let turn = s.follow_up()
+        if turn is .Open(_) {
+            s.answer_owed = true
+            return turn
+        }
+        if s.at_home != was_home { answer = s.on_qa(QaCommand { op: "state" }) }
+        let _ = qa.answers.send(answer)
+    }
+    s.follow_up()
+}
+
+fn Screens.on_qa(mut s: Screens, command: QaCommand) -> str needs { AppServices } {
+    if s.at_home { s.home.on_qa(mut s.frames, mut s.ui, command) } else { s.board[0].on_qa(mut s.frames, mut s.ui, command) }
+}
+
+fn Screens.redraw(mut s: Screens) needs { AppServices } {
+    if s.at_home { s.home.redraw(mut s.frames, mut s.ui) } else { s.board[0].redraw(mut s.frames, mut s.ui) }
+}
+
+fn Screens.draw(mut s: Screens) needs { mac.Sys, mac.Waker, sk.Lib } {
+    if s.at_home { s.home.draw(mut s.frames, mut s.ui) } else { s.board[0].draw(mut s.frames, mut s.ui) }
+}
+
+fn Screens.has_board(s: Screens) -> bool { s.board.len_linear() > 0 }
+
+/// Does what the screen in front asked for.
+fn Screens.follow_up(mut s: Screens) -> Turn needs { AppServices } {
+    if !s.at_home {
+        if s.board[0].wants_home { s.show_home() }
+        return .Stay
+    }
+    if s.home.request.is_none() { return .Stay }
+    // Opening a board can take a moment: this frame says so.
+    if s.home.request is .Some(.Open(_)) { s.home.redraw(mut s.frames, mut s.ui) }
+    let .Some(request) = s.home.request.take() else { return .Stay }
+    let .Open(record) = request else {
+        s.show_board(false)
+        return .Stay
+    }
+    if s.has_board() && s.board[0].shows(record) {
+        s.show_board(false)
+        return .Stay
+    }
+    // Looked at first, so that a folder that cannot be opened costs nobody the board they have.
+    if (try std.sys.Fs.list(record.folder)) is .Err(why) {
+        s.home.show_toast("Cannot open ${record.name()}: ${io_text(why)}")
+        return .Stay
+    }
+    .Open(record.clone())
+}
+
+/// Opens a folder the system handed over: dropped on the Dock icon, or `Open With`.
+fn Screens.open_from_system(mut s: Screens, path: str) needs { AppServices } {
+    if !s.at_home { s.show_home() }
+    s.home.open_folder(if is_file(path) { std.path.parent(path) ?? path.clone() } else { path.clone() })
+}
+
+/// Shows `text` over the open board.
+fn Screens.tell(mut s: Screens, text: str) needs { mac.Sys, mac.Waker } { if s.has_board() { s.board[0].show_toast(text) } }
+
+/// Goes to the home screen; the board stays open behind it.
+fn Screens.show_home(mut s: Screens) needs { AppServices } {
+    s.board[0].wants_home = false
+    let held = s.board[0].leave(mut s.ui)
+    s.at_home = true
+    s.home.enter(held, s.board[0].theme, .Some(Behind { folder: s.board[0].folder.clone(), name: s.board[0].name.clone() }))
+}
+
+/// Puts the open board in the window; `first` when it has only just been opened.
+fn Screens.show_board(mut s: Screens, first: bool) needs { AppServices } {
+    if !s.has_board() { return }
+    let held = s.home.leave()
+    s.at_home = false
+    s.ignore_presses_until = mac.now_ns() + DOUBLE_CLICK_TAIL_NS
+    s.board[0].enter(held, s.home.theme, first)
+}

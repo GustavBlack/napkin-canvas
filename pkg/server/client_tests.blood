@@ -1,0 +1,160 @@
+/// Operations run from inside the process, as the app does.
+namespace server
+
+test "a client asks without blocking and gets every answer" {
+    provide { sk.Lib, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } { assert with_deck(.Client) == "" }
+}
+
+fn play_client(h: Harness, s: CanvasServer) needs { PlayServices } fails { Trouble } {
+    let client = s.client()
+    let done: Result<(), Trouble> = try ask_as_the_app(h, client)
+    client.close()
+    if done is .Err(why) { fail why }
+    // The server still answers after its last client has gone.
+    let second = s.client()
+    let id = second.ask("projects.list", "deck", "{}")
+    let answered = if move second.wait(5000) is .Some(answer) { answer.id == id && answer.outcome is .Ok(_) } else { false }
+    second.close()
+    must(answered, "an answer to a second client")?
+}
+
+priv fn ask_as_the_app(h: Harness, client: Client) needs { PlayServices } fails { Trouble } {
+    let from_ns = std.sys.Clock.now()
+    let shot = client.ask("artboard.shot", "deck", "{\"cardId\":\"1A\",\"scale\":0.25}")
+    let board = client.ask("board.get", "deck", "{}")
+    let bad = client.ask("card.update", "deck", "{\"id\":\"9Z\"}")
+    must(std.sys.Clock.now() - from_ns < 50_000_000, "asking not to wait")?
+    let seen: Map<u64, str> = Map.new()
+    let deadline = from_ns + 20_000_000_000
+    while seen.len() < 3 && std.sys.Clock.now() < deadline {
+        match move client.poll() {
+            .None => pause(5)
+            .Some(answer) => {
+                let text = match answer.outcome {
+                    .Ok(json) => json.clone()
+                    .Err(why) => "${why.status()} $why"
+                }
+                let _ = seen.insert(answer.id, text)
+            }
+        }
+    }
+    must((seen.get(shot) ?? "").contains("\"width\":480"), "a picture")?
+    must((seen.get(board) ?? "") == h.board()?.text(), "the same board as over HTTP")?
+    must((seen.get(bad) ?? "").starts_with("404 "), "a refusal")?
+
+    // A change made here reaches those waiting on HTTP.
+    let (woken, _) = h.asking("events.wait", "", "{'types':['selection'],'seconds':10}", .Call { op: "selection.set", agent: "", body: "{'cardIds':[]}" })?
+    must(woken.at("timedOut") == "false", "a selection event")?
+    let wait = client.ask("events.wait", "deck", "{\"types\":[\"broadcast\"],\"seconds\":10}")
+    pause(200)
+    h.ok("agent.broadcast", "Fable", "{'text':'hello app'}")?
+    match move client.wait(5000) {
+        .Some(answer) => must(answer.id == wait && answer.outcome is .Ok(json) && json.contains("hello app"), "the broadcast")?
+        .None => must(false, "an answer")?
+    }
+}
+
+test "a window's own loop can host the server without waiting" {
+    provide { sk.Lib, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        let failure = in_temp { root: str => said(try host_in_a_loop(root)) }
+        assert failure == ""
+    }
+}
+
+priv fn host_in_a_loop(root: str) needs { ServeServices } fails { Trouble } {
+    write_file("$root/deck/01.html", page_html("One", "One", "Page"))?
+    let server = CanvasServer.new(deck_config(root, ServerConfig {})) catch { why => fail Trouble { what: "$why" } }
+    let client = server.client()
+    let stopper = server.stopper()
+    let drawn = false
+    let passes: u64 = 0
+    scope {
+        let running = fork { server.serve_requests() }
+        let renderer = server.renderer()
+        let _ = client.ask("artboard.shot", "deck", "{\"cardId\":\"1A\",\"scale\":0.25}")
+        let deadline = std.sys.Clock.now() + 20_000_000_000
+        while renderer.turn(server, 0) {
+            // Here the window draws and reads its input.
+            passes += 1
+            if move client.poll() is .Some(answer) {
+                drawn = answer.outcome is .Ok(json) && json.contains("\"width\":480")
+                stopper.stop()
+            }
+            if std.sys.Clock.now() > deadline { stopper.stop() }
+            pause(2)
+        }
+        renderer.finish()
+        std.tasks.Task.join_ok(move running)
+    }
+    stopper.release()
+    client.close()
+    server.close()
+    must(drawn, "a picture drawn between two passes of the loop")?
+    must(passes > 1, "a loop that kept running")?
+}
+
+test "errors have the statuses and bodies agents read" {
+    let held = ServerError.from_model(.ClaimHeld { target_id: "c1", agent: "Fable", expires_at_ms: 5 })
+    assert held.status() == 409
+    assert held.body().contains("\"holder\":{\"agent\":\"Fable\"")
+    assert held.message.contains("claimed by Fable")
+    assert ServerError.from_model(.CardNotFound { name: "1Z", known: "Cards here: 1A." }).status() == 404
+    assert ServerError.from_patch(.ElementNotFound("h9")).status() == 404
+    assert ServerError.bad_request("x").body() == "{\"error\":\"x\"}"
+    assert ServerError.unauthorized("need token").status() == 401
+    assert ServerError.unauthorized("need token").body() == "{\"authRequired\":true,\"error\":\"need token\"}"
+    for op in ["artboard.create", "artboard.duplicate", "artboard.tree", "fonts.list", "font.install", "projects.list", "projects.create", "file.read", "file.write"] { assert is_operation(op) }
+}
+
+test "file names, media names and screen names" {
+    provide { std.sys.Host } {
+        assert is_safe_file_name("ab12-hero.png")
+        for bad in ["../board.json", ".hidden", "a/b.png", ""] { assert !is_safe_file_name(bad) }
+        assert screen_name([390, 844]) == "phone"
+        assert screen_name([1000, 500]) == "1000x500"
+        assert media_name("../My Hero!.svg")?.ends_with("-My-Hero-.svg")
+        assert (try media_name("run.sh")) is .Err(_)
+    }
+}
+
+test "documents are kept, counted and dropped" {
+    provide { sk.Lib, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        let failure = in_temp { root: str =>
+            let workers = DocWorkers.new(1)
+            let guard = watcher.SelfWriteGuard.new()
+            let outcome: Result<(), Trouble> = scope {
+                let asking = fork { count_documents(workers, root) }
+                run_doc_worker(workers, 0, guard)
+                std.tasks.Task.join_ok(move asking)
+            }
+            guard.release()
+            workers.release()
+            said(move outcome)
+        }
+        assert failure == ""
+    }
+}
+
+priv fn count_documents(workers: DocWorkers, root: str) -> Result<(), Trouble> needs { std.sys.Fs } {
+    let outcome: Result<(), Trouble> = try {
+        let pages: Vec<Page> = []
+        for i in 0..8 {
+            let path = "$root/slide-0$i.html"
+            write_file(path, page_html("Slide $i", "Heading $i", "Body"))?
+            pages.push(Page { path, viewport: [800, 600] })
+        }
+        workers.warm(pages)
+        for page in pages {
+            let seen = workers.inspect(page, .Some("h1"), .None, .None, { => true }) catch { why => fail Trouble { what: "$why" } }
+            must(seen.elements.len() == 1, "one heading")?
+            must(workers.shard_index(page.path) < workers.count(), "a worker for the page")?
+        }
+        must((workers.cached_docs() ?? 99) == 8, "eight documents")?
+        workers.invalidate(pages[0].path)
+        must((workers.cached_docs() ?? 99) == 7, "seven documents")?
+        workers.invalidate_all()
+        must((workers.cached_docs() ?? 99) == 0, "no documents")?
+    }
+    workers.shutdown()
+    outcome
+}

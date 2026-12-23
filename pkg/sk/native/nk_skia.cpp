@@ -414,8 +414,10 @@ NK void nk_translate(SkCanvas* c, float x, float y) { c->translate(x, y); }
 NK void nk_scale(SkCanvas* c, float x, float y) { c->scale(x, y); }
 NK void nk_rotate(SkCanvas* c, float deg) { c->rotate(deg); }
 NK void nk_concat(SkCanvas* c, const float* m, size_t) { c->concat(m6(m)); }
-// Column major 4x4.
-NK void nk_concat44(SkCanvas* c, const float* m, size_t) { c->concat(SkM44::ColMajor(m)); }
+// Row major 3x3: may carry perspective.
+NK void nk_concat9(SkCanvas* c, const float* m, size_t) {
+    c->concat(SkMatrix::MakeAll(m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8]));
+}
 NK void nk_set_matrix(SkCanvas* c, const float* m, size_t) { c->setMatrix(m6(m)); }
 NK void nk_get_matrix(SkCanvas* c, float* o, size_t) {
     SkMatrix m = c->getTotalMatrix();

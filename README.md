@@ -164,6 +164,8 @@ cp -R "target/Napkin Canvas.app" /Applications/        # if you want to keep it 
 open "/Applications/Napkin Canvas.app"
 ```
 
+![The home screen: every board as a card with a picture of its artboards](docs/home-screen.png)
+
 It opens on the home screen: your boards as cards, and on the first run an example deck and the commands that connect Claude Code or Codex. Drop a folder on its Dock icon, or use **Open With** in Finder, to open that folder as a board.
 
 The app is the same `napkin` binary with an icon. It is signed for the Mac it was built on and not notarized, so it is not something to send to other people: macOS will refuse to open a downloaded copy.

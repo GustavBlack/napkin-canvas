@@ -127,17 +127,48 @@ pub type SaveHealth = Arc<Mutex<Option<String>>>;
 /// How long the saver waits before trying a failed save again.
 const SAVE_RETRY: Duration = Duration::from_secs(5);
 
+/// The queue into the board-saver thread, and word from that thread that it has finished.
+struct Saver {
+    /// `None` once the queue is closed.
+    jobs: Option<Sender<SaveJob>>,
+    /// Closes when the thread ends.
+    finished: Receiver<()>,
+}
+
+impl Saver {
+    /// Queues `job`; false when the saver is gone.
+    fn send(&self, job: SaveJob) -> bool {
+        self.jobs
+            .as_ref()
+            .is_some_and(|jobs| jobs.send(job).is_ok())
+    }
+
+    /// Closes the queue and waits until everything in it is on disk, for `limit` at most.
+    /// Without this an edit made just before quitting is lost with the process. False when the
+    /// saver was still writing at the end of `limit`.
+    fn finish(&mut self, limit: Duration) -> bool {
+        self.jobs = None;
+        !matches!(
+            self.finished.recv_timeout(limit),
+            Err(RecvTimeoutError::Timeout)
+        )
+    }
+}
+
 fn spawn_saver(
     state: Arc<AppState>,
     project: String,
     root: PathBuf,
     health: SaveHealth,
     wake: impl Fn() + Send + 'static,
-) -> Sender<SaveJob> {
+) -> Saver {
     let (tx, rx) = mpsc::channel::<SaveJob>();
+    let (done, finished) = mpsc::channel::<()>();
     let spawned = std::thread::Builder::new()
         .name("canvas-board-saver".into())
         .spawn(move || {
+            // Dropped when the thread ends, however it ends.
+            let _done = done;
             // A board save that failed: kept and tried again until it goes through, so an edit
             // made while the disk refused us is not lost when access comes back.
             let mut failed: Option<(Board, Board)> = None;
@@ -202,7 +233,10 @@ fn spawn_saver(
     if let Err(error) = spawned {
         tracing::error!(%error, "cannot start the board saver; board edits will not persist");
     }
-    tx
+    Saver {
+        jobs: Some(tx),
+        finished,
+    }
 }
 
 fn persist_board(
@@ -528,7 +562,7 @@ pub struct CanvasApp {
     server_url: String,
     workspace: PathBuf,
     events: Receiver<BoardEvent>,
-    saver: Sender<SaveJob>,
+    saver: Saver,
     /// Shared with the saver thread: why the board is not on disk, if it is not.
     save_health: SaveHealth,
     /// The failure currently shown; stays up until a save goes through.
@@ -1028,7 +1062,7 @@ impl CanvasApp {
             base,
             local: self.board.clone(),
         };
-        if self.saver.send(job).is_err() {
+        if !self.saver.send(job) {
             tracing::error!("the board saver stopped; edits are not being saved");
         }
     }
@@ -1042,7 +1076,7 @@ impl CanvasApp {
             return;
         };
         let revision = doc.revision.clone();
-        let _ = self.saver.send(SaveJob::ArtboardWritten { path, revision });
+        self.saver.send(SaveJob::ArtboardWritten { path, revision });
     }
 
     fn sync_selection(&mut self) {
@@ -3052,13 +3086,16 @@ impl CanvasApp {
         })
     }
 
-    /// Commits pending text and stops the embedded server.
+    /// Commits pending text, waits for the board to be on disk and stops the embedded server.
     pub(crate) fn shutdown(&mut self) {
         if self.manager.inline_editor().is_some() {
             let mut queue = VecDeque::new();
             self.commit_inline(&mut queue);
         }
         self.commit_card_text();
+        if !self.saver.finish(SHUTDOWN_TIMEOUT) {
+            tracing::warn!("the board was still being saved when the canvas closed");
+        }
         self.metal = None;
         self.window = None;
         if let (Some(runtime), Some(server)) = (self.runtime.as_ref(), self.server.take()) {
@@ -3488,7 +3525,7 @@ mod tests {
         local
             .add_card(CardAddInput::new(CardKind::Note).with_text("kept"), None)
             .unwrap();
-        saver.send(SaveJob::Board { base, local }).unwrap();
+        assert!(saver.send(SaveJob::Board { base, local }));
 
         // The save is refused: the app is told why, with the file named.
         woke.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -3505,6 +3542,57 @@ mod tests {
         assert_eq!(saved.cards[0].text.as_deref(), Some("kept"));
 
         drop(saver);
+        drop(state);
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn closing_waits_for_the_last_edit_to_be_on_disk() {
+        let dir = std::env::temp_dir().join(format!("canvas-app-finish-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let server = canvas_server::CanvasServer::new(ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            data_dir: dir.join(".canvas-data"),
+            workspace_dir: None,
+            default_project: "last".into(),
+            ..ServerConfig::default()
+        })
+        .unwrap();
+        let state = server.state();
+        state.store.save("last", &Board::default()).unwrap();
+        let mut saver = spawn_saver(
+            Arc::clone(&state),
+            "last".into(),
+            dir.clone(),
+            Arc::new(Mutex::new(None)),
+            || {},
+        );
+        // Many edits in a row, the way typing queues them, and then the window closes.
+        let mut board = Board::default();
+        for n in 0..40 {
+            let base = board.clone();
+            board
+                .add_card(
+                    CardAddInput::new(CardKind::Note).with_text(format!("note {n}")),
+                    None,
+                )
+                .unwrap();
+            assert!(saver.send(SaveJob::Board {
+                base,
+                local: board.clone(),
+            }));
+        }
+        assert!(saver.finish(Duration::from_secs(30)));
+        assert_eq!(state.store.get("last").unwrap().cards.len(), 40);
+        // Closing twice is harmless, and nothing more is taken.
+        assert!(saver.finish(Duration::from_millis(10)));
+        assert!(!saver.send(SaveJob::Board {
+            base: board.clone(),
+            local: board,
+        }));
+
         drop(state);
         drop(server);
         let _ = std::fs::remove_dir_all(&dir);

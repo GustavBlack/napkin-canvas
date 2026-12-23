@@ -128,7 +128,7 @@ grid-template-columns grid-template-rows grid-template-areas grid-auto-columns g
 grid-row-start grid-column-start grid-row-end grid-column-end table-layout
 background-color background-image background-position-x background-position-y background-size background-repeat background-origin background-clip background-attachment background-blend-mode
 mask-image mask-position-x mask-position-y mask-size mask-repeat mask-origin mask-clip mask-mode mask-composite
-box-shadow outline-width outline-style outline-color outline-offset opacity mix-blend-mode isolation
+box-shadow outline-width outline-style outline-color outline-offset opacity mix-blend-mode isolation zoom
 filter backdrop-filter translate rotate scale transform transform-origin clip-path will-change contain content-visibility contain-intrinsic-width contain-intrinsic-height
 text-decoration-line text-decoration-style text-decoration-color text-decoration-thickness text-decoration-inset
 unicode-bidi text-box-trim
@@ -270,7 +270,7 @@ overscroll-behavior overscroll-behavior-x overscroll-behavior-y page page-break-
 position-try print-color-adjust -webkit-print-color-adjust ruby-align ruby-position
 scroll-behavior scroll-margin scroll-margin-top scroll-margin-right scroll-margin-bottom scroll-margin-left scroll-padding scroll-padding-top scroll-padding-right scroll-padding-bottom scroll-padding-left scroll-snap-align scroll-snap-stop scroll-snap-type scroll-timeline scrollbar-color scrollbar-gutter scrollbar-width    shape-rendering speak
 text-box text-box-edge text-box-trim  text-decoration-skip text-emphasis text-emphasis-color text-emphasis-position text-emphasis-style  text-rendering text-size-adjust -webkit-text-size-adjust text-spacing-trim text-underline-position touch-action transform-box  transition transition-behavior transition-delay transition-duration transition-property transition-timing-function
-unicode-bidi user-select -webkit-user-select -webkit-user-drag -webkit-user-modify view-timeline view-transition-name widows  zoom -webkit-tap-highlight-color -webkit-locale
+unicode-bidi user-select -webkit-user-select -webkit-user-drag -webkit-user-modify view-timeline view-transition-name widows -webkit-tap-highlight-color -webkit-locale
 """.split()
 
 COLORS = """

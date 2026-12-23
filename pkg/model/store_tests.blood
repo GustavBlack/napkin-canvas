@@ -1,0 +1,730 @@
+namespace model
+
+priv fn noted(text: str) -> CardAddInput {
+    let input: CardAddInput = CardAddInput.new(.Note)
+    input.text = .Some(text.clone())
+    input
+}
+
+priv fn coded(kind: CardKind, code: str) -> CardAddInput {
+    let input: CardAddInput = CardAddInput.new(kind)
+    input.code = .Some(code.clone())
+    input
+}
+
+priv fn put(kind: CardKind, x: f64, y: f64) -> CardAddInput {
+    let input: CardAddInput = CardAddInput.new(kind)
+    input.x = .Some(x)
+    input.y = .Some(y)
+    input
+}
+
+priv fn draw_input(json: str) -> DrawInput fails { std.json.Bad } { std.json.decode<DrawInput>(json)? }
+
+priv fn entry(path: str) -> ArtboardEntry { ArtboardEntry.new(path) }
+
+priv fn ids_of(cards: Vec<Card>) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in cards { out.push(c.id.clone()) }
+    out
+}
+
+priv fn paths_of(cards: Vec<Card>) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in cards {
+        if c.html_path is .Some(path) { out.push(path.clone()) }
+    }
+    out
+}
+
+priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+priv fn saved_log() -> std.sync.Shared<std.sync.Mutex<Vec<str>>> {
+    std.sync.Shared.new_mutex<Vec<str>>([])
+}
+
+priv layer Recording(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>): StoreListener {
+    fn saved(project: str, board: Board) {
+        let line: str = "${project} ${board.cards.len()}"
+        std.sync.Shared.with_mutex<Vec<str>, ()>(log, |mut lines: Vec<str>| -> () { lines.push(line.clone()) })
+    }
+}
+
+test "safe names" {
+    provide { std.sys.Host, StoreListener.Silent } {
+        let good: str = safe_name("deck_v2-final")?
+        assert good == "deck_v2-final"
+        for bad in ["", "../etc", "a b", "x/y", "naïve"] {
+            let refused: Result<str, ModelError> = try safe_name(bad)
+            assert refused is .Err(.InvalidName(_))
+        }
+        let root: std.test.TempDir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move root)
+        let escaped: Result<Board, ModelError> = try Store.new(root.path()).get("../escape")
+        assert escaped is .Err(_)
+    }
+}
+
+test "atomic save and reload" {
+    provide { std.sys.Host, StoreListener.Silent } {
+        let root: std.test.TempDir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move root)
+        let store: Store = Store.new(root.path())
+        assert store.get("deck")? == Board.default()
+        let board: Board = Board {}
+        let artboard: Card = test_card(.Artboard, 40.0, 40.0, 480.0, 270.0)
+        artboard.html_path = .Some("slides/01.html")
+        board.cards.push(artboard)
+        store.save("deck", board)?
+        assert store.get("deck")? == board
+        let listed: Vec<std.sys.DirEntry> = std.sys.Fs.list(store.project_dir("deck")?)?
+        assert listed.len() == 1
+        assert listed[0].name == "board.json"
+        let text: str = read_text(store.board_path("deck")?)?
+        assert text.contains("\"htmlPath\": \"slides/01.html\"")
+        let media: str = store.media_dir("deck")?
+        assert is_dir(media) && media.ends_with("projects/deck/media")
+    }
+}
+
+test "a save that loses many cards keeps the board it replaces" {
+    provide { std.sys.Host, StoreListener.Silent } {
+        let root: std.test.TempDir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move root)
+        let store: Store = Store.new(root.path())
+        let board: Board = Board {}
+        for i in 0..5 { board.cards.push(test_card(.Note, i.to_f64() * 300.0, 0.0, 260.0, 140.0)) }
+        store.save("deck", board)?
+        assert store.snapshots("deck")?.len() == 0
+
+        // Losing one card of five is an ordinary edit: no snapshot.
+        let _ = store.delete_cards("deck", [board.cards[0].id.clone()], .None)?
+        assert store.snapshots("deck")?.len() == 0
+
+        // Losing the other four at once keeps the board as it was just before.
+        let four_left: Board = store.get("deck")?
+        let _ = store.delete_cards("deck", [], .Some(.Note))?
+        assert store.get("deck")?.cards.len() == 0
+        let snapshots: Vec<str> = store.snapshots("deck")?
+        assert snapshots.len() == 1
+        let kept: Board = std.json.decode<Board>(read_text(snapshots[0])?)?
+        assert kept == four_left
+
+        // The snapshot is what board.restore needs to put everything back.
+        let _ = store.restore("deck", kept.cards, kept.edges, false, [])?
+        assert store.get("deck")?.cards.len() == 4
+
+        // Only the newest snapshots are kept.
+        for _ in 0..SNAPSHOTS_KEPT + 3 {
+            store.save("deck", four_left)?
+            store.save("deck", Board.default())?
+        }
+        assert store.snapshots("deck")?.len() == SNAPSHOTS_KEPT
+    }
+}
+
+test "an unreadable board names the file" {
+    provide { std.sys.Host, StoreListener.Silent } {
+        let root: std.test.TempDir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move root)
+        let store: Store = Store.new(root.path())
+        store.save("deck", Board.default())?
+        let file: str = store.board_path("deck")?
+        let fd: std.os.Fd = std.sys.Fs.open(file, .Read)?
+        defer std.sys.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 0)?
+        // Running as root nothing is unreadable.
+        let readable: bool = try {
+            let _ = std.sys.Fs.read(file)?
+            true
+        } catch {
+            _ => false,
+        }
+        if readable { return }
+        let refused: Result<Board, ModelError> = try store.get("deck")
+        std.sys.set_file_mode(fd, 0o644)?
+        let .Err(error) = refused else { assert false; return }
+        assert error.to_string() == "I/O error at ${file}: Permission denied (os error 13)"
+        assert error is .IoAt { .. }
+    }
+}
+
+test "corrupt board is an error" {
+    provide { std.sys.Host, StoreListener.Silent } {
+        let root: std.test.TempDir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move root)
+        let store: Store = Store.new(root.path())
+        let path: str = store.board_path("deck")?
+        std.sys.Fs.make_dir_all(store.project_dir("deck")?)?
+        std.sys.write_text(path, "{ not json")?
+        let read: Result<Board, ModelError> = try store.get("deck")
+        assert read is .Err(.Json(_))
+        // A failed operation must not overwrite the file.
+        let added: Result<Card, ModelError> = try store.add_card("deck", CardAddInput.new(.Note), .None)
+        assert added is .Err(_)
+        assert read_text(path)? == "{ not json"
+    }
+}
+
+test "concurrent adds are never lost" {
+    provide { std.sys.Host, StoreListener.Silent, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let root: std.test.TempDir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move root)
+        let folder: str = root.path()
+        let agents: Vec<u64> = [0, 1, 2, 3, 4, 5, 6, 7]
+        let added: Vec<u64> = std.tasks.par_map(agents, { i =>
+            let store: Store = Store.new(folder)
+            let n: u64 = 0
+            for _ in 0..5 {
+                let done: Result<Card, ModelError> = try store.add_card("deck", noted("hi"), .Some("agent-${i}"))
+                if done is .Ok(_) { n += 1 }
+            }
+            n
+        })
+        for n in added { assert n == 5 }
+        let board: Board = Store.new(folder).get("deck")?
+        assert board.cards.len() == 40
+        assert all_clear(board)
+    }
+}
+
+test "listener sees saves and skips no-ops" {
+    let log: std.sync.Shared<std.sync.Mutex<Vec<str>>> = saved_log()
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, Recording(log) } {
+        let root: std.test.TempDir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move root)
+        let store: Store = Store.new(root.path())
+        let _ = store.add_card("deck", CardAddInput.new(.Note), .None)?
+        let _ = store.delete_cards("deck", [], .None)?
+        assert !store.disconnect("deck", "missing")?
+    }
+    let seen: Vec<str> = std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(log, |mut lines: Vec<str>| -> Vec<str> { lines.clone() })
+    assert seen == strs(["deck 1"])
+}
+
+test "add_card placement modes" {
+    provide { std.sys.Host } {
+        let board: Board = Board {}
+        let a: Card = board.add_card(CardAddInput.new(.Note), .Some("claude"))?
+        assert a.rect() == Rect.new(40.0, 40.0, 260.0, 170.0)
+        assert a.updated_by == .Some("claude")
+        let b: Card = board.add_card(CardAddInput.new(.Idea), .None)?
+        assert Point.new(b.x, b.y) == Point.new(360.0, 40.0)
+        // A position alone slides clear.
+        let c: Card = board.add_card(put(.Note, 40.0, 40.0), .None)?
+        assert Point.new(c.x, c.y) == Point.new(40.0, 250.0)
+        // Exact and floating cards stay put.
+        let exact: CardAddInput = put(.Note, 40.0, 40.0)
+        exact.exact = true
+        let d: Card = board.add_card(exact, .None)?
+        assert Point.new(d.x, d.y) == Point.new(40.0, 40.0)
+        let ink: CardAddInput = put(.Ink, 50.0, 60.0)
+        ink.points = .Some([0.0, 0.0, 120.0, 30.0, 80.0, 90.0])
+        let drawn: Card = board.add_card(ink, .None)?
+        assert drawn.rect() == Rect.new(50.0, 60.0, 120.0, 90.0)
+        let art: CardAddInput = CardAddInput.new(.Artboard)
+        art.viewport = .Some([390, 844])
+        let phone: Card = board.add_card(art, .None)?
+        assert phone.w == 250.0 && phone.h == 540.0
+        let lost: CardAddInput = CardAddInput.new(.Note)
+        lost.after = .Some("nope")
+        let refused: Result<Card, ModelError> = try board.add_card(lost, .None)
+        assert refused is .Err(.CardNotFound { .. })
+    }
+}
+
+priv fn add_artboard(mut board: Board, code: str, path: str) -> Card needs { std.sys.Random } fails { ModelError } {
+    let art: CardAddInput = coded(.Artboard, code)
+    art.html_path = .Some(path.clone())
+    board.add_card(art, .None)?
+}
+
+priv fn found_id(board: Board, name: str) -> Option<str> {
+    try { .Some(board.find_card(name)?.id.clone()) } catch { _ => .None }
+}
+
+priv fn not_found_text(board: Board, name: str) -> str {
+    try {
+        let _ = board.find_card(name)?.id.clone()
+        ""
+    } catch {
+        e => e.to_string(),
+    }
+}
+
+test "an artboard answers to its file name" {
+    provide { std.sys.Host } {
+        let board: Board = Board {}
+        let landing: Card = add_artboard(mut board, "1A", "/work/tide/02-landing.html")?
+        let cover_a: Card = add_artboard(mut board, "1B", "/work/tide/a/cover.html")?
+        let _ = add_artboard(mut board, "1C", "/work/tide/b/cover.html")?
+
+        // By code, by id, and by the file in every way an agent might write it.
+        for name in [
+            "1A",
+            landing.id.clone(),
+            "02-landing.html",
+            " 02-landing.html ",
+            "tide/02-landing.html",
+            "/work/tide/02-landing.html",
+        ] {
+            assert found_id(board, name) == .Some(landing.id.clone())
+        }
+        // Two artboards are `cover.html`: the bare name picks neither, a longer one does.
+        assert found_id(board, "cover.html") is .None
+        assert found_id(board, "a/cover.html") == .Some(cover_a.id.clone())
+        // Part of a file name is not that file.
+        assert found_id(board, "landing.html") is .None
+
+        // The error names what would have worked.
+        let error: str = not_found_text(board, "03-nope.html")
+        assert error.contains("03-nope.html")
+        assert error.contains("1A (02-landing.html)")
+        assert not_found_text(Board.default(), "1A").contains("no cards with a code yet")
+    }
+}
+
+test "replies sit beside and stack" {
+    provide { std.sys.Host } {
+        let board: Board = Board {}
+        let asked: CardAddInput = coded(.Note, "1A")
+        asked.text = .Some("@agent ?")
+        let source: Card = board.add_card(asked, .None)?
+        let first: CardAddInput = CardAddInput.new(.Note)
+        first.after = .Some("1a")
+        let r1: Card = board.add_card(first, .None)?
+        let second: CardAddInput = CardAddInput.new(.Note)
+        second.after = .Some(source.id.clone())
+        let r2: Card = board.add_card(second, .None)?
+        assert Point.new(r1.x, r1.y) == Point.new(source.x + source.w + 96.0, source.y)
+        assert Point.new(r2.x, r2.y) == Point.new(r1.x, r1.y + r1.h + 40.0)
+        assert board.edges.len() == 2
+        for e in board.edges { assert e.from == source.id }
+        assert all_clear(board)
+    }
+}
+
+test "find by code and area by name" {
+    provide { std.sys.Host } {
+        let board: Board = Board {}
+        let c: Card = test_card(.Artboard, 0.0, 0.0, 10.0, 10.0)
+        c.code = .Some("2B")
+        let area: Card = test_card(.Area, 0.0, 0.0, 10.0, 10.0)
+        area.title = .Some("  Hero Ideas ")
+        board.cards.push(c.clone())
+        board.cards.push(area.clone())
+        assert find_card(board, "2b")?.id == c.id
+        assert find_card(board, c.id)?.id == c.id
+        assert found_id(board, "9Z") is .None
+        assert find_area(board, "hero ideas")?.id == area.id
+        assert find_area(board, area.id)?.id == area.id
+        assert area_error(board, "Footer").contains("Its areas:   Hero Ideas")
+        assert area_error(Board.default(), "x").contains("no areas yet")
+    }
+}
+
+priv fn area_error(board: Board, name: str) -> str {
+    try {
+        let _ = find_area(board, name)?.id.clone()
+        ""
+    } catch {
+        e => e.to_string(),
+    }
+}
+
+test "area auto grows and pushes neighbours" {
+    provide { std.sys.Host, StoreListener.Silent } {
+        let root: std.test.TempDir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move root)
+        let store: Store = Store.new(root.path())
+        let area: Card = test_card(.Area, 0.0, 0.0, 400.0, 300.0)
+        area.title = .Some("Ideas")
+        let below: Card = test_card(.Note, 0.0, 400.0, 260.0, 170.0)
+        let right: Card = test_card(.Note, 500.0, 0.0, 260.0, 170.0)
+        store.save("deck", Board { cards: [area.clone(), below.clone(), right.clone()] })?
+        let added: Vec<Card> = []
+        for _ in 0..3 {
+            let input: CardAddInput = CardAddInput.new(.Note)
+            input.in_area = .Some("ideas")
+            added.push(store.add_card("deck", input, .None)?)
+        }
+        assert Point.new(added[0].x, added[0].y) == Point.new(32.0, 32.0)
+        assert Point.new(added[1].x, added[1].y) == Point.new(32.0, 242.0)
+        assert Point.new(added[2].x, added[2].y) == Point.new(32.0, 452.0)
+        let board: Board = store.get("deck")?
+        let grown: Card = board.cards[0].clone()
+        assert grown.w == 400.0 && grown.h == 654.0
+        let info: Vec<AreaInfo> = areas(board)
+        for card in added { assert info[0].cards.contains(card.id) }
+        assert board.cards[1].y == 400.0 + 354.0
+        assert board.cards[1].y >= grown.y + grown.h
+        assert board.cards[2].rect() == right.rect()
+        assert all_clear(board)
+    }
+}
+
+test "room grows sideways for wide boxes" {
+    provide { std.sys.Host } {
+        let area: Card = test_card(.Area, 0.0, 0.0, 400.0, 300.0)
+        area.title = .Some("Wide")
+        let right: Card = test_card(.Note, 500.0, 50.0, 260.0, 170.0)
+        let board: Board = Board { cards: [area, right] }
+        let at: Point = board.room("Wide", (600.0, 100.0))?
+        assert at == Point.new(32.0, 32.0)
+        assert board.cards[0].w == 664.0
+        assert board.cards[1].x == 500.0 + 264.0
+        let missing: Result<Point, ModelError> = try board.room("Missing", (1.0, 1.0))
+        assert missing is .Err(.AreaNotFound { .. })
+    }
+}
+
+test "update_card patches fields" {
+    provide { std.sys.Host, StoreListener.Silent } {
+        let root: std.test.TempDir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move root)
+        let store: Store = Store.new(root.path())
+        let art: Card = store.add_card("deck", coded(.Artboard, "1A"), .None)?
+        let patch: CardUpdate = CardUpdate {
+            id: "1a",
+            title: .Some("Cover"),
+            viewport: .Some([1080, 1080]),
+            revision: .Some("abc"),
+        }
+        let updated: Card = store.update_card("deck", patch, .Some("codex"))?
+        assert updated.id == art.id
+        assert updated.title == .Some("Cover")
+        assert updated.rect() == Rect.new(art.x, art.y, 480.0, 480.0)
+        assert updated.updated_by == .Some("codex")
+        assert store.get("deck")?.cards[0] == updated
+        let moved: Card = store.update_card("deck", CardUpdate { id: art.id.clone(), x: .Some(900.0) }, .None)?
+        assert moved.x == 900.0
+        assert moved.updated_by == .Some("codex")
+        let nobody: Result<Card, ModelError> = try store.update_card("deck", CardUpdate.default(), .None)
+        assert nobody is .Err(.CardNotFound { .. })
+    }
+}
+
+priv fn link(store: Store, from: str, to: str) -> Result<Edge, ModelError>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, StoreListener } {
+    try store.connect("deck", from, to)
+}
+
+test "connect, disconnect and delete" {
+    provide { std.sys.Host, StoreListener.Silent } {
+        let root: std.test.TempDir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move root)
+        let store: Store = Store.new(root.path())
+        let a: Card = store.add_card("deck", coded(.Note, "1A"), .None)?
+        let b: Card = store.add_card("deck", put(.Shape, 0.0, 600.0), .None)?
+        let zone: CardAddInput = put(.Area, 0.0, 900.0)
+        zone.title = .Some("Zone")
+        let area: Card = store.add_card("deck", zone, .None)?
+        let edge: Edge = store.connect("deck", "1a", b.id)?
+        assert edge.from == a.id && edge.to == b.id
+        assert store.connect("deck", a.id, b.id)? == edge
+        assert link(store, a.id, "1A") is .Err(.SelfLoop)
+        assert link(store, a.id, area.id) is .Err(.InvalidEdge(_))
+        assert store.get("deck")?.edges.len() == 1
+        assert store.disconnect("deck", edge.id)?
+        assert !store.disconnect("deck", edge.id)?
+        let _ = store.connect("deck", a.id, b.id)?
+        // Kind filter with no ids deletes every card of that kind.
+        assert store.delete_cards("deck", [], .Some(.Area))? == strs([area.id])
+        // Ids (or codes) that are not of the kind stay.
+        assert store.delete_cards("deck", ["1A"], .Some(.Shape))?.len() == 0
+        assert store.delete_cards("deck", ["1a", "unknown"], .None)? == strs([a.id])
+        let board: Board = store.get("deck")?
+        assert board.cards.len() == 1
+        assert board.edges.len() == 0
+        assert store.delete_cards("deck", [], .None)?.len() == 0
+    }
+}
+
+test "restore brings back cards and edges" {
+    provide { std.sys.Host } {
+        let board: Board = Board {}
+        let a: Card = board.add_card(CardAddInput.new(.Note), .None)?
+        let b: Card = board.add_card(CardAddInput.new(.Note), .None)?
+        let edge: Edge = board.connect(a.id, b.id)?
+        let snapshot: Board = board.clone()
+        let _ = board.delete_cards([a.id.clone(), b.id.clone()], .None)
+        assert board.cards.len() == 0 && board.edges.len() == 0
+        // Edges listed before their cards still land once the cards are back.
+        let restored: Board = board.restore(snapshot.cards, [edge.clone(), Edge.new(a.id, "ghost")], false, [])
+        assert restored.cards.len() == 2
+        assert restored.edges.len() == 1 && restored.edges[0] == edge
+        assert board == snapshot
+        // Without replace, existing cards are kept as they are.
+        let changed: Card = a.clone()
+        changed.title = .Some("Changed")
+        assert board.restore([changed.clone()], [], false, []).cards.len() == 0
+        assert board.cards[0].title is .None
+        let replaced: Board = board.restore([changed], [], true, [edge.id.clone()])
+        assert replaced.cards.len() == 1
+        assert board.cards[0].title == .Some("Changed")
+        assert board.edges.len() == 0
+        assert board.cards.len() == 2
+    }
+}
+
+test "draw_sketch section with arrows" {
+    provide { std.sys.Host, StoreListener.Silent } {
+        let root: std.test.TempDir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move root)
+        let store: Store = Store.new(root.path())
+        let target: Card = store.add_card("deck", coded(.Artboard, "1A"), .None)?
+        let input: DrawInput = draw_input(r#"{
+            "section": "Flow",
+            "items": [
+                {"shape": "rect", "label": "Start", "x": 0, "y": 0, "w": 200, "h": 100, "ref": "s"},
+                {"shape": "diamond", "label": "Ok?", "x": 300, "y": 0, "w": 160, "h": 100, "color": "blue", "ref": "d"},
+                {"note": "Explain the branch", "x": 0, "y": 200, "ref": "n"},
+                {"arrow": ["s", "d"]},
+                {"arrow": ["d", "1a"]},
+                {"arrow": ["s", "d"]}
+            ]
+        }"#)?
+        let result: DrawResult = store.draw_sketch("deck", input, .Some("claude"))?
+        assert result.cards.len() == 4
+        let area: Card = result.cards[0].clone()
+        assert area.kind is .Area
+        assert area.title == .Some("Flow")
+        assert area.w == 460.0 + 64.0 && area.h == 370.0 + 64.0
+        assert result.edges.len() == 2
+        assert result.edges[1].to == target.id
+        let board: Board = store.get("deck")?
+        let info: Vec<AreaInfo> = areas(board)
+        for i in 1..result.cards.len() {
+            assert info[0].cards.contains(result.cards[i].id)
+            assert result.cards[i].updated_by == .Some("claude")
+        }
+        let shape: Card = result.cards[1].clone()
+        assert shape.figure == .Some(.Rect)
+        assert shape.x - area.x == 32.0 && shape.y - area.y == 32.0
+        assert area.y >= target.y + target.h
+        // Shapes and notes in the sketch keep their relative layout.
+        assert result.cards[2].x - shape.x == 300.0
+        assert result.cards[3].y - shape.y == 200.0
+    }
+}
+
+priv fn sketch(mut board: Board, input: DrawInput) -> Result<DrawResult, ModelError> needs { std.sys.Random } {
+    try board.draw_sketch(input, .None)
+}
+
+test "draw_sketch validation" {
+    provide { std.sys.Host } {
+        let board: Board = Board {}
+        let zone: CardAddInput = put(.Area, 0.0, 0.0)
+        zone.w = .Some(800.0)
+        zone.h = .Some(600.0)
+        zone.title = .Some("A")
+        let area: Card = board.add_card(zone, .None)?
+        assert sketch(mut board, DrawInput { section: .Some("x"), in_area: .Some("A") }) is .Err(.InvalidInput(_))
+        let dup: DrawInput = draw_input(r#"{"items": [
+            {"note": "a", "x": 0, "y": 0, "ref": "r"},
+            {"note": "b", "x": 0, "y": 0, "ref": "r"}
+        ]}"#)?
+        assert sketch(mut board, dup) is .Err(_)
+        let to_area: DrawInput = draw_input(
+            "{\"items\": [{\"note\": \"a\", \"x\": 0, \"y\": 0, \"ref\": \"r\"}, {\"arrow\": [\"r\", \"${area.id}\"]}]}",
+        )?
+        assert sketch(mut board, to_area) is .Err(.InvalidEdge(_))
+        assert board.cards.len() == 1
+        // Drawing into an existing area lands inside it.
+        let inside: DrawInput = draw_input(r#"{"in": "a", "items": [{"note": "a", "x": 0, "y": 0}, {"shape": "star", "x": 300, "y": 0}]}"#)?
+        let drawn: DrawResult = board.draw_sketch(inside, .None)?
+        assert drawn.cards.len() == 2
+        assert Point.new(drawn.cards[0].x, drawn.cards[0].y) == Point.new(32.0, 32.0)
+        let info: Vec<AreaInfo> = areas(board)
+        for c in drawn.cards { assert info[0].cards.contains(c.id) }
+    }
+}
+
+test "sync_artboards is idempotent and respects the user's layout" {
+    provide { std.sys.Host, StoreListener.Silent } {
+        let root: std.test.TempDir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move root)
+        let store: Store = Store.new(root.path())
+        let note: CardAddInput = put(.Note, 40.0, 40.0)
+        note.exact = true
+        note.code = .Some("3A")
+        let _ = store.add_card("deck", note, .None)?
+        let entries: Vec<ArtboardEntry> = [
+            entry("slides/01-cover.html"),
+            ArtboardEntry { html_path: "slides/02-overview.html", title: .Some("Overview"), order: .Some(2) },
+            ArtboardEntry { html_path: "slides/03-phone.html", viewport: .Some([390, 844]) },
+        ]
+        let first: Vec<Card> = store.sync_artboards("deck", entries)?
+        assert first.len() == 3
+        assert first[0].code == .Some("4A") && first[1].code == .Some("4B") && first[2].code == .Some("4C")
+        assert first[0].title == .Some("01-cover")
+        assert first[1].title == .Some("Overview")
+        assert first[1].order == .Some(2)
+        assert first[2].w == 250.0 && first[2].h == 540.0
+        for c in first { assert c.kind is .Artboard }
+        assert first[0].group is .Some(_) && first[0].group == first[2].group
+        assert all_clear(store.get("deck")?)
+
+        // The person drags one artboard and renames another.
+        let _ = store.update_card("deck", CardUpdate { id: "4B", x: .Some(3000.0), y: .Some(2000.0) }, .None)?
+        let _ = store.update_card("deck", CardUpdate { id: "4A", title: .Some("My cover") }, .None)?
+
+        // Same files plus a new one, with a fresh revision for 02.
+        let next: Vec<ArtboardEntry> = entries.clone()
+        next[1].revision = .Some("rev-2")
+        next.push(entry("slides/04-end.html"))
+        next.push(entry("slides/04-end.html"))
+        let second: Vec<Card> = store.sync_artboards("deck", next)?
+        assert second.len() == 4
+        assert second[0].id == first[0].id
+        assert second[0].title == .Some("My cover")
+        assert second[1].x == 3000.0 && second[1].y == 2000.0
+        assert second[1].revision == .Some("rev-2")
+        assert second[3].code == .Some("5A")
+        assert second[3].group is .None
+        let board: Board = store.get("deck")?
+        let artboards: u64 = 0
+        for c in board.cards {
+            if c.kind is .Artboard { artboards += 1 }
+        }
+        assert artboards == 4
+        assert all_clear(board)
+
+        // Nothing changed: nothing is written.
+        let path: str = store.board_path("deck")?
+        let before: str = read_text(path)?
+        let third: Vec<Card> = store.sync_artboards("deck", next)?
+        assert ids_of(third) == ids_of(second)
+        assert read_text(path)? == before
+        assert store.get("deck")? == board
+    }
+}
+
+test "sync_artboards viewport change keeps position" {
+    provide { std.sys.Host } {
+        let board: Board = Board {}
+        let made: Vec<Card> = board.sync_artboards([entry("a.html")])
+        let before: Card = made[0].clone()
+        let after: Vec<Card> = board.sync_artboards([ArtboardEntry { html_path: "a.html", viewport: .Some([1080, 1080]) }])
+        assert after[0].x == before.x && after[0].y == before.y && after[0].w == before.w
+        assert after[0].h == 480.0
+        assert after[0].viewport == .Some([1080, 1080])
+    }
+}
+
+test "sync_artboards respects exclusions until reopened or restored" {
+    provide { std.sys.Host, StoreListener.Silent } {
+        let root: std.test.TempDir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move root)
+        let store: Store = Store.new(root.path())
+        let cards: Vec<Card> = store.sync_artboards("deck", [entry("A.html"), entry("B.html")])?
+        assert cards.len() == 2
+        let card_b: Card = cards[1].clone()
+
+        // Deleting B keeps it out across rescan when C is added.
+        let _ = store.delete_cards("deck", [card_b.id.clone()], .None)?
+        assert store.get("deck")?.is_artboard_excluded("B.html")
+
+        let with_c: Vec<ArtboardEntry> = [entry("A.html"), entry("B.html"), entry("C.html")]
+        let synced: Vec<Card> = store.sync_artboards("deck", with_c)?
+        assert paths_of(synced) == strs(["A.html", "C.html"])
+        assert synced[1].code == .Some("2A")
+
+        // Re-running sync with the same entries is a no-op (no write, B stays excluded).
+        let board_path: str = store.board_path("deck")?
+        let raw: str = read_text(board_path)?
+        assert raw.contains("excludedArtboards")
+        let again: Vec<Card> = store.sync_artboards("deck", with_c)?
+        assert ids_of(again) == ids_of(synced)
+        assert read_text(board_path)? == raw
+
+        // Deleting one of two duplicate cards pointing to A.html does NOT exclude A.html.
+        let dup: CardAddInput = CardAddInput.new(.Artboard)
+        dup.html_path = .Some("A.html")
+        let dup_card: Card = store.add_card("deck", dup, .None)?
+        let _ = store.delete_cards("deck", [dup_card.id.clone()], .None)?
+        assert !store.get("deck")?.is_artboard_excluded("A.html")
+
+        // Explicitly restoring B clears its exclusion.
+        let _ = store.restore("deck", [card_b.clone()], [], false, [])?
+        assert !store.get("deck")?.is_artboard_excluded("B.html")
+        assert store.sync_artboards("deck", with_c)?.len() == 3
+
+        // Deleting B again and adding via add_card or repointing via update_card also clears it.
+        let _ = store.delete_cards("deck", [card_b.id.clone()], .None)?
+        assert store.get("deck")?.is_artboard_excluded("B.html")
+        let reopen: CardAddInput = CardAddInput.new(.Artboard)
+        reopen.html_path = .Some("B.html")
+        let reopened: Card = store.add_card("deck", reopen, .None)?
+        assert !store.get("deck")?.is_artboard_excluded("B.html")
+
+        let _ = store.delete_cards("deck", [reopened.id.clone()], .None)?
+        assert store.get("deck")?.is_artboard_excluded("B.html")
+        let _ = store.update_card("deck", CardUpdate { id: synced[1].id.clone(), html_path: .Some("B.html") }, .None)?
+        assert !store.get("deck")?.is_artboard_excluded("B.html")
+    }
+}
+
+priv fn boxed(x: f64, y: f64, w: f64, h: f64) -> CardAddInput {
+    CardAddInput { kind: .Note, x: .Some(x), y: .Some(y), w: .Some(w), h: .Some(h), exact: true }
+}
+
+test "a reply stays by its note when the place right of it is taken" {
+    provide { std.sys.Host, StoreListener.Silent } {
+        let root: std.test.TempDir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move root)
+        let store: Store = Store.new(root.path())
+        // A note under one artboard of a row, with the next row of them below it.
+        let _ = store.add_card("deck", boxed(1128.0, 40.0, 250.0, 540.0), .None)?
+        let _ = store.add_card("deck", boxed(584.0, 644.0, 432.0, 540.0), .None)?
+        let asked: CardAddInput = boxed(607.0, 380.0, 260.0, 170.0)
+        asked.text = .Some("@agent say this in three words")
+        let note: Card = store.add_card("deck", asked, .None)?
+        let _ = store.claim_mentions("deck", "opus")?
+        let reply: Card = store.reply_mention("deck", note.id, "Three words now", "opus")?
+        assert Point.new(reply.x, reply.y) == Point.new(607.0 - 40.0 - 260.0, 380.0)
+        let board: Board = store.get("deck")?
+        let wired: bool = false
+        for e in board.edges {
+            if e.to == reply.id { wired = true }
+        }
+        assert wired
+    }
+}
+
+priv fn reply(store: Store, id: str, text: str, agent: str) -> Result<Card, ModelError>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, StoreListener } {
+    try store.reply_mention("deck", id, text, agent)
+}
+
+test "store mentions claim and reply" {
+    provide { std.sys.Host, StoreListener.Silent } {
+        let root: std.test.TempDir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move root)
+        let store: Store = Store.new(root.path())
+        let note: Card = store.add_card("deck", noted("@agent shorten the title"), .None)?
+        assert store.mentions("deck", .None, false)?.len() == 1
+        let claimed: Vec<Mention> = store.claim_mentions("deck", "claude")?
+        assert claimed[0].picked_by == .Some("claude")
+        assert store.claim_mentions("deck", "codex")?.len() == 0
+        assert store.get("deck")?.cards[0].picked == .Some("claude")
+        assert reply(store, note.id, "Done", "codex") is .Err(_)
+        let answered: Card = store.reply_mention("deck", note.id, "Shortened it", "claude")?
+        assert answered.text == .Some("Shortened it")
+        assert answered.updated_by == .Some("claude")
+        let board: Board = store.get("deck")?
+        let wired: bool = false
+        for e in board.edges {
+            if e.from == note.id && e.to == answered.id { wired = true }
+        }
+        assert wired
+        assert board.cards[0].answered == strs(["agent"])
+        assert store.mentions("deck", .Some("claude"), false)?.len() == 0
+        let again: Result<Card, ModelError> = try store.mark_answered("deck", note.id, "claude")
+        assert again is .Err(_)
+    }
+}

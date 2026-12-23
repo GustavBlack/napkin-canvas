@@ -36,7 +36,7 @@ From the bottom up. A package may use only those above it in this table.
 | `vg` | SVG: shapes, paths, gradients, patterns, masks, clips, filters, text, `<use>`, images |
 | `paint` | Draws a layout on a Skia canvas: stacking order, backgrounds, borders, shadows, filters, blending, transforms |
 | `doc` | One loaded artboard: files and `data:` URLs (never the network), fonts, the engine run, inspect, hit testing, and the overflow report |
-| `gfx` | What drawings are made of, as plain values: shapes, paths, colours, paints, shaders, filters. No foreign code |
+| `gfx` | What drawings are made of, as plain values: shapes, paths, colours, paints, shaders, filters, and recordings of whole drawings (`Canvas`, `Picture`). No foreign code |
 | `ot` | Font files: faces, metrics, outlines, variable fonts, shaping. No foreign code |
 | `ras` | Turns `gfx` drawings into pixels, on the way to replacing Skia. Not used by the program yet, except for blurs in PDFs |
 | `pdfw` | Writes PDF: pages, paths, gradients, masks, images and font subsets, straight from memory to the file. Uses `gfx`, `ot` and `ras`, no foreign code |

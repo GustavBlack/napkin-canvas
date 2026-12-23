@@ -10,15 +10,17 @@ priv struct Layer {
     clip: Clip
     to_dev: gfx.Matrix
     paint: gfx.Paint
-    x: i32
-    y: i32
+    /// Back from its pixels to those of the lowest canvas.
+    from_dev: gfx.Matrix = gfx.IDENTITY
+    /// What its picture goes through first.
+    filter: gfx.Filter = gfx.NO_FILTER
 }
 
 /// Whether nothing comes of `p` whatever is drawn: SkPaint::nothingToDraw
 priv fn idle(p: gfx.Paint) -> bool {
     if p.blend == 2 { return true }
     if to_byte(p.color.a) != 0 || !(p.blend == 3 || p.blend == 9 || p.blend == 8 || p.blend == 4 || p.blend == 12) { return false }
-    tint_keeps(p.color_filter)
+    tint_keeps(p.color_filter) && p.filter.is_none()
 }
 /// Blend modes that change the ground even where nothing is drawn.
 priv fn blend_fills(mode: i32) -> bool { mode == 0 || mode == 1 || mode == 5 || mode == 6 || mode == 7 || mode == 10 || mode == 13 }
@@ -26,37 +28,222 @@ priv fn blend_fills(mode: i32) -> bool { mode == 0 || mode == 1 || mode == 5 || 
 priv fn tint_fills(mut c: Canvas, f: gfx.ColorFilter) -> bool { !f.is_none() && color_u32(tinted(mut c.blit.pipe, f, gfx.TRANSPARENT)) != 0 }
 
 /// Opens a layer: `paint`'s alpha, blend mode and filters are applied to it as a whole at `restore`.
-/// `bounds` says where it will be drawn on, to keep it small.
-pub fn Canvas.save_layer(mut c: Canvas, bounds: Option<gfx.Rect>, paint: gfx.Paint, st: Store) -> i32 {
+/// `bounds` says where it will be drawn on, to keep it small. What lies under it, seen through
+/// `backdrop`, is what it begins with. `st` keeps the images that the paint and the filters name.
+pub fn Canvas.save_layer(mut c: Canvas, bounds: Option<gfx.Rect>, paint: gfx.Paint, backdrop: gfx.Filter, st: Store) -> i32 {
     let n = c.save()
     if c.blit.rc.box.is_empty() { return n }
     if idle(paint) {
         shut(mut c)
         return n
     }
-    let p = gfx.Paint { style: gfx.FILL, aa: 1, blur: 0.0, dash_on: 0.0, dash_off: 0.0, dash: gfx.NO_DASH, shader: gfx.NO_SHADER, ..paint.clone() }
+    let p = gfx.Paint { style: gfx.FILL, aa: 1, blur: 0.0, dash_on: 0.0, dash_off: 0.0, dash: gfx.NO_DASH, shader: gfx.NO_SHADER, filter: gfx.NO_FILTER, ..paint.clone() }
+    open_layer(mut c, bounds, move p, paint.filter, backdrop, st)
+    n
+}
+/// SkCanvas::internalSaveLayer, after the save.
+priv fn open_layer(mut c: Canvas, bounds: Option<gfx.Rect>, move p: gfx.Paint, filter: gfx.Filter, backdrop: gfx.Filter, st: Store) {
     let at = c.blit.rc.box
-    if c.m.invert() is .None {
-        shut(mut c)
-        return n
+    if at.is_empty() { return }
+    let f = take_fx(mut c)
+    let g = graph_of(mut f.tool, st, filter)
+    let plain = g.end == 0
+    // What only hands on its source is no filter to Skia, and the layer begins empty
+    let under = if backdrop.is_none() { false } else { graph_of(mut f.tool, st, backdrop).end != 0 }
+    let known: Option<gfx.Rect> = if under || (plain && (tint_fills(mut c, p.color_filter) || blend_fills(p.blend))) { .None } else { bounds }
+    let .Some((map, box0)) = layer_place(filter, g, plain, c.m, at, known) else {
+        c.fx.push(move f)
+        return shut(mut c)
     }
-    if bounds is .Some(r) && !tint_fills(mut c, p.color_filter) && !blend_fills(p.blend) {
-        let known = if r.is_empty() { gfx.NO_IRECT } else { snug_out(c.m.map_rect(r)) }
-        let .Some(k) = at.intersect(known) else {
-            shut(mut c)
-            return n
+    let box = box0
+    if hollow(box) {
+        if !plain {
+            // It may make something of nothing
+            let w = map_box(map.out.invert() ?? gfx.IDENTITY, at)
+            put_filtered(mut c, mut f, st, filter, g, Task { map, want: w, src: Shot {} }, p)
+            sweep(mut f)
         }
-        at = k
+        c.fx.push(move f)
+        return shut(mut c)
     }
-    let o = Layer { depth: c.saves.len(), dev: take_bitmap(mut c.spare, at.width(), at.height()), clip: box_clip(gfx.IRect { l: 0, t: 0, r: at.width(), b: at.height() }), to_dev: c.to_dev, paint: move p, x: at.l, y: at.t }
+    if !plain { box = box.outset(1, 1) }
+    if box.width().to_i64() * box.height().to_i64() > 268435456 {
+        c.fx.push(move f)
+        return shut(mut c)
+    }
+    let all = size_box(box)
+    let o = Layer {
+        depth: c.saves.len(), dev: take_bitmap(mut c.spare, all.r, all.b), clip: box_clip(if plain { all } else { all.outset(-1, -1) }), to_dev: c.to_dev, paint: move p,
+        from_dev: c.from_dev, filter: if plain { gfx.NO_FILTER } else { filter.clone() },
+    }
     std.mem.swap(mut o.dev, mut c.dev)
     std.mem.swap(mut o.clip, mut c.blit.rc)
     c.blit.soft = false
     c.blit.row = 0
-    c.to_dev = c.to_dev.post_translate(-at.l.to_f32(), -at.t.to_f32())
+    let m = c.m
+    let l = box.l.to_f32()
+    let t = box.t.to_f32()
+    c.to_dev = concat44(map.back, c.to_dev).post_translate(-l, -t)
+    c.from_dev = pre_move44(concat44(c.from_dev, map.out), l, t)
+    c.m = map.m.post_translate(-l, -t)
+    if under { put_backdrop(mut c, mut o, mut f, st, backdrop) }
     c.layers.push(move o)
-    place(mut c)
-    n
+    c.fx.push(move f)
+}
+/// Gets the canvas ready for a shape that goes through a filter: what to draw it with, and 0 when
+/// nothing would show, 1 to draw it, 2 to `restore` after that. AutoLayerForImageFilter.
+priv fn under_filter(mut c: Canvas, box: Option<gfx.Rect>, p: gfx.Paint, st: Store) -> (gfx.Paint, i32) {
+    let q = gfx.Paint { filter: gfx.NO_FILTER, ..p.clone() }
+    if c.blit.rc.box.is_empty() || idle(p) { return (move q, 0) }
+    let g = graph_of(mut c, st, p.filter)
+    if box is .Some(r) {
+        if !r.is_finite() { return (move q, 0) }
+        if !graph_fills(g) { if out_of_sight(c, fast_reach(p.filter, g, grown(r, p))) { return (move q, 0) } }
+    }
+    if g.end == 0 { return (move q, 1) }
+    if p.blur <= 0.0 { if only_dye(g) is .Some(k) {
+        q.color_filter = k.after(p.color_filter)
+        return (move q, 1)
+    } }
+    q.blend = gfx.SRC_OVER
+    let content: Option<gfx.Rect> = if box is .Some(r) { .Some(grown(r, p)) } else { .None }
+    c.save()
+    open_layer(mut c, content, gfx.Paint { blend: p.blend, ..gfx.Paint.fill(gfx.BLACK) }, p.filter, gfx.NO_FILTER, st)
+    (move q, 2)
+}
+priv fn take_fx(mut c: Canvas) -> Fx { c.fx.pop() ?? new_fx() }
+/// SkM44::preTranslate
+priv fn pre_move44(m: gfx.Matrix, x: f32, y: f32) -> gfx.Matrix { gfx.Matrix { tx: m.sx * x + (m.kx * y + m.tx), ty: m.ky * x + (m.sy * y + m.ty), ..m } }
+/// SkM44::invert, which rounds other products than `Matrix.invert`.
+priv fn invert44(m: gfx.Matrix) -> Option<gfx.Matrix> {
+    let sx = m.sx.to_f64()
+    let kx = m.kx.to_f64()
+    let ky = m.ky.to_f64()
+    let sy = m.sy.to_f64()
+    let k = 1.0 / (sx * sy - ky * kx)
+    let x = -m.tx.to_f64() * k
+    let y = -m.ty.to_f64() * k
+    let o = gfx.Matrix { sx: (sy * k).to_f32(), ky: (-ky * k).to_f32(), kx: (-kx * k).to_f32(), sy: (sx * k).to_f32(), tx: (sy * x - kx * y).to_f32(), ty: (sx * y - ky * x).to_f32() }
+    if o.is_finite() { .Some(o) } else { .None }
+}
+/// Where a layer for some filter lies and how large it has to be to fill `out`, a part of the canvas
+/// whose matrix is `m`: get_layer_mapping_and_bounds.
+priv fn layer_place(f: gfx.Filter, g: Graph, plain: bool, m: gfx.Matrix, out: gfx.IRect, content: Option<gfx.Rect>) -> Option<(Mapping, gfx.IRect)> {
+    if !m.is_finite() || invert44(m) is .None { return .None }
+    let any = g.end == 0 || g.nodes[g.end.to_u64() - 1].any
+    let map = Mapping { m }
+    if !any && !m.is_scale_translate() {
+        let (_, k) = take_scale(m)
+        map.m = k
+        map.out = m.pre_scale(1.0 / k.sx, 1.0 / k.sy)
+        let .Some(i) = invert44(map.out) else { return .None }
+        map.back = i
+    }
+    let most = imax(pin_i64(2 * std.num.max(out.width().to_i64(), out.height().to_i64())), 2048)
+    let box = if plain {
+        let b = map_box(map.out.invert() ?? gfx.IDENTITY, out)
+        if content is .Some(r) { b = b.intersect(snug_out(map_area(map.m, r))) ?? gfx.NO_IRECT }
+        if hollow(b) { return .None }
+        b
+    } else { layer_needs(f, g, map, out, content) }
+    if box.width() > most || box.height() > most {
+        if !plain {
+            let i = layer_needs(f, g, Mapping { m: map.m }, out, content)
+            most = imax(imax(i.width(), i.height()), most)
+        }
+        if box.width() > most || box.height() > most {
+            let k = gfx.IRect { l: 0, t: 0, r: imin(box.width(), most), b: imin(box.height(), most) }
+            let a = box.to_rect()
+            let sx = k.r.to_f32() / a.width()
+            let sy = k.b.to_f32() / a.height()
+            let q = gfx.scale_translate(sx, sy, 0.0 - sx * a.l, 0.0 - sy * a.t)
+            let .Some(i) = invert44(q) else { return .None }
+            map.m = concat44(q, map.m)
+            map.back = concat44(q, map.back)
+            map.out = concat44(map.out, i)
+            box = k
+        }
+    }
+    .Some((map, box))
+}
+/// SkImageFilter_Base::getInputBounds
+priv fn layer_needs(f: gfx.Filter, g: Graph, map: Mapping, out: gfx.IRect, content: Option<gfx.Rect>) -> gfx.IRect {
+    let want = map_box(map.out.invert() ?? gfx.IDENTITY, out)
+    let known: Option<gfx.IRect> = if content is .Some(r) { .Some(snug_out(map_area(map.m, r))) } else { .None }
+    let left = MOST_VISITS
+    needs(f, g, g.end, map, want, reaches(f, g, map, known), mut left)
+}
+/// Filters a source and draws the result with a paint's alpha, colour filter and blend mode.
+priv fn put_filtered(mut c: Canvas, mut f: Fx, st: Store, k: gfx.Filter, g: Graph, t: Task, p: gfx.Paint) {
+    let s = veiled(mut f, t, filtered(mut f, st, k, g, t), p)
+    let m = c.m
+    c.m = t.map.out
+    draw_shot(mut c, mut f, s, p.blend)
+    c.m = m
+}
+/// apply_alpha_and_colorfilter
+priv fn veiled(mut f: Fx, t: Task, s0: Shot, p: gfx.Paint) -> Shot {
+    let s = s0
+    if p.color.a < 1.0 { s = dyed(mut f, t, s, gfx.ColorFilter.blend(p.color, gfx.DST_IN)) }
+    if p.color_filter.is_none() { s } else { dyed(mut f, t, s, p.color_filter) }
+}
+/// An image as the source of its paint's filter, without a layer in between. False when there is no filter
+/// after all.
+priv fn filter_image(mut c: Canvas, i: gfx.Image, src: gfx.Rect, dst: gfx.Rect, sampling: i32, p: gfx.Paint, st: Store) -> bool {
+    let out = c.blit.rc.box
+    if out.is_empty() || idle(p) || !dst.is_finite() { return true }
+    let f = take_fx(mut c)
+    let g = graph_of(mut f.tool, st, p.filter)
+    if g.end == 0 {
+        c.fx.push(move f)
+        return false
+    }
+    if graph_fills(g) || !out_of_sight(c, fast_reach(p.filter, g, dst)) {
+        if layer_place(p.filter, g, false, c.m, out, .Some(dst)) is .Some((map, need)) {
+            let t = Task { map, want: need, src: Shot {} }
+            let s = veiled(mut f, t, image_shot(mut f, st, t, i, src, dst, sampling), p)
+            t = Task { map, want: map_box(map.out.invert() ?? gfx.IDENTITY, out), src: s }
+            put_filtered(mut c, mut f, st, p.filter, g, t, gfx.Paint { blend: p.blend, ..gfx.Paint.fill(gfx.BLACK) })
+        }
+    }
+    sweep(mut f)
+    c.fx.push(move f)
+    true
+}
+/// What is under a new layer, `o`, drawn on it through a filter: SkCanvas::internalDrawDeviceWithFilter
+priv fn put_backdrop(mut c: Canvas, mut o: Layer, mut f: Fx, st: Store, k: gfx.Filter) {
+    let g = graph_of(mut f.tool, st, k)
+    let out = c.blit.rc.box
+    let .Some((map, need)) = layer_place(k, g, g.end == 0, c.m, out, .None) else { return }
+    let t = Task { map, want: need, src: Shot {} }
+    if !hollow(need) {
+        let .Some(i) = invert44(concat44(o.to_dev, c.world)) else { return }
+        let m = concat44(map.m, i)
+        let .Some(d) = unmap_box(m, need) else { return }
+        let w = o.dev.w
+        let h = o.dev.h
+        let part = useful(gfx.IRect { l: 0, t: 0, r: w, b: h }, d, gfx.TILE_CLAMP)
+        // The pixels are lent to the workshop
+        let px: Vec<u32> = []
+        std.mem.swap(mut px, mut o.dev.px)
+        let img = f.st.image_of(w, h, PREMULTIPLIED, move px)
+        let to = map_box(m, part)
+        if hollow(part) {} else if m.is_scale_translate() && to.width() == part.width() && to.height() == part.height() {
+            let s = shot_at(img, part, to.l, to.t, E_UNKNOWN)
+            t.src = cropped(mut f, t, s, s.area, gfx.TILE_CLAMP)
+        } else {
+            let s = shot_at(img, part, part.l, part.t, E_UNKNOWN)
+            let e = cropped(mut f, Task { want: d, ..t }, s, s.area, gfx.TILE_CLAMP)
+            t.src = moved(mut f, t, e, m, gfx.LINEAR)
+        }
+        t.want = map_box(map.out.invert() ?? gfx.IDENTITY, out)
+        put_filtered(mut c, mut f, st, k, g, t, gfx.Paint.fill(gfx.BLACK))
+        std.mem.swap(mut o.dev.px, mut f.st.images[img.id.to_u64() - 1].px)
+    } else {
+        t.want = map_box(map.out.invert() ?? gfx.IDENTITY, out)
+        put_filtered(mut c, mut f, st, k, g, t, gfx.Paint.fill(gfx.BLACK))
+    }
+    sweep(mut f)
 }
 /// Nothing is drawn until the next `restore`.
 priv fn shut(mut c: Canvas) { take_clip(mut c, box_clip(gfx.NO_IRECT)) }
@@ -69,12 +256,32 @@ priv fn place(mut c: Canvas) { c.m = if c.to_dev.is_identity() { c.world } else 
 
 /// Draws the layer that ends here on what lies under it.
 priv fn close_layer(mut c: Canvas, st: Store) {
-    let o = c.layers.pop() ?? Layer { depth: 0, dev: Bitmap.new(0, 0), clip: box_clip(gfx.NO_IRECT), to_dev: gfx.IDENTITY, paint: gfx.Paint.alpha(0.0), x: 0, y: 0 }
+    let o = c.layers.pop() ?? Layer { filter: gfx.NO_FILTER, depth: 0, dev: Bitmap.new(0, 0), clip: box_clip(gfx.NO_IRECT), to_dev: gfx.IDENTITY, paint: gfx.Paint.alpha(0.0) }
     std.mem.swap(mut o.dev, mut c.dev)
     std.mem.swap(mut o.clip, mut c.blit.rc)
     c.blit.soft = c.blit.rc.aa
     c.blit.row = 0
+    let to_layer = c.to_dev
+    let from_layer = c.from_dev
     c.to_dev = o.to_dev
+    c.from_dev = o.from_dev
+    if !o.filter.is_none() {
+        let f = take_fx(mut c)
+        let g = graph_of(mut f.tool, st, o.filter)
+        let w = o.dev.w
+        let h = o.dev.h
+        let px: Vec<u32> = []
+        std.mem.swap(mut px, mut o.dev.px)
+        let all = gfx.IRect { l: 0, t: 0, r: w, b: h }
+        let img = f.st.image_of(w, h, PREMULTIPLIED, move px)
+        let map = Mapping { m: concat44(to_layer, c.world), out: concat44(c.to_dev, from_layer), back: concat44(to_layer, c.from_dev) }
+        let s = shaved(f.st, shot_at(img, all, 0, 0, E_UNKNOWN))
+        s.edge = E_CLEAR
+        put_filtered(mut c, mut f, st, o.filter, g, Task { map, want: map_box(map.out.invert() ?? gfx.IDENTITY, c.blit.rc.box), src: s }, o.paint)
+        sweep(mut f)
+        c.fx.push(move f)
+        return
+    }
     let work = Store.new()
     std.mem.swap(mut work, mut c.work)
     let w = o.dev.w
@@ -82,7 +289,9 @@ priv fn close_layer(mut c: Canvas, st: Store) {
     let px: Vec<u32> = []
     std.mem.swap(mut px, mut o.dev.px)
     let i = work.image_of(w, h, PREMULTIPLIED, move px)
-    draw_bitmap(mut c, Look { image: i, part: gfx.IRect { l: 0, t: 0, r: w, b: h }, sampling: gfx.NEAREST }, gfx.Matrix.translate(o.x.to_f32(), o.y.to_f32()), o.paint, work)
+    // Off a whole number by a rounding error when a layer below is turned, and then the edge is soft
+    let m = concat44(c.to_dev, from_layer)
+    draw_bitmap(mut c, Look { image: i, part: gfx.IRect { l: 0, t: 0, r: w, b: h }, sampling: gfx.NEAREST }, m, o.paint, work)
     give_back(mut c.spare, mut work.images[i.id.to_u64() - 1].px)
     work.images.clear()
     std.mem.swap(mut work, mut c.work)
@@ -122,7 +331,16 @@ priv fn give_back(mut spare: Vec<Vec<u32>>, mut from: Vec<u32>) {
 /// The paint everywhere the clip lets it: `sk.Canvas.draw_paint`.
 pub fn Canvas.draw_paint(mut c: Canvas, paint: gfx.Paint, st: Store) {
     if c.blit.rc.box.is_empty() || idle(paint) { return }
+    if !paint.filter.is_none() {
+        let (k, how) = under_filter(mut c, .None, paint, st)
+        if how > 0 { c.draw_paint(k, st) }
+        if how > 1 { c.restore(st) }
+        return
+    }
+    flood(mut c, paint, Look {}, st)
+}
+priv fn flood(mut c: Canvas, p: gfx.Paint, look: Look, st: Store) {
     let r = gfx.IRect { l: 0, t: 0, r: c.dev.w, b: c.dev.h }
-    set_ink(mut c.blit, st, paint, c.m, r.to_rect(), Look {})
+    set_ink(mut c.blit, st, p, c.m, r.to_rect(), look)
     hard_irect(mut c.blit, mut c.dev, st, r)
 }

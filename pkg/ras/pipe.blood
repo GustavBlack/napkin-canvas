@@ -86,6 +86,19 @@ const S_HOLD: u8 = 71
 const S_GO: u8 = 72
 const S_FRAME: u8 = 73
 const S_ARITH: u8 = 74
+/// The place moved by two channels of a colour.
+const S_SHOVE: u8 = 75
+/// The greatest colours so far, turned round for the least: first one or not, and which.
+const S_MOST: u8 = 76
+const S_MOST_OUT: u8 = 77
+const S_SUM: u8 = 78
+const S_SUM_OUT: u8 = 79
+/// Alpha of a pixel nearby.
+const S_TAP: u8 = 80
+const S_GO_IN: u8 = 81
+/// From nine alphas which way a surface faces, and light on it.
+const S_FACE: u8 = 82
+const S_LIGHT: u8 = 83
 
 const BLOCK: u64 = 64
 
@@ -254,9 +267,11 @@ priv fn wrcp(v: simd<f32, 8>) -> simd<f32, 8> {
     wnmad(v, est, wsplat(2.0)) * est
 }
 @inline(always)
+@overflow(wrap)
 priv fn wlog2(x: simd<f32, 8>) -> simd<f32, 8> {
     let b = wbits(x)
-    let e = wfloat(b) * wsplat(1.0 / 8388608.0)
+    // The bits of what is below zero are a negative number to Skia
+    let e = wif(x < wsplat(0.0), -wfloat(usplat(0) - b), wfloat(b)) * wsplat(1.0 / 8388608.0)
     let m = wfrom_bits(b & usplat(8388607) | usplat(1056964608))
     wnmad(m, wsplat(1.498030302), e - wsplat(124.225514990)) - wsplat(1.725879990) / (wsplat(0.3520887068) + m)
 }
@@ -272,6 +287,15 @@ priv fn wpow2(x: simd<f32, 8>) -> simd<f32, 8> {
 priv fn wpow(x: simd<f32, 8>, y: f32) -> simd<f32, 8> {
     let p = wpow2(wlog2(x) * wsplat(y))
     wif(x == wsplat(0.0), x, wif(x == wsplat(1.0), x, p))
+}
+@inline(always)
+priv fn wdot(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>, x: simd<f32, 8>, y: simd<f32, 8>, z: simd<f32, 8>) -> simd<f32, 8> { wmad(a, x, wmad(b, y, c * z)) }
+@inline(always)
+priv fn wsobel(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>) -> simd<f32, 8> { wdot(wsplat(0.25), wsplat(0.5), wsplat(0.25), a, b, c) }
+/// A channel of a premultiplied colour before it was, 0 to 1; `d` is alpha, but not 0.
+@inline(always)
+priv fn wchannel(r: simd<f32, 8>, g: simd<f32, 8>, b: simd<f32, 8>, a: simd<f32, 8>, d: simd<f32, 8>, which: i32) -> simd<f32, 8> {
+    wunit(if which == 0 { r / d } else if which == 1 { g / d } else if which == 2 { b / d } else { a })
 }
 /// A colour space's transfer curve: g, a, b, c, d, e, f.
 @inline(always)
@@ -573,6 +597,133 @@ priv fn wide_stage(mut w: Wide, s: Stage, all: [f32], x: i32, y: i32, m: u64) {
             w.g[i] = wmin(warith(w.g[i], w.hold[5][i], k), top)
             w.b[i] = wmin(warith(w.b[i], w.hold[6][i], k), top)
             w.a[i] = a
+        }
+        // sk_displacement
+        S_SHOVE => for i in 0..m {
+            let a = w.a[i]
+            let d = wmax(a, wsplat(0.0001))
+            let x = wchannel(w.r[i], w.g[i], w.b[i], a, d, k[0].to_i32())
+            let y = wchannel(w.r[i], w.g[i], w.b[i], a, d, k[1].to_i32())
+            w.r[i] = w.hold[0][i] + wsplat(k[2]) * (x - wsplat(0.5))
+            w.g[i] = w.hold[1][i] + wsplat(k[3]) * (y - wsplat(0.5))
+        }
+        S_MOST => for i in 0..m {
+            let f = wsplat(k[0])
+            let first = k[1] != 0.0
+            w.hold[4][i] = if first { f * w.r[i] } else { wmax(w.hold[4][i], f * w.r[i]) }
+            w.hold[5][i] = if first { f * w.g[i] } else { wmax(w.hold[5][i], f * w.g[i]) }
+            w.hold[6][i] = if first { f * w.b[i] } else { wmax(w.hold[6][i], f * w.b[i]) }
+            w.hold[7][i] = if first { f * w.a[i] } else { wmax(w.hold[7][i], f * w.a[i]) }
+        }
+        S_MOST_OUT => for i in 0..m {
+            let f = wsplat(k[0])
+            w.r[i] = f * w.hold[4][i]
+            w.g[i] = f * w.hold[5][i]
+            w.b[i] = f * w.hold[6][i]
+            w.a[i] = f * w.hold[7][i]
+        }
+        // The loop of a convolution: weight, whether it is the first, whether this is the pixel itself,
+        // whether alpha takes part
+        S_SUM => for i in 0..m {
+            let f = wsplat(k[0])
+            let a = w.a[i]
+            if k[1] != 0.0 { for j in 4..8u64 { w.hold[j][i] = wsplat(0.0) } }
+            if k[2] != 0.0 { w.hold[8][i] = a }
+            if k[3] == 0.0 {
+                let d = wmax(a, wsplat(0.0001))
+                w.r[i] = w.r[i] / d
+                w.g[i] = w.g[i] / d
+                w.b[i] = w.b[i] / d
+            }
+            w.hold[4][i] = w.hold[4][i] + w.r[i] * f
+            w.hold[5][i] = w.hold[5][i] + w.g[i] * f
+            w.hold[6][i] = w.hold[6][i] + w.b[i] * f
+            w.hold[7][i] = w.hold[7][i] + a * f
+        }
+        S_SUM_OUT => for i in 0..m {
+            let gain = wsplat(k[0])
+            let bias = wsplat(k[1])
+            let r = w.hold[4][i] * gain + bias
+            let g = w.hold[5][i] * gain + bias
+            let b = w.hold[6][i] * gain + bias
+            let a = w.hold[7][i] * gain + bias
+            if k[2] == 0.0 {
+                a = w.hold[8][i]
+                r = r * a
+                g = g * a
+                b = b * a
+            } else { a = wunit(a) }
+            let z = wsplat(0.0)
+            w.r[i] = wmin(wmax(r, z), a)
+            w.g[i] = wmin(wmax(g, z), a)
+            w.b[i] = wmin(wmax(b, z), a)
+            w.a[i] = a
+        }
+        S_GO_IN => for i in 0..m {
+            w.r[i] = wmin(wmax(w.hold[0][i] + wsplat(k[0]), wsplat(k[2])), wsplat(k[4]))
+            w.g[i] = wmin(wmax(w.hold[1][i] + wsplat(k[1]), wsplat(k[3])), wsplat(k[5]))
+        }
+        S_TAP => w.hold[4 + s.n.to_u64()] = w.a
+        // sk_normal, whose taps go column by column
+        S_FACE => for i in 0..m {
+            let x = wsobel(w.hold[10][i], w.hold[11][i], w.hold[12][i]) - wsobel(w.hold[4][i], w.hold[5][i], w.hold[6][i])
+            let y = wsobel(w.hold[6][i], w.hold[9][i], w.hold[12][i]) - wsobel(w.hold[4][i], w.hold[7][i], w.hold[10][i])
+            let u = wsplat(k[0]) * x
+            let v = wsplat(k[0]) * y
+            let one = wsplat(1.0)
+            let len = wsqrt(wdot(u, v, one, u, v, one))
+            w.r[i] = u / len
+            w.g[i] = v / len
+            w.b[i] = one / len
+            w.a[i] = w.hold[8][i]
+        }
+        // sk_lighting: depth, shininess, material, kind, position, falloff, direction, cone, colour
+        S_LIGHT => for i in 0..m {
+            let nx = w.r[i]
+            let ny = w.g[i]
+            let nz = w.b[i]
+            let lx = wsplat(k[8])
+            let ly = wsplat(k[9])
+            let lz = wsplat(k[10])
+            let sx = lx
+            let sy = ly
+            let sz = lz
+            if k[3] >= 0.0 {
+                sx = wsplat(k[4]) - w.hold[0][i]
+                sy = wsplat(k[5]) - w.hold[1][i]
+                sz = wsplat(k[6]) - wsplat(k[0]) * w.a[i]
+                let len = wsqrt(wdot(sx, sy, sz, sx, sy, sz))
+                sx = sx / len
+                sy = sy / len
+                sz = sz / len
+            }
+            let cr = wsplat(k[12])
+            let cg = wsplat(k[13])
+            let cb = wsplat(k[14])
+            if k[3] > 0.0 {
+                let c = -wdot(sx, sy, sz, lx, ly, lz)
+                let q = wpow(c, k[7])
+                q = wif(c < wsplat(k[11] + 0.016), q * (c - wsplat(k[11])) * wsplat(62.5), q)
+                q = wif(c < wsplat(k[11]), wsplat(0.0), q)
+                cr = cr * q
+                cg = cg * q
+                cb = cb * q
+            }
+            if k[2] == 0.0 {
+                let q = wdot(nx, ny, nz, sx, sy, sz)
+                w.r[i] = wunit(q * cr)
+                w.g[i] = wunit(q * cg)
+                w.b[i] = wunit(q * cb)
+                w.a[i] = wsplat(1.0)
+            } else {
+                let hz = sz + wsplat(1.0)
+                let len = wsqrt(wdot(sx, sy, hz, sx, sy, hz))
+                let q = wpow(wdot(nx, ny, nz, sx / len, sy / len, hz / len), k[1])
+                w.r[i] = wunit(q * cr)
+                w.g[i] = wunit(q * cg)
+                w.b[i] = wunit(q * cb)
+                w.a[i] = wmax(wmax(w.r[i], w.g[i]), w.b[i])
+            }
         }
         S_MATRIX5 => for i in 0..m {
             let r = w.r[i]

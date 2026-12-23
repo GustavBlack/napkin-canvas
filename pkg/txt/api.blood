@@ -4,6 +4,9 @@ namespace txt
 /// Font lookup and shaping caches, and the document's own `@font-face` fonts.
 pub struct Fonts {
     web: Vec<WebFace> = []
+    cache: FaceCache = FaceCache {}
+    looks: LookCache = LookCache {}
+    shapes: ShapeCache = ShapeCache {}
 }
 pub struct WebFace {
     face: sk.Face
@@ -12,11 +15,42 @@ pub struct WebFace {
 
 pub fn Fonts.new() -> Fonts { Fonts {} }
 /// Forgets the `@font-face` fonts of the last document. System faces and shaped runs stay.
-pub fn Fonts.clear_web(mut f: Fonts) { f.web.clear() }
-pub fn Fonts.add_web(mut f: Fonts, face: sk.Face, move rule: css.FontFace) { f.web.push(WebFace { face, rule }) }
+pub fn Fonts.clear_web(mut f: Fonts) {
+    if f.web.is_empty() { return }
+    f.web.clear()
+    forget_styles(mut f)
+}
+/// Keep `face` between documents: shaped text is cached under it.
+pub fn Fonts.add_web(mut f: Fonts, face: sk.Face, move rule: css.FontFace) {
+    f.web.push(WebFace { face, rule })
+    forget_styles(mut f)
+}
+priv fn forget_styles(mut f: Fonts) {
+    f.cache.sets.clear()
+    f.cache.set_of.clear()
+    f.cache.insts.clear()
+    f.looks.looks.clear()
+    f.looks.of.clear()
+}
 /// Metrics behind `ex`, `ch`, `cap`, `ic` and `lh`.
 pub fn Fonts.units(mut f: Fonts, key: css.UnitKey) -> css.Units needs { sk.Lib } {
-    css.Units { key: key.clone(), ex: 0.5, ch: 0.5, cap: 0.7, ic: 1.0, line: 1.2 }
+    // Large enough for rounding not to show.
+    let size: f32 = 1000.0
+    let black = css.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+    let set = face_set(mut f, css.TextStyle { color: black, stroke_color: black, fill: black, families: key.families.clone(), size, weight: key.weight, slant: key.slant })
+    let k = primary(mut f, set)
+    let out = css.Units { key: key.clone(), ex: 0.5, ch: 0.5, cap: 0.7, ic: 1.0, line: 1.2 }
+    if k == NONE { return out }
+    let i = f.cache.insts[k.to_u64()]
+    let at = size * i.scale
+    let m = metrics_at(mut f.cache, i.face, at)
+    let h = heights(mut f, k, size)
+    out.ex = x_height_of(mut f.cache, i.face, at) / size
+    out.cap = if m.cap_height > 0.0 { m.cap_height / size } else { h.ascent / size }
+    if has_char(mut f, k, '0') { out.ch = nominal(mut f, i.face, at, '0', []) / size }
+    if has_char(mut f, k, 0x6c34) { out.ic = nominal(mut f, i.face, at, 0x6c34, []) / size }
+    out.line = (h.ascent + h.descent + h.gap) / size
+    out
 }
 
 /// A paragraph after whitespace processing, bidi, font matching and shaping: everything that does
@@ -24,6 +58,29 @@ pub fn Fonts.units(mut f: Fonts, key: css.UnitKey) -> css.Units needs { sk.Lib }
 pub struct Prepared {
     pieces: Vec<Piece> = []
     style: u32 = 0
+    /// What is laid out: `pieces` after white space processing and `text-transform`.
+    text: str = ""
+    spans: Vec<Span> = []
+    items: Vec<Item> = []
+    boxes: Vec<InlineBox> = []
+    atoms: Vec<AtomBox> = []
+    /// Where to look for the next `set_atom`.
+    atom_hint: u64 = 0
+    /// `looks[i]` belongs to `styles[i]`; the block's own is first.
+    styles: Vec<u32> = []
+    looks: Vec<Look> = []
+    used: Vec<Used> = []
+    marks: Marks = Marks {}
+    glyphs: Vec<Glyph> = []
+    /// Per byte and at the end: the first glyph from there on, and the advance of all text before.
+    glyph_at: Vec<u32> = []
+    x: Vec<f64> = []
+    ends: Vec<Fix> = []
+    starts: Vec<Fix> = []
+    ellipsis: Vec<Extra> = []
+    hyphens: Vec<Extra> = []
+    /// `text-indent` in px, 0 for a percentage.
+    indent: f32 = 0.0
 }
 
 @derive(Copy)
@@ -36,18 +93,55 @@ pub struct LineOptions {
 
 /// `style` is the block's own: it gives the strut, alignment, direction and indent.
 pub fn prepare(mut fonts: Fonts, s: css.Styles, style: u32, move pieces: Vec<Piece>) -> Prepared needs { sk.Lib } {
-    Prepared { pieces, style }
+    let p = Prepared { pieces, style }
+    build(mut p, mut fonts, s)
+    p.indent = match s.all[style.to_u64()].text.indent {
+        .Px(v) => v
+        _ => 0.0
+    }
+    p
 }
 /// Sizes an `Atom` after its own layout.
-pub fn Prepared.set_atom(mut p: Prepared, id: u32, w: f32, h: f32, baseline: f32) {}
-pub fn Prepared.intrinsic(p: Prepared) -> Intrinsic { Intrinsic { min: 0.0, max: 0.0 } }
+pub fn Prepared.set_atom(mut p: Prepared, id: u32, w: f32, h: f32, baseline: f32) {
+    let n = p.atoms.len()
+    for k in 0..n {
+        let i = (p.atom_hint + k) % n
+        if p.atoms[i].id == id {
+            p.atoms[i] = AtomBox { id, w, h, baseline }
+            p.atom_hint = i + 1
+            return
+        }
+    }
+}
+pub fn Prepared.intrinsic(p: Prepared) -> Intrinsic {
+    Intrinsic { min: widest(p, 0.0, .Min, p.indent), max: widest(p, ANY_WIDTH, .Max, p.indent) }
+}
 /// Breaks and aligns the lines in a content box `width` wide.
-pub fn Prepared.lines(p: Prepared, s: css.Styles, width: f32, bands: Vec<Band>, opts: LineOptions) -> Paragraph { Paragraph {} }
+pub fn Prepared.lines(p: Prepared, s: css.Styles, width: f32, bands: Vec<Band>, opts: LineOptions) -> Paragraph { set_lines(p, s, width, bands, opts) }
 
 /// One line in a style, for SVG text and list markers: starts at x 0 with its baseline at y 0.
-pub fn line(mut fonts: Fonts, s: css.Styles, style: u32, text: str) -> Paragraph needs { sk.Lib } { Paragraph {} }
+pub fn line(mut fonts: Fonts, s: css.Styles, style: u32, text: str) -> Paragraph needs { sk.Lib } {
+    let p = prepare(mut fonts, s, style, [.Text { style, id: 0, text: text.clone() }])
+    for i in 0..p.looks.len() { p.looks[i].wrap = false }
+    let out = Paragraph {}
+    let d = Desk {}
+    let slot = Slot { y: 0.0, left: 0.0, avail: 0.0, indent: 0.0, align: .Left, dots: -1.0 }
+    if p.items.is_empty() { return out }
+    let cut = next_line(p, first_pos(p), ANY_WIDTH, 0.0, .Show)
+    let _ = place_line(p, s, mut d, mut out, cut, Slot { avail: cut.w, ..slot }, Frame { width: 0.0, rtl: p.looks[0].rtl, indent: 0.0 })
+    let up = out.lines[0].baseline
+    for i in 0..out.runs.len() { out.runs[i].y -= up }
+    for i in 0..out.fragments.len() { out.fragments[i].y -= up }
+    out.lines[0].y -= up
+    out.lines[0].baseline = 0.0
+    out.width = out.lines[0].w
+    out.height = out.lines[0].h
+    out
+}
 
 /// The `sk.Font` that draws a run.
 pub fn Run.font(r: Run) -> sk.Font {
-    sk.Font { face: r.face, size: r.size, skew_x: r.skew, embolden: if r.bold { 1 } else { 0 } }
+    // Hinting on macOS only asks CoreText for its font smoothing.
+    let hinting = if std.os.target() is .MacOs { sk.HINT_NORMAL } else { sk.HINT_SLIGHT }
+    sk.Font { face: r.face, size: r.size, skew_x: r.skew, embolden: if r.bold { 1 } else { 0 }, edging: sk.EDGE_LCD, hinting, subpixel: 1, baseline_snap: 1 }
 }

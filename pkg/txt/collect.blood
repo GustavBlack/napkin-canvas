@@ -1,0 +1,337 @@
+/// White space processing (CSS Text 3, 4.1) and `text-transform` over the pieces of a paragraph,
+/// which become one string and a list of items over it.
+namespace txt
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Text
+    Tab
+    /// A forced line break: one byte, `\n`.
+    Newline
+    /// U+FFFC in the string.
+    Atom
+    Open
+    Close
+    Float
+    /// A bidi control that a change of direction puts around an inline box.
+    Control
+}
+
+/// A stretch of the paragraph: after itemization, text of one face, script and level.
+@derive(Copy)
+pub struct Item {
+    kind: Kind
+    /// The caller's.
+    id: u32
+    /// Index into `css.Styles.all`.
+    style: u32
+    /// Index into `Prepared.looks`.
+    look: u32
+    /// Index into `Prepared.pieces`.
+    piece: u32
+    /// Bytes of `Prepared.text`.
+    start: u32
+    end: u32
+    /// The inline box it is in, or that it opens or closes: index into `Prepared.boxes`.
+    parent: u32
+    level: u8 = 0
+    inst: u32 = 0xffffffff
+}
+
+/// An inline box.
+@derive(Copy)
+pub struct InlineBox {
+    id: u32
+    style: u32
+    look: u32
+    parent: u32
+    /// Margin, border and padding on the left and on the right.
+    left: f32
+    right: f32 = 0.0
+    rtl: bool = false
+}
+
+/// From byte `out` on, the string continues the piece's text at `src`.
+@derive(Copy)
+pub struct Span {
+    out: u32
+    src: u32
+}
+
+priv struct Collector {
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    spans: Vec<Span> = []
+    items: Vec<Item> = []
+    boxes: Vec<InlineBox> = []
+    /// Nothing but dropped white space since the start or the last forced break.
+    fresh: bool = true
+    /// Where the last character is, when it is a collapsible space.
+    space: u32 = NONE
+    space_feed: bool = false
+    space_wraps: bool = false
+    /// The last two characters, for `capitalize`.
+    last: u32 = 0
+    before: u32 = 0
+    /// Has something outside ASCII, atoms aside; has right-to-left text or bidi controls.
+    wide: bool = false
+    bidi: bool = false
+}
+
+@inline
+priv fn is_feed(b: u8) -> bool { b == '\n' }
+@inline
+priv fn is_blank(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' || b == '\n' }
+
+priv fn put_item(mut c: Collector, kind: Kind, id: u32, style: u32, look: u32, piece: u32, start: u32, parent: u32) {
+    c.items.push(Item { kind, id, style, look, piece, start, end: c.out.len().to_u32(), parent })
+}
+
+/// Notes that the next output byte comes from `src`.
+@inline
+priv fn map_to(mut c: Collector, base: u64, src: u64) {
+    let at = c.out.len()
+    if c.spans.len() > base {
+        let l = c.spans[c.spans.len() - 1]
+        if l.src.to_u64() + (at - l.out.to_u64()) == src { return }
+        if l.out.to_u64() == at { c.spans.truncate(c.spans.len() - 1) }
+    }
+    c.spans.push(Span { out: at.to_u32(), src: src.to_u32() })
+}
+
+/// Drops the collapsible space at the end of the string. Only box edges can lie after it.
+priv fn drop_space(mut c: Collector) {
+    let at = c.space
+    c.out.truncate(at.to_u64())
+    let i = c.items.len()
+    while i > 0 && c.items[i - 1].end > at {
+        c.items[i - 1].end = at
+        if c.items[i - 1].start > at { c.items[i - 1].start = at }
+        i -= 1
+    }
+    let k = c.spans.len()
+    while k > 0 && c.spans[k - 1].out > at {
+        c.spans[k - 1].out = at
+        k -= 1
+    }
+    c.space = NONE
+}
+
+/// Appends text that has no collapsible white space, transformed.
+priv fn put_text(mut c: Collector, raw: str, from: u64, to: u64, look: Look, lang: str, base: u64) {
+    if from >= to { return }
+    let b: [u8] = raw
+    if c.space != NONE {
+        // A line feed goes between two wide characters and next to a zero width space.
+        if c.space_feed && c.space > 0 && b[from] >= 128 {
+            let n = std.text.scalar_at(raw, from)
+            if n == 0x200b || (is_wide(n) && is_wide(c.last)) { drop_space(mut c) }
+        } else if c.space_feed && c.last == 0x200b {
+            drop_space(mut c)
+        }
+        c.space = NONE
+    }
+    c.fresh = false
+    if look.transform is .None {
+        map_to(mut c, base, from)
+        c.out.push_bytes(b[from..to])
+        scan(mut c, b[from..to])
+        return
+    }
+    transform(mut c, raw, from, to, look.transform, lang, base)
+}
+
+/// Remembers the last characters and whether the text needs more than the ASCII rules.
+priv fn scan(mut c: Collector, b: [u8]) {
+    let n = b.len()
+    let any: u8 = 0
+    for x in b { any = any | x }
+    if any >= 128 {
+        c.wide = true
+        let i: u64 = 0
+        while i < n {
+            let x = b[i]
+            // Hebrew to Arabic Extended, their presentation forms, controls and the RTL planes.
+            if x >= 0xd6 && x <= 0xdf || x == 0xe0 && i + 1 < n && b[i + 1] < 0xa4 || x == 0xef && i + 1 < n && b[i + 1] >= 0xac || x == 0xf0 && i + 1 < n && (b[i + 1] == 0x90 || b[i + 1] == 0x9e) {
+                c.bidi = true
+            } else if x == 0xe2 && i + 2 < n && (b[i + 1] == 0x80 && (b[i + 2] == 0x8f || b[i + 2] >= 0xaa && b[i + 2] <= 0xae) || b[i + 1] == 0x81 && b[i + 2] >= 0xa6 && b[i + 2] <= 0xa9) {
+                c.bidi = true
+            }
+            i += 1
+        }
+        let at = n - 1
+        while at > 0 && b[at] & 0xc0 == 0x80 { at -= 1 }
+        let d = decode(b, at)
+        c.before = if at > 0 { 'x' } else { c.last }
+        c.last = d.0
+    } else {
+        c.before = if n > 1 { b[n - 2].to_u32() } else { c.last }
+        c.last = b[n - 1].to_u32()
+    }
+}
+
+/// The character at a boundary of valid UTF-8, and its length.
+@inline
+priv fn decode(b: [u8], i: u64) -> (u32, u64) {
+    let x = b[i].to_u32()
+    if x < 0x80 {
+        (x, 1)
+    } else if x < 0xe0 {
+        (((x & 31) << 6) | (b[i + 1].to_u32() & 63), 2)
+    } else if x < 0xf0 {
+        (((x & 15) << 12) | ((b[i + 1].to_u32() & 63) << 6) | (b[i + 2].to_u32() & 63), 3)
+    } else {
+        (((x & 7) << 18) | ((b[i + 1].to_u32() & 63) << 12) | ((b[i + 2].to_u32() & 63) << 6) | (b[i + 3].to_u32() & 63), 4)
+    }
+}
+
+priv fn put_collapsed(mut c: Collector, raw: str, look: Look, lang: str, base: u64, breaks: bool, id: u32, style: u32, k: u32, piece: u32, parent: u32) {
+    let b: [u8] = raw
+    let n = b.len()
+    let i: u64 = 0
+    let start = c.out.len().to_u32()
+    while i < n {
+        let j = i
+        while j < n && !is_blank(b[j]) { j += 1 }
+        put_text(mut c, raw, i, j, look, lang, base)
+        if j == n { break }
+        i = j
+        let feeds: u64 = 0
+        while j < n && is_blank(b[j]) {
+            if is_feed(b[j]) { feeds += 1 }
+            j += 1
+        }
+        if breaks && feeds > 0 {
+            if c.out.len().to_u32() > start { put_item(mut c, .Text, id, style, k, piece, start, parent) }
+            for x in i..j {
+                if is_feed(b[x]) {
+                    let at = c.out.len().to_u32()
+                    map_to(mut c, base, x)
+                    c.out.push_byte('\n')
+                    put_item(mut c, .Newline, id, style, k, piece, at, parent)
+                }
+            }
+            start = c.out.len().to_u32()
+            c.space = NONE
+            c.fresh = true
+        } else if c.space != NONE {
+            if look.wrap && !c.space_wraps {
+                // The space that stays does not allow a break, this one does.
+                map_to(mut c, base, i)
+                c.out.push_str("\u{200b}")
+                c.space_wraps = true
+            }
+            if feeds > 0 { c.space_feed = true }
+        } else if !c.fresh {
+            c.space = c.out.len().to_u32()
+            c.space_feed = feeds > 0
+            c.space_wraps = look.wrap
+            map_to(mut c, base, i)
+            c.out.push_byte(' ')
+        }
+        i = j
+    }
+    if c.out.len().to_u32() > start { put_item(mut c, .Text, id, style, k, piece, start, parent) }
+}
+
+priv fn put_preserved(mut c: Collector, raw: str, look: Look, lang: str, base: u64, id: u32, style: u32, k: u32, piece: u32, parent: u32) {
+    let b: [u8] = raw
+    let n = b.len()
+    let i: u64 = 0
+    let start = c.out.len().to_u32()
+    while i < n {
+        let j = i
+        while j < n && b[j] != '\n' && b[j] != '\t' && b[j] != '\r' { j += 1 }
+        put_text(mut c, raw, i, j, look, lang, base)
+        if j == n { break }
+        c.space = NONE
+        c.fresh = false
+        if b[j] == '\r' {
+            map_to(mut c, base, j)
+            c.out.push_byte(' ')
+        } else {
+            if c.out.len().to_u32() > start { put_item(mut c, .Text, id, style, k, piece, start, parent) }
+            let at = c.out.len().to_u32()
+            map_to(mut c, base, j)
+            c.out.push_byte(b[j])
+            put_item(mut c, if b[j] == '\t' { .Tab } else { .Newline }, id, style, k, piece, at, parent)
+            if b[j] == '\n' { c.fresh = true }
+            start = c.out.len().to_u32()
+        }
+        c.before = 0
+        c.last = ' '
+        i = j + 1
+    }
+    if c.out.len().to_u32() > start { put_item(mut c, .Text, id, style, k, piece, start, parent) }
+}
+
+/// Runs the pieces through the collector. `look` gives the paragraph's index of a style.
+priv fn collect(mut c: Collector, pieces: Vec<Piece>, looks: Vec<Look>, look_at: Vec<u32>, s: css.Styles, root: u32) {
+    let open: Vec<u32> = []
+    let parent = NONE
+    let rtl = looks[root.to_u64()].rtl
+    if rtl { c.bidi = true }
+    for i in 0..pieces.len() {
+        let p = i.to_u32()
+        let k = look_at[i]
+        match pieces[i] {
+            .Text { style, id, text } => {
+                let look = looks[k.to_u64()]
+                let base = c.spans.len()
+                let lang: view str = s.all[style.to_u64()].text.lang
+                match look.collapse {
+                    .Collapse => put_collapsed(mut c, text, look, lang, base, false, id, style, k, p, parent)
+                    .PreserveBreaks => put_collapsed(mut c, text, look, lang, base, true, id, style, k, p, parent)
+                    _ => put_preserved(mut c, text, look, lang, base, id, style, k, p, parent)
+                }
+            }
+            .Open { style, id, edge } => {
+                let up = if parent == NONE { rtl } else { c.boxes[parent.to_u64()].rtl }
+                let me = c.boxes.len().to_u32()
+                let turned = looks[k.to_u64()].rtl
+                let at = c.out.len().to_u32()
+                if turned != up {
+                    c.bidi = true
+                    c.wide = true
+                    c.out.push_str(if turned { "\u{2067}" } else { "\u{2066}" })
+                    c.space = NONE
+                    put_item(mut c, .Control, id, style, k, p, at, parent)
+                }
+                c.boxes.push(InlineBox { id, style, look: k, parent, left: edge, rtl: turned })
+                put_item(mut c, .Open, id, style, k, p, c.out.len().to_u32(), me)
+                open.push(parent)
+                parent = me
+            }
+            .Close { id, edge } => {
+                if parent == NONE { continue }
+                let b = c.boxes[parent.to_u64()]
+                c.boxes[parent.to_u64()].right = edge
+                put_item(mut c, .Close, id, b.style, b.look, p, c.out.len().to_u32(), parent)
+                parent = b.parent
+                let up = if parent == NONE { rtl } else { c.boxes[parent.to_u64()].rtl }
+                if b.rtl != up {
+                    let at = c.out.len().to_u32()
+                    c.out.push_str("\u{2069}")
+                    c.space = NONE
+                    put_item(mut c, .Control, id, b.style, b.look, p, at, parent)
+                }
+            }
+            .Atom { style, id, .. } => {
+                let at = c.out.len().to_u32()
+                c.out.push_str("\u{fffc}")
+                put_item(mut c, .Atom, id, style, k, p, at, parent)
+                c.fresh = false
+                c.space = NONE
+                c.last = 0xfffc
+            }
+            .Break { style, id } => {
+                let at = c.out.len().to_u32()
+                c.out.push_byte('\n')
+                put_item(mut c, .Newline, id, style, k, p, at, parent)
+                c.fresh = true
+                c.space = NONE
+                c.last = '\n'
+            }
+            .Float { id } => put_item(mut c, .Float, id, NONE, root, p, c.out.len().to_u32(), parent)
+        }
+    }
+}

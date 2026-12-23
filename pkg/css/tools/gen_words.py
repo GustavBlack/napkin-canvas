@@ -50,6 +50,7 @@ pixelated crisp-edges -webkit-optimize-contrast optimizespeed optimizequality sm
 open-quote close-quote no-open-quote no-close-quote
 currentcolor transparent light dark only
 features-opentype features-aat color-colrv0 color-colrv1 color-sbix color-cbdt palettes
+min-device-aspect-ratio max-device-aspect-ratio picker picker-icon checkmark
 url src var env attr if else sibling-index sibling-count counter counters symbols string type raw-string
 linear-gradient radial-gradient conic-gradient repeating-linear-gradient repeating-radial-gradient repeating-conic-gradient
 -webkit-linear-gradient -webkit-radial-gradient -webkit-repeating-linear-gradient -webkit-repeating-radial-gradient -webkit-gradient linear radial color-stop

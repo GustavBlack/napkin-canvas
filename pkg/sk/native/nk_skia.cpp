@@ -6,6 +6,7 @@
 // Typefaces are interned for the life of the process.
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -23,7 +24,13 @@
 #else
 #include <unistd.h>
 #endif
+#if defined(__APPLE__)
+#include <malloc/malloc.h>
+#elif defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include "include/codec/SkCodec.h"
+#include "include/codec/SkPixmapUtils.h"
 #include "include/core/SkAnnotation.h"
 #include "include/core/SkBitmap.h"
 #include "include/core/SkBlurTypes.h"
@@ -40,6 +47,7 @@
 #include "include/core/SkGraphics.h"
 #include "include/core/SkImage.h"
 #include "include/core/SkImageFilter.h"
+#include "include/core/SkImageGenerator.h"
 #include "include/core/SkMaskFilter.h"
 #include "include/core/SkPath.h"
 #include "include/core/SkPathBuilder.h"
@@ -243,6 +251,12 @@ Face* intern(sk_sp<SkTypeface> tf) {
         slot->tf = std::move(tf);
     }
     return slot.get();
+}
+
+Face* face_numbered(uint32_t id) {
+    std::lock_guard<std::mutex> lock(face_mutex);
+    auto at = faces().find(id);
+    return at == faces().end() ? nullptr : at->second.get();
 }
 
 hb_blob_t* table_blob(hb_face_t*, hb_tag_t tag, void* user) {
@@ -549,6 +563,52 @@ NK SkImage* nk_image_rgba(int32_t w, int32_t h, int32_t premul, const uint8_t* p
 NK SkImage* nk_image_encoded(const uint8_t* p, size_t n) {
     return SkImages::DeferredFromEncodedData(take(p, n)).release();
 }
+// Bytes of unpacked pictures that are kept, and as many as may be when one page needs more than that.
+constexpr size_t UNPACKED = 256 << 20, UNPACKED_MOST = 512 << 20;
+// A picture in the file it came in, unpacked when it is drawn: only a few stay unpacked at a time.
+class FileImage final : public SkImageGenerator {
+public:
+    static sk_sp<SkImage> make(sk_sp<const SkData> d, SkEncodedOrigin way) {
+        static std::once_flag once;
+        std::call_once(once, [] { SkGraphics::SetResourceCacheTotalByteLimit(UNPACKED); });
+        auto codec = SkCodec::MakeFromData(d);
+        if (!codec) return nullptr;
+        // Colours are taken as sRGB whatever profile the file has.
+        SkImageInfo info = codec->getInfo().makeColorType(kN32_SkColorType).makeColorSpace(SkColorSpace::MakeSRGB());
+        if (info.alphaType() == kUnpremul_SkAlphaType) info = info.makeAlphaType(kPremul_SkAlphaType);
+        if (SkEncodedOriginSwapsWidthHeight(way)) info = SkPixmapUtils::SwapWidthHeight(info);
+        return SkImages::DeferredFromGenerator(std::unique_ptr<SkImageGenerator>(new FileImage(info, std::move(d), std::move(codec), way)));
+    }
+
+private:
+    sk_sp<const SkData> data;
+    std::unique_ptr<SkCodec> codec;
+    SkEncodedOrigin way;
+    std::chrono::steady_clock::time_point last{};
+
+    FileImage(const SkImageInfo& i, sk_sp<const SkData> d, std::unique_ptr<SkCodec> c, SkEncodedOrigin way)
+        : SkImageGenerator(i), data(std::move(d)), codec(std::move(c)), way(way) {}
+    sk_sp<const SkData> onRefEncodedData() override { return way == kTopLeft_SkEncodedOrigin ? data : nullptr; }
+    bool onGetPixels(const SkImageInfo& want, void* px, size_t row, const Options&) override {
+        // Skia calls this for one thread at a time. Again so soon: the page has more than there is room for.
+        auto now = std::chrono::steady_clock::now();
+        if (last.time_since_epoch().count() && now - last < std::chrono::seconds(2)) SkGraphics::SetResourceCacheTotalByteLimit(UNPACKED_MOST);
+        last = now;
+        SkPixmap out(want.makeColorSpace(nullptr), px, row);
+        auto unpack = [&](const SkPixmap& to) {
+            auto r = codec->getPixels(to);
+            return r == SkCodec::kSuccess || r == SkCodec::kIncompleteInput || r == SkCodec::kErrorInInput;
+        };
+        if (way == kTopLeft_SkEncodedOrigin) return unpack(out);
+        SkBitmap flat;
+        SkImageInfo info = SkEncodedOriginSwapsWidthHeight(way) ? SkPixmapUtils::SwapWidthHeight(out.info()) : out.info();
+        return flat.tryAllocPixels(info) && unpack(flat.pixmap()) && SkPixmapUtils::Orient(out, flat.pixmap(), way);
+    }
+};
+// `way`: 1 to 8 as EXIF counts them. Null when it is no JPEG or PNG.
+NK SkImage* nk_image_file(const uint8_t* p, size_t n, int32_t way) {
+    return FileImage::make(take(p, n), static_cast<SkEncodedOrigin>(way >= 1 && way <= 8 ? way : 1)).release();
+}
 NK void nk_image_retain(SkImage* i) { SkSafeRef(i); }
 NK void nk_image_free(SkImage* i) { SkSafeUnref(i); }
 NK int32_t nk_image_width(SkImage* i) { return i->width(); }
@@ -684,10 +744,12 @@ NK int32_t nk_path_at(Path* p, float d, float* o, size_t) {
     }
     return 0;
 }
-// Verbs as (code, points): 0 move 1 line 2 quad 3 cubic 4 close. Conics become quads.
-NK int64_t nk_path_dump(Path* p) {
+// Verbs as (code, points): 0 move 1 line 2 quad 3 cubic 4 close. Conics become quads, or with `exact` a
+// 5 with its weight after the points, and the first number is then the fill rule: 1 for even-odd.
+NK int64_t nk_path_dump(Path* p, int32_t exact) {
     std::vector<float> v;
     SkPath s = p->b.snapshot();
+    if (exact) v.push_back(s.getFillType() == SkPathFillType::kEvenOdd);
     SkPath::Iter it(s, false);
     while (auto rec = it.next()) {
         const SkPoint* q = rec->fPoints.data();
@@ -697,6 +759,7 @@ NK int64_t nk_path_dump(Path* p) {
             case SkPathVerb::kLine: v.push_back(1); put(q[1]); break;
             case SkPathVerb::kQuad: v.push_back(2); put(q[1]); put(q[2]); break;
             case SkPathVerb::kConic: {
+                if (exact) { v.push_back(5); put(q[1]); put(q[2]); v.push_back(rec->conicWeight()); break; }
                 SkPoint out[5];
                 int n = SkPath::ConvertConicToQuads(q[0], q[1], q[2], rec->conicWeight(), out, 1);
                 for (int i = 0; i < n; i++) { v.push_back(2); put(out[1 + 2 * i]); put(out[2 + 2 * i]); }
@@ -933,6 +996,7 @@ NK int64_t nk_face_position(Face* f) {
     for (int i = 0; i < n; i++) { uint32_t u; memcpy(&u, &c[i].value, 4); v.push_back(c[i].axis); v.push_back(u); }
     return give(v.data(), v.size() * 4);
 }
+NK Face* nk_face_numbered(uint32_t id) { return face_numbered(id); }
 NK uint32_t nk_face_id(Face* f) { return f->tf->uniqueID(); }
 NK int32_t nk_face_upem(Face* f) { return f->upem; }
 NK int32_t nk_face_glyph(Face* f, int32_t cp) { return f->tf->unicharToGlyph(cp); }
@@ -1240,6 +1304,17 @@ NK void* nk_gpu_upload(void*, void*, int32_t) { return nullptr; }
 
 NK uint64_t nk_live_pool() { return pool().paths.size() + pool().flats.size(); }
 NK void nk_purge() { SkGraphics::PurgeAllCaches(); }
+NK uint64_t nk_unpacked() { return SkGraphics::GetResourceCacheTotalBytesUsed(); }
+NK void nk_purge_pixels() {
+    SkGraphics::PurgeResourceCache();
+    SkGraphics::SetResourceCacheTotalByteLimit(UNPACKED);
+    // Large blocks that were freed stay with the process until it is asked for them.
+#if defined(__APPLE__)
+    malloc_zone_pressure_relief(nullptr, 0);
+#elif defined(__GLIBC__)
+    malloc_trim(0);
+#endif
+}
 // Bytes of memory in this computer; 0 when it does not say.
 NK uint64_t nk_memory_size() {
 #ifdef __APPLE__

@@ -16,6 +16,9 @@ priv struct Leaf {
     level: u8
     /// Undoes kerning with what was before the line.
     lead: f32 = 0.0
+    /// How far rounding the text before it in its piece moved it: glyphs stand where they would not
+    /// rounded.
+    slip: f32 = 0.0
     /// Spaces past the end of the line: drawn nowhere and not measured.
     hang: bool = false
     /// Cut off by the ellipsis: only its height counts.
@@ -39,6 +42,11 @@ priv struct Node {
     text_down: f32
     up: f32
     down: f32
+    /// How far the letters in it reach by their fonts' em boxes, and with their marks.
+    ink_up: f32 = std.f32.NEG_INFINITY
+    ink_down: f32 = std.f32.NEG_INFINITY
+    mark_up: f32 = std.f32.NEG_INFINITY
+    mark_down: f32 = std.f32.NEG_INFINITY
     /// Baseline below the parent's; after `settle`, below the line's.
     shift: f32 = 0.0
     hold: Hold = .Parent
@@ -62,7 +70,8 @@ priv struct Desk {
     gap_from: u32 = 0
     /// The last line with something on it, counted from 1.
     solid: u64 = 0
-    /// `text-emphasis`, for the line just placed and the one before it.
+    /// Room for marks: whether it matters here, and that of the line just placed and the one before it.
+    track: bool = false
     spare: Spare = Spare {}
     last: Spare = Spare {}
 }
@@ -72,6 +81,23 @@ priv struct Desk {
 priv fn leaded(up: f32, down: f32, line: f32) -> (f32, f32) {
     let above = std.f32.floor((line - up - down) / 2.0)
     (up + above, line - (up + above))
+}
+
+priv fn room_of(l: Look) -> (f32, f32) {
+    leaded(l.ascent, l.descent, l.line)
+}
+/// Quirks mode: text in a box makes that count.
+priv fn hold_text(mut d: Desk, p: Prepared, at: u32, look: u32) {
+    if !p.quirks { return }
+    let m = room_of(p.looks[look.to_u64()])
+    d.nodes[at.to_u64()].up = std.f32.max(d.nodes[at.to_u64()].up, m.0)
+    d.nodes[at.to_u64()].down = std.f32.max(d.nodes[at.to_u64()].down, m.1)
+}
+
+/// Whether a border or padding is beside a box; margins do not count.
+priv fn has_edges(st: css.Style) -> bool {
+    for i in [1u64, 3] { if st.border[i].width > 0.0 || !(st.padding[i] is .Px(v) && v == 0.0) { return true } }
+    false
 }
 
 priv fn push_node(mut d: Desk, p: Prepared, s: css.Styles, box: u32, parent: u32, first: bool) -> u32 {
@@ -89,8 +115,7 @@ priv fn push_node(mut d: Desk, p: Prepared, s: css.Styles, box: u32, parent: u32
         }
     }
     let l = p.looks[look.to_u64()]
-    let m = leaded(l.ascent, l.descent, l.line)
-    if l.mark_at != 0.0 { m = (std.f32.max(m.0, l.mark_up), std.f32.max(m.1, l.mark_down)) }
+    let m = if p.quirks && !(if box == NONE { s.all[style.to_u64()].outside is .ListItem } else { has_edges(s.all[style.to_u64()]) }) { (std.f32.NEG_INFINITY, std.f32.NEG_INFINITY) } else { room_of(l) }
     d.nodes.push(Node { box, parent, look, style, text_up: l.ascent, text_down: l.descent, up: m.0, down: m.1, hold, first })
     (d.nodes.len() - 1).to_u32()
 }
@@ -119,8 +144,10 @@ priv fn close_node(mut d: Desk, p: Prepared, s: css.Styles, i: u32) {
     let n = d.nodes[i.to_u64()]
     if n.parent == NONE || !(n.hold is .Parent) { return }
     let up = d.nodes[n.parent.to_u64()]
-    let shift = align_shift(p, s, n.style, up, n.up, n.down)
+    let empty = n.up == std.f32.NEG_INFINITY
+    let shift = align_shift(p, s, n.style, up, if empty { 0.0 } else { n.up }, if empty { 0.0 } else { n.down })
     d.nodes[i.to_u64()].shift = shift
+    if empty { return }
     d.nodes[n.parent.to_u64()].up = std.f32.max(up.up, n.up - shift)
     d.nodes[n.parent.to_u64()].down = std.f32.max(up.down, n.down + shift)
 }
@@ -163,7 +190,11 @@ priv fn place_line(p: Prepared, s: css.Styles, mut d: Desk, mut out: Paragraph, 
     d.open.clear()
     d.open.push(push_node(mut d, p, s, NONE, NONE, true))
     let w: f32 = 0.0
-    if line == 0 { d.nodes[0].up = std.f32.max(d.nodes[0].up, f.head) }
+    if line == 0 && f.head > 0.0 {
+        // The marker of a list item is on the line.
+        hold_text(mut d, p, 0, 0)
+        d.nodes[0].up = std.f32.max(d.nodes[0].up, f.head)
+    }
     // Boxes that are open from the lines before.
     if !at_end(p, cut.from) {
         let it = p.items[cut.from.item.to_u64()]
@@ -201,6 +232,7 @@ priv fn place_line(p: Prepared, s: css.Styles, mut d: Desk, mut out: Paragraph, 
                     let l = p.looks[it.look.to_u64()]
                     let e = std.num.min(b, std.num.max(a, trim))
                     if e > a && !full {
+                        hold_text(mut d, p, at, it.look)
                         let g = std.num.max(it.group, cut.from.byte)
                         let lead = if g == cut.from.byte { start_fix(p, g) } else { 0.0 }
                         let lw = if e == cut.to.byte || (cut.planned && e == trim) { end_width(p, g, a, e, lead) } else { span_width(p, g, a, e, lead) }
@@ -219,8 +251,9 @@ priv fn place_line(p: Prepared, s: css.Styles, mut d: Desk, mut out: Paragraph, 
                             full = true
                         }
                         if e > a {
-                            d.leaves.push(Leaf { kind: .Text, item: k, a, b: e, w: lw, node: at, level: it.level, lead: if a == g { lead } else { 0.0 } })
+                            d.leaves.push(Leaf { kind: .Text, item: k, a, b: e, w: lw, node: at, level: it.level, lead: if a == g { lead } else { 0.0 }, slip: slip_of(p, g, a, lead) })
                             d.nodes[at.to_u64()].leaves += 1
+                            if d.track { reach_text(mut d, p, at, it) }
                             w += lw
                             solid = true
                         }
@@ -228,6 +261,7 @@ priv fn place_line(p: Prepared, s: css.Styles, mut d: Desk, mut out: Paragraph, 
                     // Spaces that would vanish stay after one that does not.
                     let shown = if vanishes(l) && !stays { e } else { b }
                     if !full && e < shown {
+                        hold_text(mut d, p, at, it.look)
                         d.leaves.push(Leaf { kind: .Text, item: k, a: e, b: shown, w: span_width(p, e, e, shown, 0.0), node: at, level: base, hang: true })
                         d.nodes[at.to_u64()].leaves += 1
                         solid = true
@@ -246,6 +280,7 @@ priv fn place_line(p: Prepared, s: css.Styles, mut d: Desk, mut out: Paragraph, 
                     k += 1
                     continue
                 }
+                hold_text(mut d, p, at, it.look)
                 let hang = it.start >= trim
                 let tw = tab_width(p.looks[it.look.to_u64()], slot.indent + w)
                 d.leaves.push(Leaf { kind: .Tab, item: k, a: it.start, b: it.end, w: tw, node: at, level: if hang { base } else { it.level }, hang })
@@ -254,6 +289,7 @@ priv fn place_line(p: Prepared, s: css.Styles, mut d: Desk, mut out: Paragraph, 
                 solid = true
             }
             .Newline => {
+                if d.nodes[at.to_u64()].up == std.f32.NEG_INFINITY { hold_text(mut d, p, at, it.look) }
                 if !full {
                     d.leaves.push(Leaf { kind: .Newline, item: k, a: it.start, b: it.end, w: 0.0, node: at, level: base })
                     d.nodes[at.to_u64()].leaves += 1
@@ -356,10 +392,12 @@ priv fn place_line(p: Prepared, s: css.Styles, mut d: Desk, mut out: Paragraph, 
         down = m.1
     }
     let top = slot.y
-    if !p.dots.is_empty() {
+    if d.track {
         let r = spare_room(d, p, up, down)
+        up += r.over
+        down += r.under
         // Marks may stand in the room between the lines.
-        if !out.lines.is_empty() { top -= std.f32.min(r.over, d.last.below) + std.f32.min(d.last.under, r.above) }
+        top -= std.f32.min(r.over, d.last.below) + std.f32.min(d.last.under, r.above)
         d.spare = r
     }
     if solid {
@@ -384,7 +422,16 @@ priv fn place_line(p: Prepared, s: css.Styles, mut d: Desk, mut out: Paragraph, 
     }
     // Before a forced break, preserved spaces hang only as far as they do not fit.
     let kept: f32 = 0.0
-    if cut.forced || cut.to.byte.to_u64() == p.text.len() { for l in d.leaves { if l.hang && !vanishes(p.looks[p.items[l.item.to_u64()].look.to_u64()]) { kept += l.w } } }
+    if cut.forced || cut.to.byte.to_u64() == p.text.len() { 
+        let gone = false
+        for l in d.leaves {
+            if !l.hang || l.w == 0.0 { continue }
+            kept += l.w
+            gone = vanishes(p.looks[p.items[l.item.to_u64()].look.to_u64()])
+        }
+        // An ideographic space at the very end hangs anyway, and those before it with it.
+        if gone { kept = 0.0 }
+    }
     kept = std.f32.max(std.f32.min(kept, slot.avail - w), 0.0)
     let room = slot.avail - w - kept
     let spread: f64 = 0.0
@@ -493,6 +540,12 @@ priv fn next_cluster(p: Prepared, x_: u32) -> u32 {
     x
 }
 
+priv fn slip_of(p: Prepared, group: u32, a: u32, lead: f32) -> f32 {
+    if a == group { return 0.0 }
+    let at = p.x[a.to_u64()] - p.x[group.to_u64()] + lead.to_f64()
+    (ceil64(at).to_f64() - at).to_f32()
+}
+
 /// Byte from which the line has nothing but spaces that hang or vanish.
 priv fn trailing(p: Prepared, cut: Cut) -> u32 {
     let end = cut.to.byte
@@ -529,6 +582,12 @@ priv fn trailing(p: Prepared, cut: Cut) -> u32 {
 
 /// Heights of the line, and every node's baseline relative to the line's.
 priv fn settle(mut d: Desk, p: Prepared, s: css.Styles) -> (f32, f32) {
+    for n in mut d.nodes {
+        if n.up == std.f32.NEG_INFINITY {
+            n.up = 0.0
+            n.down = 0.0
+        }
+    }
     let up = d.nodes[0].up
     let down = d.nodes[0].down
     // `top` and `bottom` align with the line the rest makes, and stretch it when they are taller.
@@ -967,6 +1026,7 @@ priv fn emit_text(p: Prepared, mut out: Paragraph, leaf: Leaf, line: u32, pen: f
             if stretch && gap_at(d, gl.byte) & GAP_BEFORE != 0 && (g == g0 || p.glyphs[g - 1].byte != gl.byte) { x += spread }
         }
     } else {
+        x -= leaf.slip.to_f64()
         for g in g0..g1 {
             let gl = p.glyphs[g]
             if g == g0 {
@@ -1005,7 +1065,7 @@ priv fn emit_text(p: Prepared, mut out: Paragraph, leaf: Leaf, line: u32, pen: f
         text,
         text_end: out.text.len().to_u32(),
     })
-    if p.looks[it.look.to_u64()].mark_at != 0.0 && !leaf.hang { emit_marks(p, mut out, leaf, w) }
+    if p.looks[it.look.to_u64()].mark_side != 0.0 && !leaf.hang { emit_marks(p, d, mut out, leaf, w) }
     pen + w
 }
 @inline

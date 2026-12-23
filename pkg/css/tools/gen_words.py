@@ -53,7 +53,7 @@ url src var env attr counter counters symbols string type raw-string
 linear-gradient radial-gradient conic-gradient repeating-linear-gradient repeating-radial-gradient repeating-conic-gradient
 -webkit-linear-gradient -webkit-radial-gradient -webkit-repeating-linear-gradient -webkit-repeating-radial-gradient -webkit-gradient linear radial color-stop
 image-set -webkit-image-set image cross-fade element
-rgb rgba hsla color-mix light-dark r g b h s l w c a x y z
+rgb rgba hsla color-mix contrast-color light-dark r g b h s l w c a x y z
 calc min max clamp mod rem sin cos tan asin acos atan atan2 pow sqrt hypot log exp abs sign up down nearest to-zero e pi infinity -infinity nan calc-size progress size -webkit-calc
 px em ex ch cap ic lh rlh rex rch rcap ric vw vh vi vb vmin vmax svw svh svi svb svmin svmax lvw lvh lvi lvb lvmin lvmax dvw dvh dvi dvb dvmin dvmax cqw cqh cqi cqb cqmin cqmax
 cm mm q in pt pc deg grad rad turn ms hz khz dpi dpcm dppx fr

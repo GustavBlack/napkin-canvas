@@ -8,11 +8,13 @@ namespace ras
 pub struct Store {
     shaders: Vec<ShaderRec>
     images: Vec<ImageRec>
+    tints: Vec<Tint>
 }
-pub fn Store.new() -> Store { Store { shaders: [], images: [] } }
+pub fn Store.new() -> Store { Store { shaders: [], images: [], tints: [] } }
 
 /// Forgets every shader; what still names one draws in its paint's colour.
 pub fn Store.clear_shaders(mut st: Store) { st.shaders.clear() }
+pub fn Store.clear_color_filters(mut st: Store) { st.tints.clear() }
 
 @derive(Copy, Eq, Show)
 pub struct Shader { id: u32 }
@@ -61,12 +63,14 @@ priv fn set_ink(mut b: Blitter, st: Store, p: Paint, m: Matrix, area: Rect, look
     let mode = p.blend
     // Skia dithers one colour too when it is blurred, to no effect but the way it takes
     let plain = p.dither == 0 || p.blur <= 0.0
-    if mode == 3 && !has && plain { return set_solid(mut b, p) }
+    let tint = has_tint(st, p.color_filter)
+    let fades = tint && !st.tints[p.color_filter.id.to_u64() - 1].keeps
+    if mode == 3 && !has && !tint && plain { return set_solid(mut b, p) }
     let a = fpin(p.color.a, 0.0, 1.0)
     b.kind = B_NONE
-    if to_byte(a) == 0 && (mode == 3 || mode == 4 || mode == 8 || mode == 9 || mode == 12) { return }
+    if to_byte(a) == 0 && !fades && (mode == 3 || mode == 4 || mode == 8 || mode == 9 || mode == 12) { return }
     if mode == 2 { return }
-    if !has && to_byte(a) == 255 {
+    if !has && !tint && to_byte(a) == 255 {
         if mode == 6 { return }
         if mode == 1 && plain { return set_solid(mut b, p) }
     }
@@ -75,6 +79,12 @@ priv fn set_ink(mut b: Blitter, st: Store, p: Paint, m: Matrix, area: Rect, look
         return end_flat(mut b, NO_COLOR, false, 1)
     }
     if !has {
+        if tint {
+            let q = tinted(mut b.pipe, st, p.color_filter, Color { a, ..p.color })
+            if mode == 3 && plain { return set_solid(mut b, Paint { color: q, ..p }) }
+            start_pipe(mut b)
+            return end_flat(mut b, Color { r: q.r * q.a, g: q.g * q.a, b: q.b * q.a, a: q.a }, q.a == 1.0, mode)
+        }
         start_pipe(mut b)
         return end_flat(mut b, Color { r: p.color.r * a, g: p.color.g * a, b: p.color.b * a, a }, a == 1.0, mode)
     }
@@ -84,13 +94,17 @@ priv fn set_ink(mut b: Blitter, st: Store, p: Paint, m: Matrix, area: Rect, look
         let alpha = st.images[look.image.id.to_u64() - 1].alpha
         start_pipe(mut b)
         put_image(mut b.pipe, st, look, i, area)
-        return end_pipe(mut b, p, a, alpha == OPAQUE && look.tx != TILE_DECAL && look.ty != TILE_DECAL)
+        return end_pipe(mut b, st, p, a, alpha == OPAQUE && look.tx != TILE_DECAL && look.ty != TILE_DECAL)
     }
     let s = st.shaders[id - 1]
     if s.kind == H_EMPTY { return }
     start_pipe(mut b)
     if s.kind == H_COLOR {
         let c = Color { r: s.color.r * s.color.a, g: s.color.g * s.color.a, b: s.color.b * s.color.a, a: s.color.a }
+        if tint {
+            put_stage(mut b.pipe.code, S_WILD_COLOR, [c.r, c.g, c.b, c.a])
+            return end_pipe(mut b, st, p, a, s.opaque)
+        }
         if a != 1.0 { c = Color { r: c.r * a, g: c.g * a, b: c.b * a, a: c.a * a } }
         return end_flat(mut b, c, false, mode)
     }
@@ -98,16 +112,16 @@ priv fn set_ink(mut b: Blitter, st: Store, p: Paint, m: Matrix, area: Rect, look
     put_stage(mut b.pipe.code, S_SEED, [])
     put_matrix(mut b.pipe.code, s.unit.concat(i))
     put_code(mut b.pipe.code, s.code)
-    end_pipe(mut b, p, a, s.opaque)
+    end_pipe(mut b, st, p, a, s.opaque)
 }
 /// An image pixel on pixel, for paints that need the pipeline.
-priv fn set_sprite(mut b: Blitter, l: Level, opaque: bool, p: Paint) -> bool {
+priv fn set_sprite(mut b: Blitter, st: Store, l: Level, opaque: bool, p: Paint) -> bool {
     b.kind = B_NONE
     if p.blend == 2 { return false }
     start_pipe(mut b)
     b.pipe.up = l
     put_sampler(mut b.pipe.code, S_LOAD, 0)
-    end_pipe(mut b, p, fpin(p.color.a, 0.0, 1.0), opaque)
+    end_pipe(mut b, st, p, fpin(p.color.a, 0.0, 1.0), opaque)
     true
 }
 priv fn start_pipe(mut b: Blitter) {
@@ -117,8 +131,14 @@ priv fn start_pipe(mut b: Blitter) {
     b.pipe.plain = false
 }
 /// After the stages of a shader.
-priv fn end_pipe(mut b: Blitter, p: Paint, a: f32, opaque: bool) {
+priv fn end_pipe(mut b: Blitter, st: Store, p: Paint, a: f32, opaque0: bool) {
+    let opaque = opaque0
     if a != 1.0 { put_stage(mut b.pipe.code, S_FADE, [a]) }
+    if has_tint(st, p.color_filter) {
+        let t = st.tints[p.color_filter.id.to_u64() - 1]
+        if opaque && a == 1.0 { put_code(mut b.pipe.code, t.opaque) } else { put_code(mut b.pipe.code, t.any) }
+        opaque = opaque && t.keeps
+    }
     if p.dither != 0 {
         put_stage(mut b.pipe.code, S_DITHER, [])
         b.pipe.dither = true

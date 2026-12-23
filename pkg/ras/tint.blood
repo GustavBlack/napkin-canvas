@@ -1,0 +1,95 @@
+/// Colour filters: `sk.ColorFilter`. Each is a piece of the raster pipeline, made once in two versions,
+/// for colours known to be opaque and for all others.
+namespace ras
+
+@derive(Copy, Eq, Show)
+pub struct ColorFilter { id: u32 }
+pub const NO_COLOR_FILTER: ColorFilter = ColorFilter { id: 0 }
+
+priv struct Tint {
+    any: Code
+    opaque: Code
+    /// Whether it leaves alpha as it was.
+    keeps: bool
+}
+priv fn keep_tint(mut st: Store, move t: Tint) -> ColorFilter {
+    st.tints.push(move t)
+    ColorFilter { id: st.tints.len().to_u32() }
+}
+priv fn has_tint(st: Store, f: ColorFilter) -> bool { f.id != 0 && f.id.to_u64() <= st.tints.len() }
+
+/// Twenty numbers, row by row: new red, green, blue and alpha from the old ones and 1, not
+/// premultiplied, from 0 to 1.
+pub fn Store.tint_matrix(mut st: Store, m: [f32]) -> ColorFilter {
+    if m.len() < 20 { return NO_COLOR_FILTER }
+    for i in 0..20u64 { if !finite(m[i]) { return NO_COLOR_FILTER } }
+    let keeps = fabs(m[15]) <= NEARLY_ZERO && fabs(m[16]) <= NEARLY_ZERO && fabs(m[17]) <= NEARLY_ZERO && fabs(m[18] - 1.0) <= NEARLY_ZERO && fabs(m[19]) <= NEARLY_ZERO
+    let t = Tint { any: new_code(), opaque: new_code(), keeps }
+    put_stage(mut t.any, S_UNPREMUL, [])
+    put_stage(mut t.any, S_MATRIX5, m[0..20])
+    put_stage(mut t.any, S_UNIT, [])
+    put_stage(mut t.any, S_PREMUL, [])
+    put_stage(mut t.opaque, S_MATRIX5, m[0..20])
+    put_stage(mut t.opaque, S_UNIT, [])
+    if !keeps { put_stage(mut t.opaque, S_PREMUL, []) }
+    keep_tint(mut st, move t)
+}
+/// What becomes of each of the 256 values of a channel.
+pub fn Store.tint_table(mut st: Store, a: [u8], r: [u8], g: [u8], b: [u8]) -> ColorFilter {
+    if a.len() < 256 || r.len() < 256 || g.len() < 256 || b.len() < 256 { return NO_COLOR_FILTER }
+    let k: Vec<f32> = Vec.with_capacity(1024)
+    for t in [r, g, b, a] { for i in 0..256u64 { k.push(t[i].to_f32() * (1.0 / 255.0)) } }
+    let t = Tint { any: new_code(), opaque: new_code(), keeps: false }
+    put_stage(mut t.any, S_UNPREMUL, [])
+    put_stage(mut t.any, S_TABLE, k)
+    put_stage(mut t.any, S_PREMUL, [])
+    put_stage(mut t.opaque, S_TABLE, k)
+    if a[255] != 255 { put_stage(mut t.opaque, S_PREMUL, []) }
+    keep_tint(mut st, move t)
+}
+/// Brightness becomes alpha, for masks.
+pub fn Store.tint_luma(mut st: Store) -> ColorFilter {
+    let t = Tint { any: new_code(), opaque: new_code(), keeps: false }
+    put_stage(mut t.any, S_LUMA, [])
+    put_stage(mut t.opaque, S_LUMA, [])
+    keep_tint(mut st, move t)
+}
+pub fn Store.tint_srgb_to_linear(mut st: Store) -> ColorFilter { tint_curve(mut st, SRGB_CURVE) }
+pub fn Store.tint_linear_to_srgb(mut st: Store) -> ColorFilter { tint_curve(mut st, SRGB_BACK) }
+priv fn tint_curve(mut st: Store, k: [f32]) -> ColorFilter {
+    let t = Tint { any: new_code(), opaque: new_code(), keeps: true }
+    put_stage(mut t.any, S_UNPREMUL, [])
+    put_stage(mut t.any, S_CURVE, k)
+    put_stage(mut t.any, S_PREMUL, [])
+    put_stage(mut t.opaque, S_CURVE, k)
+    keep_tint(mut st, move t)
+}
+/// `inner` first, then `outer`: `sk.ColorFilter.after`.
+pub fn Store.tint_after(mut st: Store, outer: ColorFilter, inner: ColorFilter) -> ColorFilter {
+    if !has_tint(st, outer) { return if has_tint(st, inner) { inner } else { NO_COLOR_FILTER } }
+    if !has_tint(st, inner) { return outer }
+    let t = Tint { any: new_code(), opaque: new_code(), keeps: false }
+    {
+        let i = st.tints[inner.id.to_u64() - 1]
+        let o = st.tints[outer.id.to_u64() - 1]
+        t.keeps = i.keeps && o.keeps
+        put_code(mut t.any, i.any)
+        put_code(mut t.any, o.any)
+        put_code(mut t.opaque, i.opaque)
+        if i.keeps { put_code(mut t.opaque, o.opaque) } else { put_code(mut t.opaque, o.any) }
+    }
+    keep_tint(mut st, move t)
+}
+/// One colour through a filter: SkColorFilter::filterColor4f
+priv fn tinted(mut p: Pipe, st: Store, f: ColorFilter, c: Color) -> Color {
+    let t = st.tints[f.id.to_u64() - 1]
+    p.code.ops.clear()
+    p.code.k.clear()
+    put_stage(mut p.code, S_WILD_COLOR, [c.r * c.a, c.g * c.a, c.b * c.a, c.a])
+    if c.a == 1.0 { put_code(mut p.code, t.opaque) } else { put_code(mut p.code, t.any) }
+    for i in 0..p.code.ops.len() { wide_stage(mut p.w, p.code.ops[i], p.code.k, 0, 0, 1) }
+    let a = fpin(std.simd.f32x8.lane(p.w.a[0], 0), 0.0, 1.0)
+    if a == 0.0 { return NO_COLOR }
+    let k = 1.0 / a
+    Color { r: std.simd.f32x8.lane(p.w.r[0], 0) * k, g: std.simd.f32x8.lane(p.w.g[0], 0) * k, b: std.simd.f32x8.lane(p.w.b[0], 0) * k, a }
+}

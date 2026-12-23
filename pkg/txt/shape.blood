@@ -26,6 +26,8 @@ priv struct Shaped {
     /// For a last character and for a first one.
     ends: Vec<Fix>
     starts: Vec<Fix>
+    /// What closing brackets can lose at the end of a line.
+    trims: Vec<Fix>
 }
 
 pub struct ShapeCache {
@@ -46,6 +48,11 @@ priv fn is_simple(script: u32) -> bool {
     script == S_LATN || script == S_COMMON || script == 0x4379726c || script == 0x4772656b || script == 0x48656272 || script == 0x41726d6e || script == 0x47656f72
 }
 
+/// Han, kana, Hangul, Bopomofo and Yi.
+priv fn breaks_everywhere(script: u32) -> bool {
+    script == 0x48616e69 || script == 0x48697261 || script == 0x4b616e61 || script == 0x48616e67 || script == 0x426f706f || script == 0x59696969
+}
+
 /// Splits every text item of `raw` into items of one face, script and level.
 priv fn itemize(mut f: Fonts, raw: Vec<Item>, looks: Vec<Look>, text: str, m: Marks) -> Vec<Item> needs { sk.Lib } {
     let out: Vec<Item> = Vec.with_capacity(raw.len() + 8)
@@ -53,6 +60,7 @@ priv fn itemize(mut f: Fonts, raw: Vec<Item>, looks: Vec<Look>, text: str, m: Ma
     let leveled = !m.levels.is_empty()
     for it in raw {
         let x = it
+        x.group = it.start
         if leveled && x.start.to_u64() < m.levels.len() { x.level = m.levels[x.start.to_u64()] }
         if !(it.kind is .Text) {
             out.push(x)
@@ -70,22 +78,31 @@ priv fn itemize(mut f: Fonts, raw: Vec<Item>, looks: Vec<Look>, text: str, m: Ma
         let start = i
         let script: u32 = 0
         x.inst = NONE
+        // Like Chrome, a font the system picks for one character goes on to draw the others of its
+        // script that the list lacks.
+        let pool: Vec<u32> = []
+        let bright = false
         while i < end {
             let j = i + 1
             while j < end && m.flags[j] & B_CLUSTER == 0 { j += 1 }
             let c = decode(b, i).0
+            let level = if leveled { m.levels[i] } else { 0 }
+            let sc = if m.scripts.is_empty() { 0 } else { m.scripts[i] }
+            let emoji = c >= 128 || j > i + 1
+            if emoji { emoji = wants_emoji(b, i, j) }
+            if emoji != bright || sc != script || level != x.level { pool.clear() }
+            bright = emoji
             let k = if c < 128 && j == i + 1 && plain {
                 look.inst
             } else {
-                cluster_inst(mut f, look, text, i, j, x.inst)
+                cluster_inst(mut f, look, text, i, j, x.inst, emoji, mut pool)
             }
-            let level = if leveled { m.levels[i] } else { 0 }
-            let sc = if m.scripts.is_empty() { 0 } else { m.scripts[i] }
             if i > start && (k != x.inst || level != x.level || sc != script) {
                 x.start = start.to_u32()
                 x.end = i.to_u32()
                 out.push(x)
                 start = i
+                if level != x.level { x.group = i.to_u32() }
             }
             x.inst = k
             x.level = level
@@ -106,45 +123,55 @@ priv fn is_ignorable(c: u32) -> bool {
     c == 0xad || c == 0x34f || c == 0x61c || (c >= 0x200b && c <= 0x200f) || (c >= 0x202a && c <= 0x202e) || (c >= 0x2060 && c <= 0x206f) || (c >= 0xfe00 && c <= 0xfe0f) || c == 0xfeff || (c >= 0xe0000 && c <= 0xe0fff) || c < 32
 }
 
-/// The instance for the cluster `text[i..j]`; `last` drew the one before.
-priv fn cluster_inst(mut f: Fonts, look: Look, text: str, i: u64, j: u64, last: u32) -> u32 needs { sk.Lib } {
+/// Whether a cluster is drawn in colour.
+priv fn wants_emoji(b: [u8], i: u64, j: u64) -> bool {
+    let d = decode(b, i)
+    let emoji = emoji_presentation(d.0)
+    let at = i + d.1
+    while at < j {
+        let e = decode(b, at)
+        if e.0 == 0xfe0f && is_emoji(d.0) { emoji = true }
+        if e.0 == 0xfe0e { emoji = false }
+        at += e.1
+    }
+    emoji
+}
+
+/// The instance for the cluster `text[i..j]`; `last` drew the one before. `pool` has the system's
+/// picks for the text so far.
+priv fn cluster_inst(mut f: Fonts, look: Look, text: str, i: u64, j: u64, last: u32, emoji: bool, mut pool: Vec<u32>) -> u32 needs { sk.Lib } {
     let b: [u8] = text
     let d = decode(b, i)
     let c = d.0
     if is_ignorable(c) && i + d.1 == j { return if last == NONE { look.inst } else { last } }
-    let emoji = emoji_presentation(c)
+    if emoji {
+        let k = emoji_inst(mut f, look.set)
+        if k != NONE && has_char(mut f, k, c) { return k }
+    }
     let more = false
     let at = i + d.1
     while at < j {
         let e = decode(b, at)
-        if e.0 == 0xfe0f && is_emoji(c) {
-            emoji = true
-        } else if e.0 == 0xfe0e {
-            emoji = false
-        } else if !is_ignorable(e.0) {
-            more = true
-        }
+        if !is_ignorable(e.0) { more = true }
         at += e.1
     }
-    let k = inst_for(mut f, look.set, c, emoji)
-    if !more || emoji || k == NONE || draws(mut f, k, text, i, j) { return k }
-    // The face lacks a mark: take the first that draws the whole cluster.
     let si = look.set.to_u64()
+    // The first with the character, for when no font draws all of the cluster.
+    let part = NONE
     let n: u64 = 0
     while n < f.cache.sets[si].insts.len() || grow(mut f, look.set) {
-        let o = f.cache.sets[si].insts[n]
-        if o != k && has_char(mut f, o, c) && draws(mut f, o, text, i, j) { return o }
+        let k = f.cache.sets[si].insts[n]
+        if has_char(mut f, k, c) {
+            if !more || draws(mut f, k, text, i, j) { return k }
+            if part == NONE { part = k }
+        }
         n += 1
     }
-    at = i + d.1
-    while at < j {
-        let e = decode(b, at)
-        if !is_ignorable(e.0) {
-            let o = inst_for(mut f, look.set, e.0, false)
-            if o != NONE && has_char(mut f, o, c) && draws(mut f, o, text, i, j) { return o }
-        }
-        at += e.1
-    }
+    for k in pool { if has_char(mut f, k, c) && (!more || draws(mut f, k, text, i, j)) { return k } }
+    let k = system_pick(mut f, look.set, c)
+    if k == NONE { return if part == NONE { look.inst } else { part } }
+    if more && part != NONE && !draws(mut f, k, text, i, j) { return part }
+    pool.push(k)
     k
 }
 priv fn draws(mut f: Fonts, inst: u32, text: str, i: u64, j: u64) -> bool needs { sk.Lib } {
@@ -171,6 +198,8 @@ priv fn shape(mut f: Fonts, inst: u32, look: Look, text: str, start: u64, end: u
     let part: view str = text[from..to]
     let h = mix_f(mix(i.face.key(), script.to_u64() * 2 + if rtl { 1 } else { 0 }), size)
     h = mix(h, look.features.to_u64() + (start - from) * 65536 + (to - end) * 16777216)
+    let han = has_han(text, start, end)
+    if han { h = mix(h, han_context(text, start, end)) }
     if i.web != NONE { for v in f.web[i.web.to_u64()].rule.features { h = mix_f(mix(h, v.tag.to_u64()), v.value) } }
     h = std.hash.wyhash(part, std.hash.wyhash(lang, h))
     if f.shapes.of.lookup(h) is .Some(k) {
@@ -185,11 +214,14 @@ priv fn shape(mut f: Fonts, inst: u32, look: Look, text: str, start: u64, end: u
     }
     for v in f.looks.features[look.features.to_u64()] { features.push(v) }
     let glyphs = i.face.shape(size, text, start, end, script, lang, rtl, features)
+    respace(mut glyphs, i.face, size, text, is_emoji_face(mut f.cache, i.face))
     if rtl { glyphs.reverse() }
-    for g in 0..glyphs.len() { glyphs[g].cluster -= start.to_u32() }
     let ends: Vec<Fix> = []
     let starts: Vec<Fix> = []
-    if is_simple(script) {
+    let trims: Vec<Fix> = []
+    if han { trim_han(mut glyphs, mut f, i.face, size, text, start, mut starts, mut trims) }
+    for g in 0..glyphs.len() { glyphs[g].cluster -= start.to_u32() }
+    if is_simple(script) && !han {
         let n = glyphs.len()
         for g in 1..n {
             // Only where the ASCII rules and most others end a line. Chrome keeps the kerning of a
@@ -210,14 +242,46 @@ priv fn shape(mut f: Fonts, inst: u32, look: Look, text: str, start: u64, end: u
             }
         }
     }
+    if breaks_everywhere(script) {
+        // Kana can be kerned, and a line may end after any of them.
+        for g in 1..glyphs.len() {
+            let c = decode(text, start + glyphs[g - 1].cluster.to_u64())
+            if glyphs[g].cluster != glyphs[g - 1].cluster + c.1.to_u32() || !(han_of(c.0) is .Other) { continue }
+            let own = nominal(mut f, i.face, size, c.0, features)
+            if own != glyphs[g - 1].ax { ends.push(Fix { byte: glyphs[g - 1].cluster, dx: own - glyphs[g - 1].ax }) }
+        }
+    }
     let k = f.shapes.list.len().to_u32()
     f.shapes.glyphs += glyphs.len() + 8
-    f.shapes.list.push(Shaped { text: part.to_owned(), glyphs, ends, starts })
+    f.shapes.list.push(Shaped { text: part.to_owned(), glyphs, ends, starts, trims })
     f.shapes.of.insert(h, k)
     k
 }
 
-priv fn breaks_after(c: u32) -> bool { c == '-' || c == '?' || c == 0xad || c == 0x2010 || c == 0x2013 || c == 0x2014 }
+/// Bitmap emoji as wide as CoreText makes them at small sizes, and the hyphens a face lacks.
+priv fn respace(mut glyphs: Vec<sk.Glyph>, face: sk.Face, size: f32, text: str, emoji: bool) needs { sk.Lib } {
+    let font = sk.Font { face, size, subpixel: 1 }
+    for i in 0..glyphs.len() {
+        if glyphs[i].id != 0 || !is_hyphen(decode(text, glyphs[i].cluster.to_u64()).0) { continue }
+        let id = face.glyph(0x2d).to_u16()
+        glyphs[i].id = id.to_u32()
+        glyphs[i].ax = font.widths([id])[0]
+    }
+    if !emoji { return }
+    let ids: Vec<u16> = Vec.from_fn(glyphs.len()) { i => glyphs[i].id.to_u16() }
+    let w = font.widths(ids)
+    for i in 0..glyphs.len() { if glyphs[i].ax != 0.0 { glyphs[i].ax = w[i] } }
+}
+
+/// Whether a run has full-width punctuation. Letters of other scripts are not worth a look.
+priv fn has_han(text: str, start: u64, end: u64) -> bool {
+    let b: [u8] = text
+    for i in start..end { if (b[i] == 0xe3 && b[i + 1] == 0x80) || (b[i] == 0xef && b[i + 1] >= 0xbc) { return true } }
+    false
+}
+
+/// Punctuation that a line may end after.
+priv fn breaks_after(c: u32) -> bool { if c < 128 { c > ' ' && !is_alnum(c) } else { c == 0xad || (c >= 0x2010 && c <= 0x205e) } }
 
 /// HarfBuzz splits the kerning of a `kern` table between both characters: the second one's share.
 priv fn second_kern(mut f: Fonts, face: sk.Face, size: f32, a: u32, b: u32, features: Vec<u32>) -> f32 needs { sk.Lib } {

@@ -792,7 +792,38 @@ NK SkImageFilter* nk_if_light(int32_t light, int32_t specular, const float* l, s
 
 // ---- typefaces
 
+// Whether the system has a family. Any other question about one that macOS offers for download, as
+// "Kaiti SC", starts that download and waits for it, maybe for ever.
+static bool has_family(const std::string& name) {
+#ifdef __APPLE__
+    static std::mutex lock;
+    static std::unordered_map<std::string, bool> known;
+    std::lock_guard<std::mutex> guard(lock);
+    if (name.empty() || known.count(name)) return true;
+    CFStringRef family = CFStringCreateWithBytes(nullptr, reinterpret_cast<const UInt8*>(name.data()), static_cast<CFIndex>(name.size()), kCFStringEncodingUTF8, false);
+    if (!family) return false;
+    const void* keys[2] = {kCTFontFamilyNameAttribute, kCTFontEnabledAttribute};
+    const void* values[2] = {family, kCFBooleanTrue};
+    CFDictionaryRef wanted = CFDictionaryCreate(nullptr, keys, values, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFSetRef all = CFSetCreate(nullptr, keys, 2, &kCFTypeSetCallBacks);
+    CTFontDescriptorRef like = CTFontDescriptorCreateWithAttributes(wanted);
+    CFArrayRef found = CTFontDescriptorCreateMatchingFontDescriptors(like, all);
+    bool yes = found && CFArrayGetCount(found) > 0;
+    if (found) CFRelease(found);
+    CFRelease(like);
+    CFRelease(all);
+    CFRelease(wanted);
+    CFRelease(family);
+    // One that is missing may be installed later.
+    if (yes) known[name] = true;
+    return yes;
+#else
+    return true;
+#endif
+}
+
 NK Face* nk_face_match(const char* family, size_t n, int32_t weight, int32_t width, int32_t slant) {
+    if (!has_family(std::string(family, n))) return nullptr;
     return intern(mgr()->matchFamilyStyle(std::string(family, n).c_str(), SkFontStyle(weight, width, static_cast<SkFontStyle::Slant>(slant))));
 }
 NK Face* nk_face_default(int32_t weight, int32_t width, int32_t slant) {
@@ -802,6 +833,7 @@ NK Face* nk_face_for_char(const char* family, size_t nf, int32_t weight, int32_t
                           const char* lang, size_t nl, int32_t cp) {
     std::string fam(family, nf), lg(lang, nl);
     const char* langs[1] = {lg.c_str()};
+    if (!has_family(fam)) nf = 0;
     return intern(mgr()->matchFamilyStyleCharacter(nf ? fam.c_str() : nullptr,
                                                    SkFontStyle(weight, width, static_cast<SkFontStyle::Slant>(slant)),
                                                    langs, nl ? 1 : 0, cp));
@@ -862,6 +894,7 @@ NK int64_t nk_family_name(int32_t i) {
 }
 // weight, width, slant per style
 NK int64_t nk_family_styles(const char* family, size_t n) {
+    if (!has_family(std::string(family, n))) return give(nullptr, 0);
     auto set = mgr()->matchFamily(std::string(family, n).c_str());
     std::vector<int32_t> v;
     for (int i = 0; set && i < set->count(); i++) {

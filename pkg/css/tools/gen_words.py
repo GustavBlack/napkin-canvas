@@ -53,7 +53,7 @@ url src var env attr counter counters symbols string type raw-string
 linear-gradient radial-gradient conic-gradient repeating-linear-gradient repeating-radial-gradient repeating-conic-gradient
 -webkit-linear-gradient -webkit-radial-gradient -webkit-repeating-linear-gradient -webkit-repeating-radial-gradient -webkit-gradient linear radial color-stop
 image-set -webkit-image-set image cross-fade element
-rgb rgba hsla color-mix light-dark r g b h s l w c a x y z
+rgb rgba hsla color-mix light-dark contrast-color r g b h s l w c a x y z
 calc min max clamp mod rem sin cos tan asin acos atan atan2 pow sqrt hypot log exp abs sign up down nearest to-zero e pi infinity -infinity nan calc-size progress size -webkit-calc
 px em ex ch cap ic lh rlh rex rch rcap ric vw vh vi vb vmin vmax svw svh svi svb svmin svmax lvw lvh lvi lvb lvmin lvmax dvw dvh dvi dvb dvmin dvmax cqw cqh cqi cqb cqmin cqmax
 cm mm q in pt pc deg grad rad turn ms hz khz dpi dpcm dppx fr
@@ -66,7 +66,7 @@ width height aspect-ratio device-width device-height device-aspect-ratio orienta
 prefers-color-scheme prefers-reduced-motion prefers-reduced-transparency prefers-contrast prefers-reduced-data no-preference reduce more less custom forced-colors active inverted-colors inverted
 hover pointer any-hover any-pointer coarse fine color-index monochrome color-gamut dynamic-range video-dynamic-range high standard scripting enabled initial-only update fast slow overflow-block overflow-inline paged optional-paged display-mode fullscreen standalone minimal-ui browser p3 scan interlace progressive -webkit-transform-3d
 min-width max-width min-height max-height min-aspect-ratio max-aspect-ratio min-resolution max-resolution min-color max-color min-device-width max-device-width min-device-height max-device-height min-color-index max-color-index min-monochrome max-monochrome
-not and or layer supports selector font-tech font-format
+not and or layer supports selector font-tech font-format at-rule
 media import container font-face property page keyframes -webkit-keyframes -moz-keyframes -o-keyframes counter-style charset namespace scope starting-style font-feature-values font-palette-values view-transition position-try
 squircle scoop notch superellipse from-image preserve-3d flat vline hline line curve arc ccw cw move of by with large small margin-box origin close ray sides reverse
 butt bevel miter miter-clip arcs context-fill context-stroke non-scaling-stroke linearrgb

@@ -550,11 +550,16 @@ priv fn run_of(mut out: Vec<u16>, from: u16, n: u16) {
     }
 }
 
-/// True when the window has a function that is replaced before parsing.
-priv fn has_reference(d: Db) -> bool {
+/// A function that is replaced before parsing.
+@inline
+priv fn is_reference(t: Tok) -> bool {
+    t.kind == .Function && (t.word is .Var | .Env | .Attr)
+}
+/// True when the window has a reference. A plain `attr(name)` in `content` is looked up there.
+priv fn has_reference(d: Db, in_content: bool) -> bool {
     for i in d.at..d.end {
         let t = d.toks[i.to_u64()]
-        if t.kind == .Function && (t.word is .Var | .Env) {
+        if is_reference(t) && !(in_content && t.word == .Attr && t.skip == 2) {
             return true
         }
     }
@@ -564,10 +569,11 @@ priv fn has_reference(d: Db) -> bool {
 /// Parses the window as the value of `p` and appends its declarations. The first `!important` is
 /// the caller's.
 priv fn declare(mut d: Db, p: u16, important: bool) fails { Bad } {
-    if has_reference(d) {
-        check_references(d)?
+    if has_reference(d, p == P_CONTENT) {
+        check_value(d)?
+        check_references(mut d)?
         let i = d.pending.len().to_u32()
-        d.pending.push(Pending { prop: p, from: d.at, to: d.end, base: d.base, memo_env: NONE, memo_from: 0, memo_to: 0 })
+        d.pending.push(Pending { prop: p, from: d.at, to: d.end, base: d.base, memo_env: NONE, memo_attrs: 0, memo_from: 0, memo_to: 0 })
         push_all(mut d, p, .Pending(i), important)
         if p == P_DIRECTION {
             d.any_direction = true
@@ -604,20 +610,105 @@ priv fn push_all(mut d: Db, p: u16, v: V, important: bool) {
         d.decls.push(Decl { prop: x, important, v })
     }
 }
-/// `var()` must hold a custom property name, then nothing or a comma.
-priv fn check_references(d: Db) fails { Bad } {
-    for i in d.at..d.end {
+/// `<declaration-value>`: nothing broken, no closer without its opener, no `;` or `!` outside of
+/// brackets.
+priv fn check_value(d: Db) fails { Bad } {
+    let i = d.at
+    // Where the innermost bracket that is open closes.
+    let open: Vec<u32> = []
+    while i < d.end {
         let t = d.toks[i.to_u64()]
-        if t.kind is .BadStr | .BadUrl {
-            fail Bad {}
-        }
-        if t.kind == .Function && t.word == .Var {
-            let n = d.toks[(i + 1).to_u64()]
-            if t.skip < 2 || n.kind != .Ident || !is_custom_name(tok_text(d, n)) || (t.skip > 2 && d.toks[(i + 2).to_u64()].kind != .Comma) {
+        match t.kind {
+            .BadStr | .BadUrl => fail Bad {}
+            .Function | .Open => open.push(i + t.skip)
+            .Close => {
+                if open.len() == 0 || open[open.len() - 1] != i {
+                    fail Bad {}
+                }
+                let _ = open.try_pop()
+            }
+            _ => if open.len() == 0 && (t.kind == .Semi || is_delim(t, '!')) {
                 fail Bad {}
             }
         }
+        i += 1
     }
+}
+/// `var()` must hold a custom property name and `attr()` a name and perhaps a type; then nothing or
+/// a comma and what to use instead.
+priv fn check_references(mut d: Db) fails { Bad } {
+    for i in d.at..d.end {
+        let t = d.toks[i.to_u64()]
+        if !is_reference(t) {
+            continue
+        }
+        let old = (d.at, d.end)
+        d.at = i + 1
+        d.end = std.num.min(i + t.skip, old.1)
+        let ok = reference_ok(mut d, t.word)
+        d.at = old.0
+        d.end = old.1
+        if !ok {
+            fail Bad {}
+        }
+    }
+}
+priv fn reference_ok(mut d: Db, f: W) -> bool {
+    let n = peek(d)
+    if f == .Attr {
+        if attr_name(mut d) is .None {
+            return false
+        }
+        if !done(d) && peek(d).kind != .Comma {
+            let k = peek(d)
+            if !(k.kind is .Ident | .Function || is_delim(k, '%')) || (k.kind == .Function && k.word != .Type) {
+                return false
+            }
+            step(mut d)
+        }
+    } else {
+        if n.kind != .Ident || (f == .Var && !is_custom_name(tok_text(d, n))) {
+            return false
+        }
+        while !done(d) && peek(d).kind != .Comma && (f == .Env || peek(d).kind == .Eof) {
+            step(mut d)
+        }
+        if f == .Var {
+            d.at += 1
+        }
+    }
+    if done(d) {
+        return true
+    }
+    if !eat_comma(mut d) {
+        return false
+    }
+    (try check_value(d)) is .Ok(_)
+}
+/// The name in `attr()`, as written; attributes of a namespace are never found.
+priv fn attr_name(mut d: Db) -> Option<u32> {
+    let bar = is_delim(peek(d), '|')
+    if bar {
+        d.at += 1
+    }
+    let n = peek(d)
+    if n.kind != .Ident {
+        return .None
+    }
+    d.at += 1
+    let name = intern_tok(mut d, n)
+    if !bar && is_delim(peek(d), '|') {
+        let m = peek_at(d, 1)
+        if m.kind != .Ident {
+            return .None
+        }
+        d.at += 2
+        name = intern(mut d, b"")
+    }
+    if !d.attr_names.contains(name) {
+        d.attr_names.push(name)
+    }
+    .Some(name)
 }
 priv fn is_custom_name(s: [u8]) -> bool {
     s.len() > 2 && s[0] == '-' && s[1] == '-'
@@ -645,15 +736,11 @@ priv fn declaration(mut d: Db) fails { Bad } {
     d.at += 2
     let important = take_important(mut d)
     if is_custom_name(tok_text(d, n)) {
-        for i in d.at..d.end {
-            if d.toks[i.to_u64()].kind is .BadStr | .BadUrl {
-                fail Bad {}
-            }
-        }
-        check_references(d)?
+        check_value(d)?
+        check_references(mut d)?
         let w = kw_here(d)
         let name = intern_tok(mut d, n)
-        let c = Custom { name, from: d.at, to: d.end, wide: if is_wide(w) && d.at + 1 == d.end { w } else { .Nil }, has_var: has_reference(d) }
+        let c = Custom { name, from: d.at, to: d.end, wide: if is_wide(w) && d.at + 1 == d.end { w } else { .Nil }, has_var: has_reference(d, false) }
         d.customs.push(c)
         d.decls.push(Decl { prop: P_CUSTOM, important, v: .Custom(d.customs.len().to_u32() - 1) })
         return

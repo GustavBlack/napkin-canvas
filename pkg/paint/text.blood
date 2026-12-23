@@ -101,7 +101,7 @@ priv struct Applied {
 priv fn add_decoration(cx: Cx, b: layout.Box, mut out: Vec<Applied>) {
     if b.anonymous { return }
     let d = cx.s.all[b.style.to_u64()].decoration
-    if (d.underline || d.overline || d.line_through) && d.color.a > 0.0 { out.push(Applied { d, style: b.style }) }
+    if d.underline || d.overline || d.line_through { out.push(Applied { d, style: b.style }) }
 }
 
 /// Decorations that reach the lines of a box from itself and the blocks around it, outermost first.
@@ -170,7 +170,8 @@ priv fn text_pass(cx: Cx, c: sk.Canvas, p: txt.Paragraph, from: u64, to: u64, li
         fill = sk.Paint { blur: sh.blur / 2.0, ..sk.Paint.fill(sk_color(sh.color)) }
         stroke = sk.Paint { style: sk.STROKE, width: ts.stroke_width, ..fill }
     }
-    for a in lines { under_text(cx, c, p, from, to, a, ox, oy, shadow) }
+    // Lines in no colour still count in a mask, and have a shadow.
+    for a in lines { if shadow.is_some() || a.d.color.a > 0.0 { under_text(cx, c, p, from, to, a, ox, oy, shadow) } }
     if fill.color.a > 0.0 {
         for i in from..to { draw_run(cx, c, p, p.runs[i], ox, oy, fill) }
     }
@@ -178,7 +179,7 @@ priv fn text_pass(cx: Cx, c: sk.Canvas, p: txt.Paragraph, from: u64, to: u64, li
         for i in from..to { draw_run(cx, c, p, p.runs[i], ox, oy, stroke) }
     }
     for a in lines {
-        if a.d.line_through { decoration_line(cx, c, p, from, to, a, .Through, ox, oy, shadow) }
+        if a.d.line_through && (shadow.is_some() || a.d.color.a > 0.0) { decoration_line(cx, c, p, from, to, a, .Through, ox, oy, shadow) }
     }
 }
 
@@ -187,36 +188,47 @@ priv fn under_text(cx: Cx, c: sk.Canvas, p: txt.Paragraph, from: u64, to: u64, a
     if a.d.overline { decoration_line(cx, c, p, from, to, a, .Over, ox, oy, shadow) }
 }
 
-/// Every glyph under a box in one paint: the mask of `background-clip: text`.
-priv fn text_shapes(cx: Cx, c: sk.Canvas, id: u32, paint: sk.Paint) needs { sk.Lib } {
+/// All text under a box: in one paint, or with `paint` left out in black and with its decorations.
+priv fn text_shapes(cx: Cx, c: sk.Canvas, id: u32, paint: Option<sk.Paint>) needs { sk.Lib } {
     let b = box_of(cx, id)
-    if b.kind == .Inline {
-        let host = lines_of(cx.l, id)
-        if host == layout.NONE { return }
+    let host = if b.kind == .Inline { lines_of(cx.l, id) } else if b.text == layout.NONE { layout.NONE } else { id }
+    if host != layout.NONE {
         let h = box_of(cx, host)
         let (ox, oy) = text_origin(h)
         let para = cx.l.text[h.text.to_u64()]
-        for r in para.runs {
-            let own = owner_of(para, r)
-            if own != layout.NONE && is_around(cx.l, id, own) { shape_run(cx, c, para, r, ox, oy, paint) }
+        let owners: Vec<u32> = []
+        for r in para.runs { owners.push(owner_of(para, r)) }
+        let lines: Vec<Applied> = []
+        if paint.is_none() { block_decorations(cx, host, mut lines) }
+        let i: u64 = 0
+        while i < para.runs.len() {
+            let end = same_text(para, i, owners)
+            let own = owners[i]
+            if host == id || (own != layout.NONE && is_around(cx.l, id, own)) {
+                if paint is .Some(p) {
+                    for k in i..end { shape_run(cx, c, para, para.runs[k], ox, oy, p) }
+                } else if cx.s.all[para.runs[i].style.to_u64()].text.visibility == .Visible {
+                    let all = lines.clone()
+                    inline_decorations(cx, own, mut all)
+                    text_pass(cx, c, para, i, end, all, ox, oy, .Some(MASK_INK))
+                }
+            }
+            i = end
         }
-        for k in b.children {
-            if box_of(cx, k).kind != .Inline { text_shapes(cx, c, k, paint) }
-        }
-        return
-    }
-    if b.text != layout.NONE {
-        let (ox, oy) = text_origin(b)
-        let para = cx.l.text[b.text.to_u64()]
-        for r in para.runs { shape_run(cx, c, para, r, ox, oy, paint) }
     }
     shapes_below(cx, c, id, paint)
 }
-priv fn shapes_below(cx: Cx, c: sk.Canvas, id: u32, paint: sk.Paint) needs { sk.Lib } {
+priv const MASK_INK: css.TextShadow = css.TextShadow { dx: 0.0, dy: 0.0, blur: 0.0, color: css.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 } }
+
+priv fn shapes_below(cx: Cx, c: sk.Canvas, id: u32, paint: Option<sk.Paint>) needs { sk.Lib } {
     for k in box_of(cx, id).children {
         if box_of(cx, k).kind == .Inline {
             shapes_below(cx, c, k, paint)
-        } else if !is_item(cx.s, cx.l, k) {
+        } else if is_moved_box(cx.s, cx.l, k) {
+            let _ = c.save()
+            if go_to(c, own_solid(cx.s, cx.l, k) ?? SOLID) { text_shapes(cx, c, k, paint) }
+            c.restore()
+        } else {
             text_shapes(cx, c, k, paint)
         }
     }
@@ -228,16 +240,47 @@ priv fn shape_run(cx: Cx, c: sk.Canvas, p: txt.Paragraph, r: txt.Run, ox: f32, o
     if ts.stroke_width > 0.0 { draw_run(cx, c, p, r, ox, oy, sk.Paint { style: sk.STROKE, width: ts.stroke_width, ..paint }) }
 }
 
-/// Backgrounds of an element some of whose layers show through its text only.
-priv fn text_background(cx: Cx, c: sk.Canvas, mut fonts: txt.Fonts, id: u32, st: css.Style, place: Frame, cut: Frame) needs { sk.Lib } {
+/// Whether text under a box has lines through, over or under it.
+priv fn has_lines(cx: Cx, id: u32) -> bool {
+    let all: Vec<Applied> = []
+    if box_of(cx, id).kind == .Inline { inline_decorations(cx, id, mut all) } else { block_decorations(cx, id, mut all) }
+    !all.is_empty() || lines_below(cx, id)
+}
+priv fn lines_below(cx: Cx, id: u32) -> bool {
+    for k in box_of(cx, id).children {
+        let all: Vec<Applied> = []
+        add_decoration(cx, box_of(cx, k), mut all)
+        if !all.is_empty() || lines_below(cx, k) { return true }
+    }
+    false
+}
+
+/// Areas that are not a shape but what is drawn there.
+priv fn is_drawn_area(a: css.Area) -> bool { a == .Text || a == .BorderArea || a == .BorderText }
+
+/// Backgrounds of an element some of whose layers show through its text or under its border only.
+priv fn cut_background(cx: Cx, c: sk.Canvas, mut fonts: txt.Fonts, id: u32, st: css.Style, place: Frame, cut: Frame) needs { sk.Lib } {
+    let lined = has_lines(cx, id)
+    let clip = frame_rect(cut)
+    let whole = area_shape(cut, .Border)
+    let blended = false
+    for l in st.backgrounds {
+        if l.blend != .Normal { blended = true }
+    }
+    if blended { c.save_layer_in(clip.x, clip.y, clip.w, clip.h, sk.Paint.alpha(1.0), sk.NO_FILTER) }
     if st.background.a > 0.0 {
-        if st.background_clip == .Text {
+        let paint = sk.Paint.fill(sk_color(st.background))
+        if !is_drawn_area(st.background_clip) {
+            fill_shape(c, area_shape(cut, st.background_clip), paint)
+        } else if st.background_clip == .Text && !lined {
             let _ = c.save()
-            clip_shape(c, area_shape(cut, .Border))
-            text_shapes(cx, c, id, sk.Paint.fill(sk_color(st.background)))
+            clip_shape(c, whole)
+            text_shapes(cx, c, id, .Some(paint))
             c.restore()
         } else {
-            fill_shape(c, area_shape(cut, st.background_clip), sk.Paint.fill(sk_color(st.background)))
+            let depth = open_area(c, st, st.background_clip, cut, sk.SRC_OVER)
+            fill_shape(c, whole, paint)
+            close_area(cx, c, id, st, st.background_clip, cut, depth)
         }
     }
     let i = st.backgrounds.len()
@@ -245,36 +288,70 @@ priv fn text_background(cx: Cx, c: sk.Canvas, mut fonts: txt.Fonts, id: u32, st:
         i -= 1
         let l = st.backgrounds[i]
         if l.image is .None { continue }
-        let origin = if l.fixed && !is_moved(cx, id) {
-            layout.Rect { x: 0.0, y: 0.0, w: cx.o.width, h: cx.o.height }
-        } else {
-            area_rect(place, l.origin)
-        }
-        let shape = area_shape(cut, l.clip)
-        if l.clip != .Text {
-            draw_layer(cx, c, mut fonts, st, l, origin, shape, blend_of(l.blend))
+        let origin = layer_origin(cx, id, l, place)
+        if !is_drawn_area(l.clip) {
+            draw_layer(cx, c, mut fonts, st, l, origin, area_shape(cut, l.clip), blend_of(l.blend))
             continue
         }
-        let clip = frame_rect(cut)
         // One gradient over the whole box: the glyphs are filled with it, and stay text in a PDF.
         if l.image is .Gradient(g) {
-            if place_tiles(cx, l, origin, clip) is .Some(t) {
+            if l.clip == .Text && !lined && place_tiles(cx, st.upright, l, origin, clip) is .Some(t) {
                 if t.nx == 1 && t.ny == 1 && covers(t, clip) {
                     let _ = c.save()
-                    clip_shape(c, shape)
-                    text_shapes(cx, c, id, ink_paint(gradient_ink(cx.s, g, t.x, t.y, t.w, t.h), blend_of(l.blend)))
+                    clip_shape(c, whole)
+                    text_shapes(cx, c, id, .Some(ink_paint(gradient_ink(cx.s, g, t.x, t.y, t.w, t.h), blend_of(l.blend))))
                     c.restore()
                     continue
                 }
             }
         }
-        c.save_layer_in(clip.x, clip.y, clip.w, clip.h, sk.Paint { blend: blend_of(l.blend), ..sk.Paint.alpha(1.0) }, sk.NO_FILTER)
-        draw_layer(cx, c, mut fonts, st, l, origin, shape, sk.SRC_OVER)
-        c.save_layer_in(clip.x, clip.y, clip.w, clip.h, sk.Paint { blend: sk.DST_IN, ..sk.Paint.alpha(1.0) }, sk.NO_FILTER)
-        text_shapes(cx, c, id, sk.Paint.fill(sk.BLACK))
-        c.restore()
-        c.restore()
+        let depth = open_area(c, st, l.clip, cut, blend_of(l.blend))
+        draw_layer(cx, c, mut fonts, st, l, origin, whole, if depth.1 { sk.SRC_OVER } else { blend_of(l.blend) })
+        close_area(cx, c, id, st, l.clip, cut, depth)
     }
+    if blended { c.restore() }
+}
+
+/// All sides solid: the border is a ring.
+priv fn has_plain_border(st: css.Style, f: Frame) -> bool {
+    for i in 0..4 {
+        if f.border[i] > 0.0 && st.border[i].style != .Solid { return false }
+    }
+    true
+}
+
+/// Whatever is drawn until `close_area` shows in that area only. Returns the depth to go back to, and
+/// whether there is a layer, which takes the blend mode.
+priv fn open_area(c: sk.Canvas, st: css.Style, a: css.Area, f: Frame, blend: i32) -> (i32, bool) needs { sk.Lib } {
+    let depth = c.save()
+    if a == .BorderArea && has_plain_border(st, f) {
+        clip_shape(c, area_shape(f, .Border))
+        clip_out(c, area_shape(f, .Padding))
+        return (depth, false)
+    }
+    let r = frame_rect(f)
+    c.save_layer_in(r.x, r.y, r.w, r.h, sk.Paint { blend, ..sk.Paint.alpha(1.0) }, sk.NO_FILTER)
+    (depth, true)
+}
+priv fn close_area(cx: Cx, c: sk.Canvas, id: u32, st: css.Style, a: css.Area, f: Frame, depth: (i32, bool)) needs { sk.Lib } {
+    if depth.1 {
+        let r = frame_rect(f)
+        c.save_layer_in(r.x, r.y, r.w, r.h, sk.Paint { blend: sk.DST_IN, ..sk.Paint.alpha(1.0) }, sk.NO_FILTER)
+        if a != .BorderArea { text_shapes(cx, c, id, .None) }
+        if a != .Text {
+            let e = st.border
+            for i in 0..4 {
+                e[i].color = MASK_INK.color
+                // Light and dark shades are no part of the area.
+                e[i].style = match e[i].style {
+                    .Groove | .Ridge | .Inset | .Outset => .Solid
+                    _ => e[i].style
+                }
+            }
+            draw_sides(c, e, f)
+        }
+    }
+    c.restore_to(depth.0)
 }
 
 priv fn covers(t: Tiles, clip: layout.Rect) -> bool {

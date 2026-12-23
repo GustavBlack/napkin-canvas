@@ -45,10 +45,11 @@ priv fn set_font(mut e: Eng, mut s: Style, mut x: Aux, p: u16, v: V, parent: Tex
             }
         }
         P_FONT_STYLE => {
+            s.text.slope = if v is .Deg(a) { a } else { 14.0 }
             s.text.slant = match kw_of(v) {
                 .Italic => .Italic
                 .Oblique => .Oblique
-                _ => .Normal
+                _ => if v is .Deg(_) { .Oblique } else { .Normal }
             }
         }
         P_FONT_STRETCH => { s.text.stretch = plain(v) }
@@ -223,8 +224,16 @@ priv fn set_prop(mut e: Eng, mut s: Style, mut x: Aux, p: u16, v: V) {
     let w = kw_of(v)
     let cur = s.text.color
     match p {
-        P_LETTER_SPACING => { s.text.letter_spacing = spacing_px(mut e, v, s.text) }
-        P_WORD_SPACING => { s.text.word_spacing = spacing_px(mut e, v, s.text) }
+        P_LETTER_SPACING => {
+            let x = spacing(mut e, v, s.text)
+            s.text.letter_spacing = x.0
+            s.text.letter_share = x.1
+        }
+        P_WORD_SPACING => {
+            let x = spacing(mut e, v, s.text)
+            s.text.word_spacing = x.0
+            s.text.word_share = x.1
+        }
         P_TEXT_ALIGN => {
             if !(w is .MatchParent | .WebkitMatchParent) {
                 s.text.align_blocks = w is .WebkitLeft | .WebkitRight | .WebkitCenter
@@ -251,14 +260,23 @@ priv fn set_prop(mut e: Eng, mut s: Style, mut x: Aux, p: u16, v: V) {
                 _ => .None
             }
         }
-        P_TEXT_INDENT => { s.text.indent = len(mut e, v, s.text) }
+        P_TEXT_INDENT => {
+            s.text.indent = len(mut e, item(e.d, v, 0), s.text)
+            s.text.indent_hanging = !(item(e.d, v, 1) is .Nil)
+            s.text.indent_each = !(item(e.d, v, 2) is .Nil)
+        }
         P_TEXT_TRANSFORM => {
             s.text.transform = .None
+            s.text.full_width = false
+            s.text.full_kana = false
             for i in 0..count(v) {
                 match kw_of(item(e.d, v, i)) {
                     .Uppercase => { s.text.transform = .Uppercase }
                     .Lowercase => { s.text.transform = .Lowercase }
                     .Capitalize => { s.text.transform = .Capitalize }
+                    .MathAuto => { s.text.transform = .MathAuto }
+                    .FullWidth => { s.text.full_width = true }
+                    .FullSizeKana => { s.text.full_kana = true }
                     _ => {}
                 }
             }
@@ -353,6 +371,7 @@ priv fn set_prop(mut e: Eng, mut s: Style, mut x: Aux, p: u16, v: V) {
         }
         P_TEXT_UNDERLINE_OFFSET => { s.decoration.offset = em_len(mut e, v, s.text) }
         P_TEXT_DECORATION_SKIP_INK => { s.decoration.skip_ink = w != .None }
+        P_LINE_BREAK | P_HYPHENS | P_HYPHENATE_CHARACTER | P_TEXT_EMPHASIS_STYLE | P_TEXT_EMPHASIS_COLOR | P_TEXT_EMPHASIS_POSITION | P_TEXT_UNDERLINE_POSITION | P_TEXT_BOX_EDGE | P_TEXT_BOX_TRIM | P_FONT_SIZE_ADJUST | P_FONT_PALETTE | P_FONT_SYNTHESIS_WEIGHT | P_FONT_SYNTHESIS_STYLE | P_FONT_SYNTHESIS_SMALL_CAPS | P_FONT_VARIANT_EMOJI | P_TEXT_AUTOSPACE | P_TEXT_SPACING_TRIM | P_TEXT_JUSTIFY | P_UNICODE_BIDI | P_TEXT_DECORATION_INSET => set_marks(mut e, mut s, p, v)
         P_DISPLAY => set_display(mut s, w)
         P_POSITION => {
             s.position = match w {
@@ -522,11 +541,11 @@ priv fn set_prop(mut e: Eng, mut s: Style, mut x: Aux, p: u16, v: V) {
             let bits = plain(v).to_u32()
             s.isolate = s.isolate || bits & 1 != 0
             s.holds_all = bits & 2 != 0
+            s.moves = bits & 4 != 0
         }
-        P_CONTAIN => {
-            let bits = plain(v).to_u32()
-            s.contain = Contain { size: bits & 1 != 0, inline_size: bits & 3 != 0, layout: bits & 4 != 0, paint: bits & 8 != 0, style: bits & 16 != 0 }
-        }
+        P_CONTAIN => { s.contain = plain(v).to_u8() }
+        P_CONTENT_VISIBILITY => { x.shown = w }
+        P_CONTAIN_INTRINSIC_WIDTH | P_CONTAIN_INTRINSIC_HEIGHT => { s.intrinsic[(p - P_CONTAIN_INTRINSIC_WIDTH).to_u64()] = std.f32.max(px(mut e, v, s.text), 0.0) }
         P_FILTER => { s.filters = filters_of(mut e, v, s.text) }
         P_BACKDROP_FILTER => { s.backdrop = filters_of(mut e, v, s.text) }
         P_TRANSFORM_ORIGIN => {
@@ -539,7 +558,7 @@ priv fn set_prop(mut e: Eng, mut s: Style, mut x: Aux, p: u16, v: V) {
         P_CLIP_PATH => {
             let a = item(e.d, v, 0)
             s.clip_path = shape_of(mut e, a, s.text)
-            s.clip_box = area_of(kw_of(item(e.d, v, 1)))
+            s.clip_box = if w == .None { .NoClip } else { area_of(kw_of(item(e.d, v, 1))) }
         }
         P_TEXT_DECORATION_LINE => {
             s.decoration.underline = false
@@ -610,8 +629,17 @@ priv fn shadow_bit(i: u32) -> u32 {
 }
 
 /// `letter-spacing` and the like, whose percentages are of the font size.
-priv fn spacing_px(mut e: Eng, v: V, tx: TextStyle) -> f32 {
-    em_len(mut e, v, tx) ?? 0.0
+/// px, and a share of the font size that descendants resolve against their own.
+priv fn spacing(mut e: Eng, v: V, tx: TextStyle) -> (f32, f32) {
+    match len(mut e, v, tx) {
+        .Px(n) => (n, 0.0)
+        .Pct(k) => (0.0, k)
+        .Calc(i) => {
+            let px = run_calc(e.out.calcs[i.to_u64()], 0.0)
+            (px, (run_calc(e.out.calcs[i.to_u64()], 1000.0) - px) / 1000.0)
+        }
+        _ => (0.0, 0.0)
+    }
 }
 priv fn em_len(mut e: Eng, v: V, tx: TextStyle) -> Option<f32> {
     match len(mut e, v, tx) {

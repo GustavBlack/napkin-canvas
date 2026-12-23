@@ -70,6 +70,9 @@ priv fn sources(t: dom.Tree, s: css.Styles, src: Src) -> Vec<Src> {
 }
 
 priv fn add_sources(t: dom.Tree, s: css.Styles, src: Src, mut out: Vec<Src>) {
+    if s.all[src.style.to_u64()].skipped {
+        return
+    }
     if src.pseudo != .None {
         match s.all[src.style.to_u64()].content {
             .Some(items) => {
@@ -111,15 +114,25 @@ priv fn add_sources(t: dom.Tree, s: css.Styles, src: Src, mut out: Vec<Src>) {
 priv fn add_elem(t: dom.Tree, s: css.Styles, src: Src, mut out: Vec<Src>) {
     match s.all[src.style.to_u64()].outside {
         .None => {}
-        .Contents => if !is_replaced(t, src) { add_sources(t, s, src, mut out) }
+        .Contents => if !is_replaced(t, s, src) { add_sources(t, s, src, mut out) }
         _ => out.push(src)
     }
 }
 
-priv fn is_replaced(t: dom.Tree, src: Src) -> bool {
+/// `content` puts an image in the place of an element.
+priv fn shows_image(s: css.Styles, src: Src) -> bool {
+    if src.pseudo != .None || src.kind != .Elem { return false }
+    match s.all[src.style.to_u64()].content {
+        .Some(items) => items.len() == 1 && items[0] is .Image(_)
+        .None => false
+    }
+}
+
+priv fn is_replaced(t: dom.Tree, s: css.Styles, src: Src) -> bool {
     if src.pseudo != .None || src.kind != .Elem {
         return false
     }
+    if shows_image(s, src) { return true }
     let n = src.node.to_u64()
     if t.nodes[n].ns == .Svg {
         return t.nodes[n].tag == "svg"
@@ -142,7 +155,7 @@ priv fn table_part(o: css.Outside) -> bool {
 
 @inline
 priv fn is_span(t: dom.Tree, s: css.Styles, src: Src) -> bool {
-    s.all[src.style.to_u64()].outside is .Inline && s.all[src.style.to_u64()].inside is .Flow && !is_replaced(t, src)
+    s.all[src.style.to_u64()].outside is .Inline && s.all[src.style.to_u64()].inside is .Flow && !is_replaced(t, s, src)
 }
 
 /// Whether the content has a block in flow, looking through inline boxes.
@@ -267,16 +280,20 @@ priv fn add_box(mut e: Eng, s: css.Styles, src: Src, disp: Disp, level: Level, p
         baseline: std.f32.NAN,
     })
     let positioned = !(st.position is .Static)
-    let effects = !s.all[i].filters.is_empty() || !s.all[i].backdrop.is_empty() || (!s.all[i].transforms.is_empty() || s.all[i].perspective.is_some() || s.all[i].preserve_3d) && disp != .Inline || s.all[i].holds_all && disp != .Inline || s.all[i].contain.layout || s.all[i].contain.paint
+    let contain = s.all[i].contain
+    let effects = !s.all[i].filters.is_empty() || !s.all[i].backdrop.is_empty() || (!s.all[i].transforms.is_empty() || s.all[i].perspective.is_some() || s.all[i].preserve_3d || s.all[i].holds_all) && disp != .Inline || contain & (css.CONTAIN_LAYOUT | css.CONTAIN_PAINT) != 0
     e.nd.push(Nd {
         disp,
         level,
+        contain,
+        hold_w: s.all[i].intrinsic[0],
+        hold_h: s.all[i].intrinsic[1],
         origin: parent,
         span: std.mem.replace(mut e.inside, NONE),
-        root: level is .Float | .Abs | .Atom || scrolls(st.over_x) || scrolls(st.over_y) || s.all[i].inside is .FlowRoot || s.all[i].container != .None || s.all[i].contain.layout || s.all[i].contain.paint || disp is .Cell | .Flex | .Grid | .Table || disp is .Block && !(st.align_content is .Normal),
+        root: level is .Float | .Abs | .Atom || scrolls(st.over_x) || scrolls(st.over_y) || s.all[i].inside is .FlowRoot || s.all[i].container != .None || contain & (css.CONTAIN_LAYOUT | css.CONTAIN_PAINT) != 0 || disp is .Cell | .Flex | .Grid | .Table || disp is .Block && !(st.align_content is .Normal),
         holds_abs: positioned || effects,
         holds_fixed: effects,
-        shut: s.all[i].contain.layout,
+        shut: contain & css.CONTAIN_LAYOUT != 0,
         pct_h: is_pct(st.height) || is_pct(st.min_h) || is_pct(st.max_h),
         memos: [Memo {}, Memo {}, Memo {}, Memo {}, Memo {}, Memo {}],
     })
@@ -355,7 +372,7 @@ priv fn level_of(st: css.Style) -> Level {
 
 /// Makes the box of a block-level, atomic, floated or positioned element and everything in it.
 priv fn build_box(mut e: Eng, mut doc: Doc, t: dom.Tree, s: css.Styles, mut fonts: txt.Fonts, src: Src, level: Level, parent: u32) -> u64 needs { sk.Lib } {
-    if is_replaced(t, src) {
+    if is_replaced(t, s, src) {
         return build_replaced(mut e, mut doc, t, s, mut fonts, src, level, parent)
     }
     let i = src.style.to_u64()
@@ -424,7 +441,16 @@ priv fn fill_flow(mut e: Eng, mut doc: Doc, t: dom.Tree, s: css.Styles, mut font
     }
     if !inside.is_empty() {
         start_run(mut e, s, mut f)
-        f.pieces.push(.Text { style: marker_style(s, src), id: NONE, text: inside })
+        let own = marker_style(s, src)
+        if own != src.style {
+            // Its box keeps the directions of its text to itself.
+            open_span(mut e, s, mut f, Src { kind: .Elem, node: src.node, style: own, pseudo: .Marker }, NONE)
+            f.pieces.push(.Text { style: own, id: NONE, text: inside })
+            f.pieces.push(.Close { id: f.open[f.open.len() - 1].id, edge: 0.0 })
+            f.open.truncate(f.open.len() - 1)
+        } else {
+            f.pieces.push(.Text { style: own, id: NONE, text: inside })
+        }
         f.solid = true
     }
     flow_items(mut e, mut doc, t, s, mut fonts, items, mut f)
@@ -629,12 +655,22 @@ priv fn first_line_box(mut e: Eng, s: css.Styles, mut f: Flow) {
 /// The pieces in the styles they have on the first line.
 priv fn first_pieces(s: css.Styles, pieces: Vec<txt.Piece>, line: u32, id: u32) -> Vec<txt.Piece> {
     let out: Vec<txt.Piece> = Vec.with_capacity(pieces.len() + 2)
+    let open: Vec<u32> = []
     out.push(.Open { style: line, id, edge: 0.0 })
     for p in pieces {
         out.push(match p {
             .Text { style, id: k, text } => .Text { style: s.on_line(line, style), id: k, text: text.clone() }
             .Part { style, id: k, text, from } => .Part { style: s.on_line(line, style), id: k, text: text.clone(), from }
-            .Open { style, id: k, edge } => .Open { style: s.on_line(line, style), id: k, edge }
+            .Open { style, id: k, edge } => {
+                let own = s.on_line(line, style)
+                open.push(own)
+                .Open { style: own, id: k, edge: if edge == 0.0 { 0.0 } else { span_edge(s, own, if s.all[own.to_u64()].text.rtl { 1 } else { 3 }) } }
+            }
+            .Close { id: k, edge } => {
+                let own = open[open.len() - 1]
+                open.truncate(open.len() - 1)
+                .Close { id: k, edge: if edge == 0.0 { 0.0 } else { span_edge(s, own, if s.all[own.to_u64()].text.rtl { 3 } else { 1 }) } }
+            }
             .Break { style, id: k } => .Break { style: s.on_line(line, style), id: k }
             _ => p.clone()
         })
@@ -765,7 +801,7 @@ priv fn flow_generated(mut e: Eng, mut doc: Doc, t: dom.Tree, s: css.Styles, mut
             e.nd[id].replaced = true
             e.nd[id].origin = f.lines
             for k in doc.natural {
-                if k.node == it.node {
+                if k.node == it.node && k.pseudo == it.pseudo && k.item == it.item {
                     e.nd[id].nat_w = k.w
                     e.nd[id].nat_h = k.h
                     e.nd[id].ratio = k.ratio

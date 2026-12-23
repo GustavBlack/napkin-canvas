@@ -158,3 +158,72 @@ priv fn count_documents(workers: DocWorkers, root: str) -> Result<(), Trouble> n
     workers.shutdown()
     outcome
 }
+
+test "jobs nobody waits for are dropped, at the front of the queue and at shutdown" {
+    provide { sk.Lib, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        let failure = in_temp { root: str =>
+            let workers = DocWorkers.new(1)
+            let guard = watcher.SelfWriteGuard.new()
+            let outcome: Result<(), Trouble> = try drop_unwanted(workers, guard, root)
+            guard.release()
+            workers.release()
+            said(move outcome)
+        }
+        assert failure == ""
+    }
+}
+
+priv fn drop_unwanted(workers: DocWorkers, guard: watcher.SelfWriteGuard, root: str)
+needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Trouble } {
+    let pages: Vec<Page> = []
+    for i in 0..5 {
+        let path = "$root/page-$i.html"
+        write_file(path, page_html("Page $i", "Heading $i", "Body"))?
+        pages.push(Page { path, viewport: [800, 600] })
+    }
+    let me = DocWorker.new(workers)
+    defer me.finish()
+
+    // The client leaves while its job is queued.
+    must(try_export(workers, pages, "$root/gone.pdf", false) == "The document worker has stopped", "no answer for who left")?
+    must(me.turn(workers, 0, guard, 1000), "a job in the queue")?
+    must(!(std.sys.Fs.exists("$root/gone.pdf") ?? true) && me.docs.len() == 0, "nothing done for a client that left")?
+
+    // The client leaves during the export.
+    let asked: u64 = 0
+    let halfway = me.perform(.ExportPdf { pages: pages.clone(), out_path: "$root/half.pdf", compression: .Lossless }, guard, { =>
+        asked += 1
+        asked <= 2
+    })
+    must(halfway is .Failed(_), "an export given up")?
+    must(me.docs.len() == 2, "two pages loaded, not ${me.docs.len()}")?
+    must(!(std.sys.Fs.exists("$root/half.pdf") ?? true), "no half file")?
+
+    // The server stops while jobs are queued.
+    let said: Vec<str> = []
+    scope {
+        let one = fork { try_inspect(workers, pages[0]) }
+        let two = fork { try_export(workers, pages, "$root/two.pdf", true) }
+        while workers.queues[0].len() < 2 { pause(5) }
+        workers.shutdown()
+        while me.turn(workers, 0, guard, 0) {}
+        said.push(std.tasks.Task.join_ok(move one))
+        said.push(std.tasks.Task.join_ok(move two))
+    }
+    for text in said { must(text == "The document worker has stopped", "the shutdown answer, not `$text`")? }
+    must(!(std.sys.Fs.exists("$root/two.pdf") ?? true), "no export after the stop")?
+}
+
+priv fn try_export(workers: DocWorkers, pages: Vec<Page>, to: str, staying: bool) -> str {
+    match move (try workers.export_pdf(pages, to, .Lossless, { => staying })) {
+        .Ok(_) => "exported"
+        .Err(why) => "$why"
+    }
+}
+
+priv fn try_inspect(workers: DocWorkers, page: Page) -> str needs { std.sys.Fs } {
+    match move (try workers.inspect(page, .Some("h1"), .None, .None, { => true })) {
+        .Ok(_) => "inspected"
+        .Err(why) => "$why"
+    }
+}

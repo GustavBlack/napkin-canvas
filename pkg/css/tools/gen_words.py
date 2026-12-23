@@ -91,6 +91,7 @@ plaintext isolate-override embed bidi-override
 bounding-box visiblepainted visiblefill visiblestroke painted
 aria-hidden on off each-line hanging inline-start inline-end block-start block-end small-caption alternate alternate-reverse
 last-baseline symbolic visiblestroke box fixed-position weight none-font
+loose over auto-phrase manual from-font under filled dot double-circle triangle sesame trim-start trim-end trim-both cap ex ideographic-ink cap-height ch-width ic-width ic-height ex-height light dark no-autospace space-all space-first inter-word inter-character distribute full-size-kana math-auto stylistic styleset character-variant swash ornaments annotation base-palette override-colors unicode
 geometricprecision datetime-local textfield searchfield menulist menulist-button listbox progress-bar push-button square-button slider-horizontal base-select antialiased subpixel-antialiased scroll-state anchored block-size min-block-size max-block-size max-inline-size min-inline-size crispedges align clear wrap start text x-start x-end y-start y-end auto-flow border padding content separate ellipsis important infinite bgcolor face cellpadding cellspacing valign hspace vspace nowrap noshade rows cols bordercolor compact marginwidth marginheight frameborder value reversed checkbox radio submit reset range file summary tel email number password date month week time
 """.split()
 
@@ -107,6 +108,8 @@ text-align! text-align-last! text-indent! text-transform! white-space-collapse! 
 word-break! overflow-wrap! tab-size! text-shadow! -webkit-text-stroke-width! -webkit-text-stroke-color! -webkit-text-fill-color!
 visibility! list-style-type! list-style-position! list-style-image! border-spacing! border-collapse! quotes!
 writing-mode! text-orientation! text-combine-upright! caption-side! pointer-events! image-rendering! image-orientation! accent-color! -webkit-font-smoothing! text-underline-offset! text-decoration-skip-ink!
+line-break! hyphens! hyphenate-character! text-emphasis-style! text-emphasis-color! text-emphasis-position! text-underline-position! text-box-edge!
+font-size-adjust! font-palette! font-synthesis-weight! font-synthesis-style! font-synthesis-small-caps! font-variant-emoji! text-autospace! text-spacing-trim! text-justify!
 display container-type container-name appearance position top right bottom left inset-inline-start inset-inline-end z-index float clear box-sizing
 width height min-width min-height max-width max-height aspect-ratio
 margin-top margin-right margin-bottom margin-left margin-inline-start margin-inline-end
@@ -124,14 +127,14 @@ grid-row-start grid-column-start grid-row-end grid-column-end table-layout
 background-color background-image background-position-x background-position-y background-size background-repeat background-origin background-clip background-attachment background-blend-mode
 mask-image mask-position-x mask-position-y mask-size mask-repeat mask-origin mask-clip mask-mode mask-composite
 box-shadow outline-width outline-style outline-color outline-offset opacity mix-blend-mode isolation
-filter backdrop-filter translate rotate scale transform transform-origin clip-path will-change contain
-text-decoration-line text-decoration-style text-decoration-color text-decoration-thickness
+filter backdrop-filter translate rotate scale transform transform-origin clip-path will-change contain content-visibility contain-intrinsic-width contain-intrinsic-height
+text-decoration-line text-decoration-style text-decoration-color text-decoration-thickness text-decoration-inset
+unicode-bidi text-box-trim
 object-fit object-position
 border-image-source border-image-slice border-image-width border-image-outset border-image-repeat
 corner-top-left-shape corner-top-right-shape corner-bottom-right-shape corner-bottom-left-shape
 perspective perspective-origin backface-visibility transform-style clip object-view-box resize overflow-clip-margin
 offset-path offset-distance offset-rotate offset-anchor offset-position
-contain-intrinsic-width contain-intrinsic-height
 shape-outside shape-margin shape-image-threshold anchor-name anchor-scope position-anchor position-area
 column-count column-width column-fill column-span column-rule-width column-rule-style column-rule-color
 content counter-reset counter-increment counter-set
@@ -148,7 +151,7 @@ all font font-variant margin padding border border-top border-right border-botto
 border-inline border-block border-inline-start border-inline-end border-inline-width border-inline-style border-inline-color border-block-width border-block-style border-block-color
 margin-inline margin-block padding-inline padding-block inset inset-inline inset-block
 overflow container flex flex-flow gap place-items place-content place-self grid grid-template grid-area grid-row grid-column
-background background-position mask mask-position list-style text-decoration outline white-space text-wrap -webkit-text-stroke marker border-image corner-shape offset animation columns column-rule contain-intrinsic-size
+background background-position mask mask-position list-style text-decoration outline white-space text-wrap -webkit-text-stroke marker border-image corner-shape offset animation text-emphasis text-box font-synthesis contain-intrinsic-size columns column-rule
 """.split()
 
 # Other spellings of a longhand or shorthand.
@@ -162,6 +165,8 @@ ALIAS = dict(l.split() for l in """
 -webkit-animation-fill-mode animation-fill-mode
 -webkit-animation-play-state animation-play-state
 -webkit-animation-timing-function animation-timing-function
+contain-intrinsic-inline-size contain-intrinsic-width
+contain-intrinsic-block-size contain-intrinsic-height
 inline-size width
 block-size height
 min-inline-size min-width
@@ -189,6 +194,14 @@ grid-gap gap
 grid-row-gap row-gap
 grid-column-gap column-gap
 font-width font-stretch
+-webkit-hyphens hyphens
+-webkit-hyphenate-character hyphenate-character
+-webkit-line-break line-break
+-webkit-text-emphasis text-emphasis
+-webkit-text-emphasis-style text-emphasis-style
+-webkit-text-emphasis-color text-emphasis-color
+-webkit-text-emphasis-position text-emphasis-position
+-webkit-text-decoration-skip-ink text-decoration-skip-ink
 line-clamp -webkit-line-clamp
 -webkit-background-clip background-clip
 -webkit-background-origin background-origin
@@ -247,9 +260,8 @@ line-clamp -webkit-line-clamp
 # Properties Chrome has that change nothing here: valid in @supports, dropped otherwise.
 IGNORED = """
 align-tracks alignment-baseline animation-composition animation-range app-region break-after break-before break-inside buffered-rendering caret-color
-caret-shape color-interpolation color-rendering 
-contain-intrinsic-block-size contain-intrinsic-inline-size
-content-visibility cursor empty-cells field-sizing font-palette font-size-adjust font-synthesis font-synthesis-weight
+caret-shape color-interpolation color-rendering
+cursor empty-cells field-sizing font-palette font-size-adjust font-synthesis font-synthesis-weight
 font-synthesis-style font-synthesis-small-caps font-variant-emoji forced-color-adjust hanging-punctuation hyphenate-character hyphenate-limit-chars
 hyphens initial-letter interactivity interpolate-size line-break mask-border mask-type math-depth math-shift math-style orphans overflow-anchor
 overscroll-behavior overscroll-behavior-x overscroll-behavior-y page page-break-after page-break-before page-break-inside

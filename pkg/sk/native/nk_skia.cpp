@@ -260,7 +260,7 @@ hb_font_t* hb_of(Face* f) {
         hb_face_set_upem(face, f->upem);
         hb_font_t* font = hb_font_create(face);
         hb_face_destroy(face);
-        hb_font_set_scale(font, f->upem, f->upem);
+        hb_font_set_scale(font, f->upem * 64, f->upem * 64);
         hb_ot_font_set_funcs(font);
         int n = f->tf->getVariationDesignPosition({});
         if (n > 0) {
@@ -1007,7 +1007,7 @@ NK int64_t nk_shape(Face* f, float size, const char* text, size_t n, uint32_t st
     unsigned count = 0;
     hb_glyph_info_t* info = hb_buffer_get_glyph_infos(b, &count);
     hb_glyph_position_t* pos = hb_buffer_get_glyph_positions(b, &count);
-    float k = (size > 0 ? size : 1.0f) / f->upem;
+    float k = (size > 0 ? size : 1.0f) / (f->upem * 64.0f);
     std::vector<NkGlyph> out(count);
     for (unsigned i = 0; i < count; i++)
         out[i] = {info[i].codepoint, info[i].cluster, pos[i].x_offset * k, -pos[i].y_offset * k,

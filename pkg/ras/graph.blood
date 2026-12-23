@@ -330,48 +330,85 @@ priv fn fast_mix(need: (bool, bool), back: gfx.Rect, top: gfx.Rect) -> gfx.Rect 
     if need.0 { return if need.1 { top.intersect(back) ?? gfx.NO_RECT } else { top } }
     if need.1 { back } else { back.join(top) }
 }
-/// Hostile graphs read one thing by more ways than anybody could follow.
-const MOST_VISITS: u32 = 4096
-/// Which part of what is drawn node `n` needs to fill `want`: every onGetInputLayerBounds.
-priv fn needs(f: gfx.Filter, g: Graph, n: u32, m: Mapping, want: gfx.IRect, all: Vec<Option<gfx.IRect>>, mut left: u32) -> gfx.IRect {
-    let content = all[0]
-    if n == 0 { return if content is .Some(k) { want.intersect(k) ?? gfx.NO_IRECT } else { want } }
-    if left == 0 { return want }
-    left -= 1
-    let d = g.nodes[n.to_u64() - 1]
+/// Which part of its inputs node `n` reads to make `w`: every onGetInputLayerBounds.
+priv fn reads(f: gfx.Filter, g: Graph, m: Mapping, all: Vec<Option<gfx.IRect>>, n: u64, w: gfx.IRect, mut o: Vec<(u32, gfx.IRect)>) {
+    o.clear()
+    let d = g.nodes[n - 1]
     let a: u32 = if d.from.len() > 0 { d.from[0] } else { 0 }
     let b: u32 = if d.from.len() > 1 { d.from[1] } else { 0 }
     match d.work {
-        .Soften { s, .. } => needs(f, g, a, m, blur_box(m, s, want), all, mut left)
-        .Dye(_) => needs(f, g, a, m, want, all, mut left)
-        .Move { m: k, sampling } => needs(f, g, a, m, move_reads(m, k, sampling, want), all, mut left)
-        .Crop { r, tile } => needs(f, g, a, m, useful(crop_box(m, r, tile), want, tile), all, mut left)
-        .Merge => {
-            let o = gfx.NO_IRECT
-            for i in d.from { o = o.join(needs(f, g, i, m, want, all, mut left)) }
-            o
-        }
+        .Soften { s, .. } => o.push((a, blur_box(m, s, w)))
+        .Dye(_) => o.push((a, w))
+        .Move { m: k, sampling } => o.push((a, move_reads(m, k, sampling, w)))
+        .Crop { r, tile } => o.push((a, useful(crop_box(m, r, tile), w, tile)))
+        .Merge => for i in d.from { o.push((i, w)) }
         .Blend(_) | .Arith(_) => {
-            let w = want
-            if content is .Some(_) { if all[n.to_u64()] is .Some(k) {
-                let .Some(z) = k.intersect(want) else { return gfx.NO_IRECT }
-                w = z
-            } }
-            let x = needs(f, g, a, m, w, all, mut left)
-            x.join(needs(f, g, b, m, w, all, mut left))
+            let k = mix_wants(all, n, w)
+            o.push((a, k))
+            o.push((b, k))
         }
         .Grow { r, .. } => {
             let (x, y) = grow_size(m, r)
-            needs(f, g, a, m, want.outset(x, y), all, mut left)
+            o.push((a, w.outset(x, y)))
         }
         .Shove { scale, .. } => {
-            let x = needs(f, g, b, m, shove_box(m, scale, want), all, mut left)
-            x.join(needs(f, g, a, m, want, all, mut left))
+            o.push((b, shove_box(m, scale, w)))
+            o.push((a, w))
         }
-        .Weigh(i) => needs(f, g, a, m, weigh_reads(kernel_of(f, i), want), all, mut left)
-        .Light(_) => needs(f, g, a, m, want.outset(1, 1), all, mut left)
-        .Shader(_) | .Picture(_) | .Image { .. } => gfx.NO_IRECT
+        .Weigh(i) => o.push((a, weigh_reads(kernel_of(f, i), w)))
+        .Light(_) => o.push((a, w.outset(1, 1)))
+        .Shader(_) | .Picture(_) | .Image { .. } => {}
     }
+}
+/// Graphs with no more pieces of work than this are worked through piece by piece as Skia does.
+const FEW_PIECES: u64 = 64
+/// Which part of its result each node has to make to fill `want`, and at 0 which part of what is drawn is
+/// needed.
+priv struct Wants {
+    of: Vec<gfx.IRect>
+    /// Whether each node makes the box around all its readers want, once. Skia makes every part a reader
+    /// wants by itself, which takes twice as long for every drop shadow on another; what comes of it is
+    /// only not quite the same where large blurs work on smaller pictures.
+    once: bool
+}
+priv fn wants(f: gfx.Filter, g: Graph, m: Mapping, want: gfx.IRect, all: Vec<Option<gfx.IRect>>) -> Wants {
+    let end = g.end.to_u64()
+    let o: Vec<gfx.IRect> = []
+    for i in 0..(g.nodes.len() + 1) { o.push(gfx.NO_IRECT) }
+    let to: Vec<(u32, gfx.IRect)> = []
+    let pieces: Vec<(u32, gfx.IRect)> = [(g.end, want)]
+    let i: u64 = 0
+    while i < pieces.len() && i <= FEW_PIECES {
+        let (n, w) = pieces[i]
+        i += 1
+        add_want(mut o, n.to_u64(), w)
+        if n == 0 || hollow(w) { continue }
+        reads(f, g, m, all, n.to_u64(), w, mut to)
+        for t in to { if !pieces.contains(t) { pieces.push(t) } }
+    }
+    if i == pieces.len() { return Wants { of: move o, once: false } }
+    for j in 0..o.len() { o[j] = gfx.NO_IRECT }
+    o[end] = want
+    let n = end
+    while n > 0 {
+        if !hollow(o[n]) {
+            reads(f, g, m, all, n, o[n], mut to)
+            for t in to { add_want(mut o, t.0.to_u64(), t.1) }
+        }
+        n -= 1
+    }
+    Wants { of: move o, once: true }
+}
+priv fn add_want(mut o: Vec<gfx.IRect>, i: u64, r: gfx.IRect) { if !hollow(r) { o[i] = o[i].join(r) } }
+/// Two at once are only needed where there can be something.
+priv fn mix_wants(all: Vec<Option<gfx.IRect>>, n: u64, w: gfx.IRect) -> gfx.IRect {
+    if all[0] is .Some(_) { if all[n] is .Some(k) { return k.intersect(w) ?? gfx.NO_IRECT } }
+    w
+}
+/// Which part of what is drawn the graph needs to fill `want`.
+priv fn needs(f: gfx.Filter, g: Graph, m: Mapping, want: gfx.IRect, all: Vec<Option<gfx.IRect>>) -> gfx.IRect {
+    let o = wants(f, g, m, want, all).of[0]
+    if all[0] is .Some(k) { o.intersect(k) ?? gfx.NO_IRECT } else { o }
 }
 priv fn move_reads(m: Mapping, k: gfx.Matrix, sampling: i32, want: gfx.IRect) -> gfx.IRect {
     let .Some(r) = unmap_box(layer_move(m, k), want) else { return gfx.NO_IRECT }
@@ -385,23 +422,58 @@ priv struct Done {
     want: gfx.IRect
     shot: Shot
 }
-/// What it takes to answer for any node.
+/// The results so far.
 priv struct Bench {
     all: Vec<Option<gfx.IRect>>
+    wants: Wants
+    /// One per node when each works once.
     done: Vec<Done>
-    left: u32
 }
 /// The result of a filter: `user` keeps the images its steps name.
 priv fn filtered(mut f: Fx, user: Store, k: gfx.Filter, g: Graph, t: Task) -> Shot {
-    let b = Bench { all: reaches(k, g, t.map, .Some(t.src.area)), done: [], left: MOST_VISITS }
-    node_shot(mut f, user, k, g, g.end, t, mut b)
+    let all = reaches(k, g, t.map, .Some(t.src.area))
+    let b = Bench { wants: wants(k, g, t.map, t.want, all), all: move all, done: [] }
+    if !b.wants.once { return node_shot(mut f, user, k, g, g.end, t, mut b) }
+    let end = g.end.to_u64()
+    // The last node that reads each
+    let last: Vec<u64> = []
+    for i in 0..(end + 1) { last.push(i) }
+    for n in 1..(end + 1) { for i in g.nodes[n - 1].from { last[i.to_u64()] = n } }
+    let kept = f.st.images.len()
+    let made: Vec<u32> = []
+    b.done.push(Done { node: 0, want: t.want, shot: t.src })
+    for n in 1..(end + 1) {
+        let u = Task { want: b.wants.of[n], ..t }
+        let o = if hollow(u.want) || !t.map.m.is_finite() { Shot {} } else { do_node(mut f, user, k, g, n.to_u32(), u, mut b) }
+        b.done.push(Done { node: n.to_u32(), want: u.want, shot: o })
+        // Gives back the pictures nobody will read any more
+        for i in kept..f.st.images.len() { made.push(i.to_u32() + 1) }
+        kept = f.st.images.len()
+        let i: u64 = 0
+        while i < made.len() {
+            let used = made[i] == t.src.img.id || made[i] == o.img.id
+            for j in 1..n { if last[j] > n && b.done[j].shot.img.id == made[i] { used = true } }
+            if used {
+                i += 1
+                continue
+            }
+            let at = made[i].to_u64() - 1
+            give_back(mut f.tool.spare, mut f.st.images[at].px)
+            f.st.images[at].mips.clear()
+            let _ = made.swap_remove(i) ?? 0
+        }
+    }
+    b.done[end].shot
 }
-/// SkImageFilter_Base::filterImage
+/// The part `t.want` of what node `n` makes: SkImageFilter_Base::filterImage
 priv fn node_shot(mut f: Fx, user: Store, k: gfx.Filter, g: Graph, n: u32, t: Task, mut b: Bench) -> Shot {
     if n == 0 { return t.src }
-    if hollow(t.want) || !t.map.m.is_finite() || b.left == 0 { return Shot {} }
+    if hollow(t.want) || !t.map.m.is_finite() { return Shot {} }
+    if b.wants.once {
+        let d = b.done[n.to_u64()]
+        return if d.want == t.want || no_shot(d.shot) { d.shot } else { cropped(mut f, t, d.shot, t.want, gfx.TILE_DECAL) }
+    }
     for d in b.done { if d.node == n && d.want == t.want { return d.shot } }
-    b.left -= 1
     let o = do_node(mut f, user, k, g, n, t, mut b)
     b.done.push(Done { node: n, want: t.want, shot: o })
     o
@@ -440,11 +512,8 @@ priv fn do_node(mut f: Fx, user: Store, k: gfx.Filter, g: Graph, n: u32, t: Task
         }
         .Image { image, src, dst, sampling } => image_shot(mut f, user, t, image, src, dst, sampling)
         .Blend(_) | .Arith(_) => {
-            let w = t.want
-            if b.all[n.to_u64()] is .Some(r) {
-                let .Some(z) = r.intersect(w) else { return Shot {} }
-                w = z
-            }
+            let w = mix_wants(b.all, n.to_u64(), t.want)
+            if hollow(w) { return Shot {} }
             let u = Task { want: w, ..t }
             let back = node_shot(mut f, user, k, g, a, u, mut b)
             let top = node_shot(mut f, user, k, g, d.from[1], u, mut b)

@@ -1,0 +1,247 @@
+/// Goes through a picture and has every operation drawn.
+namespace gpu
+
+/// What a `Restore` goes back to.
+priv struct Saved {
+    now: Now
+    /// The layer that ends there: its opacity and its px on the device.
+    layer: Option<(f32, gfx.IRect)> = .None
+}
+const MOST_HOLES: u32 = 12
+
+/// A clip like the one there is, within `box` as well and with one more cut.
+priv fn Gpu.cut_clip(mut g: Gpu, now: Now, box: gfx.Rect, hole: Option<Hole>, page: u32) -> Now {
+    let c = g.l.clips[now.clip.to_u64()]
+    let r = gfx.Rect { l: std.f32.max(now.box.l, box.l), t: std.f32.max(now.box.t, box.t), r: std.f32.min(now.box.r, box.r), b: std.f32.min(now.box.b, box.b) }
+    if !(r.l < r.r && r.t < r.b) { r = gfx.NO_RECT }
+    let next = Clip { rect: four(r), first: c.first, count: c.count }
+    if hole is .Some(h) {
+        if c.count >= MOST_HOLES { g.l.lost = true } else {
+            // Its cuts have to follow each other
+            if c.count > 0 && c.first.to_u64() + c.count.to_u64() != g.l.holes.len() {
+                next.first = g.l.holes.len().to_u32()
+                for i in 0..c.count { g.l.holes.push(g.l.holes[(c.first + i).to_u64()]) }
+            }
+            if c.count == 0 { next.first = g.l.holes.len().to_u32() }
+            g.l.holes.push(h)
+            next.count += 1
+        }
+    }
+    let .Some(pages) = both_pages(g.l.clip_pages[now.clip.to_u64()], page) else {
+        g.l.lost = true
+        return now
+    }
+    g.l.clips.push(next)
+    g.l.clip_pages.push(pages)
+    Now { clip: g.l.clips.len().to_u32() - 1, box: r, ..now }
+}
+priv fn Gpu.clip_rrect(mut g: Gpu, q: gfx.RRect, out: bool, now: Now) -> Now needs { Metal, Cpu } {
+    if q.kind == gfx.RR_EMPTY { return if out { now } else { g.cut_clip(now, gfx.NO_RECT, .None, NO_PAGE) } }
+    let kind: u32 = if out { 1 } else { 0 }
+    let all = now.box
+    if now.m.keeps_rects() {
+        if q.transform(now.m) is .Some(d) {
+            if d.kind == gfx.RR_RECT && !out { return g.cut_clip(now, d.rect, .None, NO_PAGE) }
+            if round_of(d, 1.0) is .Some(r) {
+                return g.cut_clip(now, if out { all } else { r.r }, .Some(Hole { rect: four(r.r), radii: r.radii, kind }), NO_PAGE)
+            }
+        }
+    } else if way_of(now.m) is .Some(w) {
+        if round_of(q, w.k) is .Some(r) {
+            return g.cut_clip(now, if out { all } else { now.m.map_rect(q.rect) }, .Some(Hole { rect: four(r.r), radii: r.radii, turn: w.turn, kind }), NO_PAGE)
+        }
+    }
+    let p = gfx.Path.new()
+    p.add_rrect(q, false)
+    g.clip_path(p, out, true, now)
+}
+priv fn Gpu.clip_path(mut g: Gpu, p: gfx.Path, out: bool, aa: bool, now: Now) -> Now {
+    g.chains.read(p, now.m, now.box, true)
+    match g.fill_chains(p.even_odd, aa, now.box) {
+        .Nothing => if out { now } else { g.cut_clip(now, gfx.NO_RECT, .None, NO_PAGE) }
+        .Done(f) => {
+            let r = f.r.to_rect()
+            g.cut_clip(now, if out { now.box } else { r }, .Some(Hole { rect: four(r), mask: f.shift, kind: f.kind | (if out { 1 } else { 0 }) }), f.page)
+        }
+        .TooMuch => {
+            g.l.lost = true
+            now
+        }
+    }
+}
+
+/// Whether a finished layer only has to be put down, paler or not.
+priv fn only_opacity(p: gfx.Paint) -> bool { is_plain(p) && p.shader is .None }
+/// Whether the operation puts itself on what is there in the usual way, so that it can be drawn elsewhere first.
+priv fn stands_alone(p: gfx.Picture, o: gfx.Op) -> bool {
+    let k = match o {
+        .Layer { layer, .. } => {
+            if !p.layers[layer.to_u64()].backdrop.is_none() { return false }
+            p.layers[layer.to_u64()].paint
+        }
+        .Paint(k) => k
+        .Rect { paint, .. } | .RRect { paint, .. } | .Between { paint, .. } | .Oval { paint, .. } | .Line { paint, .. } | .Points { paint, .. } | .Path { paint, .. } | .Image { paint, .. } | .Glyphs { paint, .. } => paint
+        _ => return false
+    }
+    p.paints[k.to_u64()].blend == gfx.SRC_OVER
+}
+
+/// Draws all of `p`. Sets `g.l.lost` when there is something in it that only makes sense on the CPU as a
+/// whole: a blend with the ground, perspective.
+fn Gpu.play(mut g: Gpu, p: gfx.Picture, start: Now) needs { Metal, Cpu } {
+    if p.is_none() || start.box.is_empty() { return }
+    let now = start
+    let .Some(back) = now.m.invert() else { return }
+    let grow = gfx.Matrix { tx: 0.0, ty: 0.0, ..back }.map_rect(gfx.Rect { l: -2.0, t: -2.0, r: 2.0, b: 2.0 })
+    let b = back.map_rect(now.box)
+    let seen = gfx.Rect { l: b.l + grow.l, t: b.t + grow.t, r: b.r + grow.r, b: b.b + grow.b }
+    let stack: Vec<Saved> = []
+    let i = p.next(0, seen)
+    while i < p.ops.len() && !g.l.lost {
+        let o = p.ops[i]
+        let mark = g.l.mark()
+        let ok = true
+        let end = i + 1
+        match o {
+            .Save { .. } => stack.push(Saved { now })
+            .Layer { layer, end: e } => {
+                let l = p.layers[layer.to_u64()]
+                let paint = p.paints[l.paint.to_u64()].clone()
+                end = e.to_u64() + 1
+                if !l.backdrop.is_none() || !only_opacity(paint) { ok = false } else {
+                    let r0 = whole(now.m.map_rect(p.reach[i]).outset(1.0, 1.0), now.box)
+                    if r0 is .Some(r) && paint.color.a > 0.0 && g.open_layer(r) {
+                        stack.push(Saved { now, layer: .Some((unit(paint.color.a), r)) })
+                        g.l.clips.push(Clip { rect: four(r.to_rect()) })
+                        g.l.clip_pages.push(NO_PAGE)
+                        now = Now { m: now.m, clip: g.l.clips.len().to_u32() - 1, box: r.to_rect() }
+                        end = i + 1
+                    } else if r0 is .Some(_) && paint.color.a > 0.0 { ok = false }
+                }
+            }
+            .Restore => {
+                if (try stack.pop()).ok() is .Some(s) {
+                    now = s.now
+                    if s.layer is .Some((a, r)) { g.close_layer(a, r, now) }
+                }
+            }
+            .Concat(m) => now.m = now.m.concat(m)
+            .SetMatrix(m) => now.m = start.m.concat(m)
+            .Concat9(_) => g.l.lost = true
+            .ClipRect { r, out } => now = g.clip_rrect(gfx.RRect.from_rect(r), out, now)
+            .ClipRRect { rrect, out } => now = g.clip_rrect(p.rrects[rrect.to_u64()], out, now)
+            .ClipPath { path, out, aa } => now = g.clip_path(p.paths[path.to_u64()], out, aa, now)
+            .Clear(c) => g.clear(c, now)
+            .Paint(k) => {
+                let q = p.paints[k.to_u64()]
+                if q.blend == gfx.SRC && q.shader is .None && q.color_filter.is_none() && q.filter.is_none() { g.clear(q.color, now) } else { ok = g.flood(q, now) }
+            }
+            .Rect { r, paint } => {
+                let q = p.paints[paint.to_u64()]
+                ok = g.round_rect(gfx.RRect.from_rect(r), .None, q, now) || (q.blur <= 0.0 && g.path(path_of(gfx.RRect.from_rect(r)), q, now))
+            }
+            .RRect { rrect, paint } => {
+                let q = p.paints[paint.to_u64()]
+                let r = p.rrects[rrect.to_u64()]
+                ok = g.round_rect(r, .None, q, now) || (q.blur <= 0.0 && g.path(path_of(r), q, now))
+            }
+            .Between { outer, paint } => {
+                let q = p.paints[paint.to_u64()]
+                let (a, c) = (p.rrects[outer.to_u64()], p.rrects[outer.to_u64() + 1])
+                ok = q.style == gfx.FILL && g.round_rect(a, .Some(c), q, now)
+                if !ok && q.blur <= 0.0 {
+                    let both = path_of(a)
+                    both.add_rrect(c, false)
+                    both.set_even_odd(true)
+                    ok = g.path(both, q, now)
+                }
+            }
+            .Oval { r, paint } => {
+                let q = p.paints[paint.to_u64()]
+                let e = gfx.RRect.from_oval(r)
+                ok = g.round_rect(e, .None, q, now) || (q.blur <= 0.0 && g.path(path_of(e), q, now))
+            }
+            .Line { a, b, paint } => {
+                let q = p.paints[paint.to_u64()]
+                ok = g.line(a, b, q, now)
+                if !ok && q.blur <= 0.0 {
+                    let l = gfx.Path.new()
+                    l.move_to(a.x, a.y)
+                    l.line_to(b.x, b.y)
+                    let s = q.clone()
+                    s.style = gfx.STROKE
+                    ok = g.path(l, s, now)
+                }
+            }
+            .Points { from, to, paint } => ok = g.dots(p.at[from.to_u64()..to.to_u64()], p.paints[paint.to_u64()], now)
+            .Path { path, paint } => {
+                let q = p.paints[paint.to_u64()]
+                ok = q.blur <= 0.0 && g.path(p.paths[path.to_u64()], q, now)
+            }
+            .Image { image, paint } => ok = g.image_op(p.images[image.to_u64()], p.paints[paint.to_u64()], now)
+            .Glyphs { run, paint } => {
+                let r = p.runs[run.to_u64()]
+                ok = g.text(r, p.run_ids(r), p.run_at(r), p.paints[paint.to_u64()], now)
+            }
+            .Picture(k) => {
+                g.play(p.pictures[k.to_u64()], now)
+                if g.l.lost {
+                    g.l.back_to(mark)
+                    // All of it when that is not much more than is seen, so that it is there when the view moves
+                    let all = now.m.map_rect(p.pictures[k.to_u64()].bounds)
+                    let view = now.box
+                    if all.width() * all.height() <= view.width() * view.height() * 2.0 { view = all }
+                    if whole(all, view) is .Some(r) { g.by_cpu(p.pictures[k.to_u64()], now.m, r, now) }
+                }
+            }
+            .Link(_) => {}
+        }
+        if !ok && !g.l.lost {
+            g.l.back_to(mark)
+            if stands_alone(p, o) {
+                if whole(now.m.map_rect(p.reach[i]).outset(1.0, 1.0), now.box) is .Some(r) { g.by_cpu(part_of(p, i, end), now.m, r, now) }
+            } else { g.l.lost = true }
+        }
+        i = p.next(end, seen)
+    }
+}
+priv fn path_of(q: gfx.RRect) -> gfx.Path {
+    let p = gfx.Path.new()
+    p.add_rrect(q, false)
+    p
+}
+/// All that the clip lets through becomes this colour.
+priv fn Gpu.clear(mut g: Gpu, c: gfx.Color, now: Now) needs { Metal, Cpu } {
+    let r = now.box
+    let all = r.l == 0.0 && r.t == 0.0 && r.r == g.l.open[0].w.to_f32() && r.b == g.l.open[0].h.to_f32()
+    if g.l.open.len() == 1 && all && g.l.clips[now.clip.to_u64()].count == 0 {
+        g.l.open[0].batches.clear()
+        g.l.open[0].clear = .Some(c)
+    } else if c.a >= 1.0 { let _ = g.flood(gfx.Paint.fill(c), now) } else { g.l.lost = true }
+}
+/// All that the clip lets through.
+priv fn Gpu.flood(mut g: Gpu, p: gfx.Paint, now: Now) -> bool needs { Metal, Cpu } {
+    let .Some(ink) = g.ink(p, now.m) else { return false }
+    let s = shape_with(ink, now)
+    s.outer = four(now.box.outset(1.0, 1.0))
+    g.put(s, ink.image, NO_PAGE, now)
+    true
+}
+
+/// What follows is drawn into a texture of its own, for the px in `r`.
+priv fn Gpu.open_layer(mut g: Gpu, r: gfx.IRect) -> bool needs { Metal } {
+    let (w, h) = (r.width(), r.height())
+    if w > g.most || h > g.most || g.l.open.len() > 16 { return false }
+    let raw = g.spare(w, h)
+    if raw == 0 { return false }
+    g.l.open.push(Pass { target: raw, w, h, x: r.l, y: r.t, clear: .Some(gfx.TRANSPARENT) })
+    true
+}
+priv fn Gpu.close_layer(mut g: Gpu, a: f32, r: gfx.IRect, now: Now) {
+    let .Some(done) = (try g.l.open.pop()).ok() else { return }
+    let raw = done.target
+    g.l.done.push(move done)
+    let t = Texture { raw, w: r.width(), h: r.height(), real_w: r.width(), real_h: r.height() }
+    let all = gfx.Rect.xywh(0.0, 0.0, t.w.to_f32(), t.h.to_f32())
+    let _ = g.stretch(t, all, r.to_rect(), all, gfx.NEAREST, CENTERS, .None, a, Now { m: gfx.IDENTITY, ..now })
+}

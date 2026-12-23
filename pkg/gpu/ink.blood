@@ -1,0 +1,127 @@
+/// Paints as numbers for the shapes: a colour, an image or a gradient.
+namespace gpu
+
+@derive(Copy)
+struct Ink {
+    kind: u32
+    color: [f32; 4]
+    to_paint: [f32; 4] = ZERO
+    paint_at: [f32; 2] = [0.0, 0.0]
+    info: [f32; 4] = ZERO
+    part: [f32; 4] = ZERO
+    image: u64 = 0
+}
+/// Where drawing is: the matrix to the device and the clip, whose outermost rect is `box`.
+@derive(Copy)
+struct Now {
+    m: gfx.Matrix
+    clip: u32
+    box: gfx.Rect
+}
+
+fn unit(v: f32) -> f32 { if v >= 0.0 { std.f32.min(v, 1.0) } else { 0.0 } }
+fn premultiplied(c: gfx.Color) -> [f32; 4] {
+    let a = unit(c.a)
+    [unit(c.r) * a, unit(c.g) * a, unit(c.b) * a, a]
+}
+fn four(r: gfx.Rect) -> [f32; 4] { [r.l, r.t, r.r, r.b] }
+fn length(x: f32, y: f32) -> f32 { std.f32.sqrt(x * x + y * y) }
+
+/// How much `m` makes things larger when it does so the same way in all directions, turned or
+/// mirrored or not; `None` when it does not.
+fn even_scale(m: gfx.Matrix) -> Option<f32> {
+    let x = length(m.sx, m.ky)
+    let y = length(m.kx, m.sy)
+    let k = (x + y) * 0.5
+    if !(k > 0.0) || !k.is_finite() { return .None }
+    let skew = std.f32.abs(m.sx * m.kx + m.ky * m.sy)
+    if std.f32.abs(x - y) > k * 0.0005 || skew > k * k * 0.0005 { .None } else { .Some(k) }
+}
+
+/// Nothing but a colour, an image or a gradient, blended the usual way.
+fn is_plain(p: gfx.Paint) -> bool {
+    // Taking the place of the ground is lying on it, for a solid colour
+    let over = p.blend == gfx.SRC_OVER || (p.blend == gfx.SRC && p.shader is .None && p.color.a >= 1.0)
+    over && p.filter.is_none() && p.color_filter.is_none() && p.blur <= 0.0
+}
+
+/// The level of detail for an image drawn with `back` going from the device to its pixels.
+priv fn level_of(back: gfx.Matrix, sampling: i32) -> f32 {
+    if sampling != gfx.MIPMAP && sampling != gfx.MIPMAP_NEAREST { return 0.0 }
+    let k = std.f32.max(length(back.sx, back.ky), length(back.kx, back.sy))
+    if !(k > 0.0) { return 0.0 }
+    // Skia looks at slightly larger levels than the size asks for: kSharpenTexturesBias
+    let l = std.f32.max(std.f32.log2(k) - 0.475, 0.0)
+    if sampling == gfx.MIPMAP_NEAREST { l.round() } else { l }
+}
+/// Paints with an image whose pixels `place` puts on the device. `part` is what may be read of it.
+fn image_ink(t: Texture, place: gfx.Matrix, sampling: i32, tile: i32, part: gfx.Rect, a: f32) -> Option<Ink> {
+    if sampling == gfx.CUBIC { return .None }
+    let .Some(back0) = place.invert() else { return .None }
+    // The texture may be smaller than the image
+    let (kx, ky) = (t.w.to_f32() / t.real_w.to_f32(), t.h.to_f32() / t.real_h.to_f32())
+    let back = gfx.Matrix.scale(kx, ky).concat(back0)
+    let c = unit(a)
+    .Some(Ink {
+        kind: BY_IMAGE | (tile.to_u32() << TILE_SHIFT) | (if sampling == gfx.NEAREST { NEAREST } else { 0 }), color: [c, c, c, c],
+        to_paint: [back.sx, back.ky, back.kx, back.sy], paint_at: [back.tx, back.ty],
+        info: [1.0 / t.w.to_f32(), 1.0 / t.h.to_f32(), level_of(back, sampling), 0.0], part: [part.l * kx, part.t * ky, part.r * kx, part.b * ky], image: t.raw,
+    })
+}
+
+/// `None` when this package has no way to paint so.
+fn Gpu.ink(mut g: Gpu, p: gfx.Paint, m: gfx.Matrix) -> Option<Ink> needs { Metal, Cpu } {
+    if !is_plain(p) { return .None }
+    match p.shader {
+        .None => .Some(Ink { kind: BY_COLOR, color: premultiplied(p.color) })
+        .Gradient(b) => gradient_ink(mut g.l.stops, b.view(), p.color.a, m)
+        .Image { image, tile_x, tile_y, sampling, m: local } => {
+            if tile_x != tile_y { return .None }
+            let .Some(t) = g.texture(image) else { return .None }
+            image_ink(t, m.concat(local), sampling, tile_x, gfx.Rect { l: -FAR, t: -FAR, r: FAR, b: FAR }, p.color.a)
+        }
+        _ => .None
+    }
+}
+priv fn gradient_ink(mut stops: Vec<Stop>, g: gfx.Gradient, a: f32, m: gfx.Matrix) -> Option<Ink> {
+    let s = g.stops
+    let n = s.colors.len()
+    if s.space != gfx.IN_DESTINATION && s.space != gfx.IN_SRGB { return .None }
+    if n == 0 || n > 256 || (s.positions.len() != 0 && s.positions.len() != n) { return .None }
+    let .Some(back) = m.concat(s.matrix).invert() else { return .None }
+    let v = g.geo
+    let kind = BY_LINE
+    let part = ZERO
+    if g.kind == gfx.G_LINEAR {
+        let (dx, dy) = (v[2] - v[0], v[3] - v[1])
+        let l = dx * dx + dy * dy
+        if !(l > 0.0) { return .None }
+        back = gfx.Matrix { sx: dx / l, kx: dy / l, tx: -(v[0] * dx + v[1] * dy) / l, ky: 0.0, sy: 0.0, ty: 0.0 }.concat(back)
+    } else if g.kind == gfx.G_RADIAL {
+        let d = v[2] - v[5]
+        if v[0] != v[3] || v[1] != v[4] || !(d > 0.0) { return .None }
+        kind = BY_CIRCLE
+        part = [1.0 / d, -v[5] / d, 0.0, 0.0]
+        back = gfx.Matrix.translate(-v[0], -v[1]).concat(back)
+    } else {
+        let d = v[3] - v[2]
+        if !(d > 0.0) { return .None }
+        kind = BY_TURN
+        part = [360.0 / d, -v[2] / d, 0.0, 0.0]
+        back = gfx.Matrix.translate(-v[0], -v[1]).concat(back)
+    }
+    if !back.is_finite() { return .None }
+    let first = stops.len()
+    let last: f32 = 0.0
+    for i in 0..n {
+        let c = s.colors[i]
+        let at = if s.positions.len() == n { s.positions[i] } else if n == 1 { 0.0 } else { i.to_f32() / (n - 1).to_f32() }
+        last = std.f32.max(last, unit(at))
+        stops.push(Stop { color: if s.premultiplied { premultiplied(c) } else { [unit(c.r), unit(c.g), unit(c.b), unit(c.a)] }, at: last })
+    }
+    let k = unit(a)
+    .Some(Ink {
+        kind: kind | (s.tile.to_u32() << TILE_SHIFT) | (if s.premultiplied { 0 } else { ALPHA_LAST }), color: [k, k, k, k],
+        to_paint: [back.sx, back.ky, back.kx, back.sy], paint_at: [back.tx, back.ty], info: [first.to_f32(), n.to_f32(), 0.0, 0.0], part,
+    })
+}

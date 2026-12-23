@@ -1,0 +1,491 @@
+/// What may be drawn on: SkRasterClip, SkRegion and SkAAClip in one value. A clip is a box, or many
+/// rectangles, or (`aa`) rows of coverage. It only ever shrinks.
+namespace ras
+
+/// Rows down to `b`, alike; their runs start at `at`.
+@derive(Copy)
+priv struct AaRow {
+    b: i32
+    at: u32
+}
+priv struct Clip {
+    aa: bool = false
+    /// Empty when nothing is left.
+    box: gfx.IRect = gfx.NO_IRECT
+    /// The rectangles of a clip made of many, top to bottom and left to right, those side by side
+    /// with the same top and bottom; empty for a plain box.
+    rects: Vec<gfx.IRect>
+    /// Coverage: runs of `count << 8 | alpha` that add up to the width of the box. They are cut where
+    /// Skia cuts them (at 255 too), for whether two rows are alike goes by their runs, and some of
+    /// what is drawn goes by that.
+    rows: Vec<AaRow>
+    runs: Vec<u32>
+}
+priv fn box_clip(r: gfx.IRect) -> Clip { Clip { box: if r.is_empty() { gfx.NO_IRECT } else { r }, rects: [], rows: [], runs: [] } }
+priv fn is_box(c: Clip) -> bool { !c.aa && c.rects.len() == 0 && !c.box.is_empty() }
+
+// Regions
+
+/// Gathers rectangles in order and joins those that fit: a band to the one above it, too.
+priv struct Bands {
+    r: Vec<gfx.IRect>
+    /// Where the band now being filled starts, and the one before it.
+    now: u64 = 0
+    was: u64 = 0
+}
+priv fn new_bands() -> Bands { Bands { r: [] } }
+priv fn band_add(mut o: Bands, l0: i32, t: i32, r: i32, b: i32) {
+    let l = l0
+    let n = o.r.len()
+    if n > o.now {
+        if o.r[n - 1].t != t { band_end(mut o) } else {
+            if l <= o.r[n - 1].r {
+                if r > o.r[n - 1].r { o.r[n - 1].r = r }
+                return
+            }
+        }
+    }
+    if l < r && t < b { o.r.push(gfx.IRect { l, t, r, b }) }
+}
+priv fn band_end(mut o: Bands) {
+    let n = o.r.len()
+    let k = n - o.now
+    if k == 0 { return }
+    if o.now - o.was == k && o.r[o.was].b == o.r[o.now].t {
+        let same = true
+        for i in 0..k { if o.r[o.was + i].l != o.r[o.now + i].l || o.r[o.was + i].r != o.r[o.now + i].r { same = false } }
+        if same {
+            let b = o.r[o.now].b
+            for i in 0..k { o.r[o.was + i].b = b }
+            o.r.truncate(o.now)
+            return
+        }
+    }
+    o.was = o.now
+    o.now = n
+}
+priv fn band_clip(mut o: Bands) -> Clip {
+    band_end(mut o)
+    if o.r.len() == 0 { return box_clip(gfx.NO_IRECT) }
+    if o.r.len() == 1 { return box_clip(o.r[0]) }
+    let b = o.r[0]
+    for r in o.r { b = b.join(r) }
+    let c = box_clip(b)
+    std.mem.swap(mut c.rects, mut o.r)
+    c
+}
+/// The end of the band that starts at `i`.
+priv fn band_stop(r: [gfx.IRect], i: u64) -> u64 {
+    let k = i
+    while k < r.len() && r[k].t == r[i].t { k += 1 }
+    k
+}
+/// What `a` and `b` share, or what of `a` is outside `b`.
+priv fn region_op(a: [gfx.IRect], b: [gfx.IRect], diff: bool) -> Clip {
+    let o = new_bands()
+    let j: u64 = 0
+    let i: u64 = 0
+    while i < a.len() {
+        let e = band_stop(a, i)
+        let y = a[i].t
+        let end = a[i].b
+        while j < b.len() && b[j].b <= y { j += 1 }
+        let k = j
+        while y < end {
+            while k < b.len() && b[k].b <= y { k += 1 }
+            let on = k < b.len() && b[k].t <= y
+            let stop = if k >= b.len() { end } else if on { imin(end, b[k].b) } else { imin(end, b[k].t) }
+            if on {
+                let z = band_stop(b, k)
+                for q in i..e {
+                    let l = a[q].l
+                    for w in k..z {
+                        if b[w].r <= l || b[w].l >= a[q].r { continue }
+                        if diff {
+                            if b[w].l > l { band_add(mut o, l, y, b[w].l, stop) }
+                            l = b[w].r
+                        } else { band_add(mut o, imax(l, b[w].l), y, imin(a[q].r, b[w].r), stop) }
+                    }
+                    if diff && l < a[q].r { band_add(mut o, l, y, a[q].r, stop) }
+                }
+            } else if diff { for q in i..e { band_add(mut o, a[q].l, y, a[q].r, stop) } }
+            band_end(mut o)
+            y = stop
+        }
+        i = e
+    }
+    band_clip(mut o)
+}
+priv fn with_region(a: Clip, b: [gfx.IRect], diff: bool) -> Clip {
+    if a.box.is_empty() { return box_clip(gfx.NO_IRECT) }
+    if a.rects.len() == 0 { region_op([a.box], b, diff) } else { region_op(a.rects, b, diff) }
+}
+
+// Coverage
+
+/// Takes what the scan converter draws and makes a clip of it: SkAAClip::Builder.
+priv struct ClipMaker {
+    box: gfx.IRect = gfx.NO_IRECT
+    rows: Vec<AaRow>
+    runs: Vec<u32>
+    /// The row being filled, how far, and where its runs start.
+    y: i32 = 0
+    x: i32 = 0
+    from: u64 = 0
+    open: bool = false
+    /// The rows before this one are done.
+    done: i32 = 0
+    bands: Bands
+}
+priv fn new_maker() -> ClipMaker { ClipMaker { rows: [], runs: [], bands: new_bands() } }
+priv fn make_start(mut m: ClipMaker, r: gfx.IRect) {
+    m.box = r
+    m.rows.clear()
+    m.runs.clear()
+    m.open = false
+    m.done = r.t
+    m.bands.r.clear()
+    m.bands.now = 0
+    m.bands.was = 0
+}
+priv fn make_push(mut m: ClipMaker, n: i32, a: u32) {
+    if n <= 0 { return }
+    let left = n
+    while left > 0 {
+        m.runs.push(imin(left, 255).to_u32() << 8 | a)
+        left -= 255
+    }
+}
+/// Ends the open row, which is good down to `b`.
+priv fn make_end(mut m: ClipMaker, b: i32) {
+    if !m.open { return }
+    make_push(mut m, m.box.r - m.x, 0)
+    m.open = false
+    m.done = b
+    let n = m.rows.len()
+    if n > 0 {
+        let p = m.rows[n - 1].at.to_u64()
+        if m.from - p == m.runs.len() - m.from {
+            let same = true
+            for i in 0..(m.from - p) { if m.runs[p + i] != m.runs[m.from + i] { same = false } }
+            if same {
+                m.runs.truncate(m.from)
+                m.rows[n - 1].b = b
+                return
+            }
+        }
+    }
+    m.rows.push(AaRow { b, at: m.from.to_u32() })
+}
+priv fn make_open(mut m: ClipMaker, y: i32) {
+    m.open = true
+    m.y = y
+    m.x = m.box.l
+    m.from = m.runs.len()
+}
+priv fn make_run(mut m: ClipMaker, x: i32, y: i32, n: i32, a: u32) {
+    if m.open && y != m.y { make_end(mut m, m.y + 1) }
+    if !m.open {
+        if y < m.done || y >= m.box.b { return }
+        if y > m.done {
+            make_open(mut m, m.done)
+            make_end(mut m, y)
+        }
+        make_open(mut m, y)
+    }
+    let l = imax(x, m.x)
+    let r = imin(x + n, m.box.r)
+    if l >= r { return }
+    make_push(mut m, l - m.x, 0)
+    make_push(mut m, r - l, a)
+    m.x = r
+}
+priv fn make_box(mut m: ClipMaker, x0: i32, y: i32, w0: i32, h: i32, la: u32, ra: u32) {
+    let x = x0
+    let w = w0
+    if la == 255 { w += 1 } else {
+        if la > 0 { make_run(mut m, x, y, 1, la) }
+        x += 1
+    }
+    if ra == 255 { w += 1 }
+    make_run(mut m, x, y, w, 255)
+    if ra > 0 && ra < 255 { make_run(mut m, x + w, y, 1, ra) }
+    if m.open { make_end(mut m, imin(y + h, m.box.b)) }
+}
+/// Rows with one covered column. Skia forgets the empty rows above, which become part of it.
+priv fn make_column(mut m: ClipMaker, x: i32, y: i32, h: i32, a: u32) {
+    if h > 1 {
+        if m.open && y != m.y { make_end(mut m, m.y + 1) }
+        if !m.open && y > m.done && m.rows.len() > 0 { m.done = y }
+    }
+    make_run(mut m, x, y, 1, a)
+    if h > 1 && m.open { make_end(mut m, imin(y + h, m.box.b)) }
+}
+/// The finished clip, its box as tight as its coverage.
+priv fn make_done(mut m: ClipMaker) -> Clip {
+    if m.open { make_end(mut m, m.y + 1) }
+    let c = box_clip(gfx.NO_IRECT)
+    let t = m.box.t
+    let l = m.box.r
+    let r = m.box.l
+    let first = m.rows.len()
+    let last: u64 = 0
+    let y = m.box.t
+    let top = y
+    for i in 0..m.rows.len() {
+        let k = m.rows[i].at.to_u64()
+        let x = m.box.l
+        let any = false
+        while x < m.box.r {
+            let n = (m.runs[k] >> 8).to_i32()
+            if m.runs[k] & 255 != 0 {
+                any = true
+                l = imin(l, x)
+                r = imax(r, x + n)
+            }
+            x += n
+            k += 1
+        }
+        if any {
+            if first == m.rows.len() {
+                first = i
+                top = y
+            }
+            last = i
+        }
+        y = m.rows[i].b
+    }
+    if first == m.rows.len() { return c }
+    c.aa = true
+    c.box = gfx.IRect { l, t: top, r, b: m.rows[last].b }
+    for i in first..(last + 1) {
+        c.rows.push(AaRow { b: m.rows[i].b, at: c.runs.len().to_u32() })
+        let k = m.rows[i].at.to_u64()
+        let x = m.box.l
+        while x < r {
+            let n = (m.runs[k] >> 8).to_i32()
+            let p = imax(x, l)
+            let q = imin(x + n, r)
+            if p < q { c.runs.push((q - p).to_u32() << 8 | (m.runs[k] & 255)) }
+            x += n
+            k += 1
+        }
+    }
+    c
+}
+/// A clip whose every pixel is in after all is a box again; only at the top of the canvas, for
+/// SkAAClip::isRect mixes up rows counted from the clip's top and from the canvas's.
+priv fn settle(mut c: Clip) {
+    if c.aa && c.box.t == 0 && c.rows.len() == 1 {
+        let all = true
+        for r in c.runs { if r & 255 != 255 { all = false } }
+        if all { c = box_clip(c.box) }
+    }
+    if c.box.is_empty() { c = box_clip(gfx.NO_IRECT) }
+}
+/// The same clip as rows of coverage.
+priv fn to_aa(mut m: ClipMaker, c: Clip) -> Clip {
+    if c.aa || c.box.is_empty() { return c.clone() }
+    let o = box_clip(c.box)
+    o.aa = true
+    if c.rects.len() == 0 {
+        o.rows.push(AaRow { b: c.box.b, at: 0 })
+        let left = c.box.r - c.box.l
+        while left > 0 {
+            o.runs.push(imin(left, 255).to_u32() << 8 | 255)
+            left -= 255
+        }
+        return o
+    }
+    make_start(mut m, c.box)
+    for r in c.rects {
+        if m.open && m.y != r.t { make_end(mut m, m.done) }
+        if !m.open && r.t > m.done {
+            make_open(mut m, m.done)
+            make_end(mut m, r.t)
+        }
+        if !m.open { make_open(mut m, r.t) }
+        make_push(mut m, r.l - m.x, 0)
+        make_push(mut m, r.r - r.l, 255)
+        m.x = r.r
+        // Not yet ended, but known to go down to here
+        m.done = r.b
+    }
+    make_end(mut m, m.done)
+    make_done(mut m)
+}
+/// Coverage of `a` times that of `b`, or of what `b` leaves, in `r`.
+priv fn aa_op(mut m: ClipMaker, a: Clip, b: Clip, r: gfx.IRect, diff: bool) -> Clip {
+    make_start(mut m, r)
+    let y = r.t
+    let i: u64 = 0
+    let j: u64 = 0
+    while y < r.b {
+        while i < a.rows.len() && a.rows[i].b <= y { i += 1 }
+        while j < b.rows.len() && b.rows[j].b <= y { j += 1 }
+        let ia = y >= a.box.t && i < a.rows.len()
+        let ib = y >= b.box.t && j < b.rows.len()
+        let stop = r.b
+        if ia { stop = imin(stop, a.rows[i].b) } else if y < a.box.t { stop = imin(stop, a.box.t) }
+        if ib { stop = imin(stop, b.rows[j].b) } else if y < b.box.t { stop = imin(stop, b.box.t) }
+        make_open(mut m, y)
+        let x = r.l
+        let p: u64 = if ia { a.rows[i].at.to_u64() } else { 0 }
+        let q: u64 = if ib { b.rows[j].at.to_u64() } else { 0 }
+        // Where the run at `p` and at `q` ends
+        let pe = a.box.l
+        let qe = b.box.l
+        while x < r.r {
+            let va: u32 = 0
+            let vb: u32 = 0
+            let end = r.r
+            if ia && x < a.box.r {
+                if x < a.box.l { end = imin(end, a.box.l) } else {
+                    while pe + (a.runs[p] >> 8).to_i32() <= x {
+                        pe += (a.runs[p] >> 8).to_i32()
+                        p += 1
+                    }
+                    va = a.runs[p] & 255
+                    end = imin(end, pe + (a.runs[p] >> 8).to_i32())
+                }
+            }
+            if ib && x < b.box.r {
+                if x < b.box.l { end = imin(end, b.box.l) } else {
+                    while qe + (b.runs[q] >> 8).to_i32() <= x {
+                        qe += (b.runs[q] >> 8).to_i32()
+                        q += 1
+                    }
+                    vb = b.runs[q] & 255
+                    end = imin(end, qe + (b.runs[q] >> 8).to_i32())
+                }
+            }
+            make_push(mut m, end - x, mul255(va, if diff { 255 - vb } else { vb }))
+            x = end
+        }
+        m.x = r.r
+        make_end(mut m, stop)
+        y = stop
+    }
+    make_done(mut m)
+}
+priv fn aa_with(mut m: ClipMaker, a: Clip, b: Clip, diff: bool) -> Clip {
+    if a.box.is_empty() { return box_clip(gfx.NO_IRECT) }
+    if diff {
+        if b.box.is_empty() || !a.box.meets(b.box) { return a.clone() }
+        return aa_op(mut m, a, b, a.box, true)
+    }
+    let .Some(r) = a.box.intersect(b.box) else { return box_clip(gfx.NO_IRECT) }
+    aa_op(mut m, a, b, r, false)
+}
+
+// Looking coverage up
+
+/// The row of `y`, which is inside the box; tries `hint` first.
+priv fn aa_row(c: Clip, y: i32, hint: u64) -> u64 {
+    if hint < c.rows.len() && y < c.rows[hint].b {
+        if hint == 0 || y >= c.rows[hint - 1].b { return hint }
+    } else if hint + 1 < c.rows.len() && y < c.rows[hint + 1].b { return hint + 1 }
+    let lo: u64 = 0
+    let hi = c.rows.len() - 1
+    while lo < hi {
+        let mid = (lo + hi) >> 1
+        if c.rows[mid].b <= y { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+/// The run that holds `x`, and how many of its pixels are left from there.
+@inline
+priv fn aa_run(c: Clip, row: u64, x: i32) -> (u64, i32) {
+    let i = c.rows[row].at.to_u64()
+    let left = x - c.box.l
+    while true {
+        let n = (c.runs[i] >> 8).to_i32()
+        if left < n { return (i, n - left) }
+        left -= n
+        i += 1
+    }
+    (i, 0)
+}
+/// Whether all of a rectangle inside the box is fully covered; may say no when it could say yes.
+priv fn aa_solid(c: Clip, l: i32, t: i32, r: i32, b: i32, hint: u64) -> bool {
+    if !c.box.contains(gfx.IRect { l, t, r, b }) { return false }
+    let row = aa_row(c, t, hint)
+    // Skia compares the last row with the end, so one row more has to be alike
+    if c.rows[row].b <= b { return false }
+    let (i, n) = aa_run(c, row, l)
+    let k = i
+    let left = r - l - n
+    while c.runs[k] & 255 == 255 {
+        if left <= 0 { return true }
+        k += 1
+        left -= (c.runs[k] >> 8).to_i32()
+    }
+    false
+}
+
+// Shrinking the canvas's clip
+
+/// SkRasterClip::op with a rectangle on whole pixels.
+priv fn clip_irect(mut m: ClipMaker, c: Clip, r: gfx.IRect, diff: bool) -> Clip {
+    if c.box.is_empty() { return box_clip(gfx.NO_IRECT) }
+    if r.is_empty() { return if diff { c.clone() } else { box_clip(gfx.NO_IRECT) } }
+    if !c.aa {
+        if !diff && c.rects.len() == 0 { return box_clip(c.box.intersect(r) ?? gfx.NO_IRECT) }
+        return with_region(c, [r], diff)
+    }
+    let .Some(p) = c.box.intersect(r) else { return if diff { c.clone() } else { box_clip(gfx.NO_IRECT) } }
+    if p == c.box { return if diff { box_clip(gfx.NO_IRECT) } else { c.clone() } }
+    let o = to_aa(mut m, box_clip(r))
+    aa_with(mut m, c, o, diff)
+}
+priv fn whole_enough(x: f32) -> bool {
+    let k = x + 0.125
+    k - std.f32.floor(k) < 0.25
+}
+/// Makes a clip of an outline, inside `area`. Leaves the path resolved.
+priv fn clip_of_path(mut s: Scan, mut b: Blitter, mut d: Bitmap, st: Store, mut p: gfx.Path, area: gfx.IRect, aa: bool) -> Clip {
+    if area.is_empty() || !gfx.p_finite(p) || p.verbs.len() == 0 { return box_clip(gfx.NO_IRECT) }
+    let convex = gfx.resolve_convexity(mut p)
+    if !aa {
+        b.kind = B_BAND
+        make_start(mut b.maker, area)
+        fill_path(mut s, mut b, mut d, st, p, convex, area)
+        return band_clip(mut b.maker.bands)
+    }
+    let .Some(r) = gfx.loose_bounds(p).round_out().intersect(area) else { return box_clip(gfx.NO_IRECT) }
+    b.kind = B_CLIP
+    make_start(mut b.maker, r)
+    fill_path_aa(mut s, mut b, mut d, st, p, convex, r, true)
+    let c = make_done(mut b.maker)
+    settle(mut c)
+    c
+}
+/// SkRasterClip::op with an outline in device space.
+priv fn clip_path_to(mut s: Scan, mut b: Blitter, mut d: Bitmap, st: Store, c: Clip, mut p: gfx.Path, diff: bool, aa: bool) -> Clip {
+    if c.box.is_empty() { return box_clip(gfx.NO_IRECT) }
+    let o = clip_of_path(mut s, mut b, mut d, st, mut p, c.box, aa)
+    if !diff && is_box(c) { return o }
+    if !c.aa && !o.aa {
+        // Even a missing outline turns the clip into rows of coverage
+        if o.box.is_empty() { return if !diff { o } else if aa { to_aa(mut b.maker, c) } else { c.clone() } }
+        return if o.rects.len() == 0 { with_region(c, [o.box], diff) } else { with_region(c, o.rects, diff) }
+    }
+    let x = to_aa(mut b.maker, c)
+    let y = to_aa(mut b.maker, o)
+    aa_with(mut b.maker, x, y, diff)
+}
+/// SkRasterClip::op with an upright rectangle in device space.
+priv fn clip_rect_to(mut s: Scan, mut b: Blitter, mut d: Bitmap, st: Store, c: Clip, r: gfx.Rect, diff: bool, soft: bool) -> Clip {
+    if c.box.is_empty() { return box_clip(gfx.NO_IRECT) }
+    let aa = soft && (c.aa || !(whole_enough(r.l) && whole_enough(r.t) && whole_enough(r.r) && whole_enough(r.b)))
+    if !aa { return clip_irect(mut b.maker, c, r.round(), diff) }
+    let .Some(p) = c.box.intersect(r.round_out()) else { return if diff { to_aa(mut b.maker, c) } else { box_clip(gfx.NO_IRECT) } }
+    if r.contains(c.box.to_rect()) { return if diff { box_clip(gfx.NO_IRECT) } else { to_aa(mut b.maker, c) } }
+    let q = gfx.Path.new()
+    gfx.add_rect_at(mut q, r, false, 0)
+    let whole = to_aa(mut b.maker, c)
+    if !diff && aa_solid(whole, p.l, p.t, p.r, p.b, 0) { return clip_of_path(mut s, mut b, mut d, st, mut q, p, true) }
+    let k = clip_of_path(mut s, mut b, mut d, st, mut q, if diff { c.box } else { p }, true)
+    let o = to_aa(mut b.maker, k)
+    aa_with(mut b.maker, whole, o, diff)
+}

@@ -182,32 +182,59 @@ priv fn push_chunk(mut png: Vec<u8>, kind: str, data: [u8]) {
     png.push_u32_be(crc)
 }
 
-/// Encodes 8-bit rows of 3 (RGB) or 4 (RGBA) channels.
-pub fn encode_png_pixels(pixels: [u8], w: u32, h: u32, channels: u64) -> Vec<u8> {
+/// Encodes an image whose rows come a few at a time.
+struct PngWriter {
+    priv codes: Codes
+    priv bits: BitWriter
+    /// The filtered row, and the row above the next one.
+    priv row: Vec<u8>
+    priv above: Vec<u8>
+    priv adler: u32
+    priv w: u32
+    priv h: u32
+    priv channels: u64
+}
+
+fn PngWriter.new(w: u32, h: u32, channels: u64) -> PngWriter {
     let stride = w.to_u64() * channels
-    let codes = build_codes()
     let bits = BitWriter { out: Vec.filled(stride * 2 + 4096, 0), at: 53, acc: 0, n: 0 }
     for i in 0..53 { bits.out[i] = HEADER[i] }
     bits.put(HEADER[53].to_u64(), 5)
     let row: Vec<u8> = Vec.filled(stride + 1, 0)
     row[0] = 4
-    let above: Vec<u8> = Vec.filled(stride, 0)
-    let adler: u32 = 1
-    for y in 0..h.to_u64() {
+    PngWriter { codes: build_codes(), bits, row, above: Vec.filled(stride, 0), adler: 1, w, h, channels }
+}
+
+/// Adds the next rows, whole ones.
+fn PngWriter.rows(mut p: PngWriter, pixels: [u8]) {
+    let stride = p.w.to_u64() * p.channels
+    let count = pixels.len() / stride
+    for y in 0..count {
         let cur = pixels[y * stride..(y + 1) * stride]
         if y == 0 {
-            filter_paeth(cur, above, channels, mut row)
+            filter_paeth(cur, p.above, p.channels, mut p.row)
         } else {
-            filter_paeth(cur, pixels[(y - 1) * stride..y * stride], channels, mut row)
+            filter_paeth(cur, pixels[(y - 1) * stride..y * stride], p.channels, mut p.row)
         }
-        adler = std.compress.deflate.adler32_from(adler, row)
+        p.adler = std.compress.deflate.adler32_from(p.adler, p.row)
         // At most 12 bits to a byte.
-        if bits.at + stride * 2 + 64 > bits.out.len() { bits.out.resize_u8(bits.out.len() * 2 + stride * 2, 0) }
-        bits.row(codes, row)
+        if p.bits.at + stride * 2 + 64 > p.bits.out.len() { p.bits.out.resize_u8(p.bits.out.len() * 2 + stride * 2, 0) }
+        p.bits.row(p.codes, p.row)
     }
+    if count > 0 {
+        p.above.clear()
+        p.above.push_bytes(pixels[(count - 1) * stride..count * stride])
+    }
+}
+
+/// The file. `unfiltered` adds all rows once more, each after a zero byte: it is called for noise,
+/// which the codes only make longer.
+fn PngWriter.finish(move p: PngWriter, unfiltered: |mut Vec<u8>| -> ()) -> Vec<u8> {
+    let PngWriter { codes, bits, row: _, above: _, adler, w, h, channels } = move p
     bits.code(codes.symbol[256])
     let end = bits.at + if bits.n > 0 { 1 } else { 0 }
-    let stored = stored_size((stride + 1) * h.to_u64())
+    let raw_len = (w.to_u64() * channels + 1) * h.to_u64()
+    let stored = stored_size(raw_len)
     let png = Vec.with_capacity_u8(std.num.min(end, stored) + 128)
     png.push_bytes([137, 80, 78, 71, 13, 10, 26, 10])
     let head: Vec<u8> = []
@@ -216,7 +243,9 @@ pub fn encode_png_pixels(pixels: [u8], w: u32, h: u32, channels: u64) -> Vec<u8>
     head.push_bytes([8, if channels == 3 { 2 } else { 6 }, 0, 0, 0])
     push_chunk(mut png, "IHDR", head)
     if end + 4 > stored {
-        push_chunk(mut png, "IDAT", stored_stream(pixels, stride, h.to_u64()))
+        let raw = Vec.with_capacity_u8(raw_len)
+        unfiltered(mut raw)
+        push_chunk(mut png, "IDAT", stored_stream(raw))
     } else {
         for i in 0..4 { bits.out[end + i] = (adler >> (24 - 8 * i.to_u32())).to_u8() & 0xff }
         push_chunk(mut png, "IDAT", bits.out.view_range(0, end + 4))
@@ -225,19 +254,30 @@ pub fn encode_png_pixels(pixels: [u8], w: u32, h: u32, channels: u64) -> Vec<u8>
     png
 }
 
+fn push_unfiltered(mut raw: Vec<u8>, pixels: [u8], stride: u64) {
+    for y in 0..pixels.len() / stride {
+        raw.push(0)
+        raw.push_bytes(pixels[y * stride..(y + 1) * stride])
+    }
+}
+
+/// Encodes 8-bit rows of 3 (RGB) or 4 (RGBA) channels.
+pub fn encode_png_pixels(pixels: [u8], w: u32, h: u32, channels: u64) -> Vec<u8> {
+    let stride = w.to_u64() * channels
+    let all = pixels[0..stride * h.to_u64()]
+    let p = PngWriter.new(w, h, channels)
+    p.rows(all)
+    p.finish({ mut raw => push_unfiltered(mut raw, all, stride) })
+}
+
 priv const STORED_BLOCK: u64 = 65535
 
 priv fn stored_size(raw: u64) -> u64 {
     (raw - 1) / STORED_BLOCK * (STORED_BLOCK + 5) + raw % STORED_BLOCK + 11
 }
 
-/// Unfiltered rows in stored blocks, for noise the codes would only make longer.
-priv fn stored_stream(pixels: [u8], stride: u64, h: u64) -> Vec<u8> {
-    let raw = Vec.with_capacity_u8((stride + 1) * h)
-    for y in 0..h {
-        raw.push(0)
-        raw.push_bytes(pixels[y * stride..(y + 1) * stride])
-    }
+/// `raw` in stored blocks.
+priv fn stored_stream(raw: Vec<u8>) -> Vec<u8> {
     let out = Vec.with_capacity_u8(stored_size(raw.len()) + 8)
     out.push_bytes([0x78, 1])
     let at: u64 = 0

@@ -34,28 +34,47 @@ struct DocWorker {
     cache: render.ArtboardCache
     clock: u64
     max_docs: u64
+    last_job: u64
 }
 
 /// How long the loops that only render wait for a job at a time.
 priv const TURN_MS: u64 = 100
 
-/// Runs worker `index` on the calling task until [[server.DocWorkers.shutdown]]. `guard` learns
-/// of every file a patch writes.
-pub fn run_doc_worker(w: DocWorkers, index: u64, guard: watcher.SelfWriteGuard) needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    let me = DocWorker.new(w)
-    while me.turn(w, index, guard, TURN_MS) {}
+priv fn run_first_worker(w: DocWorkers, guard: watcher.SelfWriteGuard) needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let me = DocWorker.new(MAX_CACHED_DOCS)
+    while me.turn(w, 0, guard, TURN_MS) {}
     me.finish()
 }
 
-fn DocWorker.new(w: DocWorkers) -> DocWorker needs { sk.Lib } {
-    DocWorker { docs: [], shots: [], cache: render.ArtboardCache.new(), clock: 0, max_docs: std.num.max(MAX_CACHED_DOCS / w.queues.len(), 12) }
+/// A worker that has an engine only from a job until [[server.SPARE_IDLE_NS]] after the last one.
+priv fn run_spare_worker(w: DocWorkers, index: u64, guard: watcher.SelfWriteGuard) needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    while (try w.queues[index].recv()).ok() is .Some(job) {
+        // Told to a worker that has just freed everything: nothing to invalidate.
+        if job is .Told(_) {
+            drop_job(move job)
+            continue
+        }
+        let me = DocWorker.new(MAX_CACHED_DOCS_EXTRA)
+        me.take(move job, w, index, guard)
+        let open = true
+        let loaded = true
+        while open && loaded {
+            open = me.turn(w, index, guard, TURN_MS)
+            if std.sys.Clock.now() - me.last_job > SPARE_IDLE_NS { loaded = !w.at_desk { d => d.sleep(index) } }
+        }
+        me.finish()
+    }
+}
+
+fn DocWorker.new(max_docs: u64) -> DocWorker {
+    DocWorker { docs: [], shots: [], cache: render.ArtboardCache.new(), clock: 0, max_docs, last_job: 0 }
 }
 
 /// Does one job, if one comes within `wait_ms`; false once there will be no more.
 fn DocWorker.turn(mut me: DocWorker, w: DocWorkers, index: u64, guard: watcher.SelfWriteGuard, wait_ms: u64) -> bool needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     match move w.queues[index].recv_timeout(wait_ms * 1_000_000) {
         .Ok(job) => {
-            me.take(move job, w.halt, guard)
+            me.take(move job, w, index, guard)
             true
         }
         .Err(why) => !(why is .Closed)
@@ -68,32 +87,38 @@ fn DocWorker.finish(move me: DocWorker) needs { sk.Lib } {
     cache.free()
 }
 
-fn DocWorker.take(mut me: DocWorker, move job: Job, halt: web.Stop, guard: watcher.SelfWriteGuard) needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    if halt.is_stopped() {
+fn DocWorker.take(mut me: DocWorker, move job: Job, w: DocWorkers, index: u64, guard: watcher.SelfWriteGuard) needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if w.halt.is_stopped() {
         drop_job(move job)
         return
     }
     match move job {
-        .Told(work) => { let _ = me.perform(work, guard, { => !halt.is_stopped() }) }
-        .Asked { work, reply } => {
+        .Told(work) => { let _ = me.perform(work, w, guard, { => !w.halt.is_stopped() }) }
+        .Asked { work, file, reply } => {
+            let outcome: Option<Outcome> = .None
             if !reply.gone.is_cancelled() {
-                let _ = reply.to.try_send(me.perform(work, guard, { => !reply.gone.is_cancelled() && !halt.is_stopped() }))
+                outcome = .Some(me.perform(work, w, guard, { => !reply.gone.is_cancelled() && !w.halt.is_stopped() }))
             }
+            // Before the answer: whoever gets it may ask again at once, and should find this
+            // worker free.
+            w.at_desk { d => d.done(index, file) }
+            if move outcome is .Some(answer) { let _ = reply.to.try_send(move answer) }
             drop_reply(move reply)
         }
     }
+    me.last_job = std.sys.Clock.now()
 }
 
 /// `wanted` turns false when a job of many pages may stop.
-fn DocWorker.perform(mut me: DocWorker, work: Work, guard: watcher.SelfWriteGuard, wanted: () -> bool) -> Outcome needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    let done: Result<Outcome, ServerError> = try me.attempt(work, guard, wanted)
+fn DocWorker.perform(mut me: DocWorker, work: Work, w: DocWorkers, guard: watcher.SelfWriteGuard, wanted: () -> bool) -> Outcome needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let done: Result<Outcome, ServerError> = try me.attempt(work, w, guard, wanted)
     match move done {
         .Ok(outcome) => outcome
         .Err(why) => .Failed(why)
     }
 }
 
-fn DocWorker.attempt(mut me: DocWorker, work: Work, guard: watcher.SelfWriteGuard, wanted: () -> bool) -> Outcome
+fn DocWorker.attempt(mut me: DocWorker, work: Work, w: DocWorkers, guard: watcher.SelfWriteGuard, wanted: () -> bool) -> Outcome
 needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { ServerError } {
     match work {
         .Inspect { page, selector, point, limit } => .Inspected(me.inspect(page, filled(selector), point, limit)?)
@@ -104,7 +129,7 @@ needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { ServerError } {
             .Found(doc.find_element_by_selector(me.docs[at].page, selector))
         }
         .Patch { page, patch, expected_revision } => .Patched(me.patch(page, patch, filled(expected_revision), guard)?)
-        .Shot { page, selector, scale } => .Shot(me.shot(page, filled(selector), scale)?)
+        .Shot { page, selector, scale } => .Shot(me.shot(w, page, filled(selector), scale)?)
         .ExportPdf { pages, out_path, compression } => .Exported(me.export_pdf(pages, out_path, compression, wanted)?)
         .Warm(pages) => {
             for page in pages {
@@ -194,13 +219,20 @@ fn DocWorker.evict_oldest(mut me: DocWorker) needs { sk.Lib } {
     me.drop_doc(oldest)
 }
 
+/// Makes room for the shot, dropping the least recently used ones, and keeps it.
 fn DocWorker.keep_shot(mut me: DocWorker, move shot: CachedShot) {
-    if me.shots.len() >= MAX_CACHED_SHOTS {
+    while me.shots.len() >= MAX_CACHED_SHOTS || (!me.shots.is_empty() && me.shot_bytes() + shot.png_base64.len() > MAX_CACHED_SHOT_BYTES) {
         let oldest: u64 = 0
         for i in 1..me.shots.len() { if me.shots[i].last_used < me.shots[oldest].last_used { oldest = i } }
         let _ = me.shots.try_remove(oldest)
     }
     me.shots.push(shot)
+}
+
+fn DocWorker.shot_bytes(me: DocWorker) -> u64 {
+    let n: u64 = 0
+    for shot in me.shots { n += shot.png_base64.len() }
+    n
 }
 
 fn DocWorker.inspect(mut me: DocWorker, asked: Page, selector: Option<str>, point: Option<(f64, f64)>, limit: Option<u64>) -> InspectOutput
@@ -320,7 +352,7 @@ fn DocWorker.retext(mut me: DocWorker, file: str, viewport: [u32; 2], patch: src
     }
 }
 
-fn DocWorker.shot(mut me: DocWorker, asked: Page, selector: Option<str>, scale: f32) -> ShotOutput
+fn DocWorker.shot(mut me: DocWorker, w: DocWorkers, asked: Page, selector: Option<str>, scale: f32) -> ShotOutput
 needs { sk.Lib, std.sys.Fs, std.sys.Clock } fails { ServerError } {
     if !(scale >= MIN_SHOT_SCALE && scale <= MAX_SHOT_SCALE) {
         fail ServerError.bad_request("scale must be between 0.1 and 4")
@@ -348,7 +380,14 @@ needs { sk.Lib, std.sys.Fs, std.sys.Clock } fails { ServerError } {
         which = i
         me.shots[i].last_used = me.clock
     } else {
+        let size: (f64, f64) = match crop {
+            .Some(part) => (part.w, part.h)
+            .None => (page.viewport[0].to_f64(), page.viewport[1].to_f64())
+        }
+        let is_big = size.0 * size.1 * scale.to_f64() * scale.to_f64() > BIG_SHOT_PIXELS.to_f64()
+        if is_big { w.big.acquire(1) }
         let drawn: Result<render.ShotResult, render.RenderError> = try render.render_artboard_png(mut me.cache, me.docs[at].page, scale, crop)
+        if is_big { w.big.release(1) }
         let picture = match move drawn {
             .Ok(shot) => shot
             .Err(why) => fail ServerError.internal("Rendering ${name_of(asked.path)} failed: $why")
@@ -365,7 +404,7 @@ needs { sk.Lib, std.sys.Fs, std.sys.Clock } fails { ServerError } {
         which = me.shots.len() - 1
     }
     let shot = me.shots[which]
-    ShotOutput {
+    let out = ShotOutput {
         png_base64: shot.png_base64.clone(),
         width: shot.width,
         height: shot.height,
@@ -379,12 +418,14 @@ needs { sk.Lib, std.sys.Fs, std.sys.Clock } fails { ServerError } {
         net_failures: shot.net_failures.clone(),
         cached,
     }
+    if out.png_base64.len() > MAX_CACHED_SHOT_BYTES { let _ = me.shots.try_remove(which) }
+    out
 }
 
 priv fn ms_since(started: u64) -> f64 needs { std.sys.Clock } { (std.sys.Clock.now() - started).to_f64() / 1_000_000.0 }
 
 fn DocWorker.export_pdf(mut me: DocWorker, pages: Vec<Page>, out_path: str, compression: pdf.PdfCompression, wanted: () -> bool) -> PdfOutput
-needs { sk.Lib, std.sys.Fs, std.sys.Clock } fails { ServerError } {
+needs { std.sys.Env, sk.Lib, std.sys.Fs, std.sys.Clock } fails { ServerError } {
     if pages.is_empty() { fail ServerError.bad_request("There are no artboards to export") }
     let taken: Vec<CachedDoc> = []
     let kept: Vec<bool> = []
@@ -409,9 +450,11 @@ needs { sk.Lib, std.sys.Fs, std.sys.Clock } fails { ServerError } {
     })
     let count: u64 = 0
     if failed.is_none() {
-        let written: Result<u64, render.RenderError> = try render.export_deck_pdf_with(mut me.cache, sheets, out_path, compression)
+        me.cache.own_pdf = render.own_pdf()
+        let written: Result<Option<u64>, render.RenderError> = try render.export_deck_pdf_while(mut me.cache, sheets, out_path, compression, wanted)
         match move written {
-            .Ok(n) => count = n
+            .Ok(.Some(n)) => count = n
+            .Ok(.None) => failed = .Some(stopped())
             .Err(why) => failed = .Some(ServerError.internal("Exporting $out_path failed: $why"))
         }
     }

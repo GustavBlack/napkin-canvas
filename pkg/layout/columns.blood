@@ -1,0 +1,637 @@
+/// Columns. The content of a multi-column box is laid out in one tall strip as wide as a column; the
+/// strip is cut into cells, each of which has a place on the page. `finish` puts the pieces there.
+///
+/// While a box is laid out in a strip, `Space.cy` is where its border box starts in the strip and
+/// `Space.cell` the cell that is in. What has no room goes to the start of the next cell, so heights
+/// in the strip have the room left over at the end of cells in them, as they should.
+namespace layout
+
+/// Slack for sums of heights.
+priv const HAIR: f32 = 0.01
+priv const MOST_CELLS: u64 = 4000
+
+@derive(Copy)
+priv struct Cell {
+    /// The part of the strip it shows.
+    start: f32
+    h: f32
+    /// Its corner, from that of the strip's box.
+    x: f32
+    y: f32
+    row: u32
+    /// The cell of the outer strip it is in.
+    up: u32 = NONE
+}
+
+/// Cells side by side: columns between spanners, or in one column of an outer strip.
+@derive(Copy)
+priv struct CellRow {
+    first: u32
+    y: f32
+    /// `y` without the margin of the spanner above.
+    base: f32
+    h: f32
+    /// The most it could have, and whether content goes on in another row then.
+    limit: f32
+    wraps: bool = false
+    up: u32 = NONE
+    /// What of a row of `column-height` was used before the spanner above.
+    over: f32 = 0.0
+    /// A spanner ended it.
+    ended: bool = false
+    /// Where its content ends, from the start of the cell that reaches lowest, and the last cell with any.
+    used: f32 = 0.0
+    last: u32 = 0
+    forced: u32 = 0
+}
+
+/// A place where the content could be broken: before a box, or before one of its lines.
+@derive(Copy)
+priv struct Cut {
+    id: u32 = NONE
+    line: u32 = 0
+}
+
+priv struct Strip {
+    owner: u32
+    cols: u32 = 1
+    w: f32 = 0.0
+    gap: f32 = 0.0
+    row_gap: f32 = 0.0
+    rtl: bool = false
+    /// The strip around it, where this one's box starts there, and in which cell.
+    up: u32 = NONE
+    up_y: f32 = 0.0
+    up_cell: u32 = 0
+    /// Height of the box, when that is known, and of a column by `column-height`.
+    room: f32 = std.f32.NAN
+    /// That height is only the most it can be.
+    loose: bool = false
+    tall_rows: f32 = std.f32.NAN
+    /// How much more than its due a row of no height has.
+    slack: f32 = 0.0
+    wraps: bool = false
+    cells: Vec<Cell> = []
+    rows: Vec<CellRow> = []
+    /// Heights of the rows decided so far. A row without one has endless cells, to measure in.
+    plan: Vec<f32> = []
+    /// The lowest place content has reached.
+    low: f32 = 0.0
+    /// First and last baseline in spanners.
+    first: f32 = std.f32.NAN
+    last: f32 = std.f32.NAN
+    /// Margins of the spanner that came last.
+    strut: Strut = Strut {}
+    /// Of the row being tried: the least more height that would keep something from moving on, and
+    /// the tallest thing that cannot be broken.
+    short: f32 = std.f32.INFINITY
+    tall: f32 = 0.0
+    /// Breaks taken early so that a later one need not be in a bad place.
+    cuts: Vec<Cut> = []
+    /// Cells that are higher than their row, for something in them that cannot be broken.
+    tall_cells: Vec<(u32, f32)> = []
+    /// The best place for a break in the cell `best_cell` so far.
+    best: Cut = Cut {}
+    best_cell: u32 = NONE
+    best_grade: u8 = 0
+    /// A break in a bad place had to be taken in the row being tried.
+    poor: bool = false
+    /// Where a box that clips ends: what is in it does not count below that.
+    deaf: f32 = std.f32.INFINITY
+    /// Such a break was found: this pass is void.
+    halt: bool = false
+    /// Where its box is on the page.
+    page_x: f32 = 0.0
+    page_y: f32 = 0.0
+}
+
+/// How good a place for a break is.
+priv const GRADE_AVOID: u8 = 1
+priv const GRADE_LINES: u8 = 2
+priv const GRADE_FINE: u8 = 3
+
+@inline
+priv fn cell_start(e: Eng, k: u32, c: u32) -> f32 { e.strips[k.to_u64()].cells[c.to_u64()].start }
+@inline
+priv fn cell_end(e: Eng, k: u32, c: u32) -> f32 {
+    let q = e.strips[k.to_u64()].cells[c.to_u64()]
+    q.start + q.h
+}
+
+priv fn open_row(mut e: Eng, k_: u32, y: f32, start: f32, up: u32, over: f32) {
+    let k = k_.to_u64()
+    let r = e.strips[k].rows.len()
+    let limit = std.f32.INFINITY
+    if !e.strips[k].tall_rows.is_nan() {
+        limit = e.strips[k].tall_rows - over
+    } else if !e.strips[k].room.is_nan() {
+        limit = max(0.0, e.strips[k].room - y)
+    }
+    let nested = false
+    if up != NONE {
+        let rest = cell_end(e, e.strips[k].up, up) - e.strips[k].up_y - y
+        if rest < limit {
+            limit = max(0.0, rest)
+            nested = true
+        }
+    }
+    let h = if r < e.strips[k].plan.len() { e.strips[k].plan[r] } else { std.f32.INFINITY }
+    let first = e.strips[k].cells.len().to_u32()
+    e.strips[k].rows.push(CellRow { first, last: first, y, base: y, h, limit, over, up, wraps: nested || e.strips[k].wraps })
+    e.strips[k].cells.push(Cell { start, h: stretched(e, k, first, h), x: column_x(e, k, 0), y, row: r.to_u32(), up })
+}
+
+priv fn column_x(e: Eng, k: u64, i: u32) -> f32 {
+    let step = (e.strips[k].w + e.strips[k].gap) * i.to_f32()
+    if e.strips[k].rtl { e.boxes[e.strips[k].owner.to_u64()].border.w - e.strips[k].w - step } else { step }
+}
+
+/// The cell after `c`, made when there is none yet.
+priv fn next_cell(mut e: Eng, k_: u32, c: u32) -> u32 {
+    let k = k_.to_u64()
+    if c.to_u64() + 1 < e.strips[k].cells.len() {
+        return c + 1
+    }
+    let at = c.to_u64()
+    if e.strips[k].cells.len() >= MOST_CELLS {
+        e.strips[k].cells[at].h = std.f32.INFINITY
+        return c
+    }
+    let q = e.strips[k].cells[at]
+    if q.h == std.f32.INFINITY {
+        e.strips[k].cells[at].h = max(0.0, e.strips[k].low - q.start)
+        q = e.strips[k].cells[at]
+    }
+    let row = e.strips[k].rows[q.row.to_u64()]
+    let start = q.start + q.h
+    let n = c + 1 - row.first
+    if n >= e.strips[k].cols && row.wraps && row.h < std.f32.INFINITY && (row.h >= row.limit - HAIR || e.strips[k].wraps && row.forced >= e.strips[k].cols) {
+        let up = row.up
+        let over: f32 = 0.0
+        let y = row.y + (if e.strips[k].tall_rows.is_nan() { row.h } else { max(row.h, row.limit) }) + e.strips[k].row_gap - e.strips[k].slack
+        let least = if e.strips[k].tall_rows.is_nan() { 0.0 } else { e.strips[k].tall_rows }
+        if up != NONE && (e.strips[k].up_y + y >= cell_end(e, e.strips[k].up, up) - HAIR || e.strips[k].up_y + y + least > cell_end(e, e.strips[k].up, up) + HAIR) {
+            up = next_cell(mut e, e.strips[k].up, up)
+            // The rest of a row that is higher than what is around it.
+            if row.limit + row.over < least - HAIR { over = row.over + row.limit }
+            y = max(y - e.strips[k].row_gap, cell_start(e, e.strips[k].up, up) - e.strips[k].up_y)
+        }
+        open_row(mut e, k_, y, start, up, over)
+    } else {
+        e.strips[k].cells.push(Cell { start, h: stretched(e, k, c + 1, row.h), x: column_x(e, k, n), y: q.y, row: q.row, up: q.up })
+    }
+    c + 1
+}
+
+/// Whether `y` is as good a place as there is for something that must not be broken: the start of a
+/// cell. A cell cut short by the end of what is around it is not, unless it starts there too.
+priv fn at_start(e: Eng, k: u32, c: u32, y: f32) -> bool { y <= cell_start(e, k, c) + HAIR && !is_short(e, k, c) }
+priv fn is_short(e: Eng, k: u32, c: u32) -> bool {
+    let i = k.to_u64()
+    let row = e.strips[i].rows[e.strips[i].cells[c.to_u64()].row.to_u64()]
+    if row.up == NONE || !row.wraps || row.h == std.f32.INFINITY || row.h < row.limit - HAIR { return false }
+    !at_start(e, e.strips[i].up, row.up, e.strips[i].up_y + row.y)
+}
+/// Where what does not fit at `y` goes: the next cell, or the next that is not as short.
+priv fn better_cell(mut e: Eng, k: u32, c: u32, y: f32) -> u32 {
+    let row = e.strips[k.to_u64()].cells[c.to_u64()].row
+    let at = next_cell(mut e, k, c)
+    if y > cell_start(e, k, c) + HAIR { return at }
+    while e.strips[k.to_u64()].cells[at.to_u64()].row == row {
+        let next = next_cell(mut e, k, at)
+        if next == at { break }
+        at = next
+    }
+    at
+}
+
+priv fn stretched(e: Eng, k: u64, c: u32, h: f32) -> f32 {
+    let out = h
+    for q in e.strips[k].tall_cells { if q.0 == c { out = max(out, q.1) } }
+    out
+}
+
+/// Something that cannot be broken goes down to `bottom` in cell `c`, where it stays. The cell gets as
+/// high as that takes, for what it is in, and what comes after goes on in the next one.
+priv fn make_room(mut e: Eng, k: u32, c: u32, bottom: f32) {
+    let i = k.to_u64()
+    let q = e.strips[i].cells[c.to_u64()]
+    if q.h == std.f32.INFINITY || bottom <= q.start + q.h + HAIR || bottom > e.strips[i].deaf { return }
+    if c.to_u64() + 1 == e.strips[i].cells.len() {
+        e.strips[i].cells[c.to_u64()].h = bottom - q.start
+        return
+    }
+    // Others are in the next cell already: again, with this one as high from the start.
+    e.strips[i].tall_cells.push((c, bottom - q.start))
+    e.strips[i].halt = true
+}
+
+/// The cell in which something ends that ends at `y` and started in `c`.
+priv fn cell_of_end(mut e: Eng, k: u32, c: u32, y: f32) -> u32 {
+    let at = c
+    goes_to(mut e, k, c, min(y, cell_end(e, k, c)))
+    while y > cell_end(e, k, at) + HAIR {
+        lacks(mut e, k, at, y - cell_end(e, k, at))
+        let next = next_cell(mut e, k, at)
+        if next == at {
+            break
+        }
+        at = next
+        goes_to(mut e, k, at, y)
+    }
+    at
+}
+
+/// Content goes down to `y`.
+priv fn goes_to(mut e: Eng, k: u32, c: u32, y_: f32) {
+    let deaf = e.strips[k.to_u64()].deaf
+    let y = min(y_, deaf)
+    if y > e.strips[k.to_u64()].low {
+        e.strips[k.to_u64()].low = y
+    }
+    let q = e.strips[k.to_u64()].cells[c.to_u64()]
+    if q.start >= deaf - HAIR && c > 0 { return }
+    if c > e.strips[k.to_u64()].rows[q.row.to_u64()].last { e.strips[k.to_u64()].rows[q.row.to_u64()].last = c }
+    let used = min(y - q.start, min(q.h, e.strips[k.to_u64()].rows[q.row.to_u64()].h))
+    if used > e.strips[k.to_u64()].rows[q.row.to_u64()].used {
+        e.strips[k.to_u64()].rows[q.row.to_u64()].used = used
+    }
+}
+
+/// Something moves out of cell `c` for want of `more` height.
+priv fn lacks(mut e: Eng, k: u32, c: u32, more: f32) {
+    let i = k.to_u64()
+    if cell_end(e, k, c) >= e.strips[i].deaf - HAIR { return }
+    if more > HAIR && e.strips[i].cells[c.to_u64()].row.to_u64() + 1 == e.strips[i].plan.len() && more < e.strips[i].short {
+        e.strips[i].short = more
+    }
+}
+
+/// Something `h` high cannot be broken.
+priv fn is_solid(mut e: Eng, k: u32, c: u32, h: f32) {
+    let i = k.to_u64()
+    if h > e.strips[i].tall && e.strips[i].cells[c.to_u64()].row.to_u64() >= e.strips[i].plan.len() {
+        e.strips[i].tall = h
+    }
+}
+
+/// Remembers a place where the cell could be broken.
+priv fn could_cut(mut e: Eng, k: u32, c: u32, id: u32, line: u32, grade: u8) {
+    let i = k.to_u64()
+    if e.strips[i].best_cell != c || grade >= e.strips[i].best_grade {
+        e.strips[i].best_cell = c
+        e.strips[i].best = Cut { id, line }
+        e.strips[i].best_grade = grade
+    }
+}
+
+/// Takes an earlier break when there is a better one than `grade`.
+priv fn cut_earlier(mut e: Eng, k: u32, c: u32, grade: u8) {
+    let i = k.to_u64()
+    if grade == GRADE_FINE || e.strips[i].halt { return }
+    if e.strips[i].best_cell == c && e.strips[i].best_grade > grade {
+        e.strips[i].halt = true
+        e.strips[i].cuts.push(e.strips[i].best)
+        e.strips[i].tall_cells.clear()
+    } else if e.strips[i].cells[c.to_u64()].row.to_u64() + 1 == e.strips[i].plan.len() {
+        e.strips[i].poor = true
+    }
+}
+
+priv fn is_cut(e: Eng, k: u32, id: u32, line: u32) -> bool {
+    for c in e.strips[k.to_u64()].cuts {
+        if c.id == id && c.line == line {
+            return true
+        }
+    }
+    false
+}
+
+/// Boxes that are never broken: what is in them stays together.
+priv fn stays_whole(e: Eng, s: css.Styles, id: u64) -> bool {
+    match e.nd[id].disp {
+        .Replaced => return true
+        _ => {}
+    }
+    if e.boxes[id].anonymous {
+        return false
+    }
+    if e.boxes[id].parent != NONE && s.all[e.boxes[id].style.to_u64()].text.mode != s.all[e.boxes[e.boxes[id].parent.to_u64()].style.to_u64()].text.mode { return true }
+    e.st[id].over_y is .Auto | .Scroll || e.st[id].over_x is .Auto | .Scroll || e.nd[id].contain & css.CONTAIN_SIZE != 0 || s.all[e.boxes[id].style.to_u64()].line_clamp > 0 || e.nd[id].middle
+}
+
+priv fn avoids_inside(e: Eng, s: css.Styles, id: u64) -> bool {
+    !e.boxes[id].anonymous && s.all[e.boxes[id].style.to_u64()].break_inside == .Avoid
+}
+
+/// `break-before` of a box with those of what it starts with, and `break-after` with what it ends with.
+priv fn sum_breaks(mut e: Eng, s: css.Styles) {
+    let n = e.boxes.len()
+    for i in 0..n {
+        let id = n - 1 - i
+        let before = css.Break.Auto
+        let after = css.Break.Auto
+        if !e.boxes[id].anonymous && e.nd[id].disp != .Inline {
+            before = s.all[e.boxes[id].style.to_u64()].break_before
+            after = s.all[e.boxes[id].style.to_u64()].break_after
+        }
+        if e.nd[id].disp is .Block | .Cell | .Flex | .Grid && !e.nd[id].middle {
+            let first = true
+            let last = css.Break.Auto
+            let flex = e.nd[id].disp == .Flex
+            // Items beside each other all have a say.
+            let beside = flex && is_row(e.st[id].dir) && e.st[id].wrap is .NoWrap
+            let turned = flex && e.st[id].dir is .ColumnReverse
+            let n_kids = kids(e, id)
+            for j in 0..n_kids {
+                let c = kid(e, id, if turned { n_kids - 1 - j } else { j })
+                if e.nd[c].level != .Flow || e.nd[c].disp == .Marker || e.nd[c].disp == .Lines && e.nd[c].empty {
+                    continue
+                }
+                if beside {
+                    before = both_breaks(before, e.nd[c].before)
+                    last = both_breaks(last, e.nd[c].after)
+                    e.nd[id].forces = e.nd[id].forces || e.nd[c].forces
+                    continue
+                }
+                if first {
+                    before = both_breaks(before, e.nd[c].before)
+                } else if e.nd[c].before == .Force {
+                    e.nd[id].forces = true
+                }
+                if last == .Force || e.nd[c].forces { e.nd[id].forces = true }
+                first = false
+                last = e.nd[c].after
+            }
+            after = both_breaks(after, last)
+        }
+        if e.nd[id].disp == .Table {
+            let (a, b) = table_breaks(mut e, id)
+            before = both_breaks(before, a)
+            after = both_breaks(after, b)
+        }
+        e.nd[id].before = before
+        e.nd[id].after = after
+    }
+}
+
+
+priv fn both_breaks(a: css.Break, b: css.Break) -> css.Break {
+    if a == .Force || b == .Force { .Force } else if a == .Avoid || b == .Avoid { .Avoid } else { .Auto }
+}
+
+/// Used number and width of the columns in `room`.
+priv fn column_sizes(count: u32, width: Option<f32>, gap: f32, room: f32) -> (u32, f32) {
+    let n = count
+    if width is .Some(w) {
+        let fits = std.f32.max(1.0, std.f32.floor((room + gap) / max(w + gap, 0.001) + 0.0001))
+        let k = std.f32.min(fits, 1000.0).to_u32()
+        n = if count == 0 { k } else { std.num.min(count, k) }
+    }
+    n = std.num.max(n, 1)
+    (n, max(0.0, (room - gap * (n - 1).to_f32()) / n.to_f32()))
+}
+
+priv fn columns_gap(e: Eng, s: css.Styles, id: u64, w: f32) -> f32 {
+    let i = e.boxes[id].style.to_u64()
+    match s.all[i].column_gap {
+        .Auto => s.all[i].text.size
+        _ => max(0.0, px0(s, s.all[i].column_gap, w))
+    }
+}
+
+/// The box with the strip in it: as wide as its container, as high as the rows.
+priv fn layout_columns(mut e: Eng, s: css.Styles, id: u64, sp: Space) -> Out {
+    let w = or(sp.fw, sp.w)
+    let i = e.boxes[id].style.to_u64()
+    let gap = columns_gap(e, s, id, w)
+    let (cols, cw) = column_sizes(s.all[i].column_count, s.all[i].column_width, gap, w)
+    let k_ = e.nd[id].plan
+    let k = k_.to_u64()
+    e.boxes[id].border.w = w
+    let rows_h = std.f32.NAN
+    let slack: f32 = 0.0
+    let room = e.nd[id].room
+    if s.all[i].column_height is .Some(h) {
+        rows_h = max(h, 1.0)
+        slack = rows_h - h
+    } else if s.all[i].column_wrap ?? false {
+        rows_h = room
+    }
+    e.strips[k] = Strip {
+        owner: id.to_u32(),
+        cols,
+        w: cw,
+        gap,
+        rtl: e.st[id].rtl,
+        up: sp.ctx,
+        up_y: sp.cy,
+        up_cell: sp.cell,
+        room,
+        loose: e.nd[id].room_loose,
+        tall_rows: rows_h,
+        slack,
+        wraps: s.all[i].column_wrap ?? !rows_h.is_nan(),
+        row_gap: if rows_h.is_nan() && !(s.all[i].column_wrap ?? false) { 0.0 } else { max(0.0, px0(s, s.all[i].row_gap, sp.h)) },
+    }
+    let fills = !s.all[i].column_balance
+    let o = Out {}
+    for pass in 0..200 {
+        e.strips[k].cells.clear()
+        e.strips[k].rows.clear()
+        e.strips[k].low = 0.0
+        e.strips[k].strut = Strut {}
+        e.strips[k].first = std.f32.NAN
+        e.strips[k].last = std.f32.NAN
+        // A pass that was cut off may have found the least that was lacking.
+        if !e.strips[k].halt { e.strips[k].short = std.f32.INFINITY }
+        e.strips[k].tall = 0.0
+        e.strips[k].best_cell = NONE
+        e.strips[k].halt = false
+        e.strips[k].poor = false
+        e.strips[k].deaf = std.f32.INFINITY
+        e.bfcs[sp.bfc.to_u64()].clear()
+        open_row(mut e, k_, 0.0, 0.0, if sp.ctx == NONE { NONE } else { sp.cell }, 0.0)
+        o = layout_flow(mut e, s, id, Space { w: cw, h: sp.h, fw: cw, perform: sp.perform, bfc: sp.bfc, ctx: k_, spans: true })
+        e.boxes[id].border.w = w
+        if e.strips[k].halt && pass < 150 {
+            continue
+        }
+        let r = e.strips[k].plan.len()
+        if r > 0 && !row_done(e, k, r - 1) && pass < 190 {
+            let row = e.strips[k].rows[r - 1]
+            e.strips[k].plan[r - 1] = unit_up(min(row.limit, row.h + e.strips[k].short))
+            e.strips[k].cuts.clear()
+            e.strips[k].tall_cells.clear()
+            continue
+        }
+        if r < e.strips[k].rows.len() {
+            e.strips[k].plan.push(first_height(e, k, r, fills))
+            continue
+        }
+        break
+    }
+    o.first = base_in_cells(e, k, o.first)
+    o.last = base_in_cells(e, k, o.last)
+    if o.first.is_nan() || e.strips[k].first < o.first { o.first = e.strips[k].first }
+    if o.last.is_nan() || e.strips[k].last > o.last { o.last = e.strips[k].last }
+    let last = e.strips[k].rows[e.strips[k].rows.len() - 1]
+    let h = row_height(e, k, e.strips[k].rows.len() - 1, fills)
+    let out = Out { w, h: last.y + h, raw: last.y + h, first: o.first, last: o.last, cell: if last.up == NONE { 0 } else { last.up } }
+    if last.up != NONE {
+        out.cell = cell_of_end(mut e, sp.ctx, last.up, sp.cy + out.h)
+    }
+    out
+}
+
+/// A baseline in the strip, on the page.
+priv fn base_in_cells(e: Eng, k: u64, at: f32) -> f32 {
+    if at.is_nan() { return at }
+    for q in e.strips[k].cells {
+        if at >= q.start && at < q.start + q.h { return at - q.start + q.y }
+    }
+    at
+}
+
+/// The height a row takes. One that is only bounded by what is around it ends with its content.
+priv fn row_height(e: Eng, k: u64, r: u64, fills: bool) -> f32 {
+    let row = e.strips[k].rows[r]
+    if !e.strips[k].tall_rows.is_nan() { return if row.ended || row.used <= 0.0 { row.h } else { max(row.h, row.limit) } }
+    let cells = if r + 1 < e.strips[k].rows.len() { e.strips[k].rows[r + 1].first } else { e.strips[k].cells.len().to_u32() } - row.first
+    if (row.used <= 0.0 || fills && (e.strips[k].room.is_nan() || e.strips[k].loose)) && cells <= 1 { min(row.used, row.h) } else { row.h }
+}
+
+/// Whether the content fits the columns of a row at the height it has, or no height would do better.
+priv fn row_done(e: Eng, k: u64, r: u64) -> bool {
+    let row = e.strips[k].rows[r]
+    let again = r + 1 < e.strips[k].rows.len() && !row.ended
+    if row.last + 1 - row.first <= e.strips[k].cols && !again && !e.strips[k].poor {
+        return true
+    }
+    row.h >= row.limit - HAIR || e.strips[k].short == std.f32.INFINITY || row.forced >= e.strips[k].cols
+}
+
+/// The height to try for row `r`, whose cells were endless until now.
+priv fn first_height(e: Eng, k: u64, r: u64, fills: bool) -> f32 {
+    let row = e.strips[k].rows[r]
+    let end = if r + 1 < e.strips[k].rows.len() { e.strips[k].rows[r + 1].first.to_u64() } else { e.strips[k].cells.len() }
+    if !row.ended && fills && row.limit < std.f32.INFINITY {
+        return if row.limit <= 0.0 { std.f32.INFINITY } else { max(row.limit, 1.0) }
+    }
+    // Forced breaks cut the content into runs; the columns left over go where they are needed most.
+    let runs: Vec<(f32, f32)> = []
+    if e.strips[k].wraps { end = std.num.min(end, row.first.to_u64() + e.strips[k].cols.to_u64()) }
+    for c in row.first.to_u64()..end {
+        let q = e.strips[k].cells[c]
+        runs.push((if q.h == std.f32.INFINITY { max(0.0, e.strips[k].low - q.start) } else { q.h }, 1.0))
+    }
+    let left = e.strips[k].cols.to_u64()
+    left = if left > runs.len() { left - runs.len() } else { 0 }
+    for _ in 0..left {
+        let at: u64 = 0
+        for i in 0..runs.len() {
+            if runs[i].0 / runs[i].1 > runs[at].0 / runs[at].1 { at = i }
+        }
+        runs[at].1 += 1.0
+    }
+    let h: f32 = e.strips[k].tall
+    for q in runs { h = max(h, q.0 / q.1) }
+    if h <= 0.0 { return 0.0 }
+    max(1.0, unit_up(min(h, row.limit)))
+}
+
+/// Puts a box across all columns: the row above it ends, the content goes on in a new one below.
+/// Returns the cell there.
+priv fn place_spanner(mut e: Eng, s: css.Styles, c: u64, k_: u32, at: f32, sp: Space) -> u32 {
+    let k = k_.to_u64()
+    let r = e.strips[k].rows.len() - 1
+    let last = e.strips[k].cells.len() - 1
+    goes_to(mut e, k_, last.to_u32(), max(at, e.strips[k].cells[last].start))
+    e.strips[k].rows[r].ended = true
+    let owner = e.strips[k].owner.to_u64()
+    let w = e.boxes[owner].border.w
+    let row = e.strips[k].rows[r]
+    let used = row.used > 0.0 || last.to_u32() > row.first
+    let y = if used { row.y } else { row.base }
+    if used {
+        y += if row.h == std.f32.INFINITY { row.used } else { row_height(e, k, r, false) }
+        e.strips[k].strut = Strut {}
+    }
+    let up = row.up
+    let outer = e.strips[k].up
+    set_margin(mut e, s, c, w)
+    set_padding(mut e, s, c, w)
+    let strut = e.strips[k].strut
+    let (_, _, head) = top_strut(mut e, s, c, w)
+    let top = y + strut_sum(strut_join(strut, head))
+    if up != NONE && e.strips[k].up_y + top > cell_end(e, outer, up) {
+        up = next_cell(mut e, outer, up)
+        top = cell_start(e, outer, up) - e.strips[k].up_y
+    }
+    let wide = flow_w(mut e, s, c, w - margins_x(e, c), w, e.strips[k].room)
+    place_x(mut e, s, c, wide, 0.0, w, e.st[owner].rtl)
+    e.nd[c].origin = owner.to_u32()
+    e.nd[c].spanner = true
+    let whole = up == NONE || stays_whole(e, s, c)
+    let inner = Space { w, h: e.strips[k].room, fw: wide, perform: sp.perform }
+    if !e.strips[k].tall_rows.is_nan() {
+        // It starts the next row when there is no room for it in this one.
+        let step = max(1.0, e.strips[k].tall_rows + e.strips[k].row_gap)
+        let past = row.over + top - row.y
+        past -= std.f32.floor(past / step + 0.0001) * step
+        if past > HAIR && past + layout_root(mut e, s, c, inner).h > e.strips[k].tall_rows + HAIR { top += step - past }
+    }
+    let o = layout_root(mut e, s, c, if whole { inner } else { Space { ctx: outer, cy: e.strips[k].up_y + top, cell: up, ..inner } })
+    if up != NONE {
+        let start = e.strips[k].up_y + top
+        if (whole || avoids_inside(e, s, c) || o.early) && start + o.h > cell_end(e, outer, up) + HAIR && start > cell_start(e, outer, up) + HAIR {
+            lacks(mut e, outer, up, start + o.h - cell_end(e, outer, up))
+            up = next_cell(mut e, outer, up)
+            top = cell_start(e, outer, up) - e.strips[k].up_y
+            o = layout_root(mut e, s, c, if whole { inner } else { Space { ctx: outer, cy: e.strips[k].up_y + top, cell: up, ..inner } })
+        }
+    }
+    e.nd[c].solid = whole
+    e.nd[c].cell0 = if up == NONE { 0 } else { up }
+    e.boxes[c].border.y = top + e.nd[c].cap_top
+    if !o.first.is_nan() {
+        if e.strips[k].first.is_nan() { e.strips[k].first = top + e.nd[c].cap_top + o.first }
+        e.strips[k].last = top + e.nd[c].cap_top + o.last
+    }
+    let end = top + o.h + e.nd[c].cap_top + e.nd[c].cap_bottom
+    if up != NONE {
+        up = cell_of_end(mut e, outer, if whole { up } else { o.cell }, e.strips[k].up_y + end)
+    }
+    strut = if o.through { strut_join(strut, o.end) } else { o.end }
+    if o.through { end = y }
+    // The row of `column-height` it is in goes on below it, or the next one starts.
+    let over: f32 = 0.0
+    if !e.strips[k].tall_rows.is_nan() {
+        let tall = e.strips[k].tall_rows
+        let step = max(1.0, tall + e.strips[k].row_gap)
+        over = row.over + end + strut_sum(strut) - row.y
+        over -= std.f32.floor(over / step + 0.0001) * step
+        if over < HAIR { over = 0.0 }
+        if over >= tall - HAIR {
+            end += step - over
+            over = 0.0
+        }
+    }
+    // The strip goes on right where the content before the spanner ended.
+    let low = e.strips[k].low
+    e.strips[k].cells[last].h = max(0.0, low - e.strips[k].cells[last].start)
+    open_row(mut e, k_, end + strut_sum(strut), low, up, over)
+    e.strips[k].rows[r + 1].base = end
+    e.strips[k].strut = strut
+    e.strips[k].best_cell = NONE
+    last.to_u32() + 1
+}
+
+/// Lays out a box that no margins go through, whatever kind it is.
+priv fn layout_root(mut e: Eng, s: css.Styles, c: u64, sp: Space) -> Out {
+    e.bfcs.push([])
+    let bfc = e.bfcs.len() - 1
+    let o = layout(mut e, s, c, Space { bfc: bfc.to_u32(), ..sp })
+    e.bfcs.truncate(bfc)
+    o
+}

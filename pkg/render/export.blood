@@ -41,15 +41,21 @@ priv fn is_opaque(px: [u8]) -> bool {
     true
 }
 
-/// Drops the alpha channel in place first: a quarter less to filter and compress.
+/// Drops the alpha channel first: a quarter less to filter and compress.
 priv fn encode_opaque(move px: Vec<u8>, w: u32, h: u32) -> Vec<u8> {
-    let n = w.to_u64() * h.to_u64()
+    let rgb = drop_alpha(mut px)
+    encode_png_pixels(px.view_range(0, rgb), w, h, 3)
+}
+
+/// Turns RGBA into RGB in place and returns how many bytes that takes.
+priv fn drop_alpha(mut px: Vec<u8>) -> u64 {
+    let n = px.len() / 4
     for i in 0..n {
         px[i * 3] = px[i * 4]
         px[i * 3 + 1] = px[i * 4 + 1]
         px[i * 3 + 2] = px[i * 4 + 2]
     }
-    encode_png_pixels(px.view_range(0, n * 3), w, h, 3)
+    n * 3
 }
 
 priv fn shot_scale(scale: f32) -> f32 {
@@ -77,25 +83,51 @@ pub fn render_picture_png(picture: sk.Picture, viewport: [u32; 2], scale: f32, c
     if viewport[0] == 0 || viewport[1] == 0 { fail RenderError.EmptyViewport { width: viewport[0], height: viewport[1] } }
     let k = shot_scale(scale)
     let part = shot_region(viewport, crop)?
-    let s = raster_surface(pixel_edge(part.w * k), pixel_edge(part.h * k))?
+    let (w, h) = (pixel_edge(part.w * k), pixel_edge(part.h * k))
+    let s = shot_surface(w, h)?
     let c = s.canvas()
     c.clear(ARTBOARD_BACKDROP)
     c.scale(k, k)
     c.translate(-part.x, -part.y)
     c.clip_rect(0.0, 0.0, viewport[0].to_f32(), viewport[1].to_f32())
     c.draw_picture(picture)
-    finish_shot(s)?
+    finish_shot(s, w, h)?
 }
 
-/// Encodes an opaque surface and frees it.
-priv fn finish_shot(s: sk.Surface) -> ShotResult needs { sk.Lib } fails { RenderError } {
-    let image = s.snapshot()
+/// A surface for [[render.finish_shot]].
+priv fn shot_surface(w: i32, h: i32) -> sk.Surface needs { sk.Lib } fails { RenderError } {
+    let s = sk.Surface.mapped(w, h, text_contrast(), text_gamma())
+    if s.is_none() { fail RenderError.Surface { width: w, height: h } }
+    s
+}
+
+/// Bytes of a surface read at a time.
+priv const BAND_BYTES: u64 = 1024 * 1024
+
+/// Encodes an opaque surface and frees it. It is read in bands, so there is never a second copy of
+/// a large picture.
+priv fn finish_shot(s: sk.Surface, w: i32, h: i32) -> ShotResult needs { sk.Lib } fails { RenderError } {
+    let p = PngWriter.new(w.to_u32(), h.to_u32(), 3)
+    let read = each_band(s, w, h, { rgb => p.rows(rgb) })
+    let png = p.finish({ mut raw => { let _ = each_band(s, w, h, { rgb => push_unfiltered(mut raw, rgb, w.to_u64() * 3) }) } })
     s.free()
-    let (w, h) = (image.width(), image.height())
-    let px = image.pixels(0, 0, w, h)
-    image.free()
-    if w <= 0 || h <= 0 || px.len() < w.to_u64() * h.to_u64() * 4 { fail RenderError.Encode("PNG") }
-    ShotResult { png: encode_opaque(px, w.to_u32(), h.to_u32()), width: w.to_u32(), height: h.to_u32() }
+    if !read { fail RenderError.Encode("PNG") }
+    ShotResult { png, width: w.to_u32(), height: h.to_u32() }
+}
+
+/// Gives the surface's RGB rows, some at a time. False when it cannot be read.
+priv fn each_band(s: sk.Surface, w: i32, h: i32, take: |[u8]| -> ()) -> bool needs { sk.Lib } {
+    let rows = std.num.max(BAND_BYTES / (w.to_u64() * 4), 1).to_i32()
+    let y: i32 = 0
+    while y < h {
+        let n = std.num.min(rows, h - y)
+        let px = s.pixels(0, y, w, n)
+        if px.is_empty() { return false }
+        let rgb = drop_alpha(mut px)
+        take(px.view_range(0, rgb))
+        y += n
+    }
+    true
 }
 
 /// Renders an artboard to PNG on white, as a browser shows a page with no background.
@@ -104,7 +136,8 @@ pub fn render_artboard_png(mut c: ArtboardCache, d: doc.ArtboardDoc, scale: f32,
     // A whole shot at the document's own scale paints straight into the surface.
     if crop.is_none() && (k - d.scale).abs() < 0.000001 {
         if d.viewport[0] == 0 || d.viewport[1] == 0 { fail RenderError.EmptyViewport { width: d.viewport[0], height: d.viewport[1] } }
-        let s = raster_surface(pixel_edge(d.viewport[0].to_f32() * k), pixel_edge(d.viewport[1].to_f32() * k))?
+        let (w, h) = (pixel_edge(d.viewport[0].to_f32() * k), pixel_edge(d.viewport[1].to_f32() * k))
+        let s = shot_surface(w, h)?
         let canvas = s.canvas()
         canvas.clear(ARTBOARD_BACKDROP)
         canvas.scale(k, k)
@@ -113,7 +146,7 @@ pub fn render_artboard_png(mut c: ArtboardCache, d: doc.ArtboardDoc, scale: f32,
             s.free()
             fail why
         }
-        return finish_shot(s)?
+        return finish_shot(s, w, h)?
     }
     let picture = record_doc_picture(mut c.engine, d, false)?
     let shot = try { render_picture_png(picture, d.viewport, k, crop)? }
@@ -132,9 +165,13 @@ pub struct PdfPage {
 }
 
 /// The file as Skia writes it: glyphs stay glyphs (embedded, subsetted fonts), paths stay paths.
-priv fn write_pdf_raw(pages: [PdfPage], title: str, quality: i32) -> Vec<u8> needs { sk.Lib } {
+priv fn write_pdf_raw(pages: [PdfPage], title: str, quality: i32, wanted: () -> bool) -> Option<Vec<u8>> needs { sk.Lib } {
     let file = sk.Pdf.new(title, PDF_CREATOR, PDF_RASTER_DPI, quality)
     for p in pages {
+        if !wanted() {
+            file.abort()
+            return .None
+        }
         let (w, h) = (p.viewport[0].to_f32(), p.viewport[1].to_f32())
         let c = file.page(w * PDF_POINTS_PER_CSS_PX, h * PDF_POINTS_PER_CSS_PX)
         c.scale(PDF_POINTS_PER_CSS_PX, PDF_POINTS_PER_CSS_PX)
@@ -142,69 +179,154 @@ priv fn write_pdf_raw(pages: [PdfPage], title: str, quality: i32) -> Vec<u8> nee
         c.draw_picture(p.picture)
         file.end_page()
     }
-    pdf.restore_offsets(file.finish())
+    if !wanted() {
+        file.abort()
+        return .None
+    }
+    .Some(pdf.restore_offsets(file.finish()))
 }
 
-priv fn repaired_pdf(pages: [PdfPage], title: str, quality: i32, glyphs: GlyphText) -> Vec<u8> needs { sk.Lib } {
-    pdf.postprocess_pdf(pdf.repair(write_pdf_raw(pages, title, quality), |name, glyph| glyphs.text_for(name, glyph)))
+priv fn repaired_pdf(pages: [PdfPage], title: str, quality: i32, glyphs: GlyphText, wanted: () -> bool) -> Option<Vec<u8>> needs { sk.Lib } {
+    let raw = move write_pdf_raw(pages, title, quality, wanted)?
+    if !wanted() { return .None }
+    let fixed = pdf.repair(move raw, |name, glyph| glyphs.text_for(name, glyph))
+    if !wanted() { return .None }
+    .Some(pdf.postprocess_pdf(move fixed))
 }
 
-priv fn write_pdf(pages: [PdfPage], title: str, compression: pdf.PdfCompression, glyphs: GlyphText) -> Vec<u8> needs { sk.Lib } {
+/// Above this, `Lossless` leaves the file as it was written: next to its photos there is nothing to win.
+priv const MAX_LOSSLESS_BYTES: u64 = 1 << 30
+/// Shrinking takes the whole file in memory, and the new one.
+priv const MAX_SHARE_BYTES: u64 = 4 << 30
+
+/// `.None` when `wanted` turned false on the way. `own` is for a file without Skia's writer.
+priv fn write_pdf(pages: [PdfPage], title: str, compression: pdf.PdfCompression, glyphs: GlyphText, own: bool, wanted: () -> bool) -> Option<Vec<u8>> needs { sk.Lib } fails { RenderError } {
     let share = compression == .Share
-    let file = repaired_pdf(pages, title, if share { PDF_ENCODING_LOSSLESS } else { PDF_ENCODING_QUALITY }, glyphs)
+    let .Some(file) = move written_pdf(pages, title, if share { PDF_ENCODING_LOSSLESS } else { PDF_ENCODING_QUALITY }, glyphs, own, wanted) else { return .None }
+    if compression == .Original || !wanted() { return if wanted() { .Some(file) } else { .None } }
+    if share && file.len() > MAX_SHARE_BYTES { fail RenderError.TooLargeToShrink { bytes: file.len() } }
+    if !share && file.len() > MAX_LOSSLESS_BYTES { return .Some(file) }
     let (out, stats) = pdf.optimize_pdf_with_stats(move file, compression, share)
     // `Share` leaves small noisy thumbnails as raw pixels, and a deck of little else can end up
     // larger than `Lossless` makes the JPEG version.
     if share && stats.kept_skia_flate_rgb_bytes >= 4096 && stats.kept_skia_flate_rgb_bytes * 16 > stats.resized_photo_pixels {
-        let plain = pdf.optimize_pdf(repaired_pdf(pages, title, PDF_ENCODING_QUALITY, glyphs), .Lossless, false)
-        if plain.len() < out.len() { return plain }
+        let .Some(again) = move written_pdf(pages, title, PDF_ENCODING_QUALITY, glyphs, own, wanted) else { return .None }
+        let plain = pdf.optimize_pdf(move again, .Lossless, false)
+        if plain.len() < out.len() { return .Some(plain) }
     }
-    out
+    .Some(out)
+}
+
+priv fn written_pdf(pages: [PdfPage], title: str, quality: i32, glyphs: GlyphText, own: bool, wanted: () -> bool) -> Option<Vec<u8>> needs { sk.Lib } {
+    if !own { return repaired_pdf(pages, title, quality, glyphs, wanted) }
+    let file: Vec<u8> = []
+    let done = write_pdf_own(pages, title, quality, wanted, { part =>
+        file.push_bytes(part)
+        true
+    })
+    if done { .Some(file) } else { .None }
+}
+
+/// Writes the file in one step; false when `wanted` turned false on the way, and then nothing is
+/// written.
+priv fn write_pdf_file(pages: [PdfPage], path: str, title: str, compression: pdf.PdfCompression, glyphs: GlyphText, own: bool, wanted: () -> bool) -> bool needs { sk.Lib, std.sys.Fs } fails { RenderError } {
+    if !own || compression != .Original {
+        let .Some(bytes) = move write_pdf(pages, title, compression, glyphs, own, wanted)? else { return false }
+        if !wanted() { return false }
+        write_bytes_atomic(path, bytes)?
+        return true
+    }
+    // Page by page, so that a deck of large photos is not in memory twice.
+    make_parent(path)?
+    let file = std.sys.AtomicFile.create(path, 0o644) catch { e => fail RenderError.Io { path: path.clone(), source: e } }
+    let broken: Option<std.sys.IoError> = .None
+    let done = write_pdf_own(pages, title, PDF_ENCODING_QUALITY, wanted, { part =>
+        if (try { std.sys.AtomicFile.write_all(file, part)? }) is .Err(e) { broken = .Some(e) }
+        broken.is_none()
+    })
+    if !done || !wanted() {
+        std.sys.AtomicFile.abort(move file)
+        if broken is .Some(e) { fail RenderError.Io { path: path.clone(), source: e } }
+        return false
+    }
+    std.sys.AtomicFile.commit_with(move file, .Some(.Stable)) catch { e => fail RenderError.Io { path: path.clone(), source: e } }
+    true
 }
 
 /// One page per artboard, in order, with working links. The first artboard's title is the file's.
 pub fn export_deck_pdf_bytes_with(mut c: ArtboardCache, docs: [doc.ArtboardDoc], compression: pdf.PdfCompression) -> Vec<u8> needs { sk.Lib } fails { RenderError } {
-    if docs.is_empty() { fail RenderError.EmptyDeck }
-    // Every page is recorded before the file is begun, so an artboard that fails leaves no partial
-    // file, and fonts shared by pages are embedded once.
-    let pages: Vec<PdfPage> = []
-    let glyphs = GlyphText {}
-    let seen: Set<u32> = Set.new()
-    let recorded = try { record_pages(mut c, docs, mut pages, mut glyphs, mut seen)? }
-    let file: Vec<u8> = []
-    if recorded is .Ok(_) { file = write_pdf(pages, docs[0].title() ?? "", compression, glyphs) }
-    for p in pages { p.picture.free() }
-    if recorded is .Err(why) { fail why }
-    file
+    let deck = record_pages(mut c, docs, { => true })?
+    let made = try { write_pdf(deck.pages, deck.title, compression, deck.glyphs, c.own_pdf, { => true })? }
+    deck.free()
+    match move made {
+        .Ok(file) => file ?? []
+        .Err(why) => fail why
+    }
 }
 
-priv fn record_pages(mut c: ArtboardCache, docs: [doc.ArtboardDoc], mut pages: Vec<PdfPage>, mut glyphs: GlyphText, mut seen: Set<u32>) needs { sk.Lib } fails { RenderError } {
+/// The pages of a file and what is known of their text.
+priv struct Deck {
+    pages: Vec<PdfPage>
+    title: str
+    glyphs: GlyphText
+}
+priv fn Deck.free(d: Deck) needs { sk.Lib } { for p in d.pages { p.picture.free() } }
+
+/// Every page is recorded before the file is begun, so an artboard that fails leaves no partial file.
+/// Stops early when it is no longer `wanted`.
+priv fn record_pages(mut c: ArtboardCache, docs: [doc.ArtboardDoc], wanted: () -> bool) -> Deck needs { sk.Lib } fails { RenderError } {
+    if docs.is_empty() { fail RenderError.EmptyDeck }
+    let deck = Deck { pages: [], title: docs[0].title() ?? "", glyphs: GlyphText {} }
+    let seen: Set<u32> = Set.new()
     for i in 0..docs.len() {
-        pages.push(PdfPage { picture: record_doc_picture(mut c.engine, docs[i], true)?, viewport: docs[i].viewport })
-        glyphs.note(mut seen, docs[i])
+        if !wanted() { break }
+        let picture = record_doc_picture(mut c.engine, docs[i], true) catch {
+            why => {
+                deck.free()
+                fail why
+            }
+        }
+        deck.pages.push(PdfPage { picture, viewport: docs[i].viewport })
+        deck.glyphs.note(mut seen, docs[i])
     }
+    deck
 }
 
 /// Writes the PDF in one step, creating parent directories, and returns the number of pages.
 pub fn export_deck_pdf_with(mut c: ArtboardCache, docs: [doc.ArtboardDoc], path: str, compression: pdf.PdfCompression) -> u64 needs { sk.Lib, std.sys.Fs } fails { RenderError } {
-    let bytes = export_deck_pdf_bytes_with(mut c, docs, compression)?
-    write_bytes_atomic(path, bytes)?
-    docs.len()
+    export_deck_pdf_while(mut c, docs, path, compression, { => true })? ?? 0
+}
+
+/// The same for as long as it is `wanted`, which is asked between pages and between the steps
+/// after them. `.None` once it is not: nothing is written then.
+pub fn export_deck_pdf_while(mut c: ArtboardCache, docs: [doc.ArtboardDoc], path: str, compression: pdf.PdfCompression, wanted: () -> bool) -> Option<u64> needs { sk.Lib, std.sys.Fs } fails { RenderError } {
+    let deck = record_pages(mut c, docs, wanted)?
+    let written: Result<bool, RenderError> = .Ok(false)
+    if wanted() { written = try { write_pdf_file(deck.pages, path, deck.title, compression, deck.glyphs, c.own_pdf, wanted)? } }
+    deck.free()
+    match move written {
+        .Ok(done) => if done { .Some(docs.len()) } else { .None }
+        .Err(why) => fail why
+    }
 }
 
 /// A PDF of pictures recorded earlier. Text that only substitutions reach may not copy out of it:
-/// `glyphs` has what is known of the fonts.
-pub fn export_pictures_pdf_with(pages: [PdfPage], path: str, title: str, compression: pdf.PdfCompression, glyphs: GlyphText) needs { sk.Lib, std.sys.Fs } fails { RenderError } {
+/// `glyphs` has what is known of the fonts. `own` as in [[render.ArtboardCache]].
+pub fn export_pictures_pdf_with(pages: [PdfPage], path: str, title: str, compression: pdf.PdfCompression, glyphs: GlyphText, own: bool) needs { sk.Lib, std.sys.Fs } fails { RenderError } {
     if pages.is_empty() { fail RenderError.EmptyDeck }
     for p in pages {
         if p.viewport[0] == 0 || p.viewport[1] == 0 { fail RenderError.EmptyViewport { width: p.viewport[0], height: p.viewport[1] } }
     }
-    write_bytes_atomic(path, write_pdf(pages, title, compression, glyphs))?
+    let _ = write_pdf_file(pages, path, title, compression, glyphs, own, { => true })?
 }
 
 /// Replaces the file in one step and flushes it, creating parent directories.
 pub fn write_bytes_atomic(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { RenderError } {
+    make_parent(path)?
+    std.sys.Fs.write_durable(path, bytes, .Stable) catch { e => fail RenderError.Io { path: path.clone(), source: e } }
+}
+
+priv fn make_parent(path: str) needs { std.sys.Fs } fails { RenderError } {
     let slash = path.rfind("/") ?? 0
     if slash > 0 { std.sys.Fs.make_dir_all(path[0..slash].clone()) catch { e => fail RenderError.Io { path: path.clone(), source: e } } }
-    std.sys.Fs.write_durable(path, bytes, .Stable) catch { e => fail RenderError.Io { path: path.clone(), source: e } }
 }

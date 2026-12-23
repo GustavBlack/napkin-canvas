@@ -48,7 +48,8 @@ downloads Skia and HarfBuzz and compiles the wrapper.
 | `dom`, `css`, `txt`, `layout`, `vg`, `paint` | The engine: HTML, styles, text, boxes, SVG, painting | `types.blood` and `api.blood` of each |
 | `doc` | One loaded artboard: its files and fonts, inspect, hit testing, the overflow report | `document.blood`, `inspect.blood` |
 | `render` | Caches, PNG and PDF export, and everything drawn around artboards: the board, the toolbar and panels, the home screen | `scene.blood`, `hud.blood`, `home.blood`, `export.blood` |
-| `pdf` | Repairing and shrinking the PDF that Skia writes | `postprocess.blood`, `repair.blood` |
+| `pdfw` | Writing PDF from drawing calls, with embedded font subsets | `canvas.blood`, `draw.blood`, `font.blood` |
+| `pdf` | Shrinking a finished PDF (`lossless`, `share`), and repairing Skia's | `optimize.blood`, `share.blood` |
 | `watcher` | The debounced file watcher, and telling the app's own writes from outside edits | `lib.blood` |
 | `web`, `server` | HTTP and SSE, and every operation agents call | `routes.blood`, `collab.blood` |
 | `mcp` | The stdio MCP bridge: tool names, schemas, descriptions, the `initialize` instructions | `tools.blood`, `server.blood` |
@@ -111,8 +112,8 @@ target/release/napkin api artboard.list '{}' --url http://127.0.0.1:4400
 HOME=$S NAPKIN_HOME=$S/.napkin NAPKIN_QA_SOCK=$S/qa.sock target/release/napkin open "$S/deck" --port 4401 &
 ```
 
-`NAPKIN_QA_SOCK` turns on a local socket for testing (`pkg/app/qa.blood`). Each
-connection takes one JSON command and answers with the state of the screen after the next frame.
+`NAPKIN_QA_SOCK` turns on a local socket for testing (`pkg/app/qa.blood`). It answers only the user
+the app runs as. Each connection takes one JSON command and answers with the state of the screen after the next frame.
 The commands are `state`, `redraw`, `move`, `click`, `double_click`, `drag`, `wheel`, `click_hud`
 (by control id), `element_rect`, `shortcut`, `editor_key`, `ime_commit`, and on the home screen
 `open_folder`. The `state` answer includes `window_id`, so a picture of the window is
@@ -132,8 +133,9 @@ socket are not a real mouse: say so when you report what you tested.
 - **Benchmark claims need a release build and the script.** The table in the README comes from
   `scripts/bench_vs_chromium.py`. If you change performance, rerun it and update the table; do not
   edit a number by hand.
-- **Non-Latin text.** Labels drawn by the interface use one font; names in other scripts need the
-  fallback in `pkg/render/fallback_text.blood`. Test a Cyrillic name when you add a label.
+- **Non-Latin text.** Text on the board and in the interface goes through `pkg/render/text_block.blood`,
+  which finds fonts for every script and orders lines that run right to left. Draw and measure new
+  labels with it, and test one with a Hebrew or Chinese name.
 - **One window, one port.** Switching boards in a window keeps the port, so a connected agent's
   next call lands on the board now open. Do not assume a port means a folder.
 

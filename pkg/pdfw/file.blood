@@ -1,0 +1,201 @@
+/// The file underneath: numbered objects, packed streams and the table that says where each one is.
+namespace pdfw
+
+struct File {
+    out: Vec<u8>
+    /// Bytes handed over before `out`.
+    gone: u64
+    /// Where each object begins, 0 while it is only promised. Object 1 comes first.
+    at: Vec<u64>
+    /// Objects by their contents, so that nothing is written twice.
+    known: Map<(u64, u64), u32>
+    scratch: std.compress.deflate.CompressScratch
+    packed: Vec<u8>
+    level: u8
+}
+
+priv fn new_file(level: u8) -> File {
+    let f = File { out: [], gone: 0, at: [], known: Map.new(), scratch: std.compress.deflate.CompressScratch.new(), packed: [], level }
+    // The second line tells tools that carry files about that this one is not text.
+    f.out.push_str("%PDF-1.4\n%")
+    f.out.push_bytes(b"\xd3\xeb\xe9\xe1\n")
+    f
+}
+/// A number for an object to be written later.
+fn File.promise(mut f: File) -> u32 {
+    f.at.push(0)
+    f.at.len().to_u32()
+}
+fn File.begin(mut f: File, id: u32) {
+    f.at[id.to_u64() - 1] = f.gone + f.out.len()
+    f.out.push_u64(id.to_u64())
+    f.out.push_str(" 0 obj\n")
+}
+fn File.object(mut f: File, id: u32, text: [u8]) {
+    f.begin(id)
+    f.out.push_bytes(text)
+    f.out.push_str("\nendobj\n")
+}
+/// The object that says `text`, written the first time it is asked for.
+fn File.shared(mut f: File, text: [u8]) -> u32 {
+    let key = fingerprint(text, b"")
+    if f.known.lookup(key) is .Some(id) { return id }
+    let id = f.promise()
+    f.object(id, text)
+    f.known.insert(key, id)
+    id
+}
+/// `dict` is what the dictionary says besides length and packing. `raw` data is left as it is.
+fn File.stream(mut f: File, id: u32, dict: [u8], data: [u8], raw: bool) {
+    let packed = false
+    // Rows with filters only mean something inside a packed stream.
+    let must = find(dict, b"/DecodeParms", 0).is_some()
+    if !raw && (must || data.len() > 32) {
+        f.packed.clear()
+        let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(data, f.level, mut f.scratch, mut f.packed)
+        packed = must || f.packed.len() + 20 < data.len()
+    }
+    f.begin(id)
+    f.out.push_str("<<")
+    f.out.push_bytes(dict)
+    if packed { f.out.push_str("/Filter /FlateDecode ") }
+    f.out.push_str("/Length ")
+    f.out.push_u64(if packed { f.packed.len() } else { data.len() })
+    f.out.push_str(">> stream\n")
+    if packed { f.out.append_copy(f.packed) } else { f.out.push_bytes(data) }
+    f.out.push_str("\nendstream\nendobj\n")
+}
+fn File.shared_stream(mut f: File, dict: [u8], data: [u8], raw: bool) -> u32 {
+    let key = fingerprint(dict, data)
+    if f.known.lookup(key) is .Some(id) { return id }
+    let id = f.promise()
+    f.stream(id, dict, data, raw)
+    f.known.insert(key, id)
+    id
+}
+/// The table of objects and the trailer.
+fn File.finish(mut f: File, root: u32, info: u32) {
+    let table = f.gone + f.out.len()
+    f.out.push_str("xref\n0 ")
+    f.out.push_u64(f.at.len() + 1)
+    f.out.push_str("\n0000000000 65535 f \n")
+    for at in f.at {
+        let n = at
+        let digits: [u8; 10] = ['0'; 10]
+        for i in 0..10u64 {
+            let d: u8 = '0'
+            digits[9 - i] = d + (n % 10).to_u8()
+            n /= 10
+        }
+        f.out.push_bytes(digits)
+        // A promise nobody kept is a free entry.
+        f.out.push_str(if at == 0 { " 65535 f \n" } else { " 00000 n \n" })
+    }
+    f.out.push_str("trailer\n<</Size ")
+    f.out.push_u64(f.at.len() + 1)
+    f.out.push_str("/Root ")
+    ref(mut f.out, root)
+    f.out.push_str("/Info ")
+    ref(mut f.out, info)
+    f.out.push_str(">>\nstartxref\n")
+    f.out.push_u64(table)
+    f.out.push_str("\n%%EOF\n")
+}
+
+/// Two hashes of a dictionary and its data, together as good as comparing them.
+@overflow(wrap)
+priv fn fingerprint(a: [u8], b: [u8]) -> (u64, u64) {
+    (std.hash.xxh64(a, 1) ^ std.hash.xxh64(b, 3).rotate_left(17), std.hash.xxh64(a, 5) + std.hash.xxh64(b, 7) * 31 + a.len())
+}
+
+/// Where `what` is in `d`, from `from` on.
+priv fn find(d: [u8], what: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i + what.len() <= d.len() {
+        if d[i..(i + what.len())].eq(what) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+// ---- writing values
+
+priv fn ref(mut o: Vec<u8>, id: u32) {
+    o.push_u64(id.to_u64())
+    o.push_str(" 0 R")
+}
+/// `v` with at most `places` digits after the point, and none that say nothing.
+priv fn put_places(mut o: Vec<u8>, v: f64, places: u32) {
+    let k: f64 = 1.0
+    for _ in 0..places { k *= 10.0 }
+    let x = if v != v { 0.0 } else { std.f64.max(-2.0e9, std.f64.min(2.0e9, v)) }
+    let n = (x * k).round().to_i64()
+    if n < 0 {
+        o.push('-')
+        n = -n
+    }
+    let unit = k.to_i64()
+    let whole = n / unit
+    let rest = n % unit
+    if whole != 0 || rest == 0 { o.push_i64(whole) }
+    if rest == 0 { return }
+    o.push('.')
+    while rest != 0 {
+        unit /= 10
+        let d: u8 = '0'
+        o.push(d + (rest / unit).to_u8())
+        rest %= unit
+    }
+}
+/// A coordinate: a thousandth of a unit is far below what any printer shows.
+priv fn num(mut o: Vec<u8>, v: f32) {
+    put_places(mut o, v.to_f64(), 3)
+    o.push(' ')
+}
+priv fn put_pt(mut o: Vec<u8>, p: gfx.Point) {
+    num(mut o, p.x)
+    num(mut o, p.y)
+}
+/// A factor: about six digits that count, however small it is.
+priv fn factor(mut o: Vec<u8>, v: f32) {
+    let a = std.f32.abs(v)
+    put_places(mut o, v.to_f64(), if a >= 100.0 { 4 } else if a >= 1.0 { 5 } else if a >= 0.01 { 7 } else { 9 })
+    o.push(' ')
+}
+priv fn put_matrix(mut o: Vec<u8>, m: gfx.Matrix) {
+    for v in m.to_css() { factor(mut o, v) }
+}
+priv fn put_rgb(mut o: Vec<u8>, c: Color) {
+    for v in [c.r, c.g, c.b] {
+        put_places(mut o, std.f32.max(0.0, std.f32.min(1.0, v)).to_f64(), 4)
+        o.push(' ')
+    }
+}
+/// Text for people: plain bytes when it is ASCII, else UTF-16.
+priv fn put_text(mut o: Vec<u8>, s: str) {
+    let plain = true
+    let raw: [u8] = s
+    for b in raw { if b < 32 || b > 126 { plain = false } }
+    if plain {
+        put_ascii(mut o, s)
+        return
+    }
+    o.push_str("<feff")
+    for ch in s.chars() { put_utf16(mut o, ch) }
+    o.push('>')
+}
+priv fn put_ascii(mut o: Vec<u8>, s: [u8]) {
+    o.push('(')
+    for b in s {
+        if b == '(' || b == ')' || b == '\\' { o.push('\\') }
+        o.push(b)
+    }
+    o.push(')')
+}
+priv fn put_utf16(mut o: Vec<u8>, ch: u32) {
+    if ch >= 0x10000 {
+        let v = ch - 0x10000
+        o.push_hex((0xd800 + (v >> 10)).to_u64(), 4, .Lower)
+        o.push_hex((0xdc00 + (v & 1023)).to_u64(), 4, .Lower)
+    } else { o.push_hex(ch.to_u64(), 4, .Lower) }
+}

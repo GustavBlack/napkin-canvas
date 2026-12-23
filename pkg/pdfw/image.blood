@@ -1,0 +1,265 @@
+/// Images: a JPEG goes in as it is, pixels are packed without loss and carry their alpha beside them.
+namespace pdfw
+
+@derive(Copy)
+priv struct Picture { id: u32, w: u32, h: u32 }
+/// An image, written when it is first drawn: many are on a page but outside what shows.
+priv struct Waiting {
+    pic: Picture
+    dict: Vec<u8>
+    data: Vec<u8>
+    raw: bool
+    /// Its alpha, if it has any.
+    mask: Vec<u8>
+}
+
+priv fn picture_of(c: Canvas, i: Image) -> Option<Picture> { if i.at == 0 || i.at.to_u64() > c.images.len() { .None } else { .Some(c.images[i.at.to_u64() - 1].pic) } }
+/// The image as an object in the file.
+priv fn written(mut c: Canvas, i: Image) -> Option<Picture> {
+    let .Some(p) = picture_of(c, i) else { return .None }
+    if p.id != 0 { return .Some(p) }
+    let k = i.at.to_u64() - 1
+    let (dict, data, mask): (Vec<u8>, Vec<u8>, Vec<u8>) = ([], [], [])
+    std.mem.swap(mut dict, mut c.images[k].dict)
+    std.mem.swap(mut data, mut c.images[k].data)
+    std.mem.swap(mut mask, mut c.images[k].mask)
+    if !mask.is_empty() {
+        let id = gray_image(mut c.f, p.w, p.h, mask)
+        dict.push_str("/SMask ")
+        ref(mut dict, id)
+        dict.push('\n')
+    }
+    p.id = c.f.shared_stream(dict, data, c.images[k].raw)
+    c.images[k].pic = p
+    .Some(p)
+}
+priv fn add_picture(mut c: Canvas, w: u32, h: u32, move dict: Vec<u8>, move data: Vec<u8>, raw: bool, move mask: Vec<u8>) -> Image {
+    c.images.push(Waiting { pic: Picture { id: 0, w, h }, dict, data, raw, mask })
+    Image { at: c.images.len().to_u32() }
+}
+
+/// What a JPEG says about itself.
+@derive(Copy)
+pub struct JpegInfo {
+    pub w: u32
+    pub h: u32
+    /// 1 gray, 3 colour, 4 inks
+    pub parts: u32
+    /// Adobe's four inks are stored upside down.
+    pub adobe: bool
+    /// 1 to 8, as EXIF counts the ways up; 1 is as stored.
+    pub turned: u32
+    /// Has a colour profile.
+    pub profile: bool
+}
+/// `.None` when it is none, or of a kind PDF readers do not have to know.
+@overflow(wrap)
+pub fn jpeg_info(d: [u8]) -> Option<JpegInfo> {
+    if d.len() < 4 || d[0] != 0xff || d[1] != 0xd8 { return .None }
+    let out = JpegInfo { w: 0, h: 0, parts: 0, adobe: false, turned: 1, profile: false }
+    let i: u64 = 2
+    while i + 4 <= d.len() {
+        if d[i] != 0xff { return .None }
+        let kind = d[i + 1]
+        if kind == 0xff { i += 1; continue }
+        if kind == 1 || (kind >= 0xd0 && kind <= 0xd8) { i += 2; continue }
+        if kind == 0xda || kind == 0xd9 { break }
+        let size = d[i + 2].to_u64() << 8 | d[i + 3].to_u64()
+        if size < 2 || i + 2 + size > d.len() { return .None }
+        let s = d[(i + 4)..(i + 2 + size)]
+        if kind == 0xc0 || kind == 0xc1 || kind == 0xc2 {
+            if s.len() < 6 || s[0] != 8 { return .None }
+            out.h = s[1].to_u32() << 8 | s[2].to_u32()
+            out.w = s[3].to_u32() << 8 | s[4].to_u32()
+            out.parts = s[5].to_u32()
+        } else if kind > 0xc2 && kind <= 0xcf && kind != 0xc4 && kind != 0xc8 && kind != 0xcc {
+            return .None
+        } else if kind == 0xee && s.len() >= 12 && s[0..5].eq(b"Adobe") {
+            out.adobe = true
+        } else if kind == 0xe1 && s.len() > 14 && s[0..6].eq(b"Exif\x00\x00") {
+            out.turned = exif_turn(s[6..])
+        } else if kind == 0xe2 && s.len() > 14 && s[0..11].eq(b"ICC_PROFILE") {
+            out.profile = true
+        }
+        i += 2 + size
+    }
+    if out.w == 0 || out.h == 0 || (out.parts != 1 && out.parts != 3 && out.parts != 4) { .None } else { .Some(out) }
+}
+@overflow(wrap)
+priv fn exif_turn(d: [u8]) -> u32 {
+    let big = d[0] == 'M'
+    let at = tiff_word(d, 4, big).to_u64() << (if big { 16 } else { 0 }) | tiff_word(d, 6, big).to_u64() << (if big { 0 } else { 16 })
+    let n = tiff_word(d, at, big).to_u64()
+    for i in 0..n {
+        let e = at + 2 + i * 12
+        if e + 12 > d.len() { return 1 }
+        if tiff_word(d, e, big) == 0x112 {
+            let v = tiff_word(d, e + 8, big)
+            return if v >= 1 && v <= 8 { v } else { 1 }
+        }
+    }
+    1
+}
+@overflow(wrap)
+priv fn tiff_word(d: [u8], at: u64, big: bool) -> u32 {
+    if at >= d.len() || d.len() - at < 2 { return 0 }
+    if big { d[at].to_u32() << 8 | d[at + 1].to_u32() } else { d[at + 1].to_u32() << 8 | d[at].to_u32() }
+}
+
+/// A JPEG, untouched; `NO_IMAGE` when it is not one PDF can hold.
+pub fn Canvas.jpeg(mut c: Canvas, bytes: [u8]) -> Image {
+    let .Some(j) = jpeg_info(bytes) else { return NO_IMAGE }
+    let d: Vec<u8> = []
+    put_image_head(mut d, j.w, j.h)
+    d.push_str(if j.parts == 1 { "/ColorSpace /DeviceGray\n" } else if j.parts == 3 { "/ColorSpace /DeviceRGB\n" } else { "/ColorSpace /DeviceCMYK\n" })
+    if j.parts == 4 && j.adobe { d.push_str("/Decode [1 0 1 0 1 0 1 0]\n") }
+    d.push_str("/BitsPerComponent 8\n/Filter /DCTDecode\n")
+    add_picture(mut c, j.w, j.h, d, bytes.to_vec(), true, [])
+}
+priv fn put_image_head(mut d: Vec<u8>, w: u32, h: u32) {
+    d.push_str("/Type /XObject\n/Subtype /Image\n/Width ")
+    d.push_u64(w.to_u64())
+    d.push_str("\n/Height ")
+    d.push_u64(h.to_u64())
+    d.push('\n')
+}
+/// Red, green, blue, alpha, not premultiplied. `predict` packs drawings far better, but leaves a photo
+/// that `pdf`'s `share` is to shrink out of its reach.
+pub fn Canvas.pixels(mut c: Canvas, w: u32, h: u32, px: [u8], predict: bool) -> Image {
+    let n = w.to_u64() * h.to_u64()
+    if n == 0 || px.len() < n * 4 { return NO_IMAGE }
+    let rgb = Vec.zeroed_u8(n * 3)
+    let clear = false
+    for i in 0..n {
+        rgb[i * 3] = px[i * 4]
+        rgb[i * 3 + 1] = px[i * 4 + 1]
+        rgb[i * 3 + 2] = px[i * 4 + 2]
+        if px[i * 4 + 3] != 255 { clear = true }
+    }
+    let mask: Vec<u8> = []
+    if clear {
+        bleed(mut rgb, px, w.to_u64(), h.to_u64())
+        mask = Vec.zeroed_u8(n)
+        for i in 0..n { mask[i] = px[i * 4 + 3] }
+    }
+    let d: Vec<u8> = []
+    put_image_head(mut d, w, h)
+    d.push_str("/ColorSpace /DeviceRGB\n/BitsPerComponent 8\n")
+    if predict {
+        put_parms(mut d, w, 3)
+        rgb = predicted(rgb, w.to_u64() * 3, 3)
+    }
+    add_picture(mut c, w, h, d, rgb, false, mask)
+}
+/// Gives pixels no one sees the colour of the ones beside them: readers mix neighbours before they
+/// look at the mask, and black would show as a dark edge.
+priv fn bleed(mut rgb: Vec<u8>, px: [u8], w: u64, h: u64) {
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x
+            if px[i * 4 + 3] != 0 { continue }
+            let sum: [u32; 4] = [0, 0, 0, 0]
+            for v in (if y > 0 { y - 1 } else { y })..std.num.min(y + 2, h) {
+                for u in (if x > 0 { x - 1 } else { x })..std.num.min(x + 2, w) {
+                    let k = (v * w + u) * 4
+                    if px[k + 3] == 0 { continue }
+                    for n in 0..3u64 { sum[n] += px[k + n].to_u32() }
+                    sum[3] += 1
+                }
+            }
+            if sum[3] == 0 { continue }
+            for n in 0..3u64 { rgb[i * 3 + n] = (sum[n] / sum[3]).to_u8() }
+        }
+    }
+}
+priv fn put_parms(mut d: Vec<u8>, w: u32, parts: u32) {
+    d.push_str("/DecodeParms <</Predictor 15 /Colors ")
+    d.push_u64(parts.to_u64())
+    d.push_str(" /BitsPerComponent 8 /Columns ")
+    d.push_u64(w.to_u64())
+    d.push_str(">>\n")
+}
+priv fn gray_image(mut f: File, w: u32, h: u32, a: [u8]) -> u32 {
+    let d: Vec<u8> = []
+    put_image_head(mut d, w, h)
+    d.push_str("/ColorSpace /DeviceGray\n/BitsPerComponent 8\n")
+    put_parms(mut d, w, 1)
+    f.shared_stream(d, predicted(a, w.to_u64(), 1), false)
+}
+/// One colour seen through a mask of `w` by `h` values.
+fn Canvas.tinted(mut c: Canvas, w: u32, h: u32, a: [u8], color: Color) -> u32 {
+    let mask = gray_image(mut c.f, w, h, a)
+    let d: Vec<u8> = []
+    put_image_head(mut d, w, h)
+    d.push_str("/ColorSpace [/Indexed /DeviceRGB 0 <")
+    for v in [color.r, color.g, color.b] { d.push_hex((unit(v) * 255.0).round().to_u64(), 2, .Lower) }
+    d.push_str(">]\n/BitsPerComponent 1\n/SMask ")
+    ref(mut d, mask)
+    d.push('\n')
+    c.f.shared_stream(d, Vec.zeroed_u8((w.to_u64() + 7) / 8 * h.to_u64()), false)
+}
+/// PNG's row filters: for every row the one that leaves the smallest numbers.
+@overflow(wrap)
+priv fn predicted(d: [u8], row: u64, step: u64) -> Vec<u8> {
+    let rows = d.len() / row
+    let o = Vec.zeroed_u8(rows * (row + 1))
+    for y in 0..rows {
+        let r = d[(y * row)..(y * row + row)]
+        let up = if y == 0 { r } else { d[((y - 1) * row)..(y * row)] }
+        let first = y == 0
+        let sums: [u64; 3] = [0, 0, 0]
+        for x in 0..row {
+            let v = r[x]
+            let left: u8 = if x < step { 0 } else { r[x - step] }
+            let above: u8 = if first { 0 } else { up[x] }
+            sums[0] += size_of_step(v)
+            sums[1] += size_of_step(v - left)
+            sums[2] += size_of_step(v - above)
+        }
+        let best: u8 = 0
+        if sums[1] < sums[0] { best = 1 }
+        if sums[2] <= std.num.min(sums[0], sums[1]) { best = 2 }
+        let at = y * (row + 1)
+        o[at] = best
+        for x in 0..row {
+            let v = r[x]
+            if best == 1 && x >= step { v -= r[x - step] }
+            if best == 2 && !first { v -= up[x] }
+            o[at + 1 + x] = v
+        }
+    }
+    o
+}
+@inline
+@overflow(wrap)
+priv fn size_of_step(v: u8) -> u64 { if v < 128 { v.to_u64() } else { 256 - v.to_u64() } }
+
+/// Part of an image into a rect; `src` may be all of it.
+pub fn Canvas.draw_image(mut c: Canvas, i: Image, src: gfx.Rect, dst: gfx.Rect, sampling: i32, p: Paint) {
+    let .Some(pic) = picture_of(c, i) else { return }
+    if src.is_empty() || dst.is_empty() || c.box.is_empty() || p.color.a <= 0.0 { return }
+    settle(mut c)
+    let (w, h) = (pic.w.to_f32(), pic.h.to_f32())
+    let m = gfx.Matrix { sx: dst.width() / src.width(), sy: dst.height() / src.height(), tx: dst.l - src.l * dst.width() / src.width(), ty: dst.t - src.t * dst.height() / src.height() }
+    let whole = src.l <= 0.0 && src.t <= 0.0 && src.r >= w && src.b >= h
+    if !whole || is_exotic(p.blend) || p.blur > 0.0 {
+        let s = c.image_shader(i, TILE_DECAL, TILE_DECAL, sampling, m)
+        c.draw_path(path_of_rect(dst.l, dst.t, dst.width(), dst.height()), Paint { style: FILL, shader: s, ..p })
+        return
+    }
+    let box = c.m.map_rect(m.map_rect(gfx.Rect { l: 0.0, t: 0.0, r: w, b: h }))
+    if !box.is_finite() { return }
+    let .Some(seen) = grown(box, 0.0).intersect(c.box) else { return }
+    pic = written(mut c, i) ?? pic
+    sync_clips(mut c, box)
+    leave_text(mut c.top)
+    set_state(mut c.top, mut c.f, p.color.a, p.blend)
+    c.top.body.push_str("q ")
+    put_matrix(mut c.top.body, here(c).concat(m).concat(copy_place(0.0, 0.0, w, h, 0, 0)))
+    c.top.body.push_str("cm ")
+    put_name(mut c.top, R_FORM, pic.id)
+    c.top.body.push_str("Do Q\n")
+    note_ink(mut c, box, seen)
+}
+pub fn Canvas.draw_image_part(mut c: Canvas, i: Image, src: gfx.Rect, dst: gfx.Rect, sampling: i32, p: Paint) { c.draw_image(i, src, dst, sampling, p) }
+pub fn Canvas.image_size(c: Canvas, i: Image) -> (u32, u32) { if picture_of(c, i) is .Some(p) { (p.w, p.h) } else { (0, 0) } }

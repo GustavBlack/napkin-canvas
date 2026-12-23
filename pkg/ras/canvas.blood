@@ -1,0 +1,233 @@
+/// A canvas that draws into its own memory: `sk.Surface` and the `sk.Canvas` on it in one value.
+namespace ras
+
+pub struct Canvas {
+    dev: Bitmap
+    /// From the units drawn in to pixels of `dev`: `world` as the caller made it, then `to_dev`.
+    m: gfx.Matrix
+    world: gfx.Matrix
+    to_dev: gfx.Matrix
+    /// Its `rc` is the clip.
+    blit: Blitter
+    saves: Vec<Save>
+    /// Draws clips.
+    cutter: Blitter
+    scan: Scan
+    path: gfx.Path
+    /// Shapes on their way to be drawn as paths.
+    made: gfx.Path
+    pen: gfx.Stroker
+    dashed: gfx.Path
+    /// The image being drawn, which takes the place of the paint's shader.
+    look: Look
+    blurs: Blurs
+    layers: Vec<Layer>
+    work: Store
+    spare: Vec<Vec<u32>>
+}
+/// What `restore` brings back; the clip only when it has changed since.
+priv struct Save {
+    m: gfx.Matrix
+    clip: Option<Clip>
+}
+pub fn Canvas.new(w: i32, h: i32) -> Canvas {
+    let dev = Bitmap.new(w, h)
+    let blit = new_blitter()
+    blit.rc = box_clip(gfx.IRect { l: 0, t: 0, r: dev.w, b: dev.h })
+    Canvas {
+        dev: move dev, m: gfx.Matrix {}, world: gfx.Matrix {}, to_dev: gfx.Matrix {}, blit: move blit, saves: [], cutter: new_blitter(),
+        scan: new_scan(), path: gfx.Path.new(), made: gfx.Path.new(), pen: gfx.new_stroker(), dashed: gfx.Path.new(), look: Look {}, blurs: new_blurs(),
+        layers: [], work: Store.new(), spare: [],
+    }
+}
+/// Red, green, blue, alpha, not premultiplied: `sk.Surface.pixels`.
+pub fn Canvas.pixels(c: Canvas, x: i32, y: i32, w: i32, h: i32) -> Vec<u8> {
+    let o: Vec<u8> = []
+    for j in y..(y + h) {
+        for i in x..(x + w) {
+            let p = if i < 0 || j < 0 || i >= c.dev.w || j >= c.dev.h { 0u32 } else { unpremul(c.dev.px[row_at(c.dev, i, j)]) }
+            for k in 0..4u32 { o.push((p >> (8 * k)).to_u8()) }
+        }
+    }
+    o
+}
+priv fn unpremul(p: u32) -> u32 {
+    let a = p >> 24
+    if a == 255 || a == 0 { return if a == 0 { 0 } else { p } }
+    let k = 1.0 / (a.to_f32() * (1.0 / 255.0))
+    let o = a << 24
+    for i in 0..3u32 {
+        let v = ((p >> (8 * i)) & 255).to_f32() * (1.0 / 255.0) * k
+        o |= near_byte(fpin(v, 0.0, 1.0)) << (8 * i)
+    }
+    o
+}
+priv fn too_big(r: gfx.Rect) -> bool {
+    let k: f32 = SCALAR_MAX * 0.25
+    !(r.l > -k && r.t > -k && r.r < k && r.b < k)
+}
+priv fn set_solid(mut b: Blitter, color: gfx.Color) {
+    let c = color_u32(color)
+    b.pm = premul(c)
+    b.kind = if c >> 24 == 0 { B_NONE } else if c == 4278190080 { B_BLACK } else if c >> 24 == 255 { B_OPAQUE } else { B_COLOR }
+}
+/// Strokes thinner than a pixel become hairlines of less alpha: the coverage, if so.
+priv fn as_hairline(p: gfx.Paint, m: gfx.Matrix) -> Option<f32> {
+    if p.style != gfx.STROKE { return .None }
+    if p.width == 0.0 { return .Some(1.0) }
+    if p.aa == 0 { return .None }
+    let a = fast_len(m.map_vector(pt(p.width, 0.0)))
+    let b = fast_len(m.map_vector(pt(0.0, p.width)))
+    if a <= 1.0 && b <= 1.0 { .Some(midpoint(a, b)) } else { .None }
+}
+priv fn fast_len(v: gfx.Point) -> f32 {
+    let x = fabs(v.x)
+    let y = fabs(v.y)
+    if x < y { y + x / 2.0 } else { x + y / 2.0 }
+}
+/// A box around what the clip lets see, before the matrix.
+priv fn seen_box(c: Canvas) -> Option<gfx.Rect> {
+    if c.blit.rc.box.is_empty() { return .None }
+    let .Some(i) = c.m.invert() else { return .None }
+    .Some(i.map_rect(c.blit.rc.box.outset(1, 1).to_rect()))
+}
+pub fn Canvas.draw_path(mut c: Canvas, p: gfx.Path, paint: gfx.Paint, st: Store) {
+    if p.is_empty() || unseen(c, gfx.loose_bounds(p), paint) { return }
+    let m = c.m
+    draw_outline(mut c, p, paint, m, st)
+}
+/// SkDraw::drawPath; `m` is the canvas's matrix unless the shape has one of its own.
+priv fn draw_outline(mut c: Canvas, p: gfx.Path, paint: gfx.Paint, m: gfx.Matrix, st: Store) {
+    if c.blit.rc.box.is_empty() { return }
+    if as_hairline(paint, c.m) is .Some(cover) {
+        if paint.width != 0.0 && (cover == 1.0 || fades_by_alpha(paint.blend)) {
+            let k = gfx.Paint { width: 0.0, ..paint.clone() }
+            if cover != 1.0 { k.color.a = (to_byte(k.color.a) * (cover * 256.0).to_u32() >> 8).to_f32() * (1.0 / 255.0) }
+            return put_outline(mut c, p, k, m, st)
+        }
+    }
+    put_outline(mut c, p, paint, m, st)
+}
+priv fn put_outline(mut c: Canvas, p: gfx.Path, k: gfx.Paint, m: gfx.Matrix, st: Store) {
+    let fill = true
+    if k.style != gfx.FILL || k.has_dash() {
+        fill = gfx.outline_path(mut c.pen, mut c.dashed, p, k, c.m, seen_box(c))
+        gfx.transform_into(c.pen.outer, c.m, mut c.path)
+    } else {
+        gfx.transform_into(p, m, mut c.path)
+        // Filling takes the plain transform, which does not know ovals and rounded rectangles
+        if !m.is_scale_translate() { c.path.convexity = gfx.CX_UNKNOWN }
+    }
+    if !gfx.p_finite(c.path) || too_big(gfx.loose_bounds(c.path)) { return }
+    let convex = gfx.resolve_convexity(mut c.path)
+    set_ink(mut c.blit, st, k, c.m, gfx.loose_bounds(c.path), c.look)
+    let area = c.blit.rc.box
+    if k.blur > 0.0 { if blur_path(mut c.scan, mut c.blurs, mut c.blit, mut c.dev, st, c.path, fill, pixel_sigma(k.blur, c.m)) { return } }
+    if !fill { hair_path(mut c.blit, mut c.dev, st, c.path, k.cap, area, k.aa != 0) } else if k.aa != 0 {
+        fill_path_aa(mut c.scan, mut c.blit, mut c.dev, st, c.path, convex, area, c.blit.rc.aa)
+    } else { fill_path(mut c.scan, mut c.blit, mut c.dev, st, c.path, convex, area) }
+}
+/// Blend modes for which less coverage is the same as less alpha.
+priv fn fades_by_alpha(mode: i32) -> bool { mode == 2 || mode == 3 || mode == 4 || mode == 8 || mode == 9 || mode == 11 || mode == 12 }
+/// Premultiplied in floats and rounded once, as the raster pipeline does.
+priv fn pack_premul(c: gfx.Color) -> u32 {
+    let a = fpin(c.a, 0.0, 1.0)
+    near_byte(a) << 24 | near_byte(fpin(c.b * c.a, 0.0, a)) << 16 | near_byte(fpin(c.g * c.a, 0.0, a)) << 8 | near_byte(fpin(c.r * c.a, 0.0, a))
+}
+priv fn near_byte(x: f32) -> u32 { std.f32.round_ties_even(x * 255.0).to_u32() }
+/// The canvas multiplies in plain floats, in SkM44's order; `Matrix.concat` is SkMatrix's way.
+priv fn concat44(a: gfx.Matrix, b: gfx.Matrix) -> gfx.Matrix {
+    gfx.Matrix {
+        sx: a.sx * b.sx + a.kx * b.ky, ky: a.ky * b.sx + a.sy * b.ky,
+        kx: a.sx * b.kx + a.kx * b.sy, sy: a.ky * b.kx + a.sy * b.sy,
+        tx: a.sx * b.tx + (a.kx * b.ty + a.tx), ty: a.ky * b.tx + (a.sy * b.ty + a.ty),
+    }
+}
+pub fn Canvas.concat(mut c: Canvas, m: gfx.Matrix) { 
+    if m.is_identity() { return }
+    c.world = concat44(c.world, m)
+    place(mut c)
+}
+/// How deep the saves are, 1 at the start; `save` returns what to give `restore_to`.
+pub fn Canvas.save_count(c: Canvas) -> i32 { c.saves.len().to_i32() + 1 }
+pub fn Canvas.save(mut c: Canvas) -> i32 {
+    c.saves.push(Save { m: c.world, clip: .None })
+    c.saves.len().to_i32()
+}
+/// `st` is what the paint of a layer was made in.
+pub fn Canvas.restore(mut c: Canvas, st: Store) {
+    if c.saves.len() == 0 { return }
+    let layer = c.layers.len() > 0 && c.layers[c.layers.len() - 1].depth == c.saves.len()
+    let s = c.saves.pop() ?? Save { m: c.world, clip: .None }
+    c.world = s.m
+    if move s.clip is .Some(k) {
+        c.blit.rc = move k
+        c.blit.soft = c.blit.rc.aa
+        c.blit.row = 0
+    }
+    if layer { close_layer(mut c, st) }
+    place(mut c)
+}
+pub fn Canvas.restore_to(mut c: Canvas, n: i32, st: Store) { while c.save_count() > imax(n, 1) { c.restore(st) } }
+pub fn Canvas.set_matrix(mut c: Canvas, m: gfx.Matrix) {
+    c.world = m
+    place(mut c)
+}
+pub fn Canvas.matrix(c: Canvas) -> gfx.Matrix { c.world }
+/// A box around everything that can still be drawn on, in the current matrix.
+pub fn Canvas.clip_bounds(c: Canvas) -> gfx.Rect { seen_box(c) ?? gfx.NO_RECT }
+priv fn take_clip(mut c: Canvas, move k: Clip) {
+    let now = move k
+    settle(mut now)
+    let n = c.saves.len()
+    std.mem.swap(mut now, mut c.blit.rc)
+    c.blit.soft = c.blit.rc.aa
+    c.blit.row = 0
+    if n > 0 && c.saves[n - 1].clip is .None { c.saves[n - 1].clip = .Some(move now) }
+}
+/// Keeps drawing inside a rectangle, or outside it with `diff`. `sk.Canvas.clip_rect` and
+/// `clip_out_rect` are this with `aa`.
+pub fn Canvas.clip_rect(mut c: Canvas, r0: gfx.Rect, diff: bool, aa: bool) {
+    if !r0.is_finite() { return }
+    let r = r0.sorted()
+    if c.m.kx != 0.0 || c.m.ky != 0.0 {
+        let p = gfx.Path.new()
+        gfx.add_rect_at(mut p, r, false, 0)
+        return clip_outline(mut c, p, diff, aa)
+    }
+    let k = clip_rect_to(mut c.scan, mut c.cutter, mut c.dev, Store.new(), c.blit.rc, c.m.map_rect(r), diff, aa)
+    take_clip(mut c, move k)
+}
+pub fn Canvas.clip_rrect(mut c: Canvas, q: gfx.RRect, diff: bool, aa: bool) {
+    if q.kind == gfx.RR_RECT { return c.clip_rect(q.rect, diff, aa) }
+    let p = gfx.Path.new()
+    p.add_rrect(q, false)
+    clip_outline(mut c, p, diff, aa)
+}
+pub fn Canvas.clip_path(mut c: Canvas, p: gfx.Path, diff: bool, aa: bool) {
+    if c.m.keeps_rects() {
+        if gfx.as_rect(p) is .Some(r) { return c.clip_rect(r.rect, diff, aa) }
+        // These are drawn from their own first corner again
+        if gfx.as_oval(p) { return c.clip_rrect(gfx.RRect.from_oval(gfx.loose_bounds(p)), diff, aa) }
+        if gfx.as_rrect(p) is .Some(q) { return c.clip_rrect(q, diff, aa) }
+    }
+    clip_outline(mut c, p, diff, aa)
+}
+priv fn clip_outline(mut c: Canvas, p: gfx.Path, diff: bool, aa: bool) {
+    gfx.transform_into(p, c.m, mut c.path)
+    let k = clip_path_to(mut c.scan, mut c.cutter, mut c.dev, Store.new(), c.blit.rc, mut c.path, diff, aa)
+    take_clip(mut c, move k)
+}
+pub fn Canvas.clear(mut c: Canvas, color: gfx.Color) {
+    // An opaque colour takes the way of 8 bit colours, as in Skia
+    let n = color_u32(color)
+    let k = if n >> 24 == 255 { premul(n) } else { pack_premul(color) }
+    let b = c.blit.rc.box
+    if b.is_empty() { return }
+    if is_box(c.blit.rc) && b.l == 0 && b.t == 0 && b.r == c.dev.w && b.b == c.dev.h { return fill_px(mut c.dev.px, k) }
+    c.blit.kind = if n >> 24 == 255 { if n == 4278190080 { B_BLACK } else { B_OPAQUE } } else { B_COPY }
+    c.blit.pm = k
+    if is_region(c.blit) { cut_to(mut c.blit, b) }
+    blit_rect(mut c.blit, mut c.dev, Store.new(), b.l, b.t, b.r - b.l, b.b - b.t)
+    c.blit.clip = K_NONE
+}

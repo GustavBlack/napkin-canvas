@@ -1,0 +1,1271 @@
+/// Skia's raster pipeline: whatever is not one plain colour over the ground goes through it.
+///
+/// A program is a list of stages, each run over a block of up to 64 pixels before the next one, first
+/// those that make a colour, then blending, coverage and storing. As in Skia there are two sets of
+/// arithmetic: 16 bit integers when every stage has them (`low`), floats when one does not. They round
+/// differently, so which one runs is part of the result.
+namespace ras
+
+priv struct Stage {
+    op: u8
+    /// Where its numbers begin in the program's `k`, and how many stops there are.
+    at: u32 = 0
+    n: u32 = 0
+}
+
+// Stages with integer arithmetic
+const S_SEED: u8 = 0
+const S_MOVE: u8 = 1
+const S_SCALE: u8 = 2
+const S_AFFINE: u8 = 3
+const S_CLAMP: u8 = 4
+const S_REPEAT: u8 = 5
+const S_MIRROR: u8 = 6
+const S_DECAL: u8 = 7
+const S_MASK: u8 = 8
+const S_TWO: u8 = 9
+const S_EVEN: u8 = 10
+const S_STOPS: u8 = 11
+const S_PREMUL: u8 = 12
+const S_FADE: u8 = 13
+const S_COLOR: u8 = 14
+const S_RADIUS: u8 = 15
+const S_ANGLE: u8 = 16
+/// Images: pixel on pixel, the nearest pixel, between four.
+const S_LOAD: u8 = 17
+const S_NEAR: u8 = 18
+const S_SMOOTH: u8 = 19
+// Stages in floats only
+const S_FLOATS: u8 = 32
+const S_WILD_COLOR: u8 = 32
+const S_UNPREMUL: u8 = 33
+const S_UNPREMUL_HUE: u8 = 34
+const S_LAB: u8 = 35
+const S_OKLAB: u8 = 36
+const S_OKLAB_GREY: u8 = 37
+const S_HCL: u8 = 38
+const S_HSL: u8 = 39
+const S_HWB: u8 = 40
+const S_CURVE: u8 = 41
+const S_GAMMA: u8 = 42
+const S_MATRIX3: u8 = 43
+const S_STRIP: u8 = 44
+const S_ON_CIRCLE: u8 = 45
+const S_WELL: u8 = 46
+const S_GREATER: u8 = 47
+const S_SMALLER: u8 = 48
+const S_NOT_NAN: u8 = 49
+const S_POSITIVE: u8 = 50
+const S_NEGATE: u8 = 51
+const S_ADD: u8 = 52
+const S_UNSWAP: u8 = 53
+const S_DITHER: u8 = 54
+const S_CONE: u8 = 55
+const S_NEAR_TILED: u8 = 56
+const S_SMOOTH_WIDE: u8 = 57
+const S_SMOOTH_TILED: u8 = 58
+const S_CUBIC: u8 = 59
+const S_CUBIC_TILED: u8 = 60
+const S_MIP_SAVE: u8 = 61
+const S_MIP_NEXT: u8 = 62
+const S_MIP_MIX: u8 = 63
+const S_GAMUT: u8 = 64
+const S_UNIT: u8 = 65
+/// Colour filters.
+const S_MATRIX5: u8 = 66
+const S_TABLE: u8 = 67
+const S_LUMA: u8 = 68
+/// A blend mode with one colour, and with the colour put by; again for what integers cannot do.
+const S_DYE: u8 = 20
+const S_PARK: u8 = 21
+const S_MEET: u8 = 22
+const S_DYE_WILD: u8 = 69
+const S_MEET_WILD: u8 = 70
+/// The place kept, and one so far from it.
+const S_HOLD: u8 = 71
+const S_GO: u8 = 72
+const S_FRAME: u8 = 73
+const S_ARITH: u8 = 74
+
+const BLOCK: u64 = 64
+
+/// Floats: `r` and `g` hold the place until there is a colour.
+priv struct Wide {
+    r: [simd<f32, 8>; 8]
+    g: [simd<f32, 8>; 8]
+    b: [simd<f32, 8>; 8]
+    a: [simd<f32, 8>; 8]
+    dr: [simd<f32, 8>; 8]
+    dg: [simd<f32, 8>; 8]
+    db: [simd<f32, 8>; 8]
+    da: [simd<f32, 8>; 8]
+    /// Which pixels a tile lets see, and which a cone reaches.
+    keep: [simd<bool, 8>; 8]
+    cone: [simd<bool, 8>; 8]
+    /// The place, and the larger level's colour, while the smaller one is read.
+    x: [simd<f32, 8>; 8]
+    y: [simd<f32, 8>; 8]
+    mr: [simd<f32, 8>; 8]
+    mg: [simd<f32, 8>; 8]
+    mb: [simd<f32, 8>; 8]
+    ma: [simd<f32, 8>; 8]
+    /// Whatever effects put by: 0 to 3 places, 4 to 7 the parked colour, the rest as they like.
+    hold: [[simd<f32, 8>; 8]; 16]
+}
+/// Integers from 0 to 255, and the place in floats.
+priv struct Thin {
+    x: [simd<f32, 8>; 8]
+    y: [simd<f32, 8>; 8]
+    r: [simd<u16, 16>; 4]
+    g: [simd<u16, 16>; 4]
+    b: [simd<u16, 16>; 4]
+    a: [simd<u16, 16>; 4]
+    dr: [simd<u16, 16>; 4]
+    dg: [simd<u16, 16>; 4]
+    db: [simd<u16, 16>; 4]
+    da: [simd<u16, 16>; 4]
+    keep: [simd<u16, 16>; 4]
+    hold: [[simd<u16, 16>; 4]; 4]
+}
+/// Stages and their numbers.
+priv struct Code {
+    ops: Vec<Stage>
+    k: Vec<f32>
+    /// The images it reads: a sampler's `n` has the number of its own from bit 8 up.
+    levels: Vec<Level>
+}
+priv fn new_code() -> Code { Code { ops: [], k: [], levels: [] } }
+priv fn clear_code(mut c: Code) {
+    c.ops.clear()
+    c.k.clear()
+    c.levels.clear()
+}
+priv struct Pipe {
+    code: Code
+    low: bool
+    blend: i32
+    dither: bool
+    /// Pixels that need no pipeline: one colour that takes the place of what is there.
+    plain: bool
+    plain_px: u32
+    /// The sprite.
+    up: Level
+    w: Wide
+    t: Thin
+}
+priv fn new_pipe() -> Pipe {
+    let f: [simd<f32, 8>; 8] = [wsplat(0.0); 8]
+    let u: [simd<u16, 16>; 4] = [tsplat(0); 4]
+    Pipe {
+        code: new_code(), low: false, blend: 3, dither: false, plain: false, plain_px: 0, up: Level {},
+        w: Wide { r: f, g: f, b: f, a: f, dr: f, dg: f, db: f, da: f, keep: [f[0] < f[0]; 8], cone: [f[0] < f[0]; 8], x: f, y: f, mr: f, mg: f, mb: f, ma: f, hold: [f; 16] },
+        t: Thin { x: f, y: f, r: u, g: u, b: u, a: u, dr: u, dg: u, db: u, da: u, keep: u, hold: [u; 4] },
+    }
+}
+priv fn put_stage(mut p: Code, op: u8, k: [f32]) {
+    p.ops.push(Stage { op, at: p.k.len().to_u32() })
+    for x in k { p.k.push(x) }
+}
+/// SkRasterPipeline::appendMatrix
+priv fn put_matrix(mut p: Code, m: gfx.Matrix) {
+    if m.is_identity() { return }
+    if m.is_translate() { put_stage(mut p, S_MOVE, [m.tx, m.ty]) } else if m.is_scale_translate() {
+        put_stage(mut p, S_SCALE, [m.sx, m.sy, m.tx, m.ty])
+    } else { put_stage(mut p, S_AFFINE, [m.sx, m.kx, m.tx, m.ky, m.sy, m.ty]) }
+}
+/// All of `c` after what is there.
+priv fn put_code(mut p: Code, c: Code) {
+    let from = p.k.len().to_u32()
+    let level = p.levels.len().to_u32() << 8
+    for s in c.ops { p.ops.push(Stage { op: s.op, at: s.at + from, n: if is_sampler(s.op) { s.n + level } else { s.n } }) }
+    for x in c.k { p.k.push(x) }
+    for l in c.levels { p.levels.push(l) }
+}
+/// Blend modes that integers are good enough for.
+priv fn blends_low(mode: i32) -> bool { !(mode == 18 || mode == 19 || mode == 21 || mode >= 25) }
+/// Modes for which coverage may scale the source before blending.
+priv fn scales_first(mode: i32) -> bool { mode == 2 || mode == 3 || mode == 4 || mode == 8 || mode == 9 || mode == 11 || mode == 12 }
+
+// Eight floats at a time. `wmin` and `wmax` are not a number when their first is not, as in NEON.
+
+@inline(always)
+priv fn wsplat(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+@inline(always)
+priv fn wmad(f: simd<f32, 8>, m: simd<f32, 8>, a: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.fma(f, m, a) }
+@inline(always)
+priv fn wnmad(f: simd<f32, 8>, m: simd<f32, 8>, a: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.fma(-f, m, a) }
+@inline(always)
+priv fn wmin(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { wif(b <= a, b, a) }
+@inline(always)
+priv fn wmax(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { wif(b >= a, b, a) }
+@inline(always)
+priv fn wif(c: simd<bool, 8>, t: simd<f32, 8>, e: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(c, t, e) }
+@inline(always)
+priv fn wmag(a: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.abs(a) }
+@inline(always)
+priv fn wsqrt(a: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.sqrt(a) }
+@inline(always)
+priv fn wfloor(a: simd<f32, 8>) -> simd<f32, 8> {
+    let v = std.simd.f32x8.to_array(a)
+    std.simd.f32x8.from_array([
+        std.f32.floor(v[0]), std.f32.floor(v[1]), std.f32.floor(v[2]), std.f32.floor(v[3]),
+        std.f32.floor(v[4]), std.f32.floor(v[5]), std.f32.floor(v[6]), std.f32.floor(v[7]),
+    ])
+}
+@inline(always)
+priv fn wbits(a: simd<f32, 8>) -> simd<u32, 8> {
+    let v = std.simd.f32x8.to_array(a)
+    std.simd.u32x8.from_array([v[0].to_bits(), v[1].to_bits(), v[2].to_bits(), v[3].to_bits(), v[4].to_bits(), v[5].to_bits(), v[6].to_bits(), v[7].to_bits()])
+}
+@inline(always)
+priv fn wfrom_bits(a: simd<u32, 8>) -> simd<f32, 8> {
+    let v = std.simd.u32x8.to_array(a)
+    std.simd.f32x8.from_array([
+        std.f32.from_bits(v[0]), std.f32.from_bits(v[1]), std.f32.from_bits(v[2]), std.f32.from_bits(v[3]),
+        std.f32.from_bits(v[4]), std.f32.from_bits(v[5]), std.f32.from_bits(v[6]), std.f32.from_bits(v[7]),
+    ])
+}
+@inline(always)
+priv fn wfloat(a: simd<u32, 8>) -> simd<f32, 8> { std.simd.u32x8.to_f32(a) }
+@inline(always)
+priv fn wtrunc(a: simd<f32, 8>) -> simd<u32, 8> { std.simd.f32x8.to_u32(a) }
+/// To the nearest whole number, halves to the even one.
+@inline(always)
+priv fn wround(a: simd<f32, 8>) -> simd<u32, 8> {
+    let big = wsplat(8388608.0)
+    wtrunc(wif(a < big, a + big - big, a))
+}
+@inline(always)
+priv fn usplat(x: u32) -> simd<u32, 8> { std.simd.u32x8.splat(x) }
+@inline(always)
+priv fn wunit(a: simd<f32, 8>) -> simd<f32, 8> { wmin(wmax(a, wsplat(0.0)), wsplat(1.0)) }
+@inline(always)
+priv fn wfract(a: simd<f32, 8>) -> simd<f32, 8> { a - wfloor(a) }
+/// One over: NEON's estimate (eight bits, by its table) and one step of refinement.
+@inline(always)
+@overflow(wrap)
+priv fn wrcp(v: simd<f32, 8>) -> simd<f32, 8> {
+    let b = wbits(v)
+    let odd = wfloat((b >> usplat(15) & usplat(255)) * usplat(2) + usplat(513))
+    let q = wtrunc(wsplat(524288.0) / odd)
+    let near = (q + usplat(1)) >> usplat(1)
+    let e = (usplat(253) - (b >> usplat(23) & usplat(255))) << usplat(23)
+    let est = wfrom_bits((b & usplat(2147483648)) | e | (near & usplat(255)) << usplat(15))
+    wnmad(v, est, wsplat(2.0)) * est
+}
+@inline(always)
+priv fn wlog2(x: simd<f32, 8>) -> simd<f32, 8> {
+    let b = wbits(x)
+    let e = wfloat(b) * wsplat(1.0 / 8388608.0)
+    let m = wfrom_bits(b & usplat(8388607) | usplat(1056964608))
+    wnmad(m, wsplat(1.498030302), e - wsplat(124.225514990)) - wsplat(1.725879990) / (wsplat(0.3520887068) + m)
+}
+@inline(always)
+priv fn wpow2(x: simd<f32, 8>) -> simd<f32, 8> {
+    let f = wfract(x)
+    let a = wnmad(f, wsplat(1.490129070), x + wsplat(121.274057500))
+    a = a + wsplat(27.728023300) / (wsplat(4.84252568) - f)
+    a = a * wsplat(8388608.0)
+    wfrom_bits(wround(wmin(wmax(a, wsplat(0.0)), wsplat(2139095040.0))))
+}
+@inline(always)
+priv fn wpow(x: simd<f32, 8>, y: f32) -> simd<f32, 8> {
+    let p = wpow2(wlog2(x) * wsplat(y))
+    wif(x == wsplat(0.0), x, wif(x == wsplat(1.0), x, p))
+}
+/// A colour space's transfer curve: g, a, b, c, d, e, f.
+@inline(always)
+priv fn wcurve(x: simd<f32, 8>, k: [f32]) -> simd<f32, 8> {
+    let v = wmag(x)
+    let r = wif(v <= wsplat(k[4]), wmad(wsplat(k[3]), v, wsplat(k[6])), wpow(wmad(wsplat(k[1]), v, wsplat(k[2])), k[0]) + wsplat(k[5]))
+    wsigned(x, r)
+}
+/// `r` with the sign of `x`.
+@inline(always)
+priv fn wsigned(x: simd<f32, 8>, r: simd<f32, 8>) -> simd<f32, 8> { wfrom_bits(wbits(x) & usplat(2147483648) | wbits(r)) }
+/// The cosine of `x0` turns.
+@inline(always)
+priv fn wsine(x0: simd<f32, 8>) -> simd<f32, 8> {
+    let x = wsplat(0.25) - wmag(x0 - wfloor(x0 + wsplat(0.5)))
+    let q = x * x
+    x * wmad(wmad(q, wsplat(74.4388885), wsplat(-41.1693687)), q, wsplat(6.28230858))
+}
+
+/// The eight pixels from `at` on, or as many as there are.
+@inline(always)
+priv fn load8(row: [u32], at: u64) -> simd<u32, 8> {
+    if at + 8 <= row.len() { return std.simd.u32x8.load_slice(row, at) }
+    let q: [u32; 8] = [0; 8]
+    for i in at..row.len() { q[i - at] = row[i] }
+    std.simd.u32x8.from_array(q)
+}
+@inline(always)
+priv fn store8(v: simd<u32, 8>, mut row: [u32], at: u64) {
+    if at + 8 <= row.len() { return std.simd.u32x8.store_slice(v, mut row, at) }
+    let q = std.simd.u32x8.to_array(v)
+    for i in at..row.len() { row[i] = q[i - at] }
+}
+@inline(always)
+priv fn wbyte(v: simd<u32, 8>, shift: u32) -> simd<f32, 8> { wfloat(v >> usplat(shift) & usplat(255)) }
+@inline(always)
+priv fn wpack(v: simd<f32, 8>) -> simd<u32, 8> {
+    // The sum's last bits are the nearest whole number
+    wbits(wmin(wmax(v, wsplat(0.0)), wsplat(255.0)) + wsplat(12582912.0)) & usplat(255)
+}
+@inline(always)
+priv fn wpixels(r: simd<f32, 8>, g: simd<f32, 8>, b: simd<f32, 8>, a: simd<f32, 8>) -> simd<u32, 8> {
+    wpack(r) | wpack(g) << usplat(8) | wpack(b) << usplat(16) | wpack(a) << usplat(24)
+}
+
+/// One stage that makes or changes the colour, for `m` groups of eight pixels from `x, y` on.
+priv fn wide_stage(mut w: Wide, s: Stage, all: [f32], x: i32, y: i32, m: u64) {
+    let k = all[s.at.to_u64()..all.len()]
+    match s.op {
+        S_SEED => {
+            let step = std.simd.f32x8.from_array([0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5])
+            for i in 0..m {
+                w.r[i] = wsplat((x + 8 * i.to_i32()).to_f32()) + step
+                w.g[i] = wsplat(y.to_f32() + 0.5)
+            }
+        }
+        S_MOVE => for i in 0..m {
+            w.r[i] = w.r[i] + wsplat(k[0])
+            w.g[i] = w.g[i] + wsplat(k[1])
+        }
+        S_SCALE => for i in 0..m {
+            w.r[i] = wmad(w.r[i], wsplat(k[0]), wsplat(k[2]))
+            w.g[i] = wmad(w.g[i], wsplat(k[1]), wsplat(k[3]))
+        }
+        S_AFFINE => for i in 0..m {
+            let u = w.r[i]
+            let v = w.g[i]
+            w.r[i] = wmad(u, wsplat(k[0]), wmad(v, wsplat(k[1]), wsplat(k[2])))
+            w.g[i] = wmad(u, wsplat(k[3]), wmad(v, wsplat(k[4]), wsplat(k[5])))
+        }
+        S_CLAMP => for i in 0..m { w.r[i] = wunit(w.r[i]) }
+        S_REPEAT => for i in 0..m { w.r[i] = wunit(wfract(w.r[i])) }
+        S_MIRROR => for i in 0..m { w.r[i] = wunit(wmirror(w.r[i])) }
+        S_DECAL => for i in 0..m { w.keep[i] = (wsplat(0.0) <= w.r[i]) & (w.r[i] < wsplat(1.00000012)) }
+        S_MASK | S_CONE => for i in 0..m {
+            let z = wsplat(0.0)
+            let q = if s.op == S_CONE { w.cone[i] } else { w.keep[i] }
+            w.r[i] = wif(q, w.r[i], z)
+            w.g[i] = wif(q, w.g[i], z)
+            w.b[i] = wif(q, w.b[i], z)
+            w.a[i] = wif(q, w.a[i], z)
+        }
+        S_TWO => for i in 0..m {
+            let t = w.r[i]
+            w.r[i] = wmad(t, wsplat(k[0]), wsplat(k[4]))
+            w.g[i] = wmad(t, wsplat(k[1]), wsplat(k[5]))
+            w.b[i] = wmad(t, wsplat(k[2]), wsplat(k[6]))
+            w.a[i] = wmad(t, wsplat(k[3]), wsplat(k[7]))
+        }
+        S_EVEN | S_STOPS => for i in 0..m {
+            let t = w.r[i]
+            let q = if s.op == S_EVEN { even_stop(t, s.n) } else { find_stop(t, k[(8 * s.n.to_u64())..k.len()], s.n) }
+            let f = pick_stops(q, k, s.n)
+            w.r[i] = wmad(t, f[0], f[4])
+            w.g[i] = wmad(t, f[1], f[5])
+            w.b[i] = wmad(t, f[2], f[6])
+            w.a[i] = wmad(t, f[3], f[7])
+        }
+        S_PREMUL => for i in 0..m {
+            w.r[i] = w.r[i] * w.a[i]
+            w.g[i] = w.g[i] * w.a[i]
+            w.b[i] = w.b[i] * w.a[i]
+        }
+        S_FADE => for i in 0..m {
+            w.r[i] = w.r[i] * wsplat(k[0])
+            w.g[i] = w.g[i] * wsplat(k[0])
+            w.b[i] = w.b[i] * wsplat(k[0])
+            w.a[i] = w.a[i] * wsplat(k[0])
+        }
+        S_COLOR | S_WILD_COLOR => for i in 0..m {
+            w.r[i] = wsplat(k[0])
+            w.g[i] = wsplat(k[1])
+            w.b[i] = wsplat(k[2])
+            w.a[i] = wsplat(k[3])
+        }
+        S_RADIUS => for i in 0..m { w.r[i] = wsqrt(w.r[i] * w.r[i] + w.g[i] * w.g[i]) }
+        S_ANGLE => for i in 0..m { w.r[i] = wangle(w.r[i], w.g[i]) }
+        S_UNPREMUL | S_UNPREMUL_HUE => for i in 0..m {
+            let q = wsplat(1.0) / w.a[i]
+            let one = wif(q < wsplat(std.f32.from_bits(2139095040)), q, wsplat(0.0))
+            if s.op == S_UNPREMUL { w.r[i] = w.r[i] * one }
+            w.g[i] = w.g[i] * one
+            w.b[i] = w.b[i] * one
+        }
+        S_LAB => for i in 0..m {
+            let l = w.r[i]
+            let f1 = (l + wsplat(16.0)) * wsplat(1.0 / 116.0)
+            let f0 = w.g[i] * wsplat(1.0 / 500.0) + f1
+            let f2 = f1 - w.b[i] * wsplat(1.0 / 200.0)
+            let e = wsplat(LAB_E)
+            let c0 = f0 * f0 * f0
+            let c2 = f2 * f2 * f2
+            w.r[i] = wif(c0 > e, c0, (wsplat(116.0) * f0 - wsplat(16.0)) * wsplat(1.0 / LAB_K)) * wsplat(D50_X)
+            w.g[i] = wif(l > wsplat(LAB_K * LAB_E), f1 * f1 * f1, l * wsplat(1.0 / LAB_K))
+            w.b[i] = wif(c2 > e, c2, (wsplat(116.0) * f2 - wsplat(16.0)) * wsplat(1.0 / LAB_K)) * wsplat(D50_Z)
+        }
+        S_OKLAB | S_OKLAB_GREY => for i in 0..m {
+            let l = w.r[i]
+            let u = l
+            let v = l
+            let q = l
+            // Skia has not written its gamut mapping yet and shows greys instead
+            if s.op == S_OKLAB {
+                let a = w.g[i]
+                let b = w.b[i]
+                u = l + wsplat(0.3963377774) * a + wsplat(0.2158037573) * b
+                v = l - wsplat(0.1055613458) * a - wsplat(0.0638541728) * b
+                q = l - wsplat(0.0894841775) * a - wsplat(1.2914855480) * b
+            }
+            let u3 = u * u * u
+            let v3 = v * v * v
+            let q3 = q * q * q
+            w.r[i] = wsplat(4.0767416621) * u3 - wsplat(3.3077115913) * v3 + wsplat(0.2309699292) * q3
+            w.g[i] = wsplat(-1.2684380046) * u3 + wsplat(2.6097574011) * v3 - wsplat(0.3413193965) * q3
+            w.b[i] = wsplat(-0.0041960863) * u3 - wsplat(0.7034186147) * v3 + wsplat(1.7076147010) * q3
+        }
+        S_HCL => for i in 0..m {
+            let h = w.r[i] * wsplat(PI32 / 180.0)
+            let c = w.g[i]
+            w.r[i] = w.b[i]
+            w.g[i] = c * wsine(h * wsplat(1.0 / (2.0 * PI32)))
+            w.b[i] = c * wsine(wmad(h, wsplat(-1.0 / (2.0 * PI32)), wsplat(0.25)))
+        }
+        S_HSL => for i in 0..m {
+            let c = whsl(w.r[i], w.g[i], w.b[i])
+            w.r[i] = c[0]
+            w.g[i] = c[1]
+            w.b[i] = c[2]
+        }
+        S_HWB => for i in 0..m {
+            let g = w.g[i] * wsplat(0.01)
+            let b = w.b[i] * wsplat(0.01)
+            let grey = g / (g + b)
+            let c = whsl(w.r[i], wsplat(100.0), wsplat(50.0))
+            let flat = g + b >= wsplat(1.0)
+            let rest = wsplat(1.0) - g - b
+            w.r[i] = wif(flat, grey, c[0] * rest + g)
+            w.g[i] = wif(flat, grey, c[1] * rest + g)
+            w.b[i] = wif(flat, grey, c[2] * rest + g)
+        }
+        S_CURVE => for i in 0..m {
+            w.r[i] = wcurve(w.r[i], k)
+            w.g[i] = wcurve(w.g[i], k)
+            w.b[i] = wcurve(w.b[i], k)
+        }
+        S_GAMMA => for i in 0..m {
+            w.r[i] = wsigned(w.r[i], wpow(wmag(w.r[i]), k[0]))
+            w.g[i] = wsigned(w.g[i], wpow(wmag(w.g[i]), k[0]))
+            w.b[i] = wsigned(w.b[i], wpow(wmag(w.b[i]), k[0]))
+        }
+        S_MATRIX3 => for i in 0..m {
+            let r = w.r[i]
+            let g = w.g[i]
+            let b = w.b[i]
+            w.r[i] = wmad(r, wsplat(k[0]), wmad(g, wsplat(k[3]), b * wsplat(k[6])))
+            w.g[i] = wmad(r, wsplat(k[1]), wmad(g, wsplat(k[4]), b * wsplat(k[7])))
+            w.b[i] = wmad(r, wsplat(k[2]), wmad(g, wsplat(k[5]), b * wsplat(k[8])))
+        }
+        S_STRIP => for i in 0..m { w.r[i] = w.r[i] + wsqrt(wsplat(k[0]) - w.g[i] * w.g[i]) }
+        S_ON_CIRCLE => for i in 0..m { w.r[i] = w.r[i] + w.g[i] * w.g[i] / w.r[i] }
+        S_WELL => for i in 0..m { w.r[i] = wsqrt(w.r[i] * w.r[i] + w.g[i] * w.g[i]) - w.r[i] * wsplat(k[0]) }
+        S_GREATER => for i in 0..m { w.r[i] = wsqrt(w.r[i] * w.r[i] - w.g[i] * w.g[i]) - w.r[i] * wsplat(k[0]) }
+        S_SMALLER => for i in 0..m { w.r[i] = -wsqrt(w.r[i] * w.r[i] - w.g[i] * w.g[i]) - w.r[i] * wsplat(k[0]) }
+        S_NOT_NAN => for i in 0..m {
+            w.cone[i] = w.r[i] == w.r[i]
+            w.r[i] = wif(w.cone[i], w.r[i], wsplat(0.0))
+        }
+        S_POSITIVE => for i in 0..m {
+            w.cone[i] = w.r[i] > wsplat(0.0)
+            w.r[i] = wif(w.cone[i], w.r[i], wsplat(0.0))
+        }
+        S_NEGATE => for i in 0..m { w.r[i] = -w.r[i] }
+        S_ADD => for i in 0..m { w.r[i] = w.r[i] + wsplat(k[0]) }
+        S_UNSWAP => for i in 0..m { w.r[i] = wsplat(1.0) - w.r[i] }
+        S_MIP_SAVE => for i in 0..m {
+            w.x[i] = w.r[i]
+            w.y[i] = w.g[i]
+        }
+        S_MIP_NEXT => for i in 0..m {
+            w.mr[i] = w.r[i]
+            w.mg[i] = w.g[i]
+            w.mb[i] = w.b[i]
+            w.ma[i] = w.a[i]
+            w.r[i] = w.x[i] * wsplat(k[0])
+            w.g[i] = w.y[i] * wsplat(k[1])
+        }
+        S_MIP_MIX => for i in 0..m {
+            let c = wsplat(k[0])
+            w.r[i] = wmad(w.r[i] - w.mr[i], c, w.mr[i])
+            w.g[i] = wmad(w.g[i] - w.mg[i], c, w.mg[i])
+            w.b[i] = wmad(w.b[i] - w.mb[i], c, w.mb[i])
+            w.a[i] = wmad(w.a[i] - w.ma[i], c, w.ma[i])
+        }
+        S_GAMUT => for i in 0..m {
+            let z = wsplat(0.0)
+            let a = wunit(w.a[i])
+            w.a[i] = a
+            w.r[i] = wmin(wmax(w.r[i], z), a)
+            w.g[i] = wmin(wmax(w.g[i], z), a)
+            w.b[i] = wmin(wmax(w.b[i], z), a)
+        }
+        S_DYE | S_DYE_WILD => {
+            for i in 0..m {
+                w.dr[i] = w.r[i]
+                w.dg[i] = w.g[i]
+                w.db[i] = w.b[i]
+                w.da[i] = w.a[i]
+                w.r[i] = wsplat(k[0])
+                w.g[i] = wsplat(k[1])
+                w.b[i] = wsplat(k[2])
+                w.a[i] = wsplat(k[3])
+            }
+            wide_blend(mut w, m, k[4].to_i32())
+        }
+        S_PARK => {
+            w.hold[4] = w.r
+            w.hold[5] = w.g
+            w.hold[6] = w.b
+            w.hold[7] = w.a
+        }
+        S_MEET | S_MEET_WILD => {
+            w.dr = w.hold[4]
+            w.dg = w.hold[5]
+            w.db = w.hold[6]
+            w.da = w.hold[7]
+            wide_blend(mut w, m, k[0].to_i32())
+        }
+        S_HOLD => {
+            w.hold[s.n.to_u64()] = w.r
+            w.hold[s.n.to_u64() + 1] = w.g
+        }
+        S_GO => {
+            let from = s.n.to_u64()
+            for i in 0..m {
+                w.r[i] = w.hold[from][i] + wsplat(k[0])
+                w.g[i] = w.hold[from + 1][i] + wsplat(k[1])
+            }
+        }
+        // sk_decal
+        S_FRAME => for i in 0..m {
+            let x = w.hold[2][i]
+            let y = w.hold[3][i]
+            let half = wsplat(0.5)
+            let l = wunit((wsplat(k[0]) - x) * wsplat(-1.0) + half)
+            let t = wunit((wsplat(k[1]) - y) * wsplat(-1.0) + half)
+            let r = wunit(wsplat(k[2]) - x + half)
+            let b = wunit(wsplat(k[3]) - y + half)
+            let f = l * t * r * b
+            w.r[i] = f * w.r[i]
+            w.g[i] = f * w.g[i]
+            w.b[i] = f * w.b[i]
+            w.a[i] = f * w.a[i]
+        }
+        // sk_arithmetic_blend, over the parked colour
+        S_ARITH => for i in 0..m {
+            let a = warith(w.a[i], w.hold[7][i], k)
+            let top = wmax(a, wsplat(k[4]))
+            w.r[i] = wmin(warith(w.r[i], w.hold[4][i], k), top)
+            w.g[i] = wmin(warith(w.g[i], w.hold[5][i], k), top)
+            w.b[i] = wmin(warith(w.b[i], w.hold[6][i], k), top)
+            w.a[i] = a
+        }
+        S_MATRIX5 => for i in 0..m {
+            let r = w.r[i]
+            let g = w.g[i]
+            let b = w.b[i]
+            let a = w.a[i]
+            w.r[i] = wrow5(r, g, b, a, k[0..5])
+            w.g[i] = wrow5(r, g, b, a, k[5..10])
+            w.b[i] = wrow5(r, g, b, a, k[10..15])
+            w.a[i] = wrow5(r, g, b, a, k[15..20])
+        }
+        S_TABLE => for i in 0..m {
+            w.r[i] = wlook(w.r[i], k[0..256])
+            w.g[i] = wlook(w.g[i], k[256..512])
+            w.b[i] = wlook(w.b[i], k[512..768])
+            w.a[i] = wlook(w.a[i], k[768..1024])
+        }
+        S_LUMA => for i in 0..m {
+            w.a[i] = wunit(wmad(wsplat(0.2126), w.r[i], wmad(wsplat(0.7152), w.g[i], wsplat(0.0722) * w.b[i])))
+            w.r[i] = wsplat(0.0)
+            w.g[i] = wsplat(0.0)
+            w.b[i] = wsplat(0.0)
+        }
+        S_UNIT => for i in 0..m {
+            w.r[i] = wunit(w.r[i])
+            w.g[i] = wunit(w.g[i])
+            w.b[i] = wunit(w.b[i])
+            w.a[i] = wunit(w.a[i])
+        }
+        S_DITHER => for i in 0..m {
+            let d = wsplat(1.0 / 255.0)
+            let e = wdither(x + 8 * i.to_i32(), y)
+            w.r[i] = wmax(wmin(wmad(e, d, w.r[i]), w.a[i]), wsplat(0.0))
+            w.g[i] = wmax(wmin(wmad(e, d, w.g[i]), w.a[i]), wsplat(0.0))
+            w.b[i] = wmax(wmin(wmad(e, d, w.b[i]), w.a[i]), wsplat(0.0))
+        }
+        _ => {}
+    }
+}
+const LAB_K: f32 = 24389.0 / 27.0
+const LAB_E: f32 = 216.0 / 24389.0
+const D50_X: f32 = 0.3457 / 0.3585
+const D50_Z: f32 = (1.0 - 0.3457 - 0.3585) / 0.3585
+
+@inline(always)
+priv fn wmirror(v: simd<f32, 8>) -> simd<f32, 8> {
+    let u = v - wsplat(1.0)
+    let f = wfloor(u * wsplat(0.5))
+    wmag(u - (f + f) - wsplat(1.0))
+}
+@inline(always)
+priv fn wangle(x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    let u = wmag(x)
+    let v = wmag(y)
+    let q = wmin(u, v) / wmax(u, v)
+    let s = q * q
+    let z = wsplat(0.0)
+    let p = q * (wsplat(0.15912117063999176025390625) + s * (wsplat(-0.05185396969318389892578125) + s * (wsplat(0.02476101927459239959716796875) + s * wsplat(-0.0070547382347285747528076171875))))
+    p = wif(u < v, wsplat(0.25) - p, p)
+    p = wif(x < z, wsplat(0.5) - p, p)
+    p = wif(y < z, wsplat(1.0) - p, p)
+    wif(p == p, p, z)
+}
+@inline(always)
+priv fn wmod(x: simd<f32, 8>, y: f32) -> simd<f32, 8> { wnmad(wsplat(y), wfloor(x * wsplat(1.0 / y)), x) }
+@inline(always)
+priv fn whsl(h0: simd<f32, 8>, s0: simd<f32, 8>, l0: simd<f32, 8>) -> [simd<f32, 8>; 3] {
+    let h = wmod(h0, 360.0) * wsplat(1.0 / 30.0)
+    let l = l0 * wsplat(0.01)
+    let one = wsplat(1.0)
+    let a = s0 * wsplat(0.01) * wmin(l, one - l)
+    let k0 = wmod(wsplat(0.0) + h, 12.0)
+    let k1 = wmod(wsplat(8.0) + h, 12.0)
+    let k2 = wmod(wsplat(4.0) + h, 12.0)
+    [whue(l, a, k0), whue(l, a, k1), whue(l, a, k2)]
+}
+@inline(always)
+priv fn whue(l: simd<f32, 8>, a: simd<f32, 8>, k: simd<f32, 8>) -> simd<f32, 8> {
+    l - a * wmax(wsplat(-1.0), wmin(wmin(k - wsplat(3.0), wsplat(9.0) - k), wsplat(1.0)))
+}
+/// How ordered dithering moves eight pixels, from -0.5 to 0.5.
+@inline(always)
+@overflow(wrap)
+priv fn wdither(x: i32, y0: i32) -> simd<f32, 8> {
+    let at = x.to_u32()
+    let u = std.simd.u32x8.from_array([at, at + 1, at + 2, at + 3, at + 4, at + 5, at + 6, at + 7])
+    let v = usplat(y0.to_u32()) ^ u
+    let m = (v & usplat(1)) << usplat(5) | (u & usplat(1)) << usplat(4) | (v & usplat(2)) << usplat(2) | (u & usplat(2)) << usplat(1) | (v & usplat(4)) >> usplat(1) | (u & usplat(4)) >> usplat(2)
+    wmad(wfloat(m), wsplat(2.0 / 128.0), wsplat(-63.0 / 128.0))
+}
+@inline(always)
+priv fn even_stop(t: simd<f32, 8>, n: u32) -> [u32; 8] { std.simd.u32x8.to_array(wtrunc(t * wsplat((n - 1).to_f32()))) }
+@inline(always)
+@overflow(wrap)
+priv fn find_stop(t: simd<f32, 8>, ts: [f32], n: u32) -> [u32; 8] {
+    let q = usplat(0)
+    for i in 1..n.to_u64() { q = q + std.simd.u32x8.select(t >= wsplat(ts[i]), usplat(1), usplat(0)) }
+    std.simd.u32x8.to_array(q)
+}
+/// The factors and biases of each pixel's stop: four of each.
+@inline(always)
+priv fn pick_stops(q: [u32; 8], k: [f32], n: u32) -> [simd<f32, 8>; 8] {
+    let o: [simd<f32, 8>; 8] = [wsplat(0.0); 8]
+    let top = n.to_u64() - 1
+    let first = q[0]
+    if q[7] == first && q[1] == first && q[2] == first && q[3] == first && q[4] == first && q[5] == first && q[6] == first {
+        let c = k[(8 * std.num.min(first.to_u64(), top))..k.len()]
+        for j in 0..8u64 { o[j] = wsplat(c[j]) }
+        return o
+    }
+    let v: [[f32; 8]; 8] = [[0.0; 8]; 8]
+    for i in 0..8u64 {
+        let c = k[(8 * std.num.min(q[i].to_u64(), top))..k.len()]
+        for j in 0..8u64 { v[j][i] = c[j] }
+    }
+    for j in 0..8u64 { o[j] = std.simd.f32x8.from_array(v[j]) }
+    o
+}
+
+// Blending in floats: s and d with their alphas, premultiplied
+
+@inline(always)
+priv fn wide_channel(mode: i32, s: simd<f32, 8>, d: simd<f32, 8>, sa: simd<f32, 8>, da: simd<f32, 8>) -> simd<f32, 8> {
+    let one = wsplat(1.0)
+    let isa = one - sa
+    let ida = one - da
+    if mode == 0 { return wsplat(0.0) }
+    if mode == 2 { return d }
+    if mode == 3 { return wmad(d, isa, s) }
+    if mode == 4 { return wmad(s, ida, d) }
+    if mode == 5 { return s * da }
+    if mode == 6 { return d * sa }
+    if mode == 7 { return s * ida }
+    if mode == 8 { return d * isa }
+    if mode == 9 { return wmad(s, da, d * isa) }
+    if mode == 10 { return wmad(d, sa, s * ida) }
+    if mode == 11 { return wmad(s, ida, d * isa) }
+    if mode == 12 { return wmin(s + d, one) }
+    if mode == 13 { return s * d }
+    if mode == 14 { return wnmad(s, d, s + d) }
+    if mode == 24 { return wmad(s, d, wmad(s, ida, d * isa)) }
+    if mode == 16 { return s + d - wmax(s * da, d * sa) }
+    if mode == 17 { return s + d - wmin(s * da, d * sa) }
+    if mode == 22 {
+        let q = wmin(s * da, d * sa)
+        return s + d - (q + q)
+    }
+    if mode == 23 {
+        let q = s * d
+        return s + d - (q + q)
+    }
+    if mode == 18 {
+        let burnt = sa * wmin(da, d * sa * wrcp(sa - s)) + s * ida + d * isa
+        return wif(d == wsplat(0.0), s * ida, wif(s == sa, s + d * isa, burnt))
+    }
+    if mode == 19 {
+        let burnt = sa * (da - wmin(da, (da - d) * sa * wrcp(s))) + s * ida + d * isa
+        return wif(d == da, d + s * ida, wif(s == wsplat(0.0), d * isa, burnt))
+    }
+    if mode == 20 || mode == 15 {
+        let q = s * d
+        let e = (da - d) * (sa - s)
+        let dark = if mode == 20 { s + s <= sa } else { d + d <= da }
+        return s * ida + d * isa + wif(dark, q + q, sa * da - (e + e))
+    }
+    if mode == 21 {
+        let m = wif(da > wsplat(0.0), d / da, wsplat(0.0))
+        let s2 = s + s
+        let m2 = m + m
+        let m4 = m2 + m2
+        let dark = d * (sa + (s2 - sa) * (one - m))
+        let low = (m4 * m4 + m4) * (m - one) + wsplat(7.0) * m
+        let high = wsqrt(m) - m
+        let d2 = d + d
+        let light = d * sa + da * (s2 - sa) * wif(d2 + d2 <= da, low, high)
+        return s * ida + d * isa + wif(s2 <= sa, dark, light)
+    }
+    s
+}
+/// Modes whose alpha is made like the colours; the rest cover as source over.
+@inline(always)
+priv fn alike(mode: i32) -> bool { mode <= 14 || mode == 24 }
+@inline(always)
+priv fn wide_blend_as(mut w: Wide, m: u64, mode: i32) {
+    for i in 0..m {
+        let sa = w.a[i]
+        let da = w.da[i]
+        w.r[i] = wide_channel(mode, w.r[i], w.dr[i], sa, da)
+        w.g[i] = wide_channel(mode, w.g[i], w.dg[i], sa, da)
+        w.b[i] = wide_channel(mode, w.b[i], w.db[i], sa, da)
+        w.a[i] = if alike(mode) { wide_channel(mode, sa, da, sa, da) } else { wmad(da, wsplat(1.0) - sa, sa) }
+    }
+}
+priv fn wide_blend(mut w: Wide, m: u64, mode: i32) {
+    match mode {
+        0 => wide_blend_as(mut w, m, 0)
+        1 => {}
+        2 => wide_blend_as(mut w, m, 2)
+        4 => wide_blend_as(mut w, m, 4)
+        5 => wide_blend_as(mut w, m, 5)
+        6 => wide_blend_as(mut w, m, 6)
+        7 => wide_blend_as(mut w, m, 7)
+        8 => wide_blend_as(mut w, m, 8)
+        9 => wide_blend_as(mut w, m, 9)
+        10 => wide_blend_as(mut w, m, 10)
+        11 => wide_blend_as(mut w, m, 11)
+        12 => wide_blend_as(mut w, m, 12)
+        13 => wide_blend_as(mut w, m, 13)
+        14 => wide_blend_as(mut w, m, 14)
+        15 => wide_blend_as(mut w, m, 15)
+        16 => wide_blend_as(mut w, m, 16)
+        17 => wide_blend_as(mut w, m, 17)
+        18 => wide_blend_as(mut w, m, 18)
+        19 => wide_blend_as(mut w, m, 19)
+        20 => wide_blend_as(mut w, m, 20)
+        21 => wide_blend_as(mut w, m, 21)
+        22 => wide_blend_as(mut w, m, 22)
+        23 => wide_blend_as(mut w, m, 23)
+        24 => wide_blend_as(mut w, m, 24)
+        25 | 26 | 27 | 28 => for i in 0..m { wide_hue(mut w, i, mode) }
+        _ => wide_blend_as(mut w, m, 3)
+    }
+}
+@inline(always)
+priv fn wlum(c: [simd<f32, 8>; 3]) -> simd<f32, 8> { wmad(c[0], wsplat(0.30), wmad(c[1], wsplat(0.59), c[2] * wsplat(0.11))) }
+@inline(always)
+priv fn wleast(c: [simd<f32, 8>; 3]) -> simd<f32, 8> { wmin(c[0], wmin(c[1], c[2])) }
+@inline(always)
+priv fn wmost(c: [simd<f32, 8>; 3]) -> simd<f32, 8> { wmax(c[0], wmax(c[1], c[2])) }
+@inline(always)
+priv fn wtimes(c: [simd<f32, 8>; 3], k: simd<f32, 8>) -> [simd<f32, 8>; 3] { [c[0] * k, c[1] * k, c[2] * k] }
+@inline(always)
+priv fn with_sat(c: [simd<f32, 8>; 3], s: simd<f32, 8>) -> [simd<f32, 8>; 3] {
+    let lo = wleast(c)
+    let sat = wmost(c) - lo
+    let k = wif(sat == wsplat(0.0), wsplat(0.0), s * wrcp(sat))
+    [(c[0] - lo) * k, (c[1] - lo) * k, (c[2] - lo) * k]
+}
+/// `c` with the lightness `l0`, kept inside 0 and `a`.
+@inline(always)
+priv fn with_lum(c0: [simd<f32, 8>; 3], l0: simd<f32, 8>, a: simd<f32, 8>) -> [simd<f32, 8>; 3] {
+    let d = l0 - wlum(c0)
+    let c = [c0[0] + d, c0[1] + d, c0[2] + d]
+    let lo = wleast(c)
+    let hi = wmost(c)
+    let l = wlum(c)
+    let kl = l * wrcp(l - lo)
+    let kh = (a - l) * wrcp(hi - l)
+    for i in 0..3u64 {
+        let v = c[i]
+        v = wif((lo < wsplat(0.0)) & (l != lo), wmad(kl, v - l, l), v)
+        v = wif((hi > a) & (l != hi), wmad(kh, v - l, l), v)
+        c[i] = wmax(v, wsplat(0.0))
+    }
+    c
+}
+/// Hue, saturation, colour and luminosity.
+priv fn wide_hue(mut w: Wide, i: u64, mode: i32) {
+    let s = [w.r[i], w.g[i], w.b[i]]
+    let d = [w.dr[i], w.dg[i], w.db[i]]
+    let sa = w.a[i]
+    let da = w.da[i]
+    let c = s
+    if mode == 25 { c = with_lum(with_sat(wtimes(s, sa), (wmost(d) - wleast(d)) * sa), wlum(d) * sa, sa * da) }
+    if mode == 26 { c = with_lum(with_sat(wtimes(d, sa), (wmost(s) - wleast(s)) * da), wlum(d) * sa, sa * da) }
+    if mode == 27 { c = with_lum(wtimes(s, da), wlum(d) * sa, sa * da) }
+    if mode == 28 { c = with_lum(wtimes(d, sa), wlum(s) * da, sa * da) }
+    let isa = wsplat(1.0) - sa
+    let ida = wsplat(1.0) - da
+    w.r[i] = wmad(s[0], ida, wmad(d[0], isa, c[0]))
+    w.g[i] = wmad(s[1], ida, wmad(d[1], isa, c[1]))
+    w.b[i] = wmad(s[2], ida, wmad(d[2], isa, c[2]))
+    w.a[i] = sa + wnmad(sa, da, da)
+}
+priv fn wide_load(mut w: Wide, row: [u32], m: u64) {
+    let k = wsplat(1.0 / 255.0)
+    for i in 0..m {
+        let v = load8(row, 8 * i)
+        w.dr[i] = wbyte(v, 0) * k
+        w.dg[i] = wbyte(v, 8) * k
+        w.db[i] = wbyte(v, 16) * k
+        w.da[i] = wbyte(v, 24) * k
+    }
+}
+priv fn wide_store(w: Wide, mut row: [u32], m: u64) {
+    let k = wsplat(255.0)
+    for i in 0..m { store8(wpixels(w.r[i] * k, w.g[i] * k, w.b[i] * k, w.a[i] * k), mut row, 8 * i) }
+}
+/// Source over, straight into the pixels.
+priv fn wide_over(w: Wide, mut row: [u32], m: u64) {
+    let k = wsplat(255.0)
+    for i in 0..m {
+        let v = load8(row, 8 * i)
+        let isa = wsplat(1.0) - w.a[i]
+        let o = wpixels(
+            wmad(wbyte(v, 0), isa, w.r[i] * k), wmad(wbyte(v, 8), isa, w.g[i] * k),
+            wmad(wbyte(v, 16), isa, w.b[i] * k), wmad(wbyte(v, 24), isa, w.a[i] * k))
+        store8(o, mut row, 8 * i)
+    }
+}
+/// Coverage per pixel, from 0 to 1.
+@inline(always)
+priv fn wcover(cov: [u8], at: u64) -> simd<f32, 8> {
+    let q: [f32; 8] = [0.0; 8]
+    for i in at..std.num.min(at + 8, cov.len()) { q[i - at] = cov[i].to_f32() }
+    std.simd.f32x8.from_array(q) * wsplat(1.0 / 255.0)
+}
+priv fn wide_scale(mut w: Wide, m: u64, one: f32, cov: [u8]) {
+    for i in 0..m {
+        let c = if cov.len() > 0 { wcover(cov, 8 * i) } else { wsplat(one) }
+        w.r[i] = w.r[i] * c
+        w.g[i] = w.g[i] * c
+        w.b[i] = w.b[i] * c
+        w.a[i] = w.a[i] * c
+    }
+}
+priv fn wide_lerp(mut w: Wide, m: u64, one: f32, cov: [u8]) {
+    for i in 0..m {
+        let c = if cov.len() > 0 { wcover(cov, 8 * i) } else { wsplat(one) }
+        w.r[i] = wmad(w.r[i] - w.dr[i], c, w.dr[i])
+        w.g[i] = wmad(w.g[i] - w.dg[i], c, w.dg[i])
+        w.b[i] = wmad(w.b[i] - w.db[i], c, w.db[i])
+        w.a[i] = wmad(w.a[i] - w.da[i], c, w.da[i])
+    }
+}
+
+// Sixteen integers at a time
+
+@inline(always)
+priv fn tsplat(x: u16) -> simd<u16, 16> { std.simd.u16x16.splat(x) }
+/// Divided by 255, to the nearest.
+@inline(always)
+@overflow(wrap)
+priv fn t255(v: simd<u16, 16>) -> simd<u16, 16> {
+    let half = tsplat(128)
+    let s = tsplat(8)
+    (v + ((v + half) >> s) + half) >> s
+}
+@inline(always)
+@overflow(wrap)
+priv fn tinv(v: simd<u16, 16>) -> simd<u16, 16> { tsplat(255) - v }
+@inline(always)
+priv fn tmin(a: simd<u16, 16>, b: simd<u16, 16>) -> simd<u16, 16> { std.simd.u16x16.select(a < b, a, b) }
+@inline(always)
+priv fn tmax(a: simd<u16, 16>, b: simd<u16, 16>) -> simd<u16, 16> { std.simd.u16x16.select(a > b, a, b) }
+@inline(always)
+priv fn tjoin(a: simd<u32, 8>, b: simd<u32, 8>) -> simd<u16, 16> {
+    let p = std.simd.u32x8.to_array(a)
+    let q = std.simd.u32x8.to_array(b)
+    std.simd.u16x16.from_array([
+        p[0].to_u16(), p[1].to_u16(), p[2].to_u16(), p[3].to_u16(), p[4].to_u16(), p[5].to_u16(), p[6].to_u16(), p[7].to_u16(),
+        q[0].to_u16(), q[1].to_u16(), q[2].to_u16(), q[3].to_u16(), q[4].to_u16(), q[5].to_u16(), q[6].to_u16(), q[7].to_u16(),
+    ])
+}
+@inline(always)
+priv fn tlow(v: simd<u16, 16>) -> simd<u32, 8> {
+    let q = std.simd.u16x16.to_array(v)
+    std.simd.u32x8.from_array([q[0].to_u32(), q[1].to_u32(), q[2].to_u32(), q[3].to_u32(), q[4].to_u32(), q[5].to_u32(), q[6].to_u32(), q[7].to_u32()])
+}
+@inline(always)
+priv fn thigh(v: simd<u16, 16>) -> simd<u32, 8> {
+    let q = std.simd.u16x16.to_array(v)
+    std.simd.u32x8.from_array([q[8].to_u32(), q[9].to_u32(), q[10].to_u32(), q[11].to_u32(), q[12].to_u32(), q[13].to_u32(), q[14].to_u32(), q[15].to_u32()])
+}
+/// From 0 to 1 to a byte, a half up.
+@inline(always)
+priv fn wbyte_of(v: simd<f32, 8>) -> simd<u32, 8> { wtrunc(v * wsplat(255.0) + wsplat(0.5)) }
+
+/// Multiplied, then added: two roundings where the floats have one.
+@inline(always)
+priv fn wplus(f: simd<f32, 8>, m: simd<f32, 8>, a: simd<f32, 8>) -> simd<f32, 8> { a + f * m }
+
+/// `m` groups of sixteen.
+@overflow(wrap)
+priv fn thin_stage(mut t: Thin, s: Stage, all: [f32], x: i32, y: i32, m: u64) {
+    let k = all[s.at.to_u64()..all.len()]
+    match s.op {
+        S_SEED => {
+            let step = std.simd.f32x8.from_array([0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5])
+            for i in 0..(2 * m) {
+                t.x[i] = wsplat((x + 8 * i.to_i32()).to_f32()) + step
+                t.y[i] = wsplat(y.to_f32() + 0.5)
+            }
+        }
+        S_MOVE => for i in 0..(2 * m) {
+            t.x[i] = t.x[i] + wsplat(k[0])
+            t.y[i] = t.y[i] + wsplat(k[1])
+        }
+        S_SCALE => for i in 0..(2 * m) {
+            t.x[i] = wplus(t.x[i], wsplat(k[0]), wsplat(k[2]))
+            t.y[i] = wplus(t.y[i], wsplat(k[1]), wsplat(k[3]))
+        }
+        S_AFFINE => for i in 0..(2 * m) {
+            let u = t.x[i]
+            let v = t.y[i]
+            t.x[i] = wplus(u, wsplat(k[0]), wplus(v, wsplat(k[1]), wsplat(k[2])))
+            t.y[i] = wplus(u, wsplat(k[3]), wplus(v, wsplat(k[4]), wsplat(k[5])))
+        }
+        S_CLAMP => for i in 0..(2 * m) { t.x[i] = wunit(t.x[i]) }
+        S_REPEAT => for i in 0..(2 * m) { t.x[i] = wunit(wfract(t.x[i])) }
+        S_MIRROR => for i in 0..(2 * m) { t.x[i] = wunit(wmirror(t.x[i])) }
+        S_DECAL => for i in 0..m { t.keep[i] = tjoin(tinside(t.x[2 * i]), tinside(t.x[2 * i + 1])) }
+        S_MASK => for i in 0..m {
+            t.r[i] = t.r[i] & t.keep[i]
+            t.g[i] = t.g[i] & t.keep[i]
+            t.b[i] = t.b[i] & t.keep[i]
+            t.a[i] = t.a[i] & t.keep[i]
+        }
+        S_TWO => for i in 0..m {
+            let u = t.x[2 * i]
+            let v = t.x[2 * i + 1]
+            t.r[i] = tcolor(u, v, k[0], k[4])
+            t.g[i] = tcolor(u, v, k[1], k[5])
+            t.b[i] = tcolor(u, v, k[2], k[6])
+            t.a[i] = tjoin(wbyte_of(wplus(u, wsplat(k[3]), wsplat(k[7]))), wbyte_of(wplus(v, wsplat(k[3]), wsplat(k[7]))))
+        }
+        S_EVEN | S_STOPS => for i in 0..m {
+            let u = t.x[2 * i]
+            let v = t.x[2 * i + 1]
+            let ts = k[(8 * s.n.to_u64())..k.len()]
+            let f = pick_stops(if s.op == S_EVEN { even_stop(u, s.n) } else { find_stop(u, ts, s.n) }, k, s.n)
+            let g = pick_stops(if s.op == S_EVEN { even_stop(v, s.n) } else { find_stop(v, ts, s.n) }, k, s.n)
+            t.r[i] = tjoin(wbyte_of(wunit(wplus(u, f[0], f[4]))), wbyte_of(wunit(wplus(v, g[0], g[4]))))
+            t.g[i] = tjoin(wbyte_of(wunit(wplus(u, f[1], f[5]))), wbyte_of(wunit(wplus(v, g[1], g[5]))))
+            t.b[i] = tjoin(wbyte_of(wunit(wplus(u, f[2], f[6]))), wbyte_of(wunit(wplus(v, g[2], g[6]))))
+            t.a[i] = tjoin(wbyte_of(wplus(u, f[3], f[7])), wbyte_of(wplus(v, g[3], g[7])))
+        }
+        S_PREMUL => for i in 0..m {
+            t.r[i] = t255(t.r[i] * t.a[i])
+            t.g[i] = t255(t.g[i] * t.a[i])
+            t.b[i] = t255(t.b[i] * t.a[i])
+        }
+        S_FADE => thin_scale(mut t, m, k[0], [])
+        S_DYE => {
+            t.dr = t.r
+            t.dg = t.g
+            t.db = t.b
+            t.da = t.a
+            for i in 0..m {
+                t.r[i] = tsplat((k[0] * 255.0 + 0.5).to_u16())
+                t.g[i] = tsplat((k[1] * 255.0 + 0.5).to_u16())
+                t.b[i] = tsplat((k[2] * 255.0 + 0.5).to_u16())
+                t.a[i] = tsplat((k[3] * 255.0 + 0.5).to_u16())
+            }
+            thin_blend(mut t, m, k[4].to_i32())
+        }
+        S_PARK => {
+            t.hold[0] = t.r
+            t.hold[1] = t.g
+            t.hold[2] = t.b
+            t.hold[3] = t.a
+        }
+        S_MEET => {
+            t.dr = t.hold[0]
+            t.dg = t.hold[1]
+            t.db = t.hold[2]
+            t.da = t.hold[3]
+            thin_blend(mut t, m, k[0].to_i32())
+        }
+        S_COLOR => for i in 0..m {
+            t.r[i] = tsplat((k[0] * 255.0 + 0.5).to_u16())
+            t.g[i] = tsplat((k[1] * 255.0 + 0.5).to_u16())
+            t.b[i] = tsplat((k[2] * 255.0 + 0.5).to_u16())
+            t.a[i] = tsplat((k[3] * 255.0 + 0.5).to_u16())
+        }
+        S_RADIUS => for i in 0..(2 * m) { t.x[i] = wsqrt(t.x[i] * t.x[i] + t.y[i] * t.y[i]) }
+        S_ANGLE => for i in 0..(2 * m) { t.x[i] = wangle(t.x[i], t.y[i]) }
+        _ => {}
+    }
+}
+@inline(always)
+priv fn tinside(x: simd<f32, 8>) -> simd<u32, 8> { std.simd.u32x8.select((wsplat(0.0) <= x) & (x < wsplat(1.00000012)), usplat(65535), usplat(0)) }
+@inline(always)
+priv fn tcolor(u: simd<f32, 8>, v: simd<f32, 8>, f: f32, b: f32) -> simd<u16, 16> {
+    tjoin(wbyte_of(wunit(wplus(u, wsplat(f), wsplat(b)))), wbyte_of(wunit(wplus(v, wsplat(f), wsplat(b)))))
+}
+@inline(always)
+@overflow(wrap)
+priv fn thin_channel(mode: i32, s: simd<u16, 16>, d: simd<u16, 16>, sa: simd<u16, 16>, da: simd<u16, 16>) -> simd<u16, 16> {
+    let isa = tinv(sa)
+    let ida = tinv(da)
+    if mode == 0 { return tsplat(0) }
+    if mode == 2 { return d }
+    if mode == 3 { return s + t255(d * isa) }
+    if mode == 4 { return d + t255(s * ida) }
+    if mode == 5 { return t255(s * da) }
+    if mode == 6 { return t255(d * sa) }
+    if mode == 7 { return t255(s * ida) }
+    if mode == 8 { return t255(d * isa) }
+    if mode == 9 { return t255(s * da + d * isa) }
+    if mode == 10 { return t255(d * sa + s * ida) }
+    if mode == 11 { return t255(s * ida + d * isa) }
+    if mode == 12 { return tmin(s + d, tsplat(255)) }
+    if mode == 13 { return t255(s * d) }
+    if mode == 14 { return s + d - t255(s * d) }
+    if mode == 24 { return t255(s * ida + d * isa + s * d) }
+    if mode == 16 { return s + d - t255(tmax(s * da, d * sa)) }
+    if mode == 17 { return s + d - t255(tmin(s * da, d * sa)) }
+    if mode == 22 { return s + d - tsplat(2) * t255(tmin(s * da, d * sa)) }
+    if mode == 23 { return s + d - tsplat(2) * t255(s * d) }
+    if mode == 20 || mode == 15 {
+        let two = tsplat(2)
+        let dark = if mode == 20 { two * s <= sa } else { two * d <= da }
+        return t255(s * ida + d * isa + std.simd.u16x16.select(dark, two * s * d, sa * da - two * (sa - s) * (da - d)))
+    }
+    s
+}
+@inline(always)
+@overflow(wrap)
+priv fn thin_blend_as(mut t: Thin, m: u64, mode: i32) {
+    for i in 0..m {
+        let sa = t.a[i]
+        let da = t.da[i]
+        t.r[i] = thin_channel(mode, t.r[i], t.dr[i], sa, da)
+        t.g[i] = thin_channel(mode, t.g[i], t.dg[i], sa, da)
+        t.b[i] = thin_channel(mode, t.b[i], t.db[i], sa, da)
+        t.a[i] = if alike(mode) { thin_channel(mode, sa, da, sa, da) } else { sa + t255(da * tinv(sa)) }
+    }
+}
+priv fn thin_blend(mut t: Thin, m: u64, mode: i32) {
+    match mode {
+        0 => thin_blend_as(mut t, m, 0)
+        1 => {}
+        2 => thin_blend_as(mut t, m, 2)
+        4 => thin_blend_as(mut t, m, 4)
+        5 => thin_blend_as(mut t, m, 5)
+        6 => thin_blend_as(mut t, m, 6)
+        7 => thin_blend_as(mut t, m, 7)
+        8 => thin_blend_as(mut t, m, 8)
+        9 => thin_blend_as(mut t, m, 9)
+        10 => thin_blend_as(mut t, m, 10)
+        11 => thin_blend_as(mut t, m, 11)
+        12 => thin_blend_as(mut t, m, 12)
+        13 => thin_blend_as(mut t, m, 13)
+        14 => thin_blend_as(mut t, m, 14)
+        15 => thin_blend_as(mut t, m, 15)
+        16 => thin_blend_as(mut t, m, 16)
+        17 => thin_blend_as(mut t, m, 17)
+        20 => thin_blend_as(mut t, m, 20)
+        22 => thin_blend_as(mut t, m, 22)
+        23 => thin_blend_as(mut t, m, 23)
+        24 => thin_blend_as(mut t, m, 24)
+        _ => thin_blend_as(mut t, m, 3)
+    }
+}
+@inline(always)
+priv fn tbyte(a: simd<u32, 8>, b: simd<u32, 8>, shift: u32) -> simd<u16, 16> {
+    tjoin(a >> usplat(shift) & usplat(255), b >> usplat(shift) & usplat(255))
+}
+priv fn thin_load(mut t: Thin, row: [u32], m: u64) {
+    for i in 0..m {
+        let a = load8(row, 16 * i)
+        let b = load8(row, 16 * i + 8)
+        t.dr[i] = tbyte(a, b, 0)
+        t.dg[i] = tbyte(a, b, 8)
+        t.db[i] = tbyte(a, b, 16)
+        t.da[i] = tbyte(a, b, 24)
+    }
+}
+@overflow(wrap)
+priv fn thin_store(t: Thin, mut row: [u32], m: u64) {
+    let top = tsplat(255)
+    let s = tsplat(8)
+    for i in 0..m {
+        let rg = tmin(t.r[i], top) | tmin(t.g[i], top) << s
+        let ba = tmin(t.b[i], top) | tmin(t.a[i], top) << s
+        store8(tlow(rg) | tlow(ba) << usplat(16), mut row, 16 * i)
+        store8(thigh(rg) | thigh(ba) << usplat(16), mut row, 16 * i + 8)
+    }
+}
+@inline(always)
+priv fn tcover(cov: [u8], at: u64) -> simd<u16, 16> {
+    if at + 16 <= cov.len() {
+        let v = std.simd.i16x16.to_array(std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(cov, at)))
+        let q: [u16; 16] = [0; 16]
+        for i in 0..16u64 { q[i] = v[i].to_u16() }
+        return std.simd.u16x16.from_array(q)
+    }
+    let q: [u16; 16] = [0; 16]
+    for i in at..std.num.min(at + 16, cov.len()) { q[i - at] = cov[i].to_u16() }
+    std.simd.u16x16.from_array(q)
+}
+@overflow(wrap)
+priv fn thin_scale(mut t: Thin, m: u64, one: f32, cov: [u8]) {
+    let all = tsplat((one * 255.0 + 0.5).to_u16())
+    for i in 0..m {
+        let c = if cov.len() > 0 { tcover(cov, 16 * i) } else { all }
+        t.r[i] = t255(t.r[i] * c)
+        t.g[i] = t255(t.g[i] * c)
+        t.b[i] = t255(t.b[i] * c)
+        t.a[i] = t255(t.a[i] * c)
+    }
+}
+@overflow(wrap)
+priv fn thin_lerp(mut t: Thin, m: u64, one: f32, cov: [u8]) {
+    let all = tsplat((one * 255.0 + 0.5).to_u16())
+    for i in 0..m {
+        let c = if cov.len() > 0 { tcover(cov, 16 * i) } else { all }
+        let q = tinv(c)
+        t.r[i] = t255(t.dr[i] * q + t.r[i] * c)
+        t.g[i] = t255(t.dg[i] * q + t.g[i] * c)
+        t.b[i] = t255(t.db[i] * q + t.b[i] * c)
+        t.a[i] = t255(t.da[i] * q + t.a[i] * c)
+    }
+}
+
+/// One row of pixels: all of each when `one` is 1 and `cov` is empty, else as much as `one` or `cov`,
+/// a byte per pixel, say.
+priv fn pipe_row(mut p: Pipe, st: Store, mut row: [u32], x: i32, y: i32, one: f32, cov: [u8]) {
+    let whole = one == 1.0 && cov.len() == 0
+    let at: u64 = 0
+    while at < row.len() {
+        let e = std.num.min(at + BLOCK, row.len())
+        let c = if cov.len() > 0 { cov[at..e] } else { cov }
+        if p.low { thin_block(mut p, st, mut row[at..e], x + at.to_i32(), y, whole, one, c) } else {
+            wide_block(mut p, st, mut row[at..e], x + at.to_i32(), y, whole, one, c)
+        }
+        at = e
+    }
+}
+priv fn thin_block(mut p: Pipe, st: Store, mut row: [u32], x: i32, y: i32, whole: bool, one: f32, cov: [u8]) {
+    let m = std.num.min((row.len() + 15) >> 4, 4)
+    for i in 0..p.code.ops.len() {
+        let s = p.code.ops[i]
+        if is_sampler(s.op) {
+            let l = if s.op == S_LOAD { p.up } else { p.code.levels[(s.n >> 8).to_u64()] }
+            thin_sample(mut p.t, s, level_px(st, l), l, x, y, m)
+        } else { thin_stage(mut p.t, s, p.code.k, x, y, m) }
+    }
+    if whole && p.blend == 1 { return thin_store(p.t, mut row, m) }
+    let early = !whole && scales_first(p.blend)
+    if early { thin_scale(mut p.t, m, one, cov) }
+    thin_load(mut p.t, row, m)
+    thin_blend(mut p.t, m, p.blend)
+    if !whole && !early { thin_lerp(mut p.t, m, one, cov) }
+    thin_store(p.t, mut row, m)
+}
+@inline(always)
+priv fn warith(s: simd<f32, 8>, d: simd<f32, 8>, k: [f32]) -> simd<f32, 8> { wunit(wsplat(k[0]) * s * d + wsplat(k[1]) * s + wsplat(k[2]) * d + wsplat(k[3])) }
+@inline(always)
+priv fn wrow5(r: simd<f32, 8>, g: simd<f32, 8>, b: simd<f32, 8>, a: simd<f32, 8>, k: [f32]) -> simd<f32, 8> {
+    wmad(r, wsplat(k[0]), wmad(g, wsplat(k[1]), wmad(b, wsplat(k[2]), wmad(a, wsplat(k[3]), wsplat(k[4])))))
+}
+@inline(always)
+priv fn wlook(v: simd<f32, 8>, t: [f32]) -> simd<f32, 8> {
+    let i = std.simd.u32x8.to_array(wround(wunit(v) * wsplat(255.0)))
+    std.simd.f32x8.from_array([t[i[0]], t[i[1]], t[i[2]], t[i[3]], t[i[4]], t[i[5]], t[i[6]], t[i[7]]])
+}
+priv fn wide_block(mut p: Pipe, st: Store, mut row: [u32], x: i32, y: i32, whole: bool, one: f32, cov: [u8]) {
+    let m = std.num.min((row.len() + 7) >> 3, 8)
+    for i in 0..p.code.ops.len() {
+        let s = p.code.ops[i]
+        if is_sampler(s.op) {
+            let l = if s.op == S_LOAD { p.up } else { p.code.levels[(s.n >> 8).to_u64()] }
+            wide_sample(mut p.w, s, level_px(st, l), l, x, y, m)
+        } else { wide_stage(mut p.w, s, p.code.k, x, y, m) }
+    }
+    for i in 0..m {
+        p.w.r[i] = wunit(p.w.r[i])
+        p.w.g[i] = wunit(p.w.g[i])
+        p.w.b[i] = wunit(p.w.b[i])
+        p.w.a[i] = wunit(p.w.a[i])
+    }
+    if whole && p.blend == 1 { return wide_store(p.w, mut row, m) }
+    if whole && p.blend == 3 && !p.dither { return wide_over(p.w, mut row, m) }
+    let early = !whole && scales_first(p.blend)
+    if early { wide_scale(mut p.w, m, one, cov) }
+    wide_load(mut p.w, row, m)
+    wide_blend(mut p.w, m, p.blend)
+    if !whole && !early { wide_lerp(mut p.w, m, one, cov) }
+    wide_store(p.w, mut row, m)
+}
+
+/// Runs stages over a list of colours, in floats.
+priv fn run_colors(mut c: Vec<gfx.Color>, code: Code) {
+    let p = new_pipe()
+    let at: u64 = 0
+    while at < c.len() {
+        let n = std.num.min(c.len() - at, 8)
+        let v: [[f32; 8]; 4] = [[0.0; 8]; 4]
+        for i in 0..n {
+            v[0][i] = c[at + i].r
+            v[1][i] = c[at + i].g
+            v[2][i] = c[at + i].b
+            v[3][i] = c[at + i].a
+        }
+        p.w.r[0] = std.simd.f32x8.from_array(v[0])
+        p.w.g[0] = std.simd.f32x8.from_array(v[1])
+        p.w.b[0] = std.simd.f32x8.from_array(v[2])
+        p.w.a[0] = std.simd.f32x8.from_array(v[3])
+        for s in code.ops { wide_stage(mut p.w, s, code.k, 0, 0, 1) }
+        v = [std.simd.f32x8.to_array(p.w.r[0]), std.simd.f32x8.to_array(p.w.g[0]), std.simd.f32x8.to_array(p.w.b[0]), std.simd.f32x8.to_array(p.w.a[0])]
+        for i in 0..n { c[at + i] = gfx.Color { r: v[0][i], g: v[1][i], b: v[2][i], a: v[3][i] } }
+        at += n
+    }
+}

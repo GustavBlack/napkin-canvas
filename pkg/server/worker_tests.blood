@@ -1,0 +1,135 @@
+namespace server
+
+test "a job goes to a worker with nothing to do, and an artboard with jobs stays where it is" {
+    let d = Desk.new(4)
+    // One worker is running: it gets everything.
+    assert d.place("a") == 0 && d.place("b") == 0
+    d.done(0, "a")
+    d.done(0, "b")
+    d.open = 4
+    // One request after another never wakes a second worker.
+    for file in ["a", "b", "c", ""] {
+        assert d.place(file) == 0
+        d.done(0, file)
+    }
+    assert d.awake == [true, false, false, false]
+    // Two at a time do; a third job for `a` waits for the first two.
+    assert d.place("a") == 0 && d.place("b") == 1 && d.place("a") == 0 && d.place("a") == 0
+    assert d.awake == [true, true, false, false]
+    d.done(0, "a")
+    d.done(0, "a")
+    assert d.place("a") == 0
+    d.done(1, "b")
+    // An artboard goes back to the worker that has it loaded, when that is free.
+    assert d.place("b") == 1
+    d.done(1, "b")
+    assert d.place("c") == 1 && d.place("d") == 2 && d.place("") == 3
+    // All busy: to the shortest queue. Worker 0 has two jobs of `a`.
+    assert d.place("e") == 1
+    // A worker sleeps only with nothing on its way, and is not preferred then.
+    assert !d.sleep(1)
+    d.done(1, "c")
+    d.done(1, "e")
+    assert d.sleep(1)
+    d.done(0, "a")
+    d.done(0, "a")
+    assert d.place("b") == 0
+}
+
+test "the desk forgets artboards nobody works on" {
+    let d = Desk.new(2)
+    let _ = d.place("busy")
+    for i in 0..600 {
+        let file = "page-$i"
+        d.done(d.place(file), file)
+    }
+    assert d.owners.len() <= 256
+    d.open = 2
+    assert d.place("busy") == 0
+}
+
+test "edits of one artboard at the same time are all kept, whatever the workers do" {
+    provide { sk.Lib, Machine } {
+        let failure = in_temp { root: str =>
+            let workers = DocWorkers.new(4)
+            let guard = watcher.SelfWriteGuard.new()
+            let outcome: Result<(), Trouble> = scope {
+                let asking = fork { edit_together(workers, root) }
+                workers.run(4, guard)
+                std.tasks.Task.join_ok(move asking)
+            }
+            guard.release()
+            workers.release()
+            said(move outcome)
+        }
+        assert failure == ""
+    }
+}
+
+priv const EDITS: u64 = 24
+
+priv fn edit_together(workers: DocWorkers, root: str) -> Result<(), Trouble> needs { std.sys.Fs, std.tasks.Tasks } {
+    let outcome: Result<(), Trouble> = try {
+        let rows = ""
+        for i in 0..EDITS { rows.push("<p id=\"p$i\">old</p>\n") }
+        let page = Page { path: "$root/shared.html", viewport: [800, 600] }
+        write_file(page.path, "<!doctype html><title>Shared</title><body>\n$rows</body>\n")?
+        let others: Vec<Page> = []
+        for i in 0..3 {
+            let path = "$root/other-$i.html"
+            write_file(path, page_html("Other $i", "Other", "Body"))?
+            others.push(Page { path, viewport: [800, 600] })
+        }
+        let failed = std.sync.Atomic.new<u64>(0)
+        let awake: u64 = 0
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for i in 0..EDITS {
+                tasks.push_linear(fork { edit_one(workers, page, i, failed) })
+                tasks.push_linear(fork { draw_one(workers, others[i % 3], i, failed) })
+            }
+            Vec.drain_with(move tasks, { move t => std.tasks.Task.join_ok(move t) })
+            awake = workers.awake().len()
+        }
+        must(failed.load(std.sync.Ordering.SeqCst) == 0, "every job done")?
+        must(awake > 1, "more than one worker awake")?
+        let html = read_file(page.path)
+        for i in 0..EDITS { must(html.contains("<p id=\"p$i\">new $i</p>"), "edit $i in the file")? }
+    }
+    workers.shutdown()
+    outcome
+}
+
+priv fn edit_one(workers: DocWorkers, page: Page, i: u64, failed: std.sync.Atomic<u64>) needs { std.sys.Fs } {
+    let patch = src.StylePatch { selector: .Some("#p$i"), text: .Some("new $i") }
+    if (try workers.patch(page, patch, .None, { => true })) is .Err(_) { let _ = failed.fetch_add(1, std.sync.Ordering.SeqCst) }
+}
+
+priv fn draw_one(workers: DocWorkers, page: Page, i: u64, failed: std.sync.Atomic<u64>) needs { std.sys.Fs } {
+    let scale = 0.5 + i.to_f32() / 100.0
+    if (try workers.shot(page, .None, scale, { => true })) is .Err(_) { let _ = failed.fetch_add(1, std.sync.Ordering.SeqCst) }
+}
+
+test "kept screenshots have a limit in bytes too" {
+    provide { sk.Lib } {
+        let me = DocWorker.new(1)
+        for i in 0..6 { me.keep_shot(shot_of("page-$i", 20 * 1024 * 1024, i)) }
+        assert me.shots.len() == 3 && me.shot_bytes() <= MAX_CACHED_SHOT_BYTES
+        assert me.shots[0].key.file == "page-3"
+        for i in 6..60 { me.keep_shot(shot_of("page-$i", 10, i)) }
+        assert me.shots.len() == MAX_CACHED_SHOTS
+        me.finish()
+    }
+}
+
+priv fn shot_of(file: str, bytes: u64, used: u64) -> CachedShot {
+    CachedShot {
+        key: ShotKey { file: file.clone(), viewport: [1, 1], scale: 1.0, crop: .None, revision: "r" },
+        png_base64: "A".repeat(bytes),
+        width: 1,
+        height: 1,
+        overflows: [],
+        net_failures: [],
+        last_used: used,
+    }
+}

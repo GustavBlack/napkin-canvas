@@ -8,8 +8,11 @@ through NAPKIN_QA_SOCK (see AGENTS.md), so they are not a real mouse. After each
 windows is compared: cards, camera, selection, editors, notices and every control's place. The files
 are compared at the end. Known to differ from the Rust window: the default font is called Times and has
 Chrome's line height, and a refused save names the file and not its temporary copy. Two windows open
-on the screen; the clipboard is left alone."""
-import argparse, json, os, pathlib, re, shutil, socket, subprocess, tempfile, time, urllib.request
+on the screen; the clipboard is left alone.
+
+Last comes what only --a has to do (--only more): the caret in text of every script, text being typed
+kept by SIGTERM, log lines, and no process left behind by "Open in a new window"."""
+import argparse, json, os, pathlib, re, shutil, signal, socket, subprocess, tempfile, time, urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -23,10 +26,13 @@ class Window:
         home = work / name / "home"
         home.mkdir()
         self.sock = str(work / f"{name}.sock")
-        env = dict(os.environ, HOME=str(home), NAPKIN_HOME=str(home / ".napkin"), NAPKIN_QA_SOCK=self.sock)
+        env = self.env = dict(os.environ, HOME=str(home), NAPKIN_HOME=str(home / ".napkin"), NAPKIN_QA_SOCK=self.sock)
         self.binary = binary
         self.log = open(work / name / "log", "w")
         self.p = subprocess.Popen([binary, "open"] + ([str(self.dir)] if where != "home" else []) + ["--port", str(port), "--dark"], env=env, stdout=self.log, stderr=self.log)
+        self.wait()
+
+    def wait(self):
         for _ in range(150):
             try:
                 if self.ask({"op": "state"}).get("ok"):
@@ -220,13 +226,73 @@ def window_step(w, cmd):
     return w.clean(w.ask(cmd))
 
 
+def more(binary, work):
+    """What the Rust window does not do. Yields what was checked and whether it holds."""
+    work.mkdir()
+    shutil.copytree(ROOT / "examples/demo-deck", work / "other")
+    w = Window("a", binary, 4471, work, "board")
+    others = []
+    try:
+        said = lambda s: (s["card_editor"]["text"], s["card_editor"]["caret"])
+        w.ask({"op": "shortcut", "key": "n"})
+        s = w.ask({"op": "click", "x": 200, "y": 560})
+        hebrew, end = "שלום עולם", len("שלום עולם".encode())
+        s = w.ask({"op": "ime_commit", "text": hebrew})
+        yield "Hebrew is typed", said(s) == (hebrew, end)
+        box = next(c["screen"] for c in s["cards"] if c["kind"] == "note")
+        z = s["camera"]["z"]
+        row = box["y"] + (14 + 10) * z
+        at = lambda x: w.ask({"op": "click", "x": x, "y": row})["card_editor"]["caret"]
+        yield "a click at the right edge is before the first letter", at(box["x"] + box["w"] - 15 * z) == 0
+        time.sleep(0.5)
+        yield "a click left of the text is after the last", at(box["x"] + 16 * z) == end
+        yield "the right arrow goes back", said(w.ask(key("ArrowRight", "editor_key")))[1] == end - 2
+        yield "the left arrow goes forward", said(w.ask(key("ArrowLeft", "editor_key")))[1] == end
+        family = "👨‍👩‍👧‍👦"
+        w.ask({"op": "ime_commit", "text": " 发布" + family})
+        full = hebrew + " 发布" + family
+        yield "a family of emoji is one step", said(w.ask(key("ArrowLeft", "editor_key")))[1] == len((hebrew + " 发布").encode())
+        saved = lambda: "".join(f.read_text() for f in (w.dir / ".canvas-data").rglob("*.json"))
+        yield "nothing is saved while typing", full not in saved()
+        w.p.send_signal(signal.SIGTERM)
+        yield "SIGTERM ends it in order", w.p.wait(15) == 0
+        yield "and the text is saved", full in saved()
+        log = pathlib.Path(w.log.name).read_text()
+        for line in ("mirrored workspace artboards artboards=4 project=default", "canvas server listening addr=127.0.0.1:4471", "canvas ready: agents can connect url=http://127.0.0.1:4471"):
+            yield f"the log says: {line}", line in log
+
+        w.p = subprocess.Popen([binary, "open", str(work / "other"), "--port", "4471", "--dark"], env=w.env, stdout=w.log, stderr=w.log)
+        w.wait()
+        w.ask(hud("boards"))
+        w.ask(hud("boards-menu:open:0"))
+        table = lambda: [l.split(None, 3) for l in subprocess.run(["ps", "-axo", "pid=,ppid=,stat=,command="], capture_output=True, text=True).stdout.splitlines()]
+        for _ in range(100):
+            others = [int(l[0]) for l in table() if l[3].startswith(f"{binary} open {w.dir} ")]
+            if others:
+                break
+            time.sleep(0.1)
+        time.sleep(1.5)
+        yield "a new window opens", len(others) == 1
+        for pid in others:
+            os.kill(pid, signal.SIGINT)
+        time.sleep(2)
+        yield "and nothing of it is left when it closes", not [l for l in table() if int(l[0]) in others or int(l[1]) == w.p.pid]
+        others = []
+    finally:
+        for pid in others:
+            os.kill(pid, signal.SIGKILL)
+        if w.p.poll() is None:
+            w.p.terminate()
+            w.p.wait(15)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--a", required=True)
     p.add_argument("--b", required=True)
     p.add_argument("--slack", type=float, default=0.6, help="how far numbers may differ")
     p.add_argument("--shots", help="save pictures of both windows into this folder after each step that differs")
-    p.add_argument("--only", choices=("board", "edits", "home"))
+    p.add_argument("--only", choices=("board", "edits", "home", "more"))
     p.add_argument("-v", action="store_true")
     o = p.parse_args()
     work = pathlib.Path(tempfile.mkdtemp(prefix="nwp-", dir="/tmp")).resolve()
@@ -267,6 +333,12 @@ def main():
             for w in ws:
                 w.p.terminate()
             print(where, "exit codes", [w.p.wait(15) for w in ws])
+    if o.only in (None, "more"):
+        for what, holds in more(str(pathlib.Path(o.a).resolve()), work / "more"):
+            total += 1
+            good += holds
+            if not holds or o.v:
+                print("holds" if holds else "FAILS", what)
     print(f"{good} of {total} steps agree; logs in {work}")
 
 

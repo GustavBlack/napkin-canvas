@@ -1,0 +1,334 @@
+/// Images in the raster pipeline: SkImageShader's stages, each a whole sampler instead of the dozens of
+/// small steps Skia puts together, with the same arithmetic in the same order.
+namespace ras
+
+/// What a sampling stage's `n` says below bit 8: whether a place on the line between two pixels takes
+/// the first, the tile modes, and whether `y` is the same along a row.
+priv fn sample_flags(snap: bool, tx: i32, ty: i32, flat: bool) -> u32 { (if flat { 64u32 } else { 0 }) | (if snap { 2u32 } else { 0 }) | tx.to_u32() << 2 | ty.to_u32() << 4 }
+priv fn put_sampler(mut p: Code, op: u8, n: u32) { p.ops.push(Stage { op, at: 0, n }) }
+
+/// SkImageShader::appendStages, after the place in the canvas has been seeded. `area` is what will be
+/// drawn, in pixels; `known` is false where an effect reads at places of its own choosing.
+priv fn put_image(mut p: Code, st: Store, k: Look, inv: gfx.Matrix, area: gfx.Rect, known: bool) {
+    let kind = st.images[k.image.id.to_u64() - 1].alpha
+    let how = if !known && uses_mips(k.sampling) { gfx.LINEAR } else { k.sampling }
+    let a = reach(st, Look { sampling: how, ..k }, inv)
+    let at = p.levels.len().to_u32() << 8
+    p.levels.push(a.up)
+    let m = a.m.concat(inv)
+    let cubic = how != gfx.NEAREST && how != gfx.LINEAR && !uses_mips(how)
+    let near_only = how == gfx.NEAREST || (known && !cubic && m.is_translate() && m.tx == m.tx.to_i32().to_f32() && m.ty == m.ty.to_i32().to_f32())
+    put_matrix(mut p, m)
+    if a.weight > 0.0 { put_stage(mut p, S_MIP_SAVE, []) }
+    let clamped = k.tx == gfx.TILE_CLAMP && k.ty == gfx.TILE_CLAMP
+    let easy = (k.tx == gfx.TILE_CLAMP || k.tx == gfx.TILE_DECAL) && (k.ty == gfx.TILE_CLAMP || k.ty == gfx.TILE_DECAL)
+    let op = if cubic { if clamped { S_CUBIC } else { S_CUBIC_TILED } } else if near_only { if easy { S_NEAR } else { S_NEAR_TILED } } else if clamped && how != gfx.MIPMAP {
+        if beyond_shorts(area, inv) { S_SMOOTH_WIDE } else { S_SMOOTH }
+    } else { S_SMOOTH_TILED }
+    let flags = sample_flags(near_only, k.tx, k.ty, known && m.ky == 0.0)
+    put_sampler(mut p, op, flags | at)
+    if a.weight > 0.0 {
+        put_stage(mut p, S_MIP_NEXT, [a.low.w.to_f32() / a.up.w.to_f32(), a.low.h.to_f32() / a.up.h.to_f32()])
+        p.levels.push(a.low)
+        put_sampler(mut p, op, flags | (at + 256))
+        put_stage(mut p, S_MIP_MIX, [a.weight])
+    }
+    // Cubics leave the range of colours at sharp edges
+    if cubic { put_stage(mut p, if kind == STRAIGHT { S_UNIT } else { S_GAMUT }, []) }
+    if kind == STRAIGHT { put_stage(mut p, S_PREMUL, []) }
+}
+/// Places in the image that sixteen bits cannot hold.
+priv fn beyond_shorts(area: gfx.Rect, inv: gfx.Matrix) -> bool {
+    if area.is_empty() { return false }
+    for q in gfx.quad_of(area) {
+        let p = inv.map(q)
+        for v in [p.x, p.y] { if v > 32767.0 || v < -32768.0 || !finite(v) { return true } }
+    }
+    false
+}
+
+@inline(always)
+priv fn is_sampler(op: u8) -> bool { op == S_LOAD || op == S_NEAR || op == S_SMOOTH || (op >= S_NEAR_TILED && op <= S_CUBIC_TILED) }
+
+// In floats
+
+/// Repeats or mirrors one side of a place.
+@inline(always)
+@overflow(wrap)
+priv fn wtile(v: simd<f32, 8>, t: i32, n: f32, snap: bool) -> simd<f32, 8> {
+    let k = wsplat(n)
+    let i = wsplat(1.0 / n)
+    if t == gfx.TILE_REPEAT { return v - wfloor(v * i) * k }
+    if t != gfx.TILE_MIRROR { return v }
+    let u = v - wfloor(v * i * wsplat(0.5)) * wsplat(2.0) * k
+    let s = wfloor(u * i)
+    let m = u - wsplat(2.0) * s * (u - k)
+    // Going backwards it leans the other way, by the last bit
+    let q = wtrunc(s)
+    wfrom_bits(if snap { wbits(m) + q } else { wbits(m) - q })
+}
+/// Kept inside `0..n`, the smallest bit short of `n`.
+@inline(always)
+@overflow(wrap)
+priv fn winside(v: simd<f32, 8>, n: f32, snap: bool) -> simd<f32, 8> {
+    let k = wmin(wmax(v, wsplat(1.17549435e-38)), wsplat(std.f32.from_bits(n.to_bits() - 1)))
+    if snap { wfrom_bits(wbits(k) - usplat(1)) } else { k }
+}
+@inline(always)
+priv fn windecal(v: simd<f32, 8>, n: f32, snap: bool) -> simd<bool, 8> {
+    (wsplat(0.0) < v) & (v < wsplat(n)) | (v == wsplat(if snap { n } else { 0.0 }))
+}
+/// Where a side lands: which pixel, and whether there is one.
+@derive(Copy)
+priv struct Axis {
+    at: simd<u32, 8>
+    seen: simd<bool, 8>
+}
+@inline(always)
+priv fn waxis(v0: simd<f32, 8>, t: i32, n0: i32, snap: bool) -> Axis {
+    let n = n0.to_f32()
+    let v = wtile(v0, t, n, snap)
+    Axis { at: wtrunc(winside(v, n, snap)), seen: if t == gfx.TILE_DECAL { windecal(v, n, snap) } else { usplat(0) == usplat(0) } }
+}
+/// The pixels at some places. An image has fewer than 2^32.
+@inline(always)
+@overflow(wrap)
+priv fn wgather(px: [u32], l: Level, x: simd<u32, 8>, y: simd<u32, 8>) -> simd<u32, 8> { wpick(px, y * usplat(l.stride.to_u32()) + x) }
+@inline(always)
+priv fn wpick(px: [u32], at: simd<u32, 8>) -> simd<u32, 8> {
+    let i = std.simd.u32x8.to_array(at)
+    std.simd.u32x8.from_array([px[i[0]], px[i[1]], px[i[2]], px[i[3]], px[i[4]], px[i[5]], px[i[6]], px[i[7]]])
+}
+@inline(always)
+priv fn wread(px: [u32], l: Level, x: Axis, y: Axis, decal: bool) -> simd<u32, 8> {
+    let p = wgather(px, l, x.at, y.at)
+    if decal { std.simd.u32x8.select(x.seen & y.seen, p, usplat(0)) } else { p }
+}
+@inline(always)
+priv fn wunpack(mut w: Wide, i: u64, p: simd<u32, 8>) {
+    let k = wsplat(1.0 / 255.0)
+    w.r[i] = wbyte(p, 0) * k
+    w.g[i] = wbyte(p, 8) * k
+    w.b[i] = wbyte(p, 16) * k
+    w.a[i] = wbyte(p, 24) * k
+}
+/// The four weights of Mitchell's filter at a fraction, one row of the matrix each.
+@inline(always)
+priv fn wcubic(t: simd<f32, 8>) -> [simd<f32, 8>; 4] {
+    let b: f32 = 1.0 / 3.0
+    let c = b
+    [
+        wpoly(t, 1.0 / 6.0 * b, -(3.0 / 6.0 * b) - c, 3.0 / 6.0 * b + 2.0 * c, -(1.0 / 6.0 * b) - c),
+        wpoly(t, 1.0 - 2.0 / 6.0 * b, 0.0, -3.0 + 12.0 / 6.0 * b + c, 2.0 - 9.0 / 6.0 * b - c),
+        wpoly(t, 1.0 / 6.0 * b, 3.0 / 6.0 * b + c, 3.0 - 15.0 / 6.0 * b - 2.0 * c, -2.0 + 9.0 / 6.0 * b + c),
+        wpoly(t, 0.0, 0.0, -c, 1.0 / 6.0 * b + c),
+    ]
+}
+@inline(always)
+priv fn wpoly(t: simd<f32, 8>, a: f32, b: f32, c: f32, d: f32) -> simd<f32, 8> { wmad(t, wmad(t, wmad(t, wsplat(d), wsplat(c)), wsplat(b)), wsplat(a)) }
+
+priv fn wide_sample(mut w: Wide, s: Stage, px: [u32], l: Level, x: i32, y: i32, m: u64) {
+    let snap = s.n & 2 != 0
+    let tx = (s.n >> 2 & 3).to_i32()
+    let ty = (s.n >> 4 & 3).to_i32()
+    let half = wsplat(0.5)
+    let one = wsplat(1.0)
+    let k = wsplat(1.0 / 255.0)
+    let decal = tx == gfx.TILE_DECAL || ty == gfx.TILE_DECAL
+    if s.op == S_LOAD {
+        let from = (y - l.y).to_u64() * l.stride + (x - l.x).to_u64()
+        let row = px[from..(from + std.num.min((l.w - (x - l.x)).to_u64(), 8 * m))]
+        for i in 0..m { wunpack(mut w, i, load8(row, 8 * i)) }
+        return
+    }
+    if s.op == S_NEAR || s.op == S_NEAR_TILED {
+        for i in 0..m { wunpack(mut w, i, wread(px, l, waxis(w.r[i], tx, l.w, snap), waxis(w.g[i], ty, l.h, snap), decal)) }
+        return
+    }
+    let tiled = s.op == S_SMOOTH_TILED || s.op == S_CUBIC_TILED
+    if s.op == S_CUBIC || s.op == S_CUBIC_TILED {
+        for i in 0..m {
+            let cx = w.r[i]
+            let cy = w.g[i]
+            let wx = wcubic(wfract(cx + half))
+            let wy = wcubic(wfract(cy + half))
+            let o = [wsplat(0.0); 4]
+            let u = cx - wsplat(1.5)
+            let v = cy - wsplat(1.5)
+            let ax = [waxis(u, tx, l.w, false); 4]
+            let ay = [waxis(v, ty, l.h, false); 4]
+            for q in 1..4u64 {
+                if tiled {
+                    u = cx + wsplat(q.to_f32() - 1.5)
+                    v = cy + wsplat(q.to_f32() - 1.5)
+                } else {
+                    u = u + one
+                    v = v + one
+                }
+                ax[q] = waxis(u, tx, l.w, false)
+                ay[q] = waxis(v, ty, l.h, false)
+            }
+            for j in 0..4u64 {
+                for q in 0..4u64 {
+                    let p = wread(px, l, ax[q], ay[j], decal)
+                    let c = wx[q] * wy[j]
+                    o[0] = wmad(c, wbyte(p, 0) * k, o[0])
+                    o[1] = wmad(c, wbyte(p, 8) * k, o[1])
+                    o[2] = wmad(c, wbyte(p, 16) * k, o[2])
+                    o[3] = wmad(c, wbyte(p, 24) * k, o[3])
+                }
+            }
+            w.r[i] = o[0]
+            w.g[i] = o[1]
+            w.b[i] = o[2]
+            w.a[i] = o[3]
+        }
+        return
+    }
+    for i in 0..m {
+        let cx = w.r[i]
+        let cy = w.g[i]
+        let fx = wfract(cx + half)
+        let fy = wfract(cy + half)
+        let o = [wsplat(0.0); 4]
+        let ax = [waxis(cx - half, tx, l.w, false), waxis(cx + half, tx, l.w, false)]
+        let ay = [waxis(cy - half, ty, l.h, false), waxis(cy + half, ty, l.h, false)]
+        for j in 0..2u64 {
+            for q in 0..2u64 {
+                let p = wread(px, l, ax[q], ay[j], decal)
+                let c = (if q == 0 { one - fx } else { fx }) * (if j == 0 { one - fy } else { fy })
+                if tiled {
+                    o[0] = wmad(c, wbyte(p, 0) * k, o[0])
+                    o[1] = wmad(c, wbyte(p, 8) * k, o[1])
+                    o[2] = wmad(c, wbyte(p, 16) * k, o[2])
+                    o[3] = wmad(c, wbyte(p, 24) * k, o[3])
+                } else {
+                    o[0] = o[0] + wbyte(p, 0) * k * c
+                    o[1] = o[1] + wbyte(p, 8) * k * c
+                    o[2] = o[2] + wbyte(p, 16) * k * c
+                    o[3] = o[3] + wbyte(p, 24) * k * c
+                }
+            }
+        }
+        w.r[i] = o[0]
+        w.g[i] = o[1]
+        w.b[i] = o[2]
+        w.a[i] = o[3]
+    }
+}
+
+// In integers
+
+priv fn thin_sample(mut t: Thin, s: Stage, px: [u32], l: Level, x: i32, y: i32, m: u64) {
+    if s.op == S_LOAD {
+        let from = (y - l.y).to_u64() * l.stride + (x - l.x).to_u64()
+        let row = px[from..(from + std.num.min((l.w - (x - l.x)).to_u64(), 16 * m))]
+        for i in 0..m { tunpack(mut t, i, load8(row, 16 * i), load8(row, 16 * i + 8)) }
+        return
+    }
+    // Without a turn all of the block is in one row, or between two
+    let flat = s.n & 64 != 0
+    if s.op == S_NEAR {
+        let snap = s.n & 2 != 0
+        let tx = (s.n >> 2 & 3).to_i32()
+        let ty = (s.n >> 4 & 3).to_i32()
+        if flat && tx != gfx.TILE_DECAL && ty != gfx.TILE_DECAL {
+            let row = row_of(px, l, std.simd.u32x8.lane(wtrunc(winside(t.y[0], l.h.to_f32(), snap)), 0))
+            let n = l.w.to_f32()
+            for i in 0..m { tunpack(mut t, i, wpick(row, wtrunc(winside(t.x[2 * i], n, snap))), wpick(row, wtrunc(winside(t.x[2 * i + 1], n, snap)))) }
+            return
+        }
+        for i in 0..m { tunpack(mut t, i, tread(px, l, t.x[2 * i], t.y[2 * i], tx, ty, snap), tread(px, l, t.x[2 * i + 1], t.y[2 * i + 1], tx, ty, snap)) }
+        return
+    }
+    if flat {
+        let e = tpair(t.y[0], l.h)
+        let r0 = row_of(px, l, std.simd.u32x8.lane(e.a, 0))
+        let r1 = row_of(px, l, std.simd.u32x8.lane(e.b, 0))
+        for i in 0..m {
+            let u = tpair(t.x[2 * i], l.w)
+            let v = tpair(t.x[2 * i + 1], l.w)
+            tput(mut t, i, tsmooth(wpick(r0, u.a), wpick(r0, u.b), wpick(r1, u.a), wpick(r1, u.b), u.part, e.part), tsmooth(wpick(r0, v.a), wpick(r0, v.b), wpick(r1, v.a), wpick(r1, v.b), v.part, e.part))
+        }
+        return
+    }
+    for i in 0..m { tput(mut t, i, tfour(px, l, t.x[2 * i], t.y[2 * i]), tfour(px, l, t.x[2 * i + 1], t.y[2 * i + 1])) }
+}
+@inline(always)
+priv fn row_of(px: [u32], l: Level, y: u32) -> [u32] from { px } {
+    let from = y.to_u64() * l.stride
+    px[from..(from + l.w.to_u64())]
+}
+@inline(always)
+priv fn tput(mut t: Thin, i: u64, a: [simd<u32, 8>; 4], b: [simd<u32, 8>; 4]) {
+    t.r[i] = tjoin(a[0], b[0])
+    t.g[i] = tjoin(a[1], b[1])
+    t.b[i] = tjoin(a[2], b[2])
+    t.a[i] = tjoin(a[3], b[3])
+}
+@inline(always)
+priv fn tunpack(mut t: Thin, i: u64, a: simd<u32, 8>, b: simd<u32, 8>) {
+    t.r[i] = tbyte(a, b, 0)
+    t.g[i] = tbyte(a, b, 8)
+    t.b[i] = tbyte(a, b, 16)
+    t.a[i] = tbyte(a, b, 24)
+}
+@inline(always)
+priv fn tread(px: [u32], l: Level, x: simd<f32, 8>, y: simd<f32, 8>, tx: i32, ty: i32, snap: bool) -> simd<u32, 8> {
+    let w = l.w.to_f32()
+    let h = l.h.to_f32()
+    let p = wgather(px, l, wtrunc(winside(x, w, snap)), wtrunc(winside(y, h, snap)))
+    // Here the first edge is always inside and the last never
+    if tx == gfx.TILE_DECAL { p = std.simd.u32x8.select((wsplat(0.0) <= x) & (x < wsplat(w)), p, usplat(0)) }
+    if ty == gfx.TILE_DECAL { p = std.simd.u32x8.select((wsplat(0.0) <= y) & (y < wsplat(h)), p, usplat(0)) }
+    p
+}
+/// Two neighbours along a side and how far it is from one to the other, of 65536.
+@derive(Copy)
+priv struct Pair {
+    a: simd<u32, 8>
+    b: simd<u32, 8>
+    part: simd<u32, 8>
+}
+@inline(always)
+@overflow(wrap)
+priv fn tpair(v: simd<f32, 8>, n: i32) -> Pair {
+    let q = std.simd.f32x8.to_i32(wfloor(v * wsplat(65536.0) + wsplat(0.5))) - isplat(32768)
+    let at = q >> isplat(16)
+    let z = isplat(0)
+    let last = isplat(n - 1)
+    let a = std.simd.i32x8.min(std.simd.i32x8.max(at, z), last)
+    let b = std.simd.i32x8.min(std.simd.i32x8.max(at + isplat(1), z), last)
+    Pair { a: ubits(a), b: ubits(b), part: ubits(q & isplat(65535)) }
+}
+@inline(always)
+priv fn isplat(x: i32) -> simd<i32, 8> { std.simd.i32x8.splat(x) }
+@inline(always)
+priv fn ubits(a: simd<i32, 8>) -> simd<u32, 8> {
+    let v = std.simd.i32x8.to_array(a)
+    std.simd.u32x8.from_array([v[0].to_u32(), v[1].to_u32(), v[2].to_u32(), v[3].to_u32(), v[4].to_u32(), v[5].to_u32(), v[6].to_u32(), v[7].to_u32()])
+}
+@inline(always)
+priv fn tfour(px: [u32], l: Level, x: simd<f32, 8>, y: simd<f32, 8>) -> [simd<u32, 8>; 4] {
+    let u = tpair(x, l.w)
+    let v = tpair(y, l.h)
+    tsmooth(wgather(px, l, u.a, v.a), wgather(px, l, u.b, v.a), wgather(px, l, u.a, v.b), wgather(px, l, u.b, v.b), u.part, v.part)
+}
+/// The channels between four pixels.
+@inline(always)
+priv fn tsmooth(a: simd<u32, 8>, b: simd<u32, 8>, c: simd<u32, 8>, d: simd<u32, 8>, fx: simd<u32, 8>, fy: simd<u32, 8>) -> [simd<u32, 8>; 4] {
+    [tmix(a, b, c, d, fx, fy, 0), tmix(a, b, c, d, fx, fy, 8), tmix(a, b, c, d, fx, fy, 16), tmix(a, b, c, d, fx, fy, 24)]
+}
+/// Skia adds a signed and a rounded step for each side; put together they are one shift each.
+@inline(always)
+@overflow(wrap)
+priv fn tmix(a: simd<u32, 8>, b: simd<u32, 8>, c: simd<u32, 8>, d: simd<u32, 8>, fx: simd<u32, 8>, fy: simd<u32, 8>, shift: u32) -> simd<u32, 8> {
+    let q = usplat(255)
+    let s = usplat(shift)
+    let top = tacross(a >> s & q, b >> s & q, fx)
+    let low = tacross(c >> s & q, d >> s & q, fx)
+    ((top << usplat(16)) + usplat(4210688) + (low - top) * fy) >> usplat(23)
+}
+@inline(always)
+@overflow(wrap)
+priv fn tacross(l: simd<u32, 8>, r: simd<u32, 8>, f: simd<u32, 8>) -> simd<u32, 8> { ((l << usplat(16)) + usplat(384) + (r - l) * f) >> usplat(9) }

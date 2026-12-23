@@ -1,0 +1,594 @@
+/// A scene both rasterizers can play: plain data, made from a seed.
+namespace rascmp
+
+pub struct Rng { s: u64 }
+@overflow(wrap)
+pub fn Rng.next(mut r: Rng) -> u64 {
+    r.s = r.s + 11400714819323198485
+    let z = r.s
+    z = (z ^ (z >> 30)) * 13787848793156543929
+    z = (z ^ (z >> 27)) * 10723151780598845931
+    z ^ (z >> 31)
+}
+pub fn Rng.below(mut r: Rng, n: u64) -> u64 { r.next() % n }
+pub fn Rng.unit(mut r: Rng) -> f32 { (r.next() >> 40).to_f32() / 16777216.0 }
+pub fn Rng.span(mut r: Rng, a: f32, b: f32) -> f32 { a + (b - a) * r.unit() }
+pub fn Rng.odds(mut r: Rng, n: u64) -> bool { r.below(n) == 0 }
+/// A coordinate: often whole or on a quarter, where converters have their corner cases.
+pub fn Rng.coord(mut r: Rng, a: f32, b: f32) -> f32 {
+    let v = r.span(a, b)
+    let k = r.below(8)
+    if k == 0 { std.f32.floor(v) } else if k == 1 { std.f32.floor(v * 4.0) / 4.0 } else if k == 2 { std.f32.floor(v) + 0.5 } else { v }
+}
+
+/// Path verbs as numbers: 0 move, 1 line, 2 quad, 3 cubic, 4 close, 5 rect, 6 rrect (12 and a flag), 7 oval,
+/// 8 arc (x y w h start sweep move), 9 svg arc (rx ry rot large sweep x y), 10 even-odd.
+pub struct Shape { code: Vec<f32> }
+
+pub enum Op {
+    Clear(sk.Color)
+    Concat([f32; 6])
+    Path(Shape, sk.Paint)
+    /// Which call, its numbers and its paint: see `DRAWS`.
+    Draw(u32, Vec<f32>, sk.Paint)
+    Save
+    Restore
+    /// `x y w h` or the 12 numbers of a rounded rectangle, then difference and antialiasing.
+    ClipRect([f32; 4], bool, bool)
+    ClipRRect([f32; 12], bool, bool)
+    ClipPath(Shape, bool, bool)
+    /// Which picture, `x y w h` in it and on the canvas, the sampling, whether strict.
+    Image(u64, [f32; 4], [f32; 4], i32, bool, sk.Paint)
+    /// Which picture, the edges of its middle, and where.
+    Nine(u64, [i32; 4], [f32; 4], sk.Paint)
+    /// Where, if anywhere, and with what.
+    Layer(Vec<f32>, sk.Paint)
+    Flood(sk.Paint)
+}
+/// Bytes of red, green, blue and alpha: 0 opaque, 1 premultiplied, 2 straight.
+pub struct Pic {
+    w: i32
+    h: i32
+    alpha: i32
+    px: Vec<u8>
+}
+pub struct Scene {
+    w: i32
+    h: i32
+    ops: Vec<Op>
+    grads: Vec<Grad> = []
+    pics: Vec<Pic> = []
+    /// The operations that take their colour from a gradient, and which.
+    inks: Vec<(u64, u64)> = []
+    dyes: Vec<Dye> = []
+    /// And from a colour filter.
+    dyed: Vec<(u64, u64)> = []
+    /// The dashes of paints whose `dash_on` is below 0.
+    pattern: Vec<f32> = []
+    /// Operations left out while looking for the ones that matter.
+    skip: Vec<bool>
+}
+
+/// A colour filter: 0 a matrix, 1 tables made from eight numbers, 2 luma, 3 to linear, 4 back, 5 one
+/// after another, by their numbers.
+pub struct Dye {
+    kind: u32
+    k: Vec<f32>
+}
+pub fn dye_table(d: Dye, c: u64) -> Vec<u8> {
+    let o: Vec<u8> = []
+    for i in 0..256u32 { o.push(((i.to_f32() * d.k[2 * c] + d.k[2 * c + 1]).to_i32() & 255).to_u8()) }
+    o
+}
+/// The colour filter of an operation, counted from 1, or 0.
+pub fn dye_of(s: Scene, op: u64) -> u64 {
+    for (o, g) in s.dyed { if o == op { return g + 1 } }
+    0
+}
+/// 0 linear, 1 radial, 2 sweep with the numbers `sk.Shader` takes; 3 a picture: which, tiling across
+/// and down, sampling, and six numbers of a matrix.
+pub struct Grad {
+    kind: u32
+    geo: Vec<f32>
+    stops: sk.Stops
+}
+/// The gradient of an operation, counted from 1, or 0.
+pub fn ink_of(s: Scene, op: u64) -> u64 {
+    for (o, g) in s.inks { if o == op { return g + 1 } }
+    0
+}
+pub fn skipped(s: Scene, i: u64) -> bool { i < s.skip.len() && s.skip[i] }
+fn put(mut v: Vec<f32>, xs: [f32]) { for x in xs { v.push(x) } }
+
+/// `arcs` lets in verbs that need sines, where Apple's library and Blood's differ in the last bit.
+pub fn random_shape(mut r: Rng, w: f32, h: f32, arcs: bool) -> Shape {
+    let c: Vec<f32> = []
+    // Small shapes take the mask, large ones the runs
+    let size = if r.odds(2) { r.span(2.0, 40.0) } else { r.span(20.0, 1.5 * w) }
+    let ox = r.span(-0.3 * w, w)
+    let oy = r.span(-0.3 * h, h)
+    if r.odds(3) { put(mut c, [10.0]) }
+    let kind = r.below(10)
+    let x1 = ox + size
+    let y1 = oy + size
+    if kind == 0 {
+        put(mut c, [5.0, r.coord(ox, x1), r.coord(oy, y1), r.coord(0.0, size), r.coord(0.0, size)])
+    } else if kind == 1 {
+        let rw = r.coord(1.0, size)
+        let rh = r.coord(1.0, size)
+        put(mut c, [6.0, r.coord(ox, x1), r.coord(oy, y1), rw, rh])
+        let same = r.odds(2)
+        let a = r.span(0.0, rw * 0.7)
+        for i in 0..8u32 { c.push(if same { a } else { r.span(0.0, rh * 0.7) }) }
+        c.push(if r.odds(2) { 1.0 } else { 0.0 })
+    } else if kind == 2 {
+        put(mut c, [7.0, r.coord(ox, x1), r.coord(oy, y1), r.coord(0.5, size), r.coord(0.5, size)])
+    } else if kind == 3 && arcs {
+        put(mut c, [8.0, r.coord(ox, x1), r.coord(oy, y1), r.coord(0.5, size), r.coord(0.5, size), r.span(-400.0, 400.0), r.span(-400.0, 400.0), 1.0])
+        if r.odds(2) { c.push(4.0) }
+    } else {
+        for k in 0..(1 + r.below(3)) {
+            put(mut c, [0.0, r.coord(ox, x1), r.coord(oy, y1)])
+            for i in 0..(1 + r.below(6)) {
+                let v = if kind < 6 { 1 } else { r.below(if arcs { 5 } else { 4 }) }
+                if v <= 1 { put(mut c, [1.0, r.coord(ox, x1), r.coord(oy, y1)]) }
+                if v == 2 { put(mut c, [2.0, r.coord(ox, x1), r.coord(oy, y1), r.coord(ox, x1), r.coord(oy, y1)]) }
+                if v == 3 { put(mut c, [3.0, r.coord(ox, x1), r.coord(oy, y1), r.coord(ox, x1), r.coord(oy, y1), r.coord(ox, x1), r.coord(oy, y1)]) }
+                if v == 4 {
+                    put(mut c, [9.0, r.span(1.0, size), r.span(1.0, size), r.span(0.0, 90.0), if r.odds(2) { 1.0 } else { 0.0 }, if r.odds(2) { 1.0 } else { 0.0 }, r.coord(ox, x1), r.coord(oy, y1)])
+                }
+            }
+            if r.odds(2) { c.push(4.0) }
+        }
+    }
+    Shape { code: move c }
+}
+pub fn random_color(mut r: Rng) -> sk.Color {
+    let k = r.below(5)
+    if k == 0 { return sk.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 } }
+    let a = if k < 3 { 1.0 } else { r.unit() }
+    sk.Color { r: r.unit(), g: r.unit(), b: r.unit(), a }
+}
+pub fn random_matrix(mut r: Rng, w: f32) -> [f32; 6] {
+    let k = r.below(6)
+    if k < 2 { return [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] }
+    if k == 2 { return [1.0, 0.0, 0.0, 1.0, r.coord(-20.0, 20.0), r.coord(-20.0, 20.0)] }
+    if k == 3 { return [r.span(-2.0, 2.0), 0.0, 0.0, r.span(-2.0, 2.0), r.span(0.0, w), r.span(0.0, w)] }
+    if k == 4 { return [0.0, r.span(-2.0, 2.0), r.span(-2.0, 2.0), 0.0, r.span(0.0, w), r.span(0.0, w)] }
+    [r.span(-1.5, 1.5), r.span(-1.5, 1.5), r.span(-1.5, 1.5), r.span(-1.5, 1.5), r.span(0.0, w), r.span(0.0, w)]
+}
+
+pub fn random_rrect(mut r: Rng, x: f32, y: f32, w: f32, h: f32) -> [f32; 12] {
+    let o: [f32; 12] = [0.0; 12]
+    o[0] = x
+    o[1] = y
+    o[2] = w
+    o[3] = h
+    let same = r.odds(2)
+    let a = r.span(0.0, w * 0.7)
+    for i in 4..12u64 { o[i] = if same { a } else { r.span(0.0, h * 0.7) } }
+    o
+}
+pub const DRAWS: [str; 7] = ["rect", "rrect", "drrect", "oval", "circle", "line", "points"]
+fn is_draw(name: str) -> bool {
+    for d in DRAWS { if d == name { return true } }
+    false
+}
+fn random_stops(mut r: Rng, w: f32, plain: bool) -> sk.Stops {
+    let n = 1 + r.below(6)
+    if n == 1 && !r.odds(4) { n = 2 }
+    let s = sk.Stops { colors: [], tile: if r.odds(2) { 0 } else { r.below(4).to_i32() } }
+    let opaque = r.odds(2)
+    for i in 0..n {
+        let c = if i > 0 && r.odds(8) { s.colors[i - 1] } else { random_color(mut r) }
+        if opaque { c.a = 1.0 }
+        s.colors.push(c)
+    }
+    if r.odds(2) {
+        let t = r.span(-0.2, 0.4)
+        for i in 0..n {
+            s.positions.push(if r.odds(10) { 0.0 } else if r.odds(10) { 1.0 } else { t })
+            if !r.odds(4) { t += r.span(0.0, 0.5) }
+        }
+    }
+    if !plain {
+        s.space = r.below(15).to_i32()
+        s.hue = r.below(4).to_i32()
+        s.premultiplied = r.odds(2)
+    }
+    if r.odds(3) { put(mut s.matrix, random_matrix(mut r, w)) }
+    s
+}
+fn random_grad(mut r: Rng, what: str, w: f32, h: f32) -> Grad {
+    let k: u64 = if what == "linear" || what == "linears" { 0 } else if what == "radial" { 1 } else if what == "conical" { 2 } else if what == "sweep" { 3 } else { r.below(4) }
+    let x = r.coord(-0.2 * w, w)
+    let y = r.coord(-0.2 * h, h)
+    let a = r.coord(0.0, w)
+    let geo: Vec<f32> = []
+    if k == 0 { put(mut geo, [x, y, if r.odds(6) { x } else { r.coord(0.0, w) }, if r.odds(6) { y } else { r.coord(0.0, h) }]) }
+    if k == 1 { put(mut geo, [x, y, a, x, y, 0.0]) }
+    if k == 2 {
+        let q = r.below(6)
+        let b = r.coord(0.0, w)
+        // Within, touching, on one spot, of one size, or anything
+        if q == 0 { put(mut geo, [x, y, a, x + r.span(-0.5, 0.5) * a, y + r.span(-0.5, 0.5) * a, 0.0]) } else if q == 1 { put(mut geo, [x, y, a, x + a, y, 0.0]) } else if q == 2 {
+            put(mut geo, [x, y, a, x, y, b])
+        } else if q == 3 { put(mut geo, [x, y, a, b, r.coord(0.0, h), a]) } else { put(mut geo, [x, y, a, b, r.coord(0.0, h), r.coord(0.0, w)]) }
+    }
+    if k == 3 {
+        let s = if r.odds(2) { 0.0 } else { r.coord(-400.0, 400.0) }
+        put(mut geo, [x, y, s, if r.odds(2) { s + 360.0 } else { s + r.coord(-5.0, 500.0) }])
+    }
+    Grad { kind: if k == 0 { 0 } else if k == 3 { 2 } else { 1 }, geo: move geo, stops: random_stops(mut r, w, what == "linears") }
+}
+fn random_dye(mut r: Rng, mut s: Scene) {
+    let k: Vec<f32> = []
+    let kind = r.below(6).to_u32()
+    if kind == 5 && s.dyes.len() == 0 { kind = 0 }
+    if kind == 0 {
+        let plain = r.odds(3)
+        for i in 0..20u64 {
+            let on: f32 = if i % 6 == 0 { 1.0 } else { 0.0 }
+            k.push(if plain && i >= 15 { on } else if r.odds(3) { r.span(-1.0, 1.5) } else { on })
+        }
+    }
+    if kind == 1 {
+        for i in 0..4u32 { put(mut k, [r.span(-2.0, 2.0), r.span(0.0, 255.0)]) }
+        if r.odds(2) {
+            k[0] = 1.0
+            k[1] = 0.0
+        }
+    }
+    if kind == 5 { put(mut k, [r.below(s.dyes.len()).to_f32(), r.below(s.dyes.len()).to_f32()]) }
+    s.dyes.push(Dye { kind, k: move k })
+}
+pub fn random_pic(mut r: Rng) -> Pic {
+    let side: [i32; 8] = [1, 2, 3, 8, 17, 40, 64, 130]
+    let w: i32 = if r.odds(2) { side[r.below(8)] } else { 1 + r.below(100).to_i32() }
+    let h: i32 = if r.odds(2) { side[r.below(8)] } else { 1 + r.below(100).to_i32() }
+    let alpha = r.below(3).to_i32()
+    let px: Vec<u8> = []
+    // Smooth, checks or noise
+    let how = r.below(3)
+    let see = r.below(3)
+    let k = [r.span(0.5, 9.0), r.span(0.5, 9.0), r.span(0.5, 9.0)]
+    for y in 0..h {
+        for x in 0..w {
+            let a: u32 = 255
+            if alpha != 0 && see > 0 { a = if see == 1 { r.below(256).to_u32() } else { ((x * 7 + y * 3) & 255).to_u32() } }
+            for i in 0..3u64 {
+                let v: u32 = if how == 0 { ((x.to_f32() * k[i] + y.to_f32() * k[(i + 1) % 3]).to_i32() & 255).to_u32() } else if how == 1 { if (x / 3 + y / 3 + i.to_i32()) & 1 == 0 { 230 } else { 20 } } else { r.below(256).to_u32() }
+                px.push((if alpha == 1 { v * a / 255 } else { v }).to_u8())
+            }
+            px.push(a.to_u8())
+        }
+    }
+    Pic { w, h, alpha, px: move px }
+}
+fn random_sampling(mut r: Rng) -> i32 { r.below(5).to_i32() }
+fn random_image(mut r: Rng, mut s: Scene, w: f32, h: f32, p: sk.Paint) -> Op {
+    if s.pics.len() == 0 || r.odds(2) { s.pics.push(random_pic(mut r)) }
+    let k = s.pics.len() - 1
+    let iw = s.pics[k].w.to_f32()
+    let ih = s.pics[k].h.to_f32()
+    let src: [f32; 4] = [0.0, 0.0, iw, ih]
+    if r.odds(3) { src = [r.coord(-3.0, iw), r.coord(-3.0, ih), r.coord(0.5, iw + 4.0), r.coord(0.5, ih + 4.0)] }
+    let size = r.below(4)
+    let x = r.coord(-20.0, 0.8 * w)
+    let y = r.coord(-20.0, 0.8 * h)
+    let dst: [f32; 4] = [x, y, src[2], src[3]]
+    if size == 1 { dst = [x, y, r.coord(1.0, w), r.coord(1.0, h)] }
+    if size == 2 { dst = [x, y, src[2] * 0.3, src[3] * 0.3] }
+    if size == 3 { dst = [x, y, src[2] * 2.5, src[3] * 2.5] }
+    .Image(k, src, dst, random_sampling(mut r), r.odds(4), p)
+}
+fn random_nine(mut r: Rng, mut s: Scene, w: f32, h: f32, p: sk.Paint) -> Op {
+    s.pics.push(random_pic(mut r))
+    let k = s.pics.len() - 1
+    let a = r.below(s.pics[k].w.to_u64() + 1).to_i32()
+    let b = r.below(s.pics[k].h.to_u64() + 1).to_i32()
+    let c = a + r.below(s.pics[k].w.to_u64() + 1).to_i32()
+    let d = b + r.below(s.pics[k].h.to_u64() + 1).to_i32()
+    if !r.odds(10) {
+        if c > s.pics[k].w { c = s.pics[k].w }
+        if d > s.pics[k].h { d = s.pics[k].h }
+    }
+    .Nine(k, [a, b, c, d], [r.coord(-20.0, 0.8 * w), r.coord(-20.0, 0.8 * h), r.coord(1.0, w), r.coord(1.0, h)], p)
+}
+fn random_tiles(mut r: Rng, mut s: Scene, w: f32) {
+    s.pics.push(random_pic(mut r))
+    let geo: Vec<f32> = [(s.pics.len() - 1).to_f32(), r.below(4).to_f32(), r.below(4).to_f32(), random_sampling(mut r).to_f32()]
+    if r.odds(2) { geo[2] = geo[1] }
+    put(mut geo, random_matrix(mut r, w))
+    s.grads.push(Grad { kind: 3, geo: move geo, stops: sk.Stops { colors: [] } })
+}
+fn random_paint(mut r: Rng) -> sk.Paint {
+    let p = sk.Paint.fill(random_color(mut r))
+    if r.odds(4) { p.aa = 0 }
+    if r.odds(2) { return p }
+    p.style = if r.odds(8) { 2 } else { 1 }
+    p.width = if r.odds(4) { 0.0 } else if r.odds(3) { r.unit() } else { r.coord(0.5, 12.0) }
+    p.cap = r.below(3).to_i32()
+    p.join = if r.odds(2) { 0 } else { r.below(3).to_i32() }
+    if r.odds(4) { p.miter = r.span(0.5, 12.0) }
+    if r.odds(5) {
+        p.dash_on = r.coord(0.0, 20.0)
+        p.dash_off = if r.odds(2) { p.dash_on } else { r.coord(0.5, 20.0) }
+        if r.odds(2) { p.dash_phase = r.span(-50.0, 50.0) }
+    }
+    p
+}
+fn random_draw(mut r: Rng, w: f32, h: f32, kind: u32) -> Op {
+    let p = random_paint(mut r)
+    random_draw_with(mut r, w, h, kind, p)
+}
+fn random_draw_with(mut r: Rng, w: f32, h: f32, kind: u32, paint: sk.Paint) -> Op {
+    let p = paint
+    let size = if r.odds(2) { r.span(2.0, 40.0) } else { r.span(20.0, 1.5 * w) }
+    let x = r.coord(-0.3 * w, w)
+    let y = r.coord(-0.3 * h, h)
+    let rw = if r.odds(12) { 0.0 } else { r.coord(0.1, size) }
+    let rh = if r.odds(12) { 0.0 } else { r.coord(0.1, size) }
+    let v: Vec<f32> = []
+    if kind == 0 || kind == 3 { put(mut v, [x, y, rw, rh]) }
+    if kind == 1 || kind == 2 { put(mut v, random_rrect(mut r, x, y, rw, rh)) }
+    if kind == 2 {
+        let i = if r.odds(10) { -1.0f32 } else { r.span(0.0, 0.6) * rw }
+        let j = r.span(0.0, 0.6) * rh
+        put(mut v, random_rrect(mut r, x + i * 0.5, y + j * 0.5, rw - i, rh - j))
+    }
+    if kind == 4 { put(mut v, [x, y, r.coord(-1.0, 0.5 * size)]) }
+    if kind == 5 {
+        let k = r.below(3)
+        put(mut v, [x, y, if k == 0 { x } else { x + r.span(-size, size) }, if k == 1 { y } else { y + r.span(-size, size) }])
+    }
+    if kind == 6 {
+        // Dots are strokes whatever the style says
+        p.style = r.below(3).to_i32()
+        for i in 0..(1 + r.below(40)) { put(mut v, [x + r.coord(-size, size), y + r.coord(-size, size)]) }
+    }
+    .Draw(kind, move v, p)
+}
+/// `soft` 0 is without antialiasing, 1 with, 2 either.
+fn random_clip(mut r: Rng, w: f32, h: f32, arcs: bool, soft: u32) -> Op {
+    let aa = if soft == 2 { r.odds(2) } else { soft == 1 }
+    let diff = r.odds(3)
+    let k = r.below(4)
+    let x = r.coord(-0.2 * w, 0.6 * w)
+    let y = r.coord(-0.2 * h, 0.6 * h)
+    let cw = r.coord(1.0, w)
+    let ch = r.coord(1.0, h)
+    if k == 0 { return .ClipRect([x, y, cw, ch], diff, aa) }
+    if k == 1 { return .ClipRRect(random_rrect(mut r, x, y, cw, ch), diff, aa) }
+    .ClipPath(random_shape(mut r, w, h, arcs), diff, aa)
+}
+/// One drawing of any kind.
+fn random_any(mut r: Rng, mut s: Scene, w: f32, h: f32, arcs: bool) {
+    let p = random_paint(mut r)
+    if r.odds(6) { p.blur = r.span(0.2, 12.0) }
+    if r.odds(5) { p.blend = r.below(29).to_i32() }
+    if r.odds(8) { p.dither = 1 }
+    if r.odds(8) {
+        random_dye(mut r, mut s)
+        s.dyed.push((s.ops.len(), s.dyes.len() - 1))
+    }
+    let k = r.below(10)
+    if k == 0 {
+        s.ops.push(.Flood(p))
+    } else if k == 1 {
+        let o = random_image(mut r, mut s, w, h, p)
+        s.ops.push(move o)
+        return
+    } else if k < 5 { s.ops.push(.Path(random_shape(mut r, w, h, arcs), p)) } else { s.ops.push(random_draw_with(mut r, w, h, r.below(7).to_u32(), p)) }
+    if r.odds(3) {
+        if r.odds(2) { random_tiles(mut r, mut s, w) } else { s.grads.push(random_grad(mut r, "grad", w, h)) }
+        s.inks.push((s.ops.len() - 1, s.grads.len() - 1))
+    }
+}
+pub fn make(feature: str, seed: u64) -> Option<Scene> {
+    let r = Rng { s: seed }
+    let w: i32 = 20 + r.below(200).to_i32()
+    let h: i32 = 20 + r.below(200).to_i32()
+    let s = Scene { w, h, ops: [], skip: [] }
+    if !r.odds(3) { s.ops.push(.Clear(random_color(mut r))) }
+    let arcs = !feature.ends_with("-")
+    let what = feature.replace("-", "")
+    if what == "plain" || what.starts_with("clip") {
+        // `clip0` and `clip1` clip without and with antialiasing only
+        let soft: u32 = if what == "clip0" { 0 } else if what == "clip1" { 1 } else { 2 }
+        let depth: u32 = 0
+        for i in 0..(2 + r.below(6)) {
+            if r.odds(3) { s.ops.push(.Concat(random_matrix(mut r, w.to_f32()))) }
+            if what != "plain" {
+                if r.odds(3) {
+                    s.ops.push(.Save)
+                    depth += 1
+                } else if depth > 0 && r.odds(3) {
+                    s.ops.push(.Restore)
+                    depth -= 1
+                }
+                if !r.odds(3) { s.ops.push(random_clip(mut r, w.to_f32(), h.to_f32(), arcs, soft)) }
+                if r.odds(12) { s.ops.push(.Clear(random_color(mut r))) }
+            }
+            let sh = random_shape(mut r, w.to_f32(), h.to_f32(), arcs)
+            let p = sk.Paint.fill(random_color(mut r))
+            if what != "plain" && r.odds(3) { p = sk.Paint.stroke(p.color, if r.odds(2) { 0.0 } else { r.span(0.3, 8.0) }) }
+            if what == "plain" || r.odds(4) { p.aa = 0 }
+            s.ops.push(.Path(move sh, p))
+        }
+    } else if what == "shape" || what == "shapes" || is_draw(what) {
+        // `shapes` adds clips; one of the names draws only that
+        let only: u32 = 7
+        for i in 0..7u32 { if DRAWS[i.to_u64()] == what { only = i } }
+        for i in 0..(1 + r.below(6)) {
+            if r.odds(3) { s.ops.push(.Concat(random_matrix(mut r, w.to_f32()))) }
+            if what == "shapes" && r.odds(3) { s.ops.push(random_clip(mut r, w.to_f32(), h.to_f32(), arcs, 2)) }
+            s.ops.push(random_draw(mut r, w.to_f32(), h.to_f32(), if only < 7 { only } else { r.below(7).to_u32() }))
+        }
+    } else if what == "blend" || what == "linear" || what == "linears" || what == "radial" || what == "conical" || what == "sweep" || what == "grad" || what == "dither" || what == "inks" {
+        // `inks` is everything at once, with shapes and clips
+        let some = what == "blend" || what == "inks"
+        for i in 0..(1 + r.below(3)) {
+            if r.odds(3) { s.ops.push(.Concat(random_matrix(mut r, w.to_f32()))) }
+            if some && r.odds(3) { s.ops.push(random_clip(mut r, w.to_f32(), h.to_f32(), arcs, 2)) }
+            let p = if some { random_paint(mut r) } else { sk.Paint.fill(random_color(mut r)) }
+            if some { p.blend = r.below(29).to_i32() }
+            let inked = false
+            if what != "blend" && !(what == "inks" && r.odds(4)) {
+                s.grads.push(random_grad(mut r, what, w.to_f32(), h.to_f32()))
+                inked = true
+            }
+            if what == "dither" || (some && r.odds(4)) { p.dither = 1 }
+            if some && r.odds(2) { s.ops.push(random_draw_with(mut r, w.to_f32(), h.to_f32(), r.below(7).to_u32(), p)) } else if r.odds(3) {
+                s.ops.push(.Path(random_shape(mut r, w.to_f32(), h.to_f32(), arcs), p))
+            } else { s.ops.push(.Draw(0, [r.coord(-50.0, 20.0), r.coord(-50.0, 20.0), 250.0, 250.0], p)) }
+            if inked { s.inks.push((s.ops.len() - 1, s.grads.len() - 1)) }
+        }
+    } else if what == "image" || what == "nine" || what == "tiles" || what == "pics" || what == "dyes" {
+        // The first three alone; `pics` in everything
+        for i in 0..(1 + r.below(3)) {
+            if r.odds(2) { s.ops.push(.Concat(random_matrix(mut r, w.to_f32()))) }
+            // `dyes` is `pics` with colour filters
+            let some = what == "pics" || what == "dyes"
+            if some && r.odds(3) { s.ops.push(random_clip(mut r, w.to_f32(), h.to_f32(), arcs, 2)) }
+            let p = random_paint(mut r)
+            if r.odds(2) { p.color.a = 1.0 }
+            if some && r.odds(2) { p.blend = r.below(29).to_i32() }
+            if some && r.odds(5) { p.dither = 1 }
+            if what == "dyes" {
+                random_dye(mut r, mut s)
+                s.dyed.push((s.ops.len(), s.dyes.len() - 1))
+                if r.odds(4) {
+                    if r.odds(3) { p.blur = r.span(0.2, 10.0) }
+                    s.ops.push(random_draw_with(mut r, w.to_f32(), h.to_f32(), r.below(7).to_u32(), p))
+                    if r.odds(2) {
+                        s.grads.push(random_grad(mut r, "grad", w.to_f32(), h.to_f32()))
+                        s.inks.push((s.ops.len() - 1, s.grads.len() - 1))
+                    }
+                    continue
+                }
+            }
+            let k = r.below(3)
+            if what == "image" || (some && k == 0) {
+                let o = random_image(mut r, mut s, w.to_f32(), h.to_f32(), p)
+                s.ops.push(move o)
+            } else if what == "nine" || (some && k == 1 && r.odds(2)) {
+                let o = random_nine(mut r, mut s, w.to_f32(), h.to_f32(), p)
+                s.ops.push(move o)
+            } else {
+                random_tiles(mut r, mut s, w.to_f32())
+                if r.odds(2) { s.ops.push(.Draw(0, [r.coord(-50.0, 20.0), r.coord(-50.0, 20.0), 250.0, 250.0], p)) } else {
+                    s.ops.push(random_draw_with(mut r, w.to_f32(), h.to_f32(), r.below(7).to_u32(), p))
+                }
+                s.inks.push((s.ops.len() - 1, s.grads.len() - 1))
+            }
+        }
+    } else if what == "layers" {
+        let depth: u32 = 0
+        for i in 0..(3 + r.below(8)) {
+            if r.odds(3) { s.ops.push(.Concat(random_matrix(mut r, w.to_f32()))) }
+            if r.odds(4) { s.ops.push(random_clip(mut r, w.to_f32(), h.to_f32(), arcs, 2)) }
+            let k = r.below(8)
+            if k < 3 {
+                let p = random_paint(mut r)
+                if r.odds(2) { p.blend = r.below(29).to_i32() }
+                if r.odds(3) { p.color.a = 1.0 }
+                let b: Vec<f32> = if r.odds(2) { [] } else { [r.coord(-50.0, 100.0), r.coord(-50.0, 100.0), r.coord(0.0, 200.0), r.coord(0.0, 200.0)] }
+                s.ops.push(.Layer(move b, p))
+                if r.odds(4) {
+                    random_dye(mut r, mut s)
+                    s.dyed.push((s.ops.len() - 1, s.dyes.len() - 1))
+                }
+                depth += 1
+            } else if k == 3 {
+                s.ops.push(.Save)
+                depth += 1
+            }
+            random_any(mut r, mut s, w.to_f32(), h.to_f32(), arcs)
+            if depth > 0 && r.odds(3) {
+                s.ops.push(.Restore)
+                depth -= 1
+            }
+        }
+        for i in 0..depth { s.ops.push(.Restore) }
+    } else if what.starts_with("blur") {
+        // `blurrect` and `blurround` take the short ways, `blurpath` the long one, `blur` all with
+        // clips, blend modes, gradients and pictures
+        for i in 0..(1 + r.below(3)) {
+            if r.odds(2) { s.ops.push(.Concat(random_matrix(mut r, w.to_f32()))) }
+            let all = what == "blur"
+            if all && r.odds(3) { s.ops.push(random_clip(mut r, w.to_f32(), h.to_f32(), arcs, 2)) }
+            let p = random_paint(mut r)
+            p.blur = if r.odds(3) { r.span(0.05, 2.2) } else if r.odds(12) { r.span(20.0, 200.0) } else { r.span(1.0, 25.0) }
+            if what == "blurrect" || what == "blurround" { p = sk.Paint { color: p.color, blur: p.blur } }
+            if all && r.odds(3) { p.blend = r.below(29).to_i32() }
+            if all && r.odds(5) { p.dither = 1 }
+            let kind: u32 = if what == "blurrect" { 0 } else if what == "blurround" { 1 } else { r.below(8).to_u32() }
+            if all && r.odds(8) {
+                let o = random_image(mut r, mut s, w.to_f32(), h.to_f32(), p)
+                s.ops.push(move o)
+                continue
+            }
+            if kind == 7 { s.ops.push(.Path(random_shape(mut r, w.to_f32(), h.to_f32(), arcs), p)) } else {
+                s.ops.push(random_draw_with(mut r, w.to_f32(), h.to_f32(), kind, p))
+            }
+            if all && r.odds(4) {
+                random_tiles(mut r, mut s, w.to_f32())
+                s.inks.push((s.ops.len() - 1, s.grads.len() - 1))
+            }
+        }
+    } else if what == "fill" {
+        for i in 0..(1 + r.below(4)) {
+            if r.odds(2) { s.ops.push(.Concat(random_matrix(mut r, w.to_f32()))) }
+            let sh = random_shape(mut r, w.to_f32(), h.to_f32(), arcs)
+            s.ops.push(.Path(move sh, sk.Paint.fill(random_color(mut r))))
+        }
+    } else if what == "oneline" || what == "twolines" {
+        // On a small canvas, so that most of it is clipped
+        let c: Vec<f32> = []
+        put(mut c, [0.0, r.coord(-5.0, 30.0), r.coord(-5.0, 30.0), 1.0, r.coord(-5.0, 30.0), r.coord(-5.0, 30.0)])
+        if what == "twolines" { put(mut c, [1.0, r.coord(-5.0, 30.0), r.coord(-5.0, 30.0)]) }
+        s.ops.push(.Path(Shape { code: move c }, sk.Paint.stroke(random_color(mut r), if r.odds(2) { 0.0 } else { r.unit() })))
+    } else if what.starts_with("dashrect") {
+        // Inside the canvas
+        let p = sk.Paint.stroke(sk.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }, 1.0 + r.below(9).to_f32())
+        p.cap = r.below(3).to_i32()
+        p.join = r.below(3).to_i32()
+        p.dash_on = r.coord(1.0, 20.0)
+        p.dash_off = r.coord(1.0, 20.0)
+        let code: Vec<f32> = [5.0, r.span(-30.0, 140.0), r.span(-30.0, 140.0), r.span(1.0, 40.0), r.span(1.0, 40.0)]
+        s.w = 140
+        s.h = 140
+        if feature.contains("x") {
+            let x = code[1]
+            let y = code[2]
+            let x1 = x + code[3]
+            let y1 = y + code[4]
+            code = [0.0, x, y, 1.0, x1, y, 1.0, x1, y1, 1.0, x, y1, 1.0, x, y]
+            if feature.contains("xx") { code[13] = x + 0.001 }
+        }
+        s.ops.push(.Path(Shape { code: move code }, p))
+    } else if what == "stroke" || what == "dash" || what == "dashes" || what == "hair" {
+        for i in 0..(1 + r.below(3)) {
+            if r.odds(2) { s.ops.push(.Concat(random_matrix(mut r, w.to_f32()))) }
+            let sh = random_shape(mut r, w.to_f32(), h.to_f32(), arcs)
+            let p = sk.Paint.stroke(random_color(mut r), if what == "hair" { if r.odds(2) { 0.0 } else { r.unit() } } else { r.coord(0.5, if r.odds(3) { 40.0 } else { 9.0 }) })
+            if r.odds(8) { p.style = 2 }
+            p.cap = r.below(3).to_i32()
+            p.join = r.below(3).to_i32()
+            if r.odds(2) { p.miter = r.span(0.5, 12.0) }
+            if what == "dash" {
+                p.dash_on = r.coord(0.0, 20.0)
+                p.dash_off = r.coord(0.5, 20.0)
+                if r.odds(2) { p.dash_phase = r.span(-50.0, 50.0) }
+            }
+            if what == "dashes" {
+                if s.pattern.is_empty() { for _ in 0..(if r.odds(9) { 3 } else { 2 * (1 + r.below(4)) }) { s.pattern.push(r.coord(0.0, 20.0)) } }
+                p.dash_on = -1.0
+                if r.odds(2) { p.dash_phase = r.span(-90.0, 90.0) }
+            }
+            s.ops.push(.Path(move sh, p))
+        }
+    } else { return .None }
+    .Some(move s)
+}

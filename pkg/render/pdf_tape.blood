@@ -1,0 +1,416 @@
+/// PDFs without Skia's writer: recorded pages are read as plain numbers (`sk.Tape`) and drawn again
+/// with `pdfw`. Skia still makes the pixels of what no page description has words for.
+namespace render
+
+/// How many px an em of a colour glyph gets, by the size it is used at.
+priv const PICTURE_SIZES: [i32; 3] = [64, 160, 320]
+priv const MAX_RASTER_SIDE: f32 = 8000.0
+
+priv struct Writer {
+    c: pdfw.Canvas
+    dpi: f32
+    /// JPEG quality of opaque images; above 100 for none.
+    quality: i32
+    images: Map<(u32, bool), pdfw.Image>
+    /// Whether each open layer is part of a luminance mask.
+    masks: Vec<bool>
+    /// By face and size of its pictures.
+    faces: Map<(u64, i32), pdfw.Face>
+    /// By what tells font files apart.
+    files: Map<u64, pdfw.FontFile>
+}
+priv struct Reader {
+    w: Vec<u32>
+    at: u64
+    tape: sk.Tape
+    tiles: Vec<pdfw.Shader>
+}
+
+/// Gives the file to `take` in parts, as they are done. False when `wanted` turned false before a page
+/// or `take` wants no more.
+priv fn write_pdf_own(pages: [PdfPage], title: str, quality: i32, wanted: () -> bool, take: |[u8]| -> bool) -> bool needs { sk.Lib } {
+    let w = Writer { c: pdfw.Canvas.new(title, PDF_CREATOR, PDF_RASTER_DPI), dpi: PDF_RASTER_DPI, quality, images: Map.new(), masks: [], faces: Map.new(), files: Map.new() }
+    for p in pages {
+        if !wanted() { return false }
+        let (width, height) = (p.viewport[0].to_f32(), p.viewport[1].to_f32())
+        w.c.page(width * PDF_POINTS_PER_CSS_PX, height * PDF_POINTS_PER_CSS_PX)
+        let tape = p.picture.tape(width, height)
+        let r = Reader { w: tape.words(), at: 0, tape, tiles: [] }
+        play(mut w, mut r, gfx.Matrix.scale(PDF_POINTS_PER_CSS_PX, PDF_POINTS_PER_CSS_PX))
+        w.c.end_page()
+        tape.free()
+        if !take(w.c.drain()) { return false }
+    }
+    if !wanted() { return false }
+    let Writer { c, .. } = move w
+    take(c.finish())
+}
+
+@inline
+fn Reader.u(mut r: Reader) -> u32 {
+    r.at += 1
+    r.w[r.at - 1]
+}
+@inline
+fn Reader.f(mut r: Reader) -> f32 { std.f32.from_bits(r.u()) }
+fn Reader.matrix(mut r: Reader) -> gfx.Matrix {
+    let v: [f32; 6] = [0.0; 6]
+    for i in 0..6u64 { v[i] = r.f() }
+    gfx.Matrix.css(v)
+}
+fn Reader.rect(mut r: Reader) -> gfx.Rect {
+    let (l, t, x, b) = (r.f(), r.f(), r.f(), r.f())
+    gfx.Rect { l, t, r: x, b }
+}
+fn Reader.rrect(mut r: Reader) -> [f32; 12] {
+    let v: [f32; 12] = [0.0; 12]
+    for i in 0..12u64 { v[i] = r.f() }
+    v
+}
+fn Reader.path(mut r: Reader) -> gfx.Path {
+    let p = gfx.Path.new()
+    p.set_even_odd(r.u() != 0)
+    let n = r.u().to_u64()
+    let end = r.at + n
+    while r.at < end {
+        let v = r.u()
+        if v == 0 { let (x, y) = (r.f(), r.f()); p.move_to(x, y) }
+        if v == 1 { let (x, y) = (r.f(), r.f()); p.line_to(x, y) }
+        if v == 2 { let (a, b, x, y) = (r.f(), r.f(), r.f(), r.f()); p.quad_to(a, b, x, y) }
+        if v == 3 { let (a, b, x, y, w) = (r.f(), r.f(), r.f(), r.f(), r.f()); p.conic_to(a, b, x, y, w) }
+        if v == 4 { let (a, b, c, d, x, y) = (r.f(), r.f(), r.f(), r.f(), r.f(), r.f()); p.cubic_to(a, b, c, d, x, y) }
+        if v == 5 { p.close() }
+    }
+    p
+}
+fn Reader.text(mut r: Reader, bytes: u64) -> str {
+    let raw: Vec<u8> = Vec.with_capacity(bytes)
+    let from = r.at
+    r.at += (bytes + 3) / 4
+    for i in 0..bytes { raw.push(((r.w[from + i / 4] >> ((i % 4) * 8).to_u32()) & 255).to_u8()) }
+    raw.into_str() ?? ""
+}
+
+priv fn read_paint(mut w: Writer, mut r: Reader) -> pdfw.Paint needs { sk.Lib } {
+    let color = pdfw.Color { r: r.f(), g: r.f(), b: r.f(), a: r.f() }
+    let p = pdfw.Paint { color, style: r.u().to_i32(), width: r.f(), miter: r.f(), cap: r.u().to_i32(), join: r.u().to_i32(), blend: r.u().to_i32(), blur: r.f() }
+    let n = r.u()
+    if n > 0 {
+        let v: Vec<f32> = []
+        for _ in 0..n { v.push(r.f()) }
+        let phase = r.f()
+        p.dash = w.c.dash(v, phase)
+    }
+    let kind = r.u()
+    if kind == 1 {
+        let m = r.matrix()
+        let (tile, pre, space, hue) = (r.u().to_i32(), r.u() != 0, r.u().to_i32(), r.u().to_i32())
+        let shape = r.u()
+        let g: [f32; 6] = [0.0; 6]
+        for i in 0..6u64 { g[i] = r.f() }
+        let s = pdfw.Stops { colors: [], tile, premultiplied: pre, space, hue, matrix: m }
+        for _ in 0..r.u() {
+            s.positions.push(r.f())
+            s.colors.push(pdfw.Color { r: r.f(), g: r.f(), b: r.f(), a: r.f() })
+        }
+        p.shader = if shape == 0 { w.c.linear(g[0], g[1], g[2], g[3], s) } else if shape == 1 { w.c.radial(g[0], g[1], g[2], g[3], g[4], g[5], s) } else { w.c.sweep(g[0], g[1], g[2], g[3], s) }
+        // No gradient, no paint.
+        if p.shader.is_none() { p.color.a = 0.0 }
+    } else if kind == 2 {
+        let image = take_image(mut w, r.tape.image(r.u()))
+        let (tx, ty, sampling) = (r.u().to_i32(), r.u().to_i32(), r.u().to_i32())
+        let m = r.matrix()
+        p.shader = w.c.image_shader(image, tx, ty, sampling, m)
+        if p.shader.is_none() { p.color.a = 0.0 }
+    } else if kind == 3 {
+        let i = r.u().to_u64()
+        p.shader = if i < r.tiles.len() { r.tiles[i] } else { pdfw.NO_SHADER }
+        if p.shader.is_none() { p.color.a = 0.0 }
+    }
+    p
+}
+
+/// Photos stay the files they are; other opaque images become JPEGs if the export asks for them.
+priv fn take_image(mut w: Writer, i: sk.Image) -> pdfw.Image needs { sk.Lib } {
+    if i.is_none() { return pdfw.NO_IMAGE }
+    let gray = w.masks.len() > 0 && w.masks[w.masks.len() - 1]
+    let id = (i.id(), gray)
+    if w.images.lookup(id) is .Some(have) { return have }
+    let made = pdfw.NO_IMAGE
+    if !gray { if i.jpeg() is .Some(file) { made = w.c.jpeg(file) } }
+    if made.is_none() {
+        let (x, y) = (i.width(), i.height())
+        let px = i.pixels(0, 0, x, y)
+        if px.len() > 0 {
+            if gray { to_luminance(mut px) }
+            if w.quality <= 100 && is_opaque(px) && x < 65500 && y < 65500 { if sk.jpeg_encode(x, y, false, px, w.quality, 0) is .Some(file) { made = w.c.jpeg(file) } }
+            if made.is_none() { made = w.c.pixels(x.to_u32(), y.to_u32(), px, w.quality <= 100 || !is_opaque(px)) }
+        }
+    }
+    w.images.insert(id, made)
+    made
+}
+
+/// Inside a luminance mask an image is as gray as its colours are bright.
+priv fn to_luminance(mut px: Vec<u8>) {
+    let i: u64 = 0
+    while i + 3 < px.len() {
+        let v = (px[i].to_f32() * 0.2126 + px[i + 1].to_f32() * 0.7152 + px[i + 2].to_f32() * 0.0722 + 0.5).to_u8()
+        px[i] = v
+        px[i + 1] = v
+        px[i + 2] = v
+        i += 4
+    }
+}
+
+/// Draws part of the page as pixels; `base` takes its px to points.
+priv fn rastered(mut w: Writer, base: gfx.Matrix, box: gfx.Rect, tape: sk.Tape, i: u32, opaque: bool) -> Option<(pdfw.Image, gfx.Rect)> needs { sk.Lib } {
+    let k = w.dpi / 72.0 * base.sx
+    k = std.f32.min(k, MAX_RASTER_SIDE / std.f32.max(box.width(), box.height()))
+    let l = std.f32.floor(box.l * k)
+    let t = std.f32.floor(box.t * k)
+    let (width, height) = (std.f32.ceil(box.r * k) - l, std.f32.ceil(box.b * k) - t)
+    if !(width >= 1.0 && height >= 1.0) { return .None }
+    let s = sk.Surface.raster(width.to_i32(), height.to_i32(), text_contrast(), text_gamma())
+    if s.is_none() { return .None }
+    let c = s.canvas()
+    c.translate(-l, -t)
+    c.scale(k, k)
+    if opaque { tape.draw_backdrop(i, c) } else { c.draw_picture(tape.picture(i)) }
+    let shot = s.snapshot()
+    s.free()
+    let px = shot.pixels(0, 0, width.to_i32(), height.to_i32())
+    shot.free()
+    if px.is_empty() { return .None }
+    let made = pdfw.NO_IMAGE
+    if opaque && w.quality <= 100 { if sk.jpeg_encode(width.to_i32(), height.to_i32(), false, px, w.quality, 0) is .Some(file) { made = w.c.jpeg(file) } }
+    if made.is_none() { made = w.c.pixels(width.to_u32(), height.to_u32(), px, true) }
+    .Some((made, gfx.Rect { l: l / k, t: t / k, r: (l + width) / k, b: (t + height) / k }))
+}
+
+priv fn play(mut w: Writer, mut r: Reader, page: gfx.Matrix) needs { sk.Lib } {
+    // The matrix a picture starts from: the page's, or a tile's.
+    let bases: Vec<gfx.Matrix> = [page]
+    w.c.set_matrix(page)
+    while r.at + 1 < r.w.len() {
+        let op = r.u()
+        let n = r.u().to_u64()
+        let end = r.at + n
+        if end > r.w.len() { return }
+        let base = bases[bases.len() - 1]
+        if op == sk.T_SAVE {
+            let _ = w.c.save()
+            w.masks.push(w.masks.len() > 0 && w.masks[w.masks.len() - 1])
+        }
+        if op == sk.T_RESTORE {
+            w.c.restore()
+            if w.masks.len() > 0 { w.masks.truncate(w.masks.len() - 1) }
+        }
+        if op == sk.T_MATRIX { w.c.set_matrix(base.concat(r.matrix())) }
+        if op == sk.T_CLIP {
+            let (out, flat) = (r.u() != 0, r.u() != 0)
+            let p = r.path()
+            let was = w.c.matrix()
+            if flat { w.c.set_matrix(base) }
+            if out { w.c.clip_out_path(p) } else { w.c.clip_path(p) }
+            w.c.set_matrix(was)
+        }
+        if op == sk.T_LAYER {
+            // The save before it is the layer's own.
+            w.c.restore()
+            let bounded = r.u() != 0
+            let b = r.rect()
+            let p = pdfw.Paint { blend: 3, ..pdfw.Paint.alpha(r.f()) }
+            p.blend = r.u().to_i32()
+            if r.u() != 0 {
+                p.color_filter = .Luma
+                w.masks[w.masks.len() - 1] = true
+            }
+            if bounded { w.c.save_layer_in(b.l, b.t, b.width(), b.height(), p) } else { w.c.save_layer(p) }
+        }
+        if op == sk.T_PAINT { let p = read_paint(mut w, mut r); w.c.draw_paint(p) }
+        if op == sk.T_RECT { let p = read_paint(mut w, mut r); let b = r.rect(); w.c.draw_rect(b.l, b.t, b.width(), b.height(), p) }
+        if op == sk.T_RRECT { let p = read_paint(mut w, mut r); let b = r.rrect(); w.c.draw_rrect(b, p) }
+        if op == sk.T_DRRECT { let p = read_paint(mut w, mut r); let o = r.rrect(); let i = r.rrect(); w.c.draw_drrect(o, i, p) }
+        if op == sk.T_PATH { let p = read_paint(mut w, mut r); let s = r.path(); w.c.draw_path(s, p) }
+        if op == sk.T_IMAGE {
+            let i = take_image(mut w, r.tape.image(r.u()))
+            let (src, dst, sampling) = (r.rect(), r.rect(), r.u().to_i32())
+            let p = pdfw.Paint.alpha(r.f())
+            p.blend = r.u().to_i32()
+            w.c.draw_image(i, src, dst, sampling, p)
+        }
+        if op == sk.T_GLYPHS { play_glyphs(mut w, mut r) }
+        if op == sk.T_URL {
+            let flat = r.u() != 0
+            let b = r.rect()
+            let bytes = r.u().to_u64()
+            let url = r.text(bytes)
+            let was = w.c.matrix()
+            if flat { w.c.set_matrix(base) }
+            w.c.annotate_url(b.l, b.t, b.width(), b.height(), url)
+            w.c.set_matrix(was)
+        }
+        if op == sk.T_RASTER || op == sk.T_BACKDROP {
+            let i = r.u()
+            let box = r.rect()
+            let p = pdfw.Paint.alpha(1.0)
+            if op == sk.T_RASTER { p.blend = r.u().to_i32() }
+            let tape = r.tape
+            let was = w.c.matrix()
+            w.c.set_matrix(base)
+            let seen = box.intersect(w.c.clip_bounds()) ?? gfx.Rect { l: 0.0, t: 0.0, r: 0.0, b: 0.0 }
+            if rastered(mut w, base, seen, tape, i, op == sk.T_BACKDROP) is .Some((image, at)) {
+                let (x, y) = w.c.image_size(image)
+                w.c.draw_image(image, gfx.Rect { l: 0.0, t: 0.0, r: x.to_f32(), b: y.to_f32() }, at, pdfw.LINEAR, p)
+            }
+            w.c.set_matrix(was)
+        }
+        if op == sk.T_TILE {
+            let (x, y) = (r.f(), r.f())
+            w.c.begin_tile(x, y)
+            bases.push(gfx.IDENTITY)
+        }
+        if op == sk.T_TILE_END {
+            let m = r.matrix()
+            if bases.len() > 1 { bases.truncate(bases.len() - 1) }
+            r.tiles.push(w.c.end_tile(m))
+        }
+        r.at = end
+    }
+}
+
+priv fn play_glyphs(mut w: Writer, mut r: Reader) needs { sk.Lib } {
+    let p = read_paint(mut w, mut r)
+    let (low, high) = (r.u().to_u64(), r.u().to_u64())
+    let face = sk.Face.of_key(high << 32 | low)
+    let (size, scale_x, skew_x, flags) = (r.f(), r.f(), r.f(), r.u())
+    let bold = flags & 1 != 0
+    if flags & 2 != 0 { p = pdfw.Paint { style: pdfw.HIDDEN, ..pdfw.Paint.fill(pdfw.BLACK) } }
+    let (x, y) = (r.f(), r.f())
+    let n = r.u().to_u64()
+    let ids: Vec<u16> = Vec.with_capacity(n)
+    for _ in 0..n { ids.push((r.u() & 0xffff).to_u16()) }
+    let xy: Vec<f32> = Vec.with_capacity(n * 2)
+    for _ in 0..(n * 2) { xy.push(r.f()) }
+    let bytes = r.u().to_u64()
+    let shown = size * std.f32.hypot(w.c.matrix().sx, w.c.matrix().ky) / 72.0 * w.dpi
+    let (made, px) = take_face(mut w, face, shown)
+    for g in w.c.missing(made, ids) { draw_glyph(mut w, face, made, px, g) }
+    if bytes > 0 {
+        let at: Vec<u32> = Vec.with_capacity(n)
+        for _ in 0..n { at.push(r.u()) }
+        w.c.glyph_text(r.text(bytes), at)
+    }
+    w.c.draw_glyphs(ids, xy, x, y, pdfw.Font { face: made, size, scale_x, skew_x, embolden: bold }, p)
+}
+
+/// The document's own copy of a face; glyphs in colour are made for a size, which comes along.
+priv fn take_face(mut w: Writer, f: sk.Face, shown: f32) -> (pdfw.Face, i32) needs { sk.Lib } {
+    if w.faces.lookup((f.key(), 0)) is .Some(have) { return (have, 0) }
+    let px = PICTURE_SIZES[2]
+    for s in [PICTURE_SIZES[1], PICTURE_SIZES[0]] { if shown <= s.to_f32() { px = s } }
+    if w.faces.lookup((f.key(), px)) is .Some(have) { return (have, px) }
+    let file = take_file(mut w, f)
+    let colour = f.has_table("sbix") || f.has_table("CBDT") || f.has_table("COLR") || f.has_table("SVG ")
+    let name = f.postscript_name()
+    let made = if colour { w.c.add_picture_face(name, file) } else { w.c.add_face(name, file, f.position()) }
+    w.faces.insert((f.key(), if colour { px } else { 0 }), made)
+    (made, if colour { px } else { 0 })
+}
+/// The file a face is from, once for all sizes and weights of a variable font.
+priv fn take_file(mut w: Writer, f: sk.Face) -> pdfw.FontFile needs { sk.Lib } {
+    // The head table has a checksum of the whole file.
+    let mark = f.table(sk.tag("head"))
+    for t in FONT_TABLES { mark.push_u64(f.table_size(t)); mark.push(' ') }
+    let key = std.hash.xxh64(mark, 0)
+    if w.files.lookup(key) is .Some(have) { return have }
+    let tables: Vec<(u32, Vec<u8>)> = []
+    for t in FONT_TABLES { if f.has_table(t) { tables.push((sk.tag(t), f.table(sk.tag(t)))) } }
+    let .Some(font) = ot.Face.from_bytes(sfnt_of(tables), 0) else { return pdfw.NO_FONT_FILE }
+    let made = w.c.add_font(move font)
+    w.files.insert(key, made)
+    made
+}
+/// What writing a font takes. Pictures of glyphs, which can be a hundred megabytes, stay out.
+priv const FONT_TABLES: [str; 15] = ["head", "hhea", "maxp", "OS/2", "post", "cmap", "hmtx", "loca", "glyf", "CFF ", "CFF2", "fvar", "avar", "gvar", "HVAR"]
+@overflow(wrap)
+priv fn sfnt_of(tables: [(u32, Vec<u8>)]) -> Vec<u8> {
+    let o: Vec<u8> = []
+    word(mut o, 0x00010000)
+    word(mut o, tables.len().to_u32() << 16)
+    word(mut o, 0)
+    let at = 12 + tables.len() * 16
+    for (tag, body) in tables {
+        word(mut o, tag)
+        word(mut o, 0)
+        word(mut o, at.to_u32())
+        word(mut o, body.len().to_u32())
+        at += (body.len() + 3) / 4 * 4
+    }
+    for (_, body) in tables {
+        o.append_copy(body)
+        while o.len() % 4 != 0 { o.push(0) }
+    }
+    o
+}
+
+@overflow(wrap)
+priv fn word(mut o: Vec<u8>, v: u32) { for i in 0..4u32 { o.push((v >> (24 - i * 8)).to_u8()) } }
+
+/// Gives the document a glyph it cannot make: its outline, or a picture of it.
+priv fn draw_glyph(mut w: Writer, face: sk.Face, made: pdfw.Face, px: i32, id: u16) needs { sk.Lib } {
+    let em: f32 = 1000.0
+    let f = sk.Font { face, size: em }
+    let ids: [u16; 1] = [id]
+    let width = f.widths(ids)[0] / em
+    let mark = sk.pool_begin()
+    defer sk.pool_end(mark)
+    if px > 0 {
+        let k = px.to_f32()
+        let small = sk.Font { face, size: k }
+        let b = small.bounds(ids)[0]
+        let (l, t) = (std.f32.floor(b.x) - 1.0, std.f32.floor(b.y) - 1.0)
+        let (wide, tall) = (std.f32.ceil(b.x + b.w) + 1.0 - l, std.f32.ceil(b.y + b.h) + 1.0 - t)
+        if b.w > 0.0 && b.h > 0.0 && wide < 4000.0 && tall < 4000.0 {
+            let s = sk.Surface.raster(wide.to_i32(), tall.to_i32(), text_contrast(), text_gamma())
+            if !s.is_none() {
+                let xy: [f32; 2] = [0.0, 0.0]
+                s.canvas().draw_glyphs(ids, xy, -l, -t, small, sk.Paint.fill(sk.BLACK))
+                let shot = s.snapshot()
+                s.free()
+                let bytes = shot.pixels(0, 0, wide.to_i32(), tall.to_i32())
+                shot.free()
+                // Black all over: a plain glyph, which is better as a shape.
+                if !only_black(bytes) {
+                    let image = w.c.pixels(wide.to_u32(), tall.to_u32(), bytes, true)
+                    w.c.set_glyph_picture(made, id, image, gfx.Rect { l: l / k, t: t / k, r: (l + wide) / k, b: (t + tall) / k }, width)
+                    return
+                }
+            }
+        }
+    }
+    let p = gfx.Path.new()
+    let d = f.glyph_path(id).dump()
+    let i: u64 = 0
+    while i < d.len() {
+        let v = d[i].to_i32()
+        let n: u64 = if v == 0 || v == 1 { 2 } else if v == 2 { 4 } else if v == 3 { 6 } else { 0 }
+        if i + n >= d.len() { break }
+        if v == 0 { p.move_to(d[i + 1] / em, d[i + 2] / em) }
+        if v == 1 { p.line_to(d[i + 1] / em, d[i + 2] / em) }
+        if v == 2 { p.quad_to(d[i + 1] / em, d[i + 2] / em, d[i + 3] / em, d[i + 4] / em) }
+        if v == 3 { p.cubic_to(d[i + 1] / em, d[i + 2] / em, d[i + 3] / em, d[i + 4] / em, d[i + 5] / em, d[i + 6] / em) }
+        if v == 4 { p.close() }
+        i += n + 1
+    }
+    w.c.set_glyph_path(made, id, p, width)
+}
+priv fn only_black(px: [u8]) -> bool {
+    let i: u64 = 0
+    while i + 3 < px.len() {
+        if px[i] != 0 || px[i + 1] != 0 || px[i + 2] != 0 { return false }
+        i += 4
+    }
+    true
+}

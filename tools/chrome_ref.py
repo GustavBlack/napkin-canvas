@@ -31,17 +31,24 @@ def main():
             f"--user-data-dir={tmp}/profile", f"--window-size={o.W},{o.H}", "--virtual-time-budget=3000"]
     try:
         if o.png:
-            subprocess.run(base + [f"--screenshot={pathlib.Path(o.png).resolve()}", page.as_uri()],
-                           check=True, capture_output=True, timeout=90)
+            # Chrome can fail while shutting down, with the picture long written: only that counts.
+            png = pathlib.Path(o.png).resolve()
+            png.unlink(missing_ok=True)
+            r = subprocess.run(base + [f"--screenshot={png}", page.as_uri()], capture_output=True, text=True, timeout=90)
+            if not png.exists():
+                raise SystemExit(f"Chrome made no picture of {page}: {r.stderr[-500:]}")
         if o.boxes:
             src = page.read_text(encoding="utf-8")
             head = f'<base href="{html.escape(page.as_uri())}">'
-            m = re.search(r"<head[^>]*>", src, re.I)
+            # After the doctype, or the page would be in quirks mode.
+            m = re.search(r"<head[^>]*>", src, re.I) or re.match(r"\s*<!doctype[^>]*>", src, re.I)
             src = src[: m.end()] + head + src[m.end():] if m else head + src
             copy = tmp / "page.html"
             copy.write_text(src + SCRIPT, encoding="utf-8")
-            r = subprocess.run(base + ["--dump-dom", copy.as_uri()], check=True, capture_output=True, text=True, timeout=90)
+            r = subprocess.run(base + ["--dump-dom", copy.as_uri()], capture_output=True, text=True, timeout=90)
             m = re.search(r'<script type="application/json" id="__out">(.*?)</script>', r.stdout, re.S)
+            if not m:
+                raise SystemExit(f"Chrome gave no boxes for {page}: {r.stderr[-500:]}")
             boxes = [b for b in json.loads(m.group(1)) if not (b["tag"] == "base")]
             pathlib.Path(o.boxes).write_text(json.dumps(boxes, indent=0))
     finally:

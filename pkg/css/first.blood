@@ -1,0 +1,413 @@
+namespace css
+
+// `::first-letter` and `::first-line`: https://drafts.csswg.org/css-pseudo-4/#first-text-pseudos
+//
+// Both need the tree with its styles, since they inherit from the innermost inline box around the
+// text they are for. So this runs after the walk, over the elements whose rules were kept.
+
+/// The rules of one element or pseudo-element, to work out its style under another parent.
+priv struct Kept {
+    runs: Vec<Run>
+    target: Target
+}
+/// An element with rules for its first line or letter.
+priv struct Owner {
+    node: u32
+    line: Vec<Run>
+    letter: Vec<Run>
+}
+
+priv fn kept_key(node: u32, which: Pseudo) -> u64 {
+    node.to_u64() * 8 + pseudo_slot(which)
+}
+
+/// Which declarations may apply: https://drafts.csswg.org/css-pseudo-4/#first-line-styling
+priv fn applies_to(which: Pseudo, p: u16) -> bool {
+    if p <= P_FONT_VARIANT_POSITION || p == P_CUSTOM {
+        return p != P_DIRECTION
+    }
+    let both = match p {
+        P_TEXT_TRANSFORM | P_TEXT_SHADOW | P_VERTICAL_ALIGN | P_OPACITY => true
+        P_WEBKIT_TEXT_STROKE_WIDTH | P_WEBKIT_TEXT_STROKE_COLOR | P_WEBKIT_TEXT_FILL_COLOR => true
+        P_TEXT_EMPHASIS_STYLE | P_TEXT_EMPHASIS_COLOR | P_TEXT_EMPHASIS_POSITION | P_TEXT_UNDERLINE_POSITION | P_TEXT_DECORATION_INSET => true
+        P_FONT_SYNTHESIS_WEIGHT | P_FONT_SYNTHESIS_STYLE | P_FONT_SYNTHESIS_SMALL_CAPS | P_FONT_SIZE_ADJUST | P_FONT_PALETTE | P_FONT_VARIANT_EMOJI => true
+        P_TEXT_UNDERLINE_OFFSET | P_TEXT_DECORATION_SKIP_INK => true
+        _ => (p >= P_BACKGROUND_COLOR && p <= P_BACKGROUND_BLEND_MODE) || (p >= P_TEXT_DECORATION_LINE && p <= P_TEXT_DECORATION_THICKNESS)
+    }
+    both || (which == .FirstLetter && (p is P_FLOAT | P_BOX_SHADOW || (p >= P_MARGIN_TOP && p <= P_BORDER_END_START_RADIUS)))
+}
+
+/// Whether an element's lines are its own: it holds blocks or lines, and is not a flex or grid box.
+priv fn holds_lines(s: Style) -> bool {
+    match s.outside {
+        .Block | .ListItem | .TableCell | .TableCaption => s.inside is .Flow | .FlowRoot
+        .Inline => s.inside == .FlowRoot
+        _ => false
+    }
+}
+
+/// What comes first in a block.
+priv enum Lead {
+    /// Text at `from` of a text node, or of the generated content of a pseudo-element.
+    Text { node: u32, which: Pseudo, item: u32 }
+    /// Something with no first letter, or nothing at all.
+    Other
+}
+
+@derive(Copy)
+priv struct Place {
+    node: u32
+    /// 0 before its `::before`, 1 after everything in it.
+    stage: u8
+}
+
+priv fn step_over(t: dom.Tree, top: u32, at: u32) -> Place {
+    let n = t.nodes[at.to_u64()]
+    if n.next != dom.NONE { Place { node: n.next, stage: 0 } } else { Place { node: if at == top { top } else { n.parent }, stage: 1 } }
+}
+/// The text that begins the first line in `top`. Blocks in it on the way are added to `blocks`, and
+/// whatever holds the text to `inner`.
+priv fn lead(e: Eng, t: dom.Tree, top: u32, mut blocks: Vec<u32>) -> Lead {
+    let at = Place { node: top, stage: 0 }
+    loop {
+        let i = at.node.to_u64()
+        let en = e.out.entries[i]
+        if at.stage == 1 {
+            if en.after != NONE && t.nodes[i].kind == .Element {
+                match lead_generated(e, at.node, en.after, .After) {
+                    .Some(x) => return x
+                    .None => {}
+                }
+            }
+            if at.node == top {
+                return .Other
+            }
+            if blocks[blocks.len() - 1] == at.node {
+                // Even an empty block takes the first line away from what follows it.
+                return .Other
+            }
+            at = step_over(t, top, at.node)
+            continue
+        }
+        if t.nodes[i].kind != .Element {
+            if t.nodes[i].kind == .Text {
+                let up = e.out.entries[t.nodes[i].parent.to_u64()].style
+                if !is_blank_text(t.nodes[i].text, e.out.all[up.to_u64()].text.collapse) {
+                    return .Text { node: at.node, which: .None, item: 0 }
+                }
+            }
+            at = step_over(t, top, at.node)
+            continue
+        }
+        if at.node != top {
+            let s = en.style.to_u64()
+            let skip = e.out.all[s].outside == .None || e.out.all[s].float != .None || e.out.all[s].position is .Absolute | .Fixed
+            if skip && e.out.all[s].outside != .Contents {
+                at = step_over(t, top, at.node)
+                continue
+            }
+            match e.out.all[s].outside {
+                .Contents => {}
+                .Inline => if e.out.all[s].inside != .Flow || t.nodes[i].tag == "br" || is_atom(t, at.node) {
+                    return .Other
+                }
+                .Block | .ListItem => {
+                    if !holds_lines(e.out.all[s]) || is_atom(t, at.node) {
+                        return .Other
+                    }
+                    blocks.push(at.node)
+                }
+                _ => return .Other
+            }
+        }
+        if en.before != NONE {
+            match lead_generated(e, at.node, en.before, .Before) {
+                .Some(x) => return x
+                .None => {}
+            }
+        }
+        at = if t.nodes[i].first_child != dom.NONE { Place { node: t.nodes[i].first_child, stage: 0 } } else { Place { node: at.node, stage: 1 } }
+    }
+}
+priv fn lead_generated(e: Eng, node: u32, style: u32, which: Pseudo) -> Option<Lead> {
+    let s = style.to_u64()
+    if e.out.all[s].outside == .None || e.out.all[s].float != .None || e.out.all[s].position is .Absolute | .Fixed {
+        return .None
+    }
+    if e.out.all[s].outside != .Contents && !(e.out.all[s].outside == .Inline && e.out.all[s].inside == .Flow) && !(e.out.all[s].outside == .Block && holds_lines(e.out.all[s])) {
+        return .Some(.Other)
+    }
+    let .Some(items) = e.out.all[s].content else { return .None }
+    for i in 0..items.len() {
+        match items[i] {
+            .Text(x) => if !is_blank_text(x, e.out.all[s].text.collapse) {
+                return .Some(.Text { node, which, item: i.to_u32() })
+            }
+            _ => return .Some(.Other)
+        }
+    }
+    .None
+}
+priv fn is_atom(t: dom.Tree, node: u32) -> bool {
+    if t.nodes[node.to_u64()].ns == .Svg {
+        return true
+    }
+    match t.nodes[node.to_u64()].tag {
+        "img" | "video" | "canvas" | "iframe" | "embed" | "audio" | "object" | "input" | "textarea" | "select" | "progress" | "meter" => true
+        _ => false
+    }
+}
+priv fn is_blank_text(text: str, how: Collapse) -> bool {
+    let b: [u8] = text
+    for c in b {
+        if !is_blank(c) || (c == '\n' && how == .PreserveBreaks) {
+            return false
+        }
+    }
+    b.len() == 0 || !(how is .Preserve | .BreakSpaces)
+}
+
+/// 0 for no punctuation, 1 for what may only come before the first letter, 2 for the rest.
+priv fn punct_kind(c: u32) -> u8 {
+    let low: u64 = 0
+    let high = PUNCT.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if PUNCT[mid].1 < c {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    if low < PUNCT.len() && PUNCT[low].0 <= c { PUNCT[low].2 } else { 0 }
+}
+/// Zs, without the ideographic space.
+priv fn is_typographic_space(c: u32) -> bool {
+    (c >= 0x2000 && c <= 0x200a) || c is 0xa0 | 0x1680 | 0x202f | 0x205f
+}
+/// Where the first letter ends, with the punctuation around it; 0 when there is none. Chrome takes
+/// punctuation that is all the text for a letter too.
+priv fn letter_end(text: str, how: Collapse) -> u64 {
+    let b: [u8] = text
+    let i: u64 = 0
+    while i < b.len() && is_blank(b[i]) {
+        if b[i] == '\n' && how is .Preserve | .BreakSpaces | .PreserveBreaks {
+            return 0
+        }
+        i += 1
+    }
+    let from = i
+    while i < b.len() {
+        let c = std.text.scalar_at(text, i)
+        if punct_kind(c) == 0 && !(i > from && is_typographic_space(c)) {
+            break
+        }
+        i = std.text.next_grapheme(text, i)
+    }
+    if i >= b.len() {
+        return if i > from { i } else { 0 }
+    }
+    if is_blank(b[i]) {
+        return 0
+    }
+    i = std.text.next_grapheme(text, i)
+    let end = i
+    while i < b.len() {
+        let c = std.text.scalar_at(text, i)
+        let kind = punct_kind(c)
+        if kind != 2 && (c == 0xa0 || !is_typographic_space(c)) {
+            break
+        }
+        i = std.text.next_grapheme(text, i)
+        if kind == 2 {
+            end = i
+        }
+    }
+    end
+}
+
+priv fn line_key(line: u32, style: u32) -> u64 {
+    (line.to_u64() << 32) | style.to_u64()
+}
+/// What `style` becomes on a first line of style `line`.
+pub fn Styles.on_line(s: Styles, line: u32, style: u32) -> u32 {
+    s.lined.get_cloned(line_key(line, style)) ?? style
+}
+
+priv fn first_parts(mut e: Eng, t: dom.Tree, mut w: Walk) {
+    let owners = std.mem.take(mut w.owners)
+    let of_node: Map<u32, u64> = Map.new()
+    for i in 0..owners.len() {
+        of_node.insert(owners[i].node, i)
+    }
+    let seen: Vec<bool> = Vec.filled(owners.len(), false)
+    for i in 0..owners.len() {
+        let o = owners[i].node
+        let style = e.out.entries[o.to_u64()].style.to_u64()
+        if seen[i] || owners[i].line.is_empty() || !holds_lines(e.out.all[style]) || is_atom(t, o) {
+            continue
+        }
+        // This block and the first ones in it, down to the text, share the line.
+        let blocks: Vec<u32> = [o]
+        let first = lead(e, t, o, mut blocks)
+        if first is .Other && blocks.len() > 1 {
+            blocks.truncate(1)
+        }
+        let chain: Vec<u64> = []
+        for b in blocks {
+            if of_node.get_cloned(b) is .Some(k) && owners[k].line.len() > 0 {
+                chain.push(k)
+                seen[k] = true
+            }
+            let line = e.out.entries[b.to_u64()].style
+            for k in chain {
+                line = style_for(mut e, mut w, owners[k].line, Target { parent: line, pseudo: .FirstLine })
+            }
+            e.out.entries[b.to_u64()].line = line
+            restyle(mut e, t, mut w, b, line)
+        }
+    }
+    // The innermost element wins, and it comes last.
+    let n = owners.len()
+    for k in 0..n {
+        let o = owners[n - 1 - k].node
+        let style = e.out.entries[o.to_u64()].style.to_u64()
+        if owners[n - 1 - k].letter.is_empty() || !holds_lines(e.out.all[style]) || is_atom(t, o) {
+            continue
+        }
+        let blocks: Vec<u32> = [o]
+        let .Text { node, which, item } = lead(e, t, o, mut blocks) else { continue }
+        let line = e.out.entries[blocks[blocks.len() - 1].to_u64()].line
+        letter(mut e, t, mut w, owners[n - 1 - k].letter, line, blocks[blocks.len() - 1], node, which, item.to_u64())
+    }
+}
+
+/// Styles of the inline boxes in block `b` for when they are on its first line.
+priv fn restyle(mut e: Eng, t: dom.Tree, mut w: Walk, b: u32, line: u32) {
+    e.out.lined.insert(line_key(line, e.out.entries[b.to_u64()].style), line)
+    let at = Place { node: b, stage: 0 }
+    loop {
+        let i = at.node.to_u64()
+        let en = e.out.entries[i]
+        if at.stage == 1 {
+            if at.node == b {
+                restyle_generated(mut e, mut w, b, line, en.after, .After)
+                return
+            }
+            at = step_over(t, b, at.node)
+            continue
+        }
+        if t.nodes[i].kind != .Element {
+            at = step_over(t, b, at.node)
+            continue
+        }
+        if at.node != b {
+            let s = en.style.to_u64()
+            let inline = e.out.all[s].outside == .Contents || (e.out.all[s].outside == .Inline && e.out.all[s].inside == .Flow && e.out.all[s].float == .None && !is_atom(t, at.node))
+            if !inline {
+                if e.out.all[s].outside is .Block | .ListItem && e.out.all[s].float == .None && !(e.out.all[s].position is .Absolute | .Fixed) {
+                    return
+                }
+                at = step_over(t, b, at.node)
+                continue
+            }
+            restyle_one(mut e, mut w, at.node, line, en.style, .None)
+            restyle_generated(mut e, mut w, at.node, line, en.after, .After)
+        }
+        restyle_generated(mut e, mut w, at.node, line, en.before, .Before)
+        at = if t.nodes[i].first_child != dom.NONE { Place { node: t.nodes[i].first_child, stage: 0 } } else { Place { node: at.node, stage: 1 } }
+    }
+}
+priv fn restyle_one(mut e: Eng, mut w: Walk, node: u32, line: u32, style: u32, which: Pseudo) -> u32 {
+    let key = line_key(line, style)
+    if e.out.lined.get_cloned(key) is .Some(s) {
+        return s
+    }
+    let .Some(k) = w.kept.get_view(kept_key(node, which)) else { return style }
+    let runs = k.runs.clone()
+    let target = Target { parent: e.out.on_line(line, k.target.parent), ..k.target }
+    let still = style_for(mut e, mut w, runs, target)
+    let s = animated(mut e, mut w, runs, target, still)
+    if which != .None {
+        // What it says was worked out in place.
+        let own = e.out.all[s.to_u64()].clone()
+        own.content = e.out.all[style.to_u64()].content.clone()
+        let x = e.aux[s.to_u64()]
+        s = e.out.all.len().to_u32()
+        e.out.all.push(move own)
+        e.aux.push(x)
+    }
+    e.out.lined.insert(key, s)
+    s
+}
+priv fn restyle_generated(mut e: Eng, mut w: Walk, node: u32, line: u32, style: u32, which: Pseudo) {
+    if style != NONE {
+        let _ = restyle_one(mut e, mut w, node, line, style, which)
+    }
+}
+
+priv fn letter(mut e: Eng, t: dom.Tree, mut w: Walk, runs: Vec<Run>, line: u32, block: u32, node: u32, which: Pseudo, item: u64) {
+    if which == .None && e.out.letters.contains(node) {
+        return
+    }
+    let host = if which == .None { t.nodes[node.to_u64()].parent } else { node }
+    let en = e.out.entries[host.to_u64()]
+    let from = match which {
+        .Before => en.before
+        .After => en.after
+        _ => en.style
+    }
+    let text: str = ""
+    if which == .None {
+        text = t.nodes[node.to_u64()].text.clone()
+    } else if e.out.all[from.to_u64()].content is .Some(items) && item < items.len() && items[item] is .Text(x) {
+        text = x.clone()
+    }
+    let end = letter_end(text, e.out.all[from.to_u64()].text.collapse)
+    if end == 0 {
+        return
+    }
+    let parent = if line == NONE { from } else { e.out.on_line(line, from) }
+    let made = style_for(mut e, mut w, runs, Target { parent, pseudo: .FirstLetter })
+    let own = e.out.all[made.to_u64()].clone()
+    own.content = .Some([.Text(text[0..end].clone())])
+    let style = e.out.all.len().to_u32()
+    let x = e.aux[made.to_u64()]
+    e.out.all.push(move own)
+    e.aux.push(x)
+    if which == .None {
+        e.out.letters.insert(node, Letter { owner: host, end: end.to_u32(), style })
+        return
+    }
+    let host_style = e.out.all[from.to_u64()].clone()
+    let content: Vec<Content> = []
+    if e.out.all[from.to_u64()].content is .Some(items) {
+        for i in 0..items.len() {
+            if i == item {
+                content.push(.Letter(style))
+                content.push(.Text(text[end..text.len()].clone()))
+            } else {
+                content.push(items[i].clone())
+            }
+        }
+    }
+    host_style.content = .Some(content)
+    let made_host = e.out.all.len().to_u32()
+    e.out.all.push(move host_style)
+    let y = e.aux[from.to_u64()]
+    e.aux.push(y)
+    if line != NONE {
+        // The same words in the first line's clothes.
+        let s = e.out.all[parent.to_u64()].clone()
+        s.content = e.out.all[made_host.to_u64()].content.clone()
+        e.out.lined.insert(line_key(line, made_host), e.out.all.len().to_u32())
+        e.out.all.push(move s)
+        let z = e.aux[parent.to_u64()]
+        e.aux.push(z)
+    }
+    if which == .Before {
+        e.out.entries[host.to_u64()].before = made_host
+    } else {
+        e.out.entries[host.to_u64()].after = made_host
+    }
+}

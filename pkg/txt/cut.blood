@@ -97,13 +97,28 @@ priv fn start_fix(p: Prepared, a: u32) -> f32 {
     if i < p.starts.len() && p.starts[i].byte == a { p.starts[i].dx } else { 0.0 }
 }
 
-/// Where the spaces that end `text[a..b]` begin.
+/// Where the spaces that end `text[a..b]` begin, on a line that starts at `from`.
 @inline
-priv fn trim_to(p: Prepared, a: u32, b: u32) -> u32 {
+priv fn trim_to(p: Prepared, l: Look, from: u32, a: u32, b: u32) -> u32 {
+    let t = trim_plain(p, a, b)
+    if t > a && p.marks.flags[(t - 1).to_u64()] & B_WIDE != 0 { std.num.max(a, trim_wide(p, l, from, t)) } else { t }
+}
+/// The same when an ideographic space ends it. The first of such spaces goes to the next line when
+/// one that vanishes comes before.
+priv fn trim_wide(p: Prepared, l: Look, from: u32, b: u32) -> u32 {
+    let t = b
+    while t > from && p.marks.flags[(t - 1).to_u64()] & (B_SPACE | B_WIDE) != 0 { t -= 1 }
+    if vanishes(l) && is_space_at(p, t) { b } else { t }
+}
+/// Where the collapsible spaces that end `text[a..b]` begin.
+priv fn trim_plain(p: Prepared, a: u32, b: u32) -> u32 {
     let t = b
     while t > a && is_space_at(p, t - 1) { t -= 1 }
     t
 }
+/// Whether `break-spaces` lets a line end after the character that ends at `at`.
+@inline
+priv fn after_space(p: Prepared, at: u32) -> bool { p.marks.flags[(at - 1).to_u64()] & (B_SPACE | B_WIDE) != 0 && p.marks.flags[at.to_u64()] & B_CLUSTER != 0 }
 
 priv fn tab_width(l: Look, at: f32) -> f32 {
     if l.tab <= 0.0 { return 0.0 }
@@ -123,14 +138,15 @@ priv fn hyphen_width(p: Prepared, look: u32) -> f32 {
 /// Whether the text before byte `at`, spaces aside, ends with a soft hyphen.
 priv fn hyphenated(p: Prepared, from: u32, at: u32) -> bool {
     if p.hyphens.is_empty() { return false }
-    let t = trim_to(p, from, at).to_u64()
+    if p.marks.flags[at.to_u64()] & B_DASH != 0 { return true }
+    let t = trim_to(p, p.looks[0], from, from, at).to_u64()
     let b: [u8] = p.text
     t >= from.to_u64() + 2 && b[t - 2] == 0xc2 && b[t - 1] == 0xad
 }
 
 /// Whether a line may end where an item starts; `l` is the style of the text before it.
 priv fn may_break(p: Prepared, at: u32, l: Look) -> bool {
-    if at > 0 && is_space_at(p, at - 1) {
+    if at > 0 && after_space(p, at) {
         // The space must be one that wraps, though the text after it may.
         if !l.wrap { return false }
         if l.collapse is .BreakSpaces { return true }
@@ -185,11 +201,11 @@ priv fn next_line(p: Prepared, from: Pos, avail: f32, indent: f32, fit: Fit) -> 
                         let c = a + 1
                         while c < it.end {
                             let fl = p.marks.flags[c.to_u64()]
-                            if fl & B_SOFT == 0 && !(every && is_space_at(p, c - 1)) {
+                            if fl & B_SOFT == 0 && !(every && after_space(p, c)) && !(fl & B_DASH != 0 && dash_at(p, from.byte, c, it)) {
                                 c += 1
                                 continue
                             }
-                            let t = if hanging { trim_to(p, a, c) } else { c }
+                            let t = if !hanging { c } else if fit is .Min | .Max { trim_plain(p, a, c) } else { trim_to(p, l, from.byte, a, c) }
                             let cw = if t == a { w - hang } else if (t == c && !(fit is .Min)) || fit is .Word | .Plan { w + end_width(p, g, a, t, lead) } else { w + span_width(p, g, a, t, lead) }
                             let cut = Cut { from, to: Pos { item: k, byte: c }, w: cw }
                             if fit is .Word { cut.hang = w + span_width(p, g, a, c, lead) - cw }
@@ -215,7 +231,7 @@ priv fn next_line(p: Prepared, from: Pos, avail: f32, indent: f32, fit: Fit) -> 
                         found = true
                     }
                     let all = span_width(p, g, a, it.end, lead)
-                    let t = if hanging { trim_to(p, a, it.end) } else { it.end }
+                    let t = if !hanging { it.end } else if fit is .Min | .Max { trim_plain(p, a, it.end) } else { trim_to(p, l, from.byte, a, it.end) }
                     if t == a {
                         hang += all
                     } else {
@@ -264,6 +280,7 @@ priv fn next_line(p: Prepared, from: Pos, avail: f32, indent: f32, fit: Fit) -> 
                 let c = Cut { from, to: Pos { item: e, byte: it.end }, w: w - hang, forced: true }
                 return if c.w <= avail { c } else { overflow(p, if found { best } else { c }, found, avail, fit) }
             }
+            .Control => if p.text.byte(it.start.to_u64()) == 0xe2 && p.text.byte(it.start.to_u64() + 1) == 0x80 && p.text.byte(it.start.to_u64() + 2) == 0x8b { can = p.looks[it.look.to_u64()].wrap }
             _ => {}
         }
         k += 1
@@ -311,7 +328,7 @@ priv fn overflow(p: Prepared, c: Cut, found: bool, avail: f32, fit: Fit) -> Cut 
                         // A break before `b`, if something precedes it on the line. One that a box
                         // begins at goes before the box.
                         if p.marks.flags[b.to_u64()] & B_CLUSTER != 0 && (b > a || (started && !opened)) {
-                            let t = if hangs(l) { trim_to(p, a, b) } else { b }
+                            let t = if !hangs(l) { b } else if fit is .Min { trim_plain(p, a, b) } else { trim_to(p, l, c.from.byte, a, b) }
                             let bw = w + if t == b && !(fit is .Min) { end_width(p, g, a, t, lead) } else { span_width(p, g, a, t, lead) }
                             if bw > avail && have { return best }
                             best = Cut { from: c.from, to: Pos { item: k, byte: b }, w: bw }
@@ -360,10 +377,35 @@ priv const ANY_WIDTH: f32 = 1.0e9
 priv fn first_pos(p: Prepared) -> Pos { Pos { item: 0, byte: 0 } }
 priv fn at_end(p: Prepared, at: Pos) -> bool { at.item.to_u64() >= p.items.len() }
 
+/// Where `at` in `q`, a paragraph in the styles of its first line, is in the paragraph itself.
+priv fn same_pos(q: Prepared, p: Prepared, at: Pos) -> Pos {
+    if at_end(q, at) { return Pos { item: p.items.len().to_u32(), byte: 0 } }
+    // Text is itemized by font; all else comes in the same order, after the box around it.
+    let marks: u64 = 0
+    for i in 1..at.item.to_u64() { if !(q.items[i].kind is .Text) { marks += 1 } }
+    let to = q.items[at.item.to_u64()]
+    // `text-transform` may differ, so the source says which byte is the same.
+    let src = if to.kind is .Text { source_of(q, at.byte) } else { 0 }
+    let seen: u64 = 0
+    for k in 0..p.items.len() {
+        let it = p.items[k]
+        if it.kind is .Text {
+            if to.kind is .Text && seen == marks && it.end > it.start && source_of(p, it.end - 1) >= src {
+                let byte = it.start
+                while byte + 1 < it.end && (source_of(p, byte) < src || !p.text.is_char_boundary(byte.to_u64())) { byte += 1 }
+                return Pos { item: k.to_u32(), byte }
+            }
+            continue
+        }
+        if seen == marks { return Pos { item: k.to_u32(), byte: it.start } }
+        seen += 1
+    }
+    Pos { item: p.items.len().to_u32(), byte: 0 }
+}
 /// Widest line when nothing wraps, or when everything does.
-priv fn widest(p: Prepared, avail: f32, fit: Fit, indent: f32) -> f32 {
+priv fn widest(p: Prepared, from: Pos, avail: f32, fit: Fit, indent: f32) -> f32 {
     let out: f32 = 0.0
-    let at = first_pos(p)
+    let at = from
     let more = indent
     while !at_end(p, at) {
         let c = next_line(p, at, avail - more, more, fit)

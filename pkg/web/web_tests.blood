@@ -579,9 +579,14 @@ test "over the connection limit the answer is 503" {
                     defer std.sys.Net.close_quiet(move b)
                     let c: std.os.Fd = open_to(port)?
                     defer std.sys.Net.close_quiet(move c)
+                    send_text(a, "GET /wait?ms=5000 HTTP/1.1\r\n\r\n")?
+                    send_text(b, "GET /events?ms=5000 HTTP/1.1\r\n\r\n")?
                     // With its request already sent, the reply must still arrive.
                     send_text(c, "GET / HTTP/1.1\r\n\r\n") ?? ()
                     assert status_line(read_until(c, "")?) == "HTTP/1.1 503 Service Unavailable"
+                    // Neither lost its place for it.
+                    assert status_line(read_until(b, "event: item")?) == "HTTP/1.1 200 OK"
+                    assert seen(left) == 0
                     ""
                 } catch {
                     e => "${e}",
@@ -595,6 +600,92 @@ test "over the connection limit the answer is 503" {
         server.close()
         std.sync.Shared.release_atomic(move left)
     }
+}
+
+test "slow and idle connections make room when the server is full" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let left = std.sync.Shared.new_atomic<u32>(0)
+        let config: Config = Config.new(4523)
+        config.max_connections = 4
+        let server: Server = bound(config)
+        let port: u16 = server.port()
+        let stop: Stop = server.stop_handle()
+        provide { web.Handler = Demo(left) } {
+            scope {
+                let running = fork { server.serve() }
+                let failure: str = try {
+                    let started: u64 = std.sys.Clock.now()
+                    let busy: std.os.Fd = open_to(port)?
+                    defer std.sys.Net.close_quiet(move busy)
+                    send_text(busy, "GET /wait?ms=1500 HTTP/1.1\r\nConnection: close\r\n\r\n")?
+                    let half: std.os.Fd = open_to(port)?
+                    defer std.sys.Net.close_quiet(move half)
+                    send_text(half, "GET /hea")?
+                    let body: std.os.Fd = open_to(port)?
+                    defer std.sys.Net.close_quiet(move body)
+                    send_text(body, "POST /x HTTP/1.1\r\nContent-Length: 9\r\n\r\nabc")?
+                    let idle: std.os.Fd = open_to(port)?
+                    defer std.sys.Net.close_quiet(move idle)
+                    send_text(idle, "GET /one HTTP/1.1\r\n\r\n")?
+                    let _ = read_until(idle, "GET /one 0 0")?
+
+                    // The idle one goes first: the half request can still be finished.
+                    assert status_line(get(port, "/a")?) == "HTTP/1.1 200 OK"
+                    assert read_until(idle, "")? == ""
+                    send_text(half, "lth HTTP/1.1\r\n\r\n")?
+                    assert read_until(half, "GET /health 0 0")?.contains("200 OK")
+
+                    // A crowd of half requests, three times the places.
+                    let crowd = Vec.new_linear<std.os.Fd>()
+                    defer std.Vec.drain_with(move crowd, { move fd => std.sys.Net.close_quiet(move fd) })
+                    for _ in 0..12 {
+                        let one: std.os.Fd = open_to(port)?
+                        send_text(one, "GET /hea") ?? ()
+                        crowd.push_linear(move one)
+                    }
+                    assert status_line(get(port, "/b")?) == "HTTP/1.1 200 OK"
+                    // The request being answered kept its place through it all.
+                    assert read_until(busy, "")?.contains("waited")
+                    assert std.sys.Clock.now() - started < 5000000000
+                    ""
+                } catch {
+                    e => "${e}",
+                }
+                stop.stop()
+                std.tasks.Task.join_ok(move running)
+                assert failure == ""
+            }
+        }
+        stop.release()
+        server.close()
+        std.sync.Shared.release_atomic(move left)
+    }
+}
+
+test "seats go in order: idle, slow head, stalled body, never a busy one" {
+    let seats = Vec.new_linear<Seat>()
+    for _ in 0..4 { seats.push_linear(Seat.new()) }
+    assert make_room(seats, 10000) is .Full
+    assert seats[0].enter(.Body, 1000) && seats[1].enter(.Head, 3000) && seats[2].enter(.Head, 2000) && seats[3].enter(.Idle, 9999)
+    let order: str = ""
+    for _ in 0..4 {
+        assert make_room(seats, 10000) is .Made
+        for i in 0..4 {
+            if seats[i].is_taken() && !order.contains("$i") { order.push("$i") }
+        }
+    }
+    assert order == "3210"
+    // A place taken stays taken for its holder, and counts as room to come.
+    assert !seats[1].enter(.Busy, 10000)
+    assert make_room(seats, 10000) is .Soon
+    for i in 0..4 { assert !seats[i].leave() }
+    // What has only just begun is left in peace, a moving upload too.
+    assert seats[0].enter(.Head, 9900)
+    assert make_room(seats, 10000) is .Soon
+    assert seats[0].leave() && seats[0].enter(.Body, 9500)
+    assert make_room(seats, 10000) is .Soon
+    assert !seats[0].is_taken()
+    std.Vec.drain_with(move seats, { move seat => seat.release() })
 }
 
 test "a 20 MB body arrives whole" {
@@ -714,6 +805,34 @@ test "port 0 reports the port bound, and a public bind needs a token" {
                 assert false
             },
             .Err(e) => assert "${e}".starts_with("Refusing to bind to non-loopback host `0.0.0.0`"),
+        }
+    }
+}
+
+test "the url has the address bound, and a refused bind says why like the system" {
+    provide { std.sys.Net.Live } {
+        let config: Config = Config.new(0)
+        for (host, ip) in [("localhost", "[::1]"), ("127.0.0.1", "127.0.0.1"), ("[0:0:0:0:0:0:0:1]", "[::1]")] {
+            config.host = host.clone()
+            let server: Server = bound(config)
+            assert server.url() == "http://$ip:${server.port()}"
+            let taken: Config = Config.new(server.port())
+            taken.host = host.clone()
+            if host == "localhost" {
+                // With one of its two addresses taken, the other serves.
+                let second: Server = bound(taken)
+                assert second.url() == "http://127.0.0.1:${server.port()}"
+                second.close()
+            } else {
+                match move (try Server.bind(taken)) {
+                    .Ok(second) => {
+                        second.close()
+                        assert false
+                    },
+                    .Err(e) => assert "${e}" == "Cannot listen on $host:${server.port()}: Address already in use (os error 48)",
+                }
+            }
+            server.close()
         }
     }
 }

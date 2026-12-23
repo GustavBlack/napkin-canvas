@@ -55,7 +55,7 @@ fn DocWorker.new(w: DocWorkers) -> DocWorker needs { sk.Lib } {
 fn DocWorker.turn(mut me: DocWorker, w: DocWorkers, index: u64, guard: watcher.SelfWriteGuard, wait_ms: u64) -> bool needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     match move w.queues[index].recv_timeout(wait_ms * 1_000_000) {
         .Ok(job) => {
-            me.take(move job, guard)
+            me.take(move job, w.halt, guard)
             true
         }
         .Err(why) => !(why is .Closed)
@@ -68,30 +68,32 @@ fn DocWorker.finish(move me: DocWorker) needs { sk.Lib } {
     cache.free()
 }
 
-fn DocWorker.take(mut me: DocWorker, move job: Job, guard: watcher.SelfWriteGuard) needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+fn DocWorker.take(mut me: DocWorker, move job: Job, halt: web.Stop, guard: watcher.SelfWriteGuard) needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if halt.is_stopped() {
+        drop_job(move job)
+        return
+    }
     match move job {
-        .Told(work) => { let _ = me.perform(work, guard) }
+        .Told(work) => { let _ = me.perform(work, guard, { => !halt.is_stopped() }) }
         .Asked { work, reply } => {
-            // A patch writes to disk and an export makes a file: those run even when the caller
-            // went away.
-            let must = work is .Patch { .. } || work is .ExportPdf { .. }
-            if must || !reply.gone.is_cancelled() {
-                let _ = reply.to.try_send(me.perform(work, guard))
+            if !reply.gone.is_cancelled() {
+                let _ = reply.to.try_send(me.perform(work, guard, { => !reply.gone.is_cancelled() && !halt.is_stopped() }))
             }
             drop_reply(move reply)
         }
     }
 }
 
-fn DocWorker.perform(mut me: DocWorker, work: Work, guard: watcher.SelfWriteGuard) -> Outcome needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    let done: Result<Outcome, ServerError> = try me.attempt(work, guard)
+/// `wanted` turns false when a job of many pages may stop.
+fn DocWorker.perform(mut me: DocWorker, work: Work, guard: watcher.SelfWriteGuard, wanted: () -> bool) -> Outcome needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let done: Result<Outcome, ServerError> = try me.attempt(work, guard, wanted)
     match move done {
         .Ok(outcome) => outcome
         .Err(why) => .Failed(why)
     }
 }
 
-fn DocWorker.attempt(mut me: DocWorker, work: Work, guard: watcher.SelfWriteGuard) -> Outcome
+fn DocWorker.attempt(mut me: DocWorker, work: Work, guard: watcher.SelfWriteGuard, wanted: () -> bool) -> Outcome
 needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { ServerError } {
     match work {
         .Inspect { page, selector, point, limit } => .Inspected(me.inspect(page, filled(selector), point, limit)?)
@@ -103,9 +105,12 @@ needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { ServerError } {
         }
         .Patch { page, patch, expected_revision } => .Patched(me.patch(page, patch, filled(expected_revision), guard)?)
         .Shot { page, selector, scale } => .Shot(me.shot(page, filled(selector), scale)?)
-        .ExportPdf { pages, out_path, compression } => .Exported(me.export_pdf(pages, out_path, compression)?)
+        .ExportPdf { pages, out_path, compression } => .Exported(me.export_pdf(pages, out_path, compression, wanted)?)
         .Warm(pages) => {
-            for page in pages { let _ = try me.load(page.path, page.viewport) }
+            for page in pages {
+                if !wanted() { break }
+                let _ = try me.load(page.path, page.viewport)
+            }
             .Counted(pages.len())
         }
         .Invalidate(path) => {
@@ -378,14 +383,17 @@ needs { sk.Lib, std.sys.Fs, std.sys.Clock } fails { ServerError } {
 
 priv fn ms_since(started: u64) -> f64 needs { std.sys.Clock } { (std.sys.Clock.now() - started).to_f64() / 1_000_000.0 }
 
-fn DocWorker.export_pdf(mut me: DocWorker, pages: Vec<Page>, out_path: str, compression: pdf.PdfCompression) -> PdfOutput
+fn DocWorker.export_pdf(mut me: DocWorker, pages: Vec<Page>, out_path: str, compression: pdf.PdfCompression, wanted: () -> bool) -> PdfOutput
 needs { sk.Lib, std.sys.Fs, std.sys.Clock } fails { ServerError } {
     if pages.is_empty() { fail ServerError.bad_request("There are no artboards to export") }
     let taken: Vec<CachedDoc> = []
     let kept: Vec<bool> = []
     let failed: Option<ServerError> = .None
     for asked in pages {
-        let one: Result<(), ServerError> = try me.take_page(asked, mut taken, mut kept)
+        let one: Result<(), ServerError> = try {
+            if !wanted() { fail stopped() }
+            me.take_page(asked, mut taken, mut kept)?
+        }
         if one is .Err(why) {
             failed = .Some(why.clone())
             break

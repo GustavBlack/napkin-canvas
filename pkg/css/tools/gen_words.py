@@ -125,7 +125,7 @@ grid-row-start grid-column-start grid-row-end grid-column-end table-layout
 background-color background-image background-position-x background-position-y background-size background-repeat background-origin background-clip background-attachment background-blend-mode
 mask-image mask-position-x mask-position-y mask-size mask-repeat mask-origin mask-clip mask-mode mask-composite
 box-shadow outline-width outline-style outline-color outline-offset opacity mix-blend-mode isolation
-filter backdrop-filter translate rotate scale transform transform-origin clip-path will-change contain
+filter backdrop-filter translate rotate scale transform transform-origin clip-path will-change contain content-visibility contain-intrinsic-width contain-intrinsic-height
 text-decoration-line text-decoration-style text-decoration-color text-decoration-thickness text-decoration-inset
 unicode-bidi text-box-trim
 object-fit object-position
@@ -147,7 +147,7 @@ all font font-variant margin padding border border-top border-right border-botto
 border-inline border-block border-inline-start border-inline-end border-inline-width border-inline-style border-inline-color border-block-width border-block-style border-block-color
 margin-inline margin-block padding-inline padding-block inset inset-inline inset-block
 overflow container flex flex-flow gap place-items place-content place-self grid grid-template grid-area grid-row grid-column
-background background-position mask mask-position list-style text-decoration outline white-space text-wrap -webkit-text-stroke marker border-image corner-shape offset animation text-emphasis text-box font-synthesis
+background background-position mask mask-position list-style text-decoration outline white-space text-wrap -webkit-text-stroke marker border-image corner-shape offset animation text-emphasis text-box font-synthesis contain-intrinsic-size
 """.split()
 
 # Other spellings of a longhand or shorthand.
@@ -161,6 +161,8 @@ ALIAS = dict(l.split() for l in """
 -webkit-animation-fill-mode animation-fill-mode
 -webkit-animation-play-state animation-play-state
 -webkit-animation-timing-function animation-timing-function
+contain-intrinsic-inline-size contain-intrinsic-width
+contain-intrinsic-block-size contain-intrinsic-height
 inline-size width
 block-size height
 min-inline-size min-width
@@ -255,8 +257,8 @@ line-clamp -webkit-line-clamp
 IGNORED = """
 align-tracks alignment-baseline animation-composition animation-range app-region break-after break-before break-inside buffered-rendering caret-color
 caret-shape color-interpolation color-rendering column-count column-fill column-rule column-rule-color column-rule-style column-rule-width column-span
-column-width columns contain-intrinsic-block-size contain-intrinsic-height contain-intrinsic-inline-size contain-intrinsic-size
-contain-intrinsic-width content-visibility cursor empty-cells field-sizing font-palette font-size-adjust font-synthesis font-synthesis-weight
+column-width columns
+cursor empty-cells field-sizing font-palette font-size-adjust font-synthesis font-synthesis-weight
 font-synthesis-style font-synthesis-small-caps font-variant-emoji forced-color-adjust hanging-punctuation hyphenate-character hyphenate-limit-chars
 hyphens initial-letter interactivity interpolate-size line-break mask-border mask-type math-depth math-shift math-style orphans overflow-anchor
 overscroll-behavior overscroll-behavior-x overscroll-behavior-y page page-break-after page-break-before page-break-inside position-anchor

@@ -4,16 +4,29 @@ namespace ras
 pub struct Canvas {
     dev: Bitmap
     m: Matrix
-    clip: IRect
+    /// Its `rc` is the clip.
+    blit: Blitter
+    saves: Vec<Save>
+    /// Draws clips.
+    cutter: Blitter
     scan: Scan
     path: Path
     pen: Stroker
     dashed: Path
 }
+/// What `restore` brings back; the clip only when it has changed since.
+priv struct Save {
+    m: Matrix
+    clip: Option<Clip>
+}
 pub fn Canvas.new(w: i32, h: i32) -> Canvas {
     let dev = Bitmap.new(w, h)
-    let clip = IRect { l: 0, t: 0, r: dev.w, b: dev.h }
-    Canvas { dev: move dev, m: Matrix {}, clip, scan: new_scan(), path: Path.new(), pen: new_stroker(), dashed: Path.new() }
+    let blit = new_blitter()
+    blit.rc = box_clip(IRect { l: 0, t: 0, r: dev.w, b: dev.h })
+    Canvas {
+        dev: move dev, m: Matrix {}, blit: move blit, saves: [], cutter: new_blitter(),
+        scan: new_scan(), path: Path.new(), pen: new_stroker(), dashed: Path.new(),
+    }
 }
 /// Red, green, blue, alpha, not premultiplied: `sk.Surface.pixels`.
 pub fn Canvas.pixels(c: Canvas, x: i32, y: i32, w: i32, h: i32) -> Vec<u8> {
@@ -41,10 +54,10 @@ priv fn too_big(r: Rect) -> bool {
     let k: f32 = SCALAR_MAX * 0.25
     !(r.l > -k && r.t > -k && r.r < k && r.b < k)
 }
-priv fn solid_blitter(p: Paint) -> Blitter {
+priv fn set_solid(mut b: Blitter, p: Paint) {
     let c = color_u32(p.color)
-    let pm = premul(c)
-    Blitter { kind: if c >> 24 == 0 { B_NONE } else if c == 4278190080 { B_BLACK } else if c >> 24 == 255 { B_OPAQUE } else { B_COLOR }, pm, rgn: [] }
+    b.pm = premul(c)
+    b.kind = if c >> 24 == 0 { B_NONE } else if c == 4278190080 { B_BLACK } else if c >> 24 == 255 { B_OPAQUE } else { B_COLOR }
 }
 /// Strokes thinner than a pixel become hairlines of less alpha: the coverage, if so.
 priv fn as_hairline(p: Paint, m: Matrix) -> Option<f32> {
@@ -106,12 +119,12 @@ pub fn Path.outline(p: Path, paint: Paint) -> Path {
 }
 /// A box around what the clip lets see, before the matrix.
 priv fn seen_box(c: Canvas) -> Option<Rect> {
-    if c.clip.is_empty() { return .None }
+    if c.blit.rc.box.is_empty() { return .None }
     let .Some(i) = c.m.invert() else { return .None }
-    .Some(i.map_rect(c.clip.outset(1, 1).to_rect()))
+    .Some(i.map_rect(c.blit.rc.box.outset(1, 1).to_rect()))
 }
 pub fn Canvas.draw_path(mut c: Canvas, p: Path, paint: Paint) {
-    if p.is_empty() || c.clip.is_empty() { return }
+    if p.is_empty() || c.blit.rc.box.is_empty() { return }
     let k = paint
     if as_hairline(paint, c.m) is .Some(cover) {
         if cover == 1.0 { k.width = 0.0 } else if fades_by_alpha(k.blend) {
@@ -127,8 +140,11 @@ pub fn Canvas.draw_path(mut c: Canvas, p: Path, paint: Paint) {
     } else { transform_into(p, c.m, mut c.path) }
     if !p_finite(c.path) || too_big(loose_bounds(c.path)) { return }
     let convex = resolve_convexity(mut c.path)
-    let b = solid_blitter(k)
-    if fill { fill_path_aa(mut c.scan, mut b, mut c.dev, c.path, convex, c.clip, false) } else { hair_path(mut b, mut c.dev, c.path, k.cap, c.clip, k.aa != 0) }
+    set_solid(mut c.blit, k)
+    let area = c.blit.rc.box
+    if !fill { hair_path(mut c.blit, mut c.dev, c.path, k.cap, area, k.aa != 0) } else if k.aa != 0 {
+        fill_path_aa(mut c.scan, mut c.blit, mut c.dev, c.path, convex, area, c.blit.rc.aa)
+    } else { fill_path(mut c.scan, mut c.blit, mut c.dev, c.path, convex, area) }
 }
 /// Blend modes for which less coverage is the same as less alpha.
 priv fn fades_by_alpha(mode: i32) -> bool { mode == 2 || mode == 3 || mode == 4 || mode == 8 || mode == 9 || mode == 11 || mode == 12 }
@@ -147,9 +163,79 @@ priv fn concat44(a: Matrix, b: Matrix) -> Matrix {
     }
 }
 pub fn Canvas.concat(mut c: Canvas, m: Matrix) { if !m.is_identity() { c.m = concat44(c.m, m) } }
+/// How deep the saves are, 1 at the start; `save` returns what to give `restore_to`.
+pub fn Canvas.save_count(c: Canvas) -> i32 { c.saves.len().to_i32() + 1 }
+pub fn Canvas.save(mut c: Canvas) -> i32 {
+    c.saves.push(Save { m: c.m, clip: .None })
+    c.saves.len().to_i32()
+}
+pub fn Canvas.restore(mut c: Canvas) {
+    if c.saves.len() == 0 { return }
+    let s = c.saves.pop() ?? Save { m: c.m, clip: .None }
+    c.m = s.m
+    if move s.clip is .Some(k) {
+        c.blit.rc = move k
+        c.blit.soft = c.blit.rc.aa
+        c.blit.row = 0
+    }
+}
+pub fn Canvas.restore_to(mut c: Canvas, n: i32) { while c.save_count() > imax(n, 1) { c.restore() } }
+pub fn Canvas.set_matrix(mut c: Canvas, m: Matrix) { c.m = m }
+pub fn Canvas.matrix(c: Canvas) -> Matrix { c.m }
+/// A box around everything that can still be drawn on, in the current matrix.
+pub fn Canvas.clip_bounds(c: Canvas) -> Rect { seen_box(c) ?? NO_RECT }
+priv fn take_clip(mut c: Canvas, move k: Clip) {
+    let now = move k
+    settle(mut now)
+    let n = c.saves.len()
+    std.mem.swap(mut now, mut c.blit.rc)
+    c.blit.soft = c.blit.rc.aa
+    c.blit.row = 0
+    if n > 0 && c.saves[n - 1].clip is .None { c.saves[n - 1].clip = .Some(move now) }
+}
+/// Keeps drawing inside a rectangle, or outside it with `diff`. `sk.Canvas.clip_rect` and
+/// `clip_out_rect` are this with `aa`.
+pub fn Canvas.clip_rect(mut c: Canvas, r0: Rect, diff: bool, aa: bool) {
+    if !r0.is_finite() { return }
+    let r = r0.sorted()
+    if c.m.kx != 0.0 || c.m.ky != 0.0 {
+        let p = Path.new()
+        add_rect_at(mut p, r, false, 0)
+        return clip_outline(mut c, p, diff, aa)
+    }
+    let k = clip_rect_to(mut c.scan, mut c.cutter, mut c.dev, c.blit.rc, c.m.map_rect(r), diff, aa)
+    take_clip(mut c, move k)
+}
+pub fn Canvas.clip_rrect(mut c: Canvas, q: RRect, diff: bool, aa: bool) {
+    if q.kind == RR_RECT { return c.clip_rect(q.rect, diff, aa) }
+    let p = Path.new()
+    p.add_rrect(q, false)
+    clip_outline(mut c, p, diff, aa)
+}
+pub fn Canvas.clip_path(mut c: Canvas, p: Path, diff: bool, aa: bool) {
+    if c.m.keeps_rects() {
+        if as_rect(p) is .Some(r) { return c.clip_rect(r.rect, diff, aa) }
+        // These are drawn from their own first corner again
+        if as_oval(p) { return c.clip_rrect(RRect.from_oval(loose_bounds(p)), diff, aa) }
+        if as_rrect(p) is .Some(q) { return c.clip_rrect(q, diff, aa) }
+    }
+    clip_outline(mut c, p, diff, aa)
+}
+priv fn clip_outline(mut c: Canvas, p: Path, diff: bool, aa: bool) {
+    transform_into(p, c.m, mut c.path)
+    let k = clip_path_to(mut c.scan, mut c.cutter, mut c.dev, c.blit.rc, mut c.path, diff, aa)
+    take_clip(mut c, move k)
+}
 pub fn Canvas.clear(mut c: Canvas, color: Color) {
     // An opaque colour takes the way of 8 bit colours, as in Skia
     let n = color_u32(color)
     let k = if n >> 24 == 255 { premul(n) } else { pack_premul(color) }
-    fill_px(mut c.dev.px, k)
+    let b = c.blit.rc.box
+    if b.is_empty() { return }
+    if is_box(c.blit.rc) && b.l == 0 && b.t == 0 && b.r == c.dev.w && b.b == c.dev.h { return fill_px(mut c.dev.px, k) }
+    c.blit.kind = if n >> 24 == 255 { if n == 4278190080 { B_BLACK } else { B_OPAQUE } } else { B_COPY }
+    c.blit.pm = k
+    if is_region(c.blit) { cut_to(mut c.blit, b) }
+    blit_rect(mut c.blit, mut c.dev, b.l, b.t, b.r - b.l, b.b - b.t)
+    c.blit.clip = K_NONE
 }

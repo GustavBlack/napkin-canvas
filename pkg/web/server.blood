@@ -84,15 +84,21 @@ needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, web.Handler }
     let .Some(doorway) = Conn.open(move listener) else { return }
     let waiting: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(0)
     let open: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let refused: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(64)
     scope {
         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let doorman = fork { turn_away(refused) }
         while !s.stop.is_stopped() && !std.tasks.scope_cancelled() {
             let _ = doorway.wait(false, 50)
             loop {
                 match move (try doorway.accept()) {
                     .Ok(fd) => {
                         if open.load(std.sync.Ordering.SeqCst) >= s.config.max_connections {
-                            turn_away(move fd)
+                            // Past the doorman's queue, the connection is just dropped.
+                            match move refused.try_send(move fd) {
+                                .Ok(_) => {},
+                                .Err(unsent) => close_unsent(move unsent),
+                            }
                             continue
                         }
                         let now: u64 = open.fetch_add(1, std.sync.Ordering.SeqCst) + 1
@@ -118,6 +124,8 @@ needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, web.Handler }
         s.stop.stop()
         doorway.close()
         std.sync.Channel.close(waiting)
+        std.sync.Channel.close(refused)
+        std.tasks.Task.cancel(move doorman)
         let deadline: u64 = std.sys.Clock.now() + s.config.shutdown_grace_ms * 1000000
         while open.load(std.sync.Ordering.SeqCst) > 0 && std.sys.Clock.now() < deadline {
             std.tasks.sleep(std.time.millis(10)) ?? ()
@@ -129,6 +137,7 @@ needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, web.Handler }
         }
     }
     std.sync.Channel.close_drain(move waiting) { move fd => std.sys.Net.close_quiet(move fd) }
+    std.sync.Channel.close_drain(move refused) { move fd => std.sys.Net.close_quiet(move fd) }
 }
 
 priv fn close_unsent(move unsent: std.sync.SendError<std.os.Fd>) needs { std.sys.Net } {
@@ -138,13 +147,17 @@ priv fn close_unsent(move unsent: std.sync.SendError<std.os.Fd>) needs { std.sys
     }
 }
 
-/// Over the connection limit: say so and hang up.
-priv fn turn_away(move fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let .Some(conn) = Conn.open(move fd) else { return }
+/// Answers the connections over the limit. Their requests are read before closing, or the
+/// reset would take the reply with it.
+priv fn turn_away(refused: std.sync.Channel<std.os.Fd>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let reply: std.bytes.Bytes = std.bytes.Bytes.new()
     reply.push_bytes(std.bytes.of_str("HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"))
-    let _ = conn.write(reply, 100)
-    conn.close()
+    while (try refused.recv()).ok() is .Some(fd) {
+        let .Some(conn) = Conn.open(move fd) else { continue }
+        let _ = conn.write(reply, 100)
+        conn.linger(100)
+        conn.close()
+    }
 }
 
 priv fn worker(waiting: std.sync.Channel<std.os.Fd>, open: std.sync.Atomic<u64>, config: Config, stop: Stop)
@@ -317,7 +330,8 @@ needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
         if layout.chunked {
             read_chunked(mut ex.conn, limit, config.body_timeout_ms, mut body)?
         } else {
-            body.reserve(std.num.min(layout.length, 1048576))
+            // Sized once: growing by doubling churns through several times the body.
+            body.reserve(std.num.min(layout.length, limit))
             read_exactly(mut ex.conn, layout.length, config.body_timeout_ms, mut body)?
         }
     }

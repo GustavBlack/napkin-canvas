@@ -23,6 +23,13 @@ func draw(_ page: CGPDFPage, _ scale: Double) -> Pixels {
     p.px.withUnsafeMutableBytes { raw in
         let c = context(w, h, raw.baseAddress)
         c.interpolationQuality = .high
+        // Real fonts get fatter with it, glyphs drawn as shapes do not.
+        c.setShouldSmoothFonts(false)
+        // And they are put on whole pixels unless told not to be.
+        c.setAllowsFontSubpixelPositioning(true)
+        c.setShouldSubpixelPositionFonts(true)
+        c.setAllowsFontSubpixelQuantization(false)
+        c.setShouldSubpixelQuantizeFonts(false)
         c.scaleBy(x: scale, y: scale)
         c.translateBy(x: -box.minX, y: -box.minY)
         c.drawPDFPage(page)

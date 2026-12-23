@@ -668,3 +668,4 @@ NK int64_t nk_face_name(Face* f) {
     f->tf->getPostScriptName(&s);
     return give(s.c_str(), s.size());
 }
+NK size_t nk_face_table_size(Face* f, uint32_t tag) { return f->tf->getTableSize(tag); }

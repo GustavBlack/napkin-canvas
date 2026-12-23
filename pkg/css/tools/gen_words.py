@@ -68,6 +68,7 @@ hover pointer any-hover any-pointer coarse fine color-index monochrome color-gam
 min-width max-width min-height max-height min-aspect-ratio max-aspect-ratio min-resolution max-resolution min-color max-color min-device-width max-device-width min-device-height max-device-height min-color-index max-color-index min-monochrome max-monochrome
 not and or layer supports selector font-tech font-format
 media import container font-face property page keyframes -webkit-keyframes -moz-keyframes -o-keyframes counter-style charset namespace scope starting-style font-feature-values font-palette-values view-transition position-try
+squircle scoop notch superellipse from-image preserve-3d flat vline hline line curve arc ccw cw move of by with large small margin-box origin close ray sides reverse
 butt bevel miter miter-clip arcs context-fill context-stroke non-scaling-stroke linearrgb
 markers stroke
 use-script no-change reset-size central hanging mathematical ideographic alphabetic text-after-edge text-before-edge
@@ -103,7 +104,7 @@ font-variant-ligatures! font-variant-caps! font-variant-numeric! font-variant-ea
 text-align! text-align-last! text-indent! text-transform! white-space-collapse! text-wrap-mode! text-wrap-style!
 word-break! overflow-wrap! tab-size! text-shadow! -webkit-text-stroke-width! -webkit-text-stroke-color! -webkit-text-fill-color!
 visibility! list-style-type! list-style-position! list-style-image! border-spacing! border-collapse! quotes!
-caption-side! pointer-events! image-rendering! accent-color! -webkit-font-smoothing! text-underline-offset! text-decoration-skip-ink!
+caption-side! pointer-events! image-rendering! image-orientation! accent-color! -webkit-font-smoothing! text-underline-offset! text-decoration-skip-ink!
 display container-type container-name appearance position top right bottom left inset-inline-start inset-inline-end z-index float clear box-sizing
 width height min-width min-height max-width max-height aspect-ratio
 margin-top margin-right margin-bottom margin-left margin-inline-start margin-inline-end
@@ -123,7 +124,12 @@ mask-image mask-position-x mask-position-y mask-size mask-repeat mask-origin mas
 box-shadow outline-width outline-style outline-color outline-offset opacity mix-blend-mode isolation
 filter backdrop-filter translate rotate scale transform transform-origin clip-path will-change contain content-visibility contain-intrinsic-width contain-intrinsic-height
 text-decoration-line text-decoration-style text-decoration-color text-decoration-thickness
-object-fit object-position content counter-reset counter-increment counter-set
+object-fit object-position
+border-image-source border-image-slice border-image-width border-image-outset border-image-repeat
+corner-top-left-shape corner-top-right-shape corner-bottom-right-shape corner-bottom-left-shape
+perspective perspective-origin backface-visibility transform-style clip object-view-box resize overflow-clip-margin
+offset-path offset-distance offset-rotate offset-anchor offset-position
+content counter-reset counter-increment counter-set
 -webkit-box-orient -webkit-box-align -webkit-box-pack
 animation-name animation-duration animation-delay animation-iteration-count animation-direction animation-fill-mode animation-play-state animation-timing-function animation-timeline
 fill! fill-opacity! fill-rule! clip-rule! stroke! stroke-width! stroke-opacity! stroke-linecap! stroke-linejoin! stroke-miterlimit! stroke-dasharray! stroke-dashoffset!
@@ -137,7 +143,7 @@ all font font-variant margin padding border border-top border-right border-botto
 border-inline border-block border-inline-start border-inline-end border-inline-width border-inline-style border-inline-color border-block-width border-block-style border-block-color
 margin-inline margin-block padding-inline padding-block inset inset-inline inset-block
 overflow container flex flex-flow gap place-items place-content place-self grid grid-template grid-area grid-row grid-column
-background background-position mask mask-position list-style text-decoration outline white-space text-wrap -webkit-text-stroke marker border-image animation contain-intrinsic-size
+background background-position mask mask-position list-style text-decoration outline white-space text-wrap -webkit-text-stroke marker border-image corner-shape offset animation contain-intrinsic-size
 """.split()
 
 # Other spellings of a longhand or shorthand.
@@ -220,6 +226,11 @@ line-clamp -webkit-line-clamp
 -webkit-justify-content justify-content
 -webkit-opacity opacity
 -webkit-clip-path clip-path
+-webkit-backface-visibility backface-visibility
+-webkit-perspective perspective
+-webkit-perspective-origin perspective-origin
+-webkit-transform-style transform-style
+-webkit-border-image border-image
 -webkit-font-feature-settings font-feature-settings
 -webkit-margin-start margin-inline-start
 -webkit-margin-end margin-inline-end
@@ -232,13 +243,16 @@ line-clamp -webkit-line-clamp
 
 # Properties Chrome has that change nothing here: valid in @supports, dropped otherwise.
 IGNORED = """
-align-tracks alignment-baseline animation-composition animation-range app-region backface-visibility -webkit-backface-visibility
-border-image-outset border-image-repeat border-image-slice border-image-source border-image-width break-after break-before break-inside buffered-rendering caret-color caret-shape clip color-interpolation color-rendering column-count column-fill column-rule column-rule-color column-rule-style column-rule-width column-span column-width columns
-corner-shape cursor empty-cells field-sizing font-palette font-size-adjust font-synthesis font-synthesis-weight font-synthesis-style font-synthesis-small-caps font-variant-emoji forced-color-adjust
-hanging-punctuation hyphenate-character hyphenate-limit-chars hyphens image-orientation initial-letter interactivity interpolate-size line-break mask-border mask-type math-depth math-shift math-style object-view-box offset offset-anchor offset-distance offset-path offset-position offset-rotate orphans
-overflow-anchor overflow-clip-margin overscroll-behavior overscroll-behavior-x overscroll-behavior-y page page-break-after page-break-before page-break-inside perspective perspective-origin position-anchor position-area position-try print-color-adjust -webkit-print-color-adjust resize ruby-align ruby-position
+align-tracks alignment-baseline animation-composition animation-range app-region break-after break-before break-inside buffered-rendering caret-color
+caret-shape color-interpolation color-rendering column-count column-fill column-rule column-rule-color column-rule-style column-rule-width column-span
+column-width columns
+cursor empty-cells field-sizing font-palette font-size-adjust font-synthesis font-synthesis-weight
+font-synthesis-style font-synthesis-small-caps font-variant-emoji forced-color-adjust hanging-punctuation hyphenate-character hyphenate-limit-chars
+hyphens initial-letter interactivity interpolate-size line-break mask-border mask-type math-depth math-shift math-style orphans overflow-anchor
+overscroll-behavior overscroll-behavior-x overscroll-behavior-y page page-break-after page-break-before page-break-inside position-anchor
+position-area position-try print-color-adjust -webkit-print-color-adjust ruby-align ruby-position
 scroll-behavior scroll-margin scroll-margin-top scroll-margin-right scroll-margin-bottom scroll-margin-left scroll-padding scroll-padding-top scroll-padding-right scroll-padding-bottom scroll-padding-left scroll-snap-align scroll-snap-stop scroll-snap-type scroll-timeline scrollbar-color scrollbar-gutter scrollbar-width shape-image-threshold shape-margin shape-outside shape-rendering speak
-text-box text-box-edge text-box-trim text-combine-upright text-decoration-skip text-emphasis text-emphasis-color text-emphasis-position text-emphasis-style text-orientation text-rendering text-size-adjust -webkit-text-size-adjust text-spacing-trim text-underline-position touch-action transform-box transform-style transition transition-behavior transition-delay transition-duration transition-property transition-timing-function
+text-box text-box-edge text-box-trim text-combine-upright text-decoration-skip text-emphasis text-emphasis-color text-emphasis-position text-emphasis-style text-orientation text-rendering text-size-adjust -webkit-text-size-adjust text-spacing-trim text-underline-position touch-action transform-box  transition transition-behavior transition-delay transition-duration transition-property transition-timing-function
 unicode-bidi user-select -webkit-user-select -webkit-user-drag -webkit-user-modify view-timeline view-transition-name widows writing-mode zoom -webkit-tap-highlight-color -webkit-locale
 """.split()
 

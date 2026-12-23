@@ -17,6 +17,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include <sys/mman.h>
 #ifdef __APPLE__
 #include <sys/sysctl.h>
 #else
@@ -401,6 +402,18 @@ NK void nk_take_f32(float* out, size_t n) { nk_take_bytes(reinterpret_cast<uint8
 NK SkSurface* nk_surface_raster(int32_t w, int32_t h, float contrast, float gamma) {
     SkSurfaceProps p = props(contrast, gamma);
     return SkSurfaces::Raster(SkImageInfo::MakeN32Premul(w, h), &p).release();
+}
+// The same, on pages of its own that go back to the system with the surface. The allocator would
+// keep them: macOS holds on to dozens of large blocks for as long as the process lives.
+NK SkSurface* nk_surface_mapped(int32_t w, int32_t h, float contrast, float gamma) {
+    SkSurfaceProps p = props(contrast, gamma);
+    SkImageInfo info = SkImageInfo::MakeN32Premul(w, h);
+    size_t n = info.computeMinByteSize();
+    if (w <= 0 || h <= 0 || n > INT32_MAX) return nullptr;
+    void* at = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (at == MAP_FAILED) return nullptr;
+    auto unmap = [](void* pixels, void* size) { munmap(pixels, reinterpret_cast<size_t>(size)); };
+    return SkSurfaces::WrapPixels(info, at, info.minRowBytes(), unmap, reinterpret_cast<void*>(n), &p).release();
 }
 NK void nk_surface_free(SkSurface* s) { SkSafeUnref(s); }
 NK SkCanvas* nk_surface_canvas(SkSurface* s) { return s->getCanvas(); }

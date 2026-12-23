@@ -1,0 +1,530 @@
+/// Tests ported from `crates/canvas-watch/src/lib.rs`, on real files in temporary directories.
+namespace watcher
+
+priv fn write(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(parent_path(path))?
+    std.sys.Fs.write(path, std.bytes.of_str(content))?
+}
+
+/// Write-to-temp + rename, the way editors and the canvas save.
+priv fn atomic_write(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tmp: str = join_path(parent_path(path), ".${file_name_of(path)}.tmp")
+    std.sys.Fs.write(tmp, std.bytes.of_str(content))?
+    std.sys.Fs.rename(tmp, path)?
+}
+
+priv fn slide(title: str, body: str) -> str {
+    let out: str = "<!doctype html>\n<html>\n<head>\n  <meta charset=\"utf-8\" />\n  <title>"
+    out.push(title)
+    out.push("</title>\n  <link rel=\"stylesheet\" href=\"./tokens.css\" />\n</head>\n<body><main>")
+    out.push(body)
+    out.push("</main></body>\n</html>\n")
+    out
+}
+
+priv fn hash_of(s: str) -> str { sha256_hex(std.bytes.of_str(s)) }
+
+priv fn temp_root(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.resolve(dir)?
+}
+
+priv fn summary(boards: Vec<DiscoveredArtboard>) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in boards { out.push("${b.order}:${b.rel_path}") }
+    out
+}
+
+priv fn rel_paths(boards: Vec<DiscoveredArtboard>) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in boards { out.push(b.rel_path.clone()) }
+    out
+}
+
+priv fn titles(boards: Vec<DiscoveredArtboard>) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in boards { out.push(b.title.clone()) }
+    out
+}
+
+priv fn board_at(boards: Vec<DiscoveredArtboard>, path: str) -> DiscoveredArtboard {
+    for b in boards {
+        if b.path == path { return b.clone() }
+    }
+    assert false
+    boards[0].clone()
+}
+
+// ----- natural sort / hashing ---------------------------------------------------------
+
+test "natural sort orders numeric runs numerically" {
+    let names: Vec<str> = [
+        "10-end.html",
+        "06M.2.html",
+        "02-overview.html",
+        "06M.10.html",
+        "06M.1.html",
+        "01-cover.html",
+        "2-overview.html",
+    ]
+    names.sort_by { a, b => natural_cmp(a, b) }
+    assert names == [
+        "01-cover.html",
+        "02-overview.html",
+        "2-overview.html",
+        "06M.1.html",
+        "06M.2.html",
+        "06M.10.html",
+        "10-end.html",
+    ]
+    assert natural_cmp("img2.png", "img10.png") is .Less
+    assert natural_cmp("Slide-3", "slide-20") is .Less
+    assert natural_cmp("a", "a") is .Equal
+    // Directory contents stay grouped: `a/...` sorts by its own components.
+    assert natural_path_cmp("a/10.html", "a/2.html") is .Greater
+    assert natural_path_cmp("a/x.html", "a-b.html") is .Less
+}
+
+test "sha256 hex matches known vectors" {
+    assert hash_of("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert hash_of("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+// ----- discovery ----------------------------------------------------------------------
+
+test "discovers the demo deck in natural order with its titles" {
+    provide { std.sys.SystemFs } {
+        // `blood test` runs from the workspace root.
+        let deck: str = "examples/demo-deck"
+        let boards = discover_artboards(deck)?
+        let got: Vec<str> = []
+        for b in boards { got.push("${b.order} ${b.rel_path} ${b.title}") }
+        assert got == [
+            "1 01-cover.html 01 · Cover — Napkin Canvas",
+            "2 02-overview.html 02 · How you work with it",
+            "3 03-agents.html 03 · Many agents, one board",
+            "4 04-features.html 04 · What you can do",
+        ]
+        for board in boards {
+            assert is_absolute_path(board.path)
+            assert !board.path.contains("/../")
+            // `html, body { width: 1920px; height: 1080px }` lives in the linked tokens.css.
+            assert board.viewport == [1920, 1080]
+            let bytes = std.sys.Fs.read(board.path)?
+            assert board.revision == sha256_hex(bytes)
+            let html: str = std.text.from_utf8_lossy(bytes)
+            let assets: Vec<str> = extract_linked_assets(board.path, html)
+            let tokens: str = join_path(parent_path(board.path), "tokens.css")
+            let linked: bool = false
+            for a in assets {
+                if a == tokens { linked = true }
+            }
+            assert linked
+        }
+    }
+}
+
+test "discovery respects depth, hidden and ignored directories" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        std.r#test.with_temp_dir("watch-discover", { dir: str =>
+            let root: str = temp_root(dir)?
+            for rel in [
+                "10-end.html",
+                "06M.2.html",
+                "06M.1.html",
+                "02-overview.htm",
+                "01-cover.html",
+                "appendix/01-a.html",
+                "l1/l2/ok.html",
+                "l1/l2/l3/too-deep.html",
+                ".git/x.html",
+                ".hidden/x.html",
+                "node_modules/pkg/x.html",
+                "target/doc/x.html",
+                ".canvas-data/x.html",
+                ".draft.html",
+                "notes.txt",
+                "styles.css",
+            ] {
+                write(join_path(root, rel), "<p>x</p>")?
+            }
+            assert summary(discover_artboards(root)?) == [
+                "1:01-cover.html",
+                "2:02-overview.htm",
+                "3:06M.1.html",
+                "4:06M.2.html",
+                "5:10-end.html",
+                "6:appendix/01-a.html",
+                "7:l1/l2/ok.html",
+            ]
+
+            let missing: bool = try {
+                let _ = discover_artboards(join_path(root, "missing"))?
+                false
+            } catch {
+                e => e is .Io { .. },
+            }
+            assert missing
+            let not_dir: bool = try {
+                let _ = discover_artboards(join_path(root, "notes.txt"))?
+                false
+            } catch {
+                e => e is .NotADirectory { .. },
+            }
+            assert not_dir
+        })?
+    }
+}
+
+test "symlinked artboards are discovered, symlinked directories are not followed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        std.r#test.with_temp_dir("watch-links", { dir: str =>
+            let root: str = temp_root(dir)?
+            let deck: str = join_path(root, "deck")
+            write(join_path(root, "outside/real.html"), "<title>Linked</title>")?
+            std.sys.Fs.make_dir_all(deck)?
+            std.sys.Fs.symlink(join_path(root, "outside/real.html"), join_path(deck, "linked.html"))?
+            std.sys.Fs.symlink(join_path(root, "outside"), join_path(deck, "folder"))?
+            let boards = discover_artboards(deck)?
+            assert summary(boards) == ["1:linked.html"]
+            assert boards[0].title == "Linked"
+        })?
+    }
+}
+
+test "titles and viewports are extracted" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        std.r#test.with_temp_dir("watch-meta", { dir: str =>
+            let root: str = temp_root(dir)?
+            write(
+                join_path(root, "a.html"),
+                "<html><head><TITLE>\n  Q&amp;A &#8212;\n  Итоги &laquo;2026&raquo;  </TITLE><meta content=\"1280 x 720\" name=\"Canvas-Viewport\"></head></html>",
+            )?
+            write(join_path(root, "b.html"), "<html><body><h1>No title</h1></body></html>")?
+            write(
+                join_path(root, "c.html"),
+                "<style>/* html { width: 1px } */ html, body { width: 1080px; height: 1350px !important; }@media print { html { width: 10px; height: 10px; } }</style><title></title>",
+            )?
+            write(
+                join_path(root, "d.html"),
+                "<meta name=\"viewport\" content=\"width=390, height=844, initial-scale=1\">",
+            )?
+            write(join_path(root, "e.html"), "<style>html { width: 100%; height: 100%; }</style>")?
+            let got: Vec<str> = []
+            for b in discover_artboards(root)? {
+                got.push("${b.rel_path} ${b.title} ${b.viewport[0]}x${b.viewport[1]}")
+            }
+            assert got == [
+                "a.html Q&A — Итоги «2026» 1280x720",
+                "b.html b 1920x1080",
+                "c.html c 1080x1350",
+                "d.html d 390x844",
+                "e.html e 1920x1080",
+            ]
+            assert detect_viewport(join_path(root, "a.html")) == .Some([1280, 720])
+            assert detect_viewport(join_path(root, "e.html")) == .None
+        })?
+    }
+}
+
+test "linked assets cover HTML and CSS references" {
+    let html: str = "<!doctype html>\n<html><head>\n  <link rel=\"stylesheet\" href=\"../tokens.css?v=3\">\n  <link rel=\"icon\" href=\"https://cdn.example.com/favicon.ico\">\n  <link rel=\"preload\" href=\"//cdn.example.com/font.woff2\">\n  <style>\n    @import url(\"./theme.css\");\n    @import 'print.css' print;\n    .hero { background: url(img/hero%20shot.png) no-repeat; }\n    .x { background: url(data:image/png;base64,AAAA); }\n  </style>\n  <!-- <img src=\"commented-out.png\"> -->\n  <script>const s = \"<img src='in-script.png'>\";</script>\n</head><body style=\"background-image: url('bg.svg#frag')\">\n  <img src=\"./img/logo.svg\" srcset=\"img/logo@2x.png 2x, img/logo@3x.png 3x\">\n  <img src=unquoted.png alt=x>\n  <svg><use href=\"#local-symbol\"/><use xlink:href=\"sprite.svg#icon\"/></svg>\n  <a href=\"02.html\">next</a>\n  <img src=\"/abs/shared.png\"><img src=\"file:///opt/brand/mark.png\">\n  <img src=\"mailto:x@y.z\"><img src=\"./img/logo.svg\">\n</body></html>"
+    assert extract_linked_assets("/deck/slides/01.html", html) == [
+        "/deck/tokens.css",
+        "/deck/slides/theme.css",
+        "/deck/slides/print.css",
+        "/deck/slides/img/hero shot.png",
+        "/deck/slides/bg.svg",
+        "/deck/slides/img/logo.svg",
+        "/deck/slides/img/logo@2x.png",
+        "/deck/slides/img/logo@3x.png",
+        "/deck/slides/unquoted.png",
+        "/deck/slides/sprite.svg",
+        "/abs/shared.png",
+        "/opt/brand/mark.png",
+    ]
+
+    let css: str = "@import url(fonts.css);\n@font-face { src: url('../fonts/Inter.woff2') }\n/* url(ignored.png) */ .a { background: url(\"bg.png\") }"
+    assert extract_css_assets("/deck/css/tokens.css", css) == [
+        "/deck/css/fonts.css",
+        "/deck/fonts/Inter.woff2",
+        "/deck/css/bg.png",
+    ]
+}
+
+test "malformed markup is scanned without trapping" {
+    for html in [
+        "<",
+        "<a",
+        "<a =",
+        "<a =é>",
+        "<img src=\"",
+        "<style>@import 'é",
+        "<style>url(",
+        "<style>}}}{{{\"\\",
+        "<!--",
+        "<title>&#x110000;&#xD800;&;&amp",
+        "<img srcset=\", ,\">",
+    ] {
+        assert extract_linked_assets("/d/a.html", html).len() <= 1
+        assert extract_css_assets("/d/a.css", html).len() <= 1
+    }
+}
+
+// ----- self-write guard ---------------------------------------------------------------
+
+test "self-write guard matches the exact hash within its TTL" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Test } {
+        std.r#test.with_temp_dir("watch-guard", { dir: str =>
+            let root: str = temp_root(dir)?
+            let path: str = join_path(root, "slide.html")
+            let guard: SelfWriteGuard = SelfWriteGuard.new()
+            assert guard.ttl() == SELF_WRITE_TTL
+            guard.mark_self_write(path, std.bytes.of_str("ours"))
+            assert guard.is_self_write(path, hash_of("ours"))
+            assert !guard.is_self_write(path, hash_of("theirs"))
+            assert !guard.is_self_write(join_path(root, "other.html"), hash_of("ours"))
+
+            // Non-canonical spellings of the same file share the mark.
+            assert guard.is_self_write("$root/./slide.html", hash_of("ours"))
+
+            // Several in-flight saves are all recognised; uppercase hashes are accepted.
+            guard.mark_self_write_hash(path, upper(hash_of("second")))
+            assert guard.is_self_write(path, hash_of("ours"))
+            assert guard.is_self_write(path, hash_of("second"))
+            let clone: SelfWriteGuard = guard.share()
+            clone.forget(path)
+            assert !guard.is_self_write(path, hash_of("second"))
+            clone.release()
+            guard.release()
+
+            let short: SelfWriteGuard = SelfWriteGuard.with_ttl(std.time.millis(40))
+            short.mark_self_write(path, std.bytes.of_str("ours"))
+            assert short.is_self_write(path, hash_of("ours"))
+            std.sys.Clock.Test.advance(std.time.millis(80))
+            assert !short.is_self_write(path, hash_of("ours"))
+            short.release()
+        })?
+    }
+}
+
+// ----- live watcher -------------------------------------------------------------------
+
+priv fn next_event(events: std.sync.Channel<WatchEvent>, millis: u64) -> Option<WatchEvent> {
+    match events.recv_timeout(millis * 1000000) {
+        .Ok(event) => .Some(event),
+        .Err(_) => .None,
+    }
+}
+
+priv fn expect_event(events: std.sync.Channel<WatchEvent>, what: str) -> WatchEvent {
+    match next_event(events, 5000) {
+        .Some(event) => event,
+        .None => WatchEvent.ArtboardRemoved { path: "timed out waiting for $what" },
+    }
+}
+
+priv fn expect_quiet(events: std.sync.Channel<WatchEvent>, what: str) {
+    if next_event(events, 600) is .Some(event) {
+        // The comparison fails and shows the stray event.
+        assert "expected no event ($what)" == "$event"
+    }
+}
+
+priv fn drive_live(w: WorkspaceWatcher, events: std.sync.Channel<WatchEvent>, outside: str)
+needs { std.sys.Fs, std.sys.Clock }
+fails { std.sys.IoError } {
+    let root: str = w.root()
+    let cover: str = join_path(root, "01-cover.html")
+    let overview: str = join_path(root, "02-overview.html")
+    let tokens: str = join_path(root, "tokens.css")
+    assert w.dependents_of("tokens.css") == [cover.clone(), overview.clone()]
+    // Let the OS watcher settle before the first mutation.
+    std.time.sleep(std.time.millis(250))
+
+    // 1. A new slide appears, numbered into the deck.
+    let added: str = join_path(root, "02b-extra.html")
+    atomic_write(added, slide("Дополнительно", "extra"))?
+    match expect_event(events, "ArtboardAdded") {
+        .ArtboardAdded { artboard } => {
+            assert artboard.path == added
+            assert artboard.rel_path == "02b-extra.html"
+            assert artboard.title == "Дополнительно"
+            assert artboard.order == 3
+        },
+        other => assert "expected ArtboardAdded" == "$other",
+    }
+    assert rel_paths(w.artboards()) == ["01-cover.html", "02-overview.html", "02b-extra.html", "03-plain.html"]
+
+    // 2. An external edit of an existing slide.
+    let edited: str = slide("Cover v2", "one, edited")
+    atomic_write(cover, edited)?
+    assert expect_event(events, "ArtboardChanged") == WatchEvent.ArtboardChanged { path: cover.clone(), revision: hash_of(edited) }
+    assert board_at(w.artboards(), cover).title == "Cover v2"
+
+    // 3. Our own write (same hash as marked) is swallowed...
+    let ours: str = slide("Overview", "two, patched by the canvas")
+    w.mark_self_write(overview, std.bytes.of_str(ours))
+    atomic_write(overview, ours)?
+    expect_quiet(events, "self-write with matching hash")
+    assert board_at(w.artboards(), overview).revision == hash_of(ours)
+
+    // ...but a different write inside the TTL still goes through.
+    w.mark_self_write(overview, std.bytes.of_str("what the canvas meant to write"))
+    let theirs: str = slide("Overview", "two, rewritten by an agent")
+    atomic_write(overview, theirs)?
+    assert expect_event(events, "ArtboardChanged after foreign write")
+        == WatchEvent.ArtboardChanged { path: overview.clone(), revision: hash_of(theirs) }
+
+    // 4. Shared stylesheet edit maps back to the slides that link it (deck order), and its
+    //    viewport hint is picked up.
+    atomic_write(tokens, "html, body { width: 1280px; height: 720px; }\n")?
+    assert expect_event(events, "AssetChanged") == WatchEvent.AssetChanged {
+        path: tokens.clone(),
+        affected_artboards: [cover.clone(), overview.clone(), added.clone()],
+    }
+    let viewports: Vec<str> = []
+    for b in w.artboards() { viewports.push("${b.viewport[0]}x${b.viewport[1]}") }
+    assert viewports == ["1280x720", "1280x720", "1280x720", "1920x1080"]
+
+    // A self-written stylesheet is swallowed too.
+    let css: str = "html, body { width: 1280px; height: 720px; } .x { color: red; }\n"
+    w.mark_self_write("tokens.css", std.bytes.of_str(css))
+    atomic_write(tokens, css)?
+    expect_quiet(events, "self-written stylesheet")
+
+    // 5. A folder of slides moved in, then removed.
+    let staging: str = join_path(outside, "staging")
+    write(join_path(staging, "01-a.html"), "<title>Appendix A</title>")?
+    std.sys.Fs.rename(staging, join_path(root, "appendix"))?
+    let appendix_slide: str = join_path(root, "appendix/01-a.html")
+    match expect_event(events, "ArtboardAdded for moved-in folder") {
+        .ArtboardAdded { artboard } => {
+            assert artboard.path == appendix_slide
+            assert artboard.rel_path == "appendix/01-a.html"
+            assert artboard.order == 5
+        },
+        other => assert "expected ArtboardAdded" == "$other",
+    }
+    std.sys.Fs.remove_tree(join_path(root, "appendix"))?
+    assert expect_event(events, "ArtboardRemoved for deleted folder")
+        == WatchEvent.ArtboardRemoved { path: appendix_slide.clone() }
+
+    // 6. Deleting a slide.
+    std.sys.Fs.remove(added)?
+    assert expect_event(events, "ArtboardRemoved") == WatchEvent.ArtboardRemoved { path: added.clone() }
+    assert w.artboards().len() == 3
+    expect_quiet(events, "nothing else pending")
+}
+
+test "the workspace watcher reports changes and suppresses self-writes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.os.Libc, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("watch-live", { dir: str =>
+            let base: str = temp_root(dir)?
+            let root: str = join_path(base, "deck")
+            write(join_path(root, "tokens.css"), "html, body { width: 1920px; height: 1080px; }\n")?
+            write(join_path(root, "01-cover.html"), slide("Cover", "one"))?
+            write(join_path(root, "02-overview.html"), slide("Overview", "two"))?
+            write(join_path(root, "03-plain.html"), "<title>Plain</title><p>no stylesheet</p>")?
+
+            let w: WorkspaceWatcher = WorkspaceWatcher.start(root)?
+            defer w.close()
+            let events = w.subscribe()
+            defer std.sync.Channel.release(move events)
+            assert titles(w.artboards()) == ["Cover", "Overview", "Plain"]
+            scope {
+                let loop_task = fork { watch_until_stopped(w) }
+                // The loop is stopped and joined whether or not the scenario succeeds.
+                let driven: str = try {
+                    drive_live(w, events, base)?
+                    ""
+                } catch {
+                    e => "${e}",
+                }
+                w.stop()
+                assert std.tasks.Task.join_ok(move loop_task) == .None
+                assert driven == ""
+            }
+            // A stopped watcher closes its subscriptions.
+            assert events.recv_timeout(0) is .Err(_)
+        })?
+    }
+}
+
+priv fn one_sweep(w: WorkspaceWatcher, events: std.sync.Channel<WatchEvent>) -> Vec<WatchEvent> needs { std.sys.Fs, std.sys.Clock } {
+    let _ = w.sweep()
+    let out: Vec<WatchEvent> = []
+    while next_event(events, 0) is .Some(event) { out.push(event.clone()) }
+    out
+}
+
+/// The OS may drop notifications (FSEvents does under load). A file saved into the folder
+/// must reach the board anyway.
+test "a sweep finds what no notification reported" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        std.r#test.with_temp_dir("watch-sweep", { dir: str =>
+            let root: str = temp_root(dir)?
+            // Never run, so no OS watcher: what is left when every notification is lost.
+            let w: WorkspaceWatcher = WorkspaceWatcher.start(root)?
+            defer w.close()
+            let events = w.subscribe()
+            defer std.sync.Channel.release(move events)
+            assert one_sweep(w, events).is_empty() // an empty folder
+
+            let tokens: str = join_path(root, "tokens.css")
+            write(tokens, "body { color: red }")?
+            assert one_sweep(w, events).is_empty() // a stylesheet nothing uses
+
+            let first: str = join_path(root, "01-first.html")
+            write(first, slide("First", "one"))?
+            let got: Vec<WatchEvent> = one_sweep(w, events)
+            assert got.len() == 1
+            match got[0] {
+                .ArtboardAdded { artboard } => {
+                    assert artboard.path == first
+                    assert artboard.order == 1
+                },
+                other => assert "expected the new artboard" == "$other",
+            }
+            assert one_sweep(w, events).is_empty() // reported once
+
+            let edited: str = slide("First", "one, edited")
+            write(first, edited)?
+            assert one_sweep(w, events) == [WatchEvent.ArtboardChanged { path: first.clone(), revision: hash_of(edited) }]
+
+            write(tokens, "body { color: blue }")?
+            assert one_sweep(w, events) == [WatchEvent.AssetChanged { path: tokens.clone(), affected_artboards: [first.clone()] }]
+
+            // Saved again with the same bytes: read once more, nothing to tell.
+            write(first, edited)?
+            assert one_sweep(w, events).is_empty()
+
+            std.sys.Fs.remove(first)?
+            assert one_sweep(w, events) == [WatchEvent.ArtboardRemoved { path: first.clone() }]
+            assert one_sweep(w, events).is_empty()
+        })?
+    }
+}
+
+test "watcher start rejects a missing root" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        std.r#test.with_temp_dir("watch-missing", { dir: str =>
+            let failed: bool = try {
+                let w: WorkspaceWatcher = WorkspaceWatcher.start(join_path(dir, "nope"))?
+                w.close()
+                false
+            } catch {
+                e => e is .Io { .. },
+            }
+            assert failed
+        })?
+    }
+}
+
+priv fn upper(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        out.push_byte(if b >= 'a' && b <= 'z' { b - 32 } else { b })
+    }
+    out.to_str() ?? ""
+}

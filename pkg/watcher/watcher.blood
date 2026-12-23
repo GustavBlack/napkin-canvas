@@ -1,0 +1,652 @@
+/// Debounced workspace watcher.
+///
+/// [[watcher.WorkspaceWatcher.run]] owns the OS watcher (`pkg/watch`) on whatever thread the
+/// caller forks it on. It waits for a [[watcher.DEBOUNCE_WINDOW]] of quiet (atomic renames and
+/// save bursts collapse into one batch), then re-reads the affected files and diffs them against
+/// the last known content hashes. Only real content changes become [[watcher.WatchEvent]]s, so
+/// duplicate OS notifications, metadata touches and the canvas's own writes never echo back.
+///
+/// Notifications are not the only way in. The OS may drop them (FSEvents does under load), so
+/// while it is quiet the loop also looks over the workspace every [[watcher.SWEEP_INTERVAL]] for
+/// files whose size or modification time is not what it last read, and handles them as if they
+/// had been reported. A file an agent has just saved therefore always reaches the board.
+namespace watcher
+
+/// Quiet period after the last filesystem notification before a batch is processed.
+pub const DEBOUNCE_WINDOW: std.time.Duration = std.time.Duration { ns: 35000000 }
+
+/// Upper bound on how long a continuous stream of notifications can postpone processing.
+pub const MAX_BATCH_DELAY: std.time.Duration = std.time.Duration { ns: 250000000 }
+
+/// How often the workspace is checked for changes no notification arrived for. A check lists
+/// the artboards and stats them and the files they use; nothing is read unless it changed.
+pub const SWEEP_INTERVAL: std.time.Duration = std.time.Duration { ns: 2000000000 }
+
+/// A check may take at most one part in this many of the time between checks, so a slow disk
+/// or a very large workspace is looked over less often.
+priv const SWEEP_DUTY: u64 = 50
+
+/// How soon [[watcher.WorkspaceWatcher.run]] notices `stop` and `rescan`.
+priv const CONTROL_POLL_MS: u64 = 40
+
+/// A content-level change in the watched workspace.
+@derive(Eq, Show)
+pub enum WatchEvent {
+    /// An existing artboard's bytes changed; `revision` is the new SHA-256.
+    ArtboardChanged { path: str, revision: str },
+    /// A new artboard appeared (its `order` reflects the updated deck).
+    ArtboardAdded { artboard: DiscoveredArtboard },
+    /// An artboard was deleted or moved away.
+    ArtboardRemoved { path: str },
+    /// A file referenced by artboards (stylesheet, image, font, ...) changed, appeared or was
+    /// deleted. `affected_artboards` is in deck order.
+    AssetChanged { path: str, affected_artboards: Vec<str> },
+}
+
+/// Size and modification time of a file; `there` is false when it is not a file.
+@derive(Copy, Eq)
+priv struct Stamp {
+    priv there: bool,
+    priv len: u64 = 0,
+    priv modified: i64 = 0,
+}
+
+priv fn stamp_of(path: str) -> Stamp needs { std.sys.Fs } {
+    if (try stat_following(path)) is .Ok(meta) && meta.kind is .File {
+        Stamp { there: true, len: meta.len, modified: meta.modified.ns }
+    } else {
+        Stamp { there: false }
+    }
+}
+
+priv enum FileRead {
+    Present { bytes: Vec<u8> },
+    Missing,
+    Unreadable,
+}
+
+priv fn read_failure(e: std.sys.IoError) -> FileRead {
+    if e.kind is .NotFound { .Missing } else { .Unreadable }
+}
+
+priv fn read_regular_file(path: str) -> FileRead needs { std.sys.Fs } {
+    try {
+        let meta = stat_following(path)?
+        if meta.kind is .File { FileRead.Present { bytes: std.sys.Fs.read(path)? } } else { FileRead.Missing }
+    } catch {
+        e => read_failure(e),
+    }
+}
+
+priv struct State {
+    priv root: str,
+    priv artboards: Map<str, DiscoveredArtboard>,
+    /// Artboard -> every local file it depends on (transitively through stylesheets).
+    priv deps: Map<str, Vec<str>>,
+    /// Referenced asset -> last seen SHA-256 (empty = known to be missing).
+    priv assets: Map<str, str>,
+    /// Artboard or asset -> what the file looked like just before it was last read.
+    priv stamps: Map<str, Stamp>,
+}
+
+priv fn State.scan(root: str) -> State needs { std.sys.Fs } fails { WatchError } {
+    let state: State = State {
+        root: root.clone(),
+        artboards: Map.new(),
+        deps: Map.new(),
+        assets: Map.new(),
+        stamps: Map.new(),
+    }
+    for path in collect_html_files(root)? {
+        state.stamps.insert(path.clone(), stamp_of(path))
+        match read_regular_file(path) {
+            .Present { bytes } => {
+                let revision: str = sha256_hex(bytes)
+                state.insert(analyze_artboard(root, path, bytes, revision), 0)
+            },
+            _ => {},
+        }
+    }
+    state.renumber()
+    state.sync_assets()
+    state
+}
+
+priv fn State.insert(mut s: State, analysis: ArtboardAnalysis, order: u32) {
+    let artboard: DiscoveredArtboard = analysis.artboard.clone()
+    artboard.order = order
+    s.deps.insert(artboard.path.clone(), analysis.deps.clone())
+    s.artboards.insert(artboard.path.clone(), artboard)
+}
+
+priv fn State.boards(s: State) -> Vec<DiscoveredArtboard> {
+    let boards: Vec<DiscoveredArtboard> = []
+    for path in s.artboards.keys_view() {
+        if s.artboards.lookup(path.clone()) is .Some(board) { boards.push(board.clone()) }
+    }
+    boards
+}
+
+priv fn State.renumber(mut s: State) {
+    let boards: Vec<DiscoveredArtboard> = s.boards()
+    sort_and_number(mut boards)
+    for board in boards {
+        s.artboards.insert(board.path.clone(), board.clone())
+    }
+}
+
+priv fn State.sorted_artboards(s: State) -> Vec<DiscoveredArtboard> {
+    let boards: Vec<DiscoveredArtboard> = s.boards()
+    boards.sort_by { a, b => a.order.cmp(b.order) }
+    boards
+}
+
+priv fn State.referenced_assets(s: State) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for board in s.deps.keys_view() {
+        let .Some(deps) = s.deps.lookup(board.clone()) else { continue }
+        for dep in deps { let _ = out.insert(dep.clone()) }
+    }
+    out
+}
+
+/// Forgets assets nobody references any more and records a baseline hash for new ones.
+priv fn State.sync_assets(mut s: State) needs { std.sys.Fs } {
+    let referenced: Set<str> = s.referenced_assets()
+    let assets: Map<str, str> = Map.new()
+    for path in s.assets.keys_view() {
+        if referenced.contains(path.clone()) && s.assets.lookup(path.clone()) is .Some(hash) {
+            assets.insert(path.clone(), hash.clone())
+        }
+    }
+    s.assets = assets
+    let stamps: Map<str, Stamp> = Map.new()
+    for path in s.stamps.keys_view() {
+        if (referenced.contains(path.clone()) || is_artboard_path(s.root, path)) && s.stamps.lookup(path.clone()) is .Some(stamp) {
+            stamps.insert(path.clone(), stamp)
+        }
+    }
+    s.stamps = stamps
+    for path in referenced.items_view() {
+        if !s.assets.contains(path.clone()) {
+            s.stamps.insert(path.clone(), stamp_of(path))
+            let hash: str = match read_regular_file(path) {
+                .Present { bytes } => sha256_hex(bytes),
+                _ => "",
+            }
+            s.assets.insert(path.clone(), hash)
+        }
+    }
+}
+
+/// Artboards that depend on `asset`, in deck order.
+priv fn State.dependents(s: State, asset: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for board in s.sorted_artboards() {
+        if s.deps.lookup(board.path.clone()) is .Some(deps) && contains_path(deps, asset) {
+            out.push(board.path.clone())
+        }
+    }
+    out
+}
+
+priv fn contains_path(paths: Vec<str>, wanted: str) -> bool {
+    for p in paths {
+        if p == wanted { return true }
+    }
+    false
+}
+
+priv fn sorted_paths(set: Set<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in set.items_view() { out.push(p.clone()) }
+    out.sort_by { a, b => path_cmp(a, b) }
+    out
+}
+
+/// Artboard paths worth re-checking for a batch of raw notification paths.
+priv fn State.artboard_candidates(s: State, paths: Set<str>) -> Set<str> needs { std.sys.Fs } {
+    let candidates: Set<str> = Set.new()
+    for path in paths.items_view() {
+        if is_artboard_path(s.root, path) { let _ = candidates.insert(path.clone()) }
+        let is_subdir: bool = path_starts_with(path, s.root) && path != s.root
+        if !is_subdir || is_in_ignored_dir(s.root, path) { continue }
+        // Directory-level events: a folder moved in brings unseen artboards, a folder removed or
+        // moved away takes known ones with it.
+        match (try stat_following(path)) {
+            .Ok(meta) => {
+                if meta.kind is .Dir {
+                    for file in collect_html_files_under(s.root, path) {
+                        if !s.artboards.contains(file.clone()) { let _ = candidates.insert(file.clone()) }
+                    }
+                    for known in s.artboards.keys_view() {
+                        if path_starts_with(known, path) && (try stat_following(known)) is .Err(_) {
+                            let _ = candidates.insert(known.clone())
+                        }
+                    }
+                }
+            },
+            .Err(_) => {
+                for known in s.artboards.keys_view() {
+                    if path_starts_with(known, path) && known != path { let _ = candidates.insert(known.clone()) }
+                }
+            },
+        }
+    }
+    candidates
+}
+
+/// Artboards and assets that are not as they were when last read: new, gone, or with another
+/// size or modification time. Costs one directory listing and one `stat` per file.
+priv fn State.unnoticed(s: State) -> Set<str> needs { std.sys.Fs } {
+    let out: Set<str> = Set.new()
+    let found: Vec<str> = []
+    if (try collect_html_files(s.root)) is .Ok(files) {
+        for f in files { found.push(f.clone()) }
+    } else {
+        return out
+    }
+    let on_disk: Set<str> = Set.new()
+    for p in found {
+        let _ = on_disk.insert(p.clone())
+        if s.stale(p) { let _ = out.insert(p.clone()) }
+    }
+    for p in s.assets.keys_view() {
+        if s.stale(p) { let _ = out.insert(p.clone()) }
+    }
+    for known in s.artboards.keys_view() {
+        if !on_disk.contains(known.clone()) { let _ = out.insert(known.clone()) }
+    }
+    out
+}
+
+priv fn State.stale(s: State, path: str) -> bool needs { std.sys.Fs } {
+    match s.stamps.lookup(path.clone()) {
+        .Some(stamp) => stamp != stamp_of(path),
+        .None => true,
+    }
+}
+
+/// Referenced assets touched by a batch (the path itself or a directory containing it).
+priv fn State.asset_candidates(s: State, paths: Set<str>) -> Set<str> {
+    let referenced: Set<str> = s.referenced_assets()
+    let candidates: Set<str> = Set.new()
+    for path in paths.items_view() {
+        if referenced.contains(path.clone()) {
+            let _ = candidates.insert(path.clone())
+        } else if !is_artboard_path(s.root, path) {
+            for asset in referenced.items_view() {
+                if path_starts_with(asset, path) { let _ = candidates.insert(asset.clone()) }
+            }
+        }
+    }
+    candidates
+}
+
+priv fn State.reconcile_artboard(mut s: State, guard: SelfWriteGuard, path: str, mut out: Vec<WatchEvent>) needs { std.sys.Fs, std.sys.Clock } {
+    // Stamped before reading: a write that lands in between is seen by the next sweep.
+    let stamp: Stamp = stamp_of(path)
+    let read: FileRead = if is_artboard_path(s.root, path) { read_regular_file(path) } else { FileRead.Missing }
+    if read is .Missing {
+        let _ = s.stamps.remove(path.clone())
+    } else {
+        s.stamps.insert(path.clone(), stamp)
+    }
+    let known: Option<u32> = match s.artboards.get_view(path.clone()) {
+        .Some(board) => .Some(board.order),
+        .None => .None,
+    }
+    match read {
+        .Unreadable => {},
+        .Missing => {
+            if known.is_some() {
+                let _ = s.artboards.remove(path.clone())
+                let _ = s.deps.remove(path.clone())
+                out.push(WatchEvent.ArtboardRemoved { path: path.clone() })
+            }
+        },
+        .Present { bytes } => {
+            let revision: str = sha256_hex(bytes)
+            if s.artboards.get_view(path.clone()) is .Some(board) && board.revision == revision { return }
+            let analysis = analyze_artboard(s.root, path, bytes, revision)
+            let added: DiscoveredArtboard = analysis.artboard.clone()
+            s.insert(analysis, known ?? 0)
+            if guard.is_self_write(path, revision) { return }
+            // Someone else's content superseded ours: stale marks must not hide a later revert
+            // to the same bytes.
+            guard.forget(path)
+            if known.is_some() {
+                out.push(WatchEvent.ArtboardChanged { path: path.clone(), revision: revision.clone() })
+            } else {
+                out.push(WatchEvent.ArtboardAdded { artboard: added })
+            }
+        },
+    }
+}
+
+priv fn State.reconcile_asset(mut s: State, guard: SelfWriteGuard, path: str, mut out: Vec<WatchEvent>) needs { std.sys.Fs, std.sys.Clock } {
+    s.stamps.insert(path.clone(), stamp_of(path))
+    let current: str = match read_regular_file(path) {
+        .Present { bytes } => sha256_hex(bytes),
+        .Missing => "",
+        .Unreadable => return,
+    }
+    let previous: Option<str> = s.assets.lookup(path.clone())
+    s.assets.insert(path.clone(), current.clone())
+    // First sighting (newly referenced) is the baseline, not a change.
+    let .Some(before) = previous else { return }
+    if before == current { return }
+
+    let affected: Vec<str> = s.dependents(path)
+    if is_css_path(path) {
+        // `@import`s and `html, body { width/height }` may have changed with it. Each artboard
+        // keeps its revision: its own notification reports its own edits.
+        for board in affected {
+            match read_regular_file(board) {
+                .Present { bytes } => {
+                    let (deps, viewport) = reanalyze_dependencies(board, bytes)
+                    s.deps.insert(board.clone(), deps.clone())
+                    if s.artboards.lookup(board.clone()) is .Some(entry) {
+                        let updated: DiscoveredArtboard = entry.clone()
+                        updated.viewport = viewport
+                        s.artboards.insert(board.clone(), updated)
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    if !current.is_empty() && guard.is_self_write(path, current) { return }
+    guard.forget(path)
+    out.push(WatchEvent.AssetChanged { path: path.clone(), affected_artboards: affected })
+}
+
+/// Diffs one batch of notification paths against the state.
+priv fn State.apply(mut s: State, guard: SelfWriteGuard, paths: Set<str>, rescan: bool) -> Vec<WatchEvent> needs { std.sys.Fs, std.sys.Clock } {
+    let out: Vec<WatchEvent> = []
+    let all: bool = rescan || paths.contains(s.root.clone())
+
+    let artboards: Set<str> = Set.new()
+    if all {
+        for p in s.artboards.keys_view() { let _ = artboards.insert(p.clone()) }
+        if (try collect_html_files(s.root)) is .Ok(found) {
+            for p in found { let _ = artboards.insert(p.clone()) }
+        }
+    } else {
+        artboards = s.artboard_candidates(paths)
+    }
+    for path in sorted_paths(artboards) {
+        s.reconcile_artboard(guard, path, mut out)
+    }
+    s.renumber()
+
+    let assets: Set<str> = if all { s.referenced_assets() } else { s.asset_candidates(paths) }
+    for path in sorted_paths(assets) {
+        s.reconcile_asset(guard, path, mut out)
+    }
+    s.sync_assets()
+
+    let current: Vec<WatchEvent> = []
+    for event in out {
+        current.push(s.refreshed(event))
+    }
+    current
+}
+
+/// An added artboard as it stands after the whole batch: order and viewport may have moved.
+priv fn State.refreshed(s: State, event: WatchEvent) -> WatchEvent {
+    match event {
+        .ArtboardAdded { artboard } => {
+            if s.artboards.lookup(artboard.path.clone()) is .Some(now) {
+                return WatchEvent.ArtboardAdded { artboard: now.clone() }
+            }
+            event.clone()
+        },
+        _ => event.clone(),
+    }
+}
+
+/// The producing side of every subscription, plus what other threads ask the loop to do.
+priv struct Hub {
+    priv sinks: Vec<std.sync.Sink<WatchEvent>>,
+    priv rescan: bool,
+    priv stopped: bool,
+}
+
+priv fn Hub.publish(mut h: Hub, events: Vec<WatchEvent>) {
+    for event in events {
+        for i in 0..h.sinks.len() {
+            // Only a subscriber that released its channel refuses an unbounded queue.
+            match h.sinks[i].try_send(event.clone()) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+        }
+    }
+}
+
+priv fn Hub.close_all(mut h: Hub) {
+    h.stopped = true
+    for i in 0..h.sinks.len() {
+        std.sync.Sink.close(h.sinks[i])
+    }
+}
+
+/// Live, debounced view of the artboards and assets under a workspace root.
+///
+/// [[watcher.WorkspaceWatcher.start]] scans; [[watcher.WorkspaceWatcher.run]] watches until
+/// [[watcher.WorkspaceWatcher.stop]], on a thread of the caller's:
+///
+/// ```blood
+/// let w = watcher.WorkspaceWatcher.start(dir)?
+/// let events = w.subscribe()
+/// scope {
+///     let loop_task = fork { watcher.watch_until_stopped(w) }   // borrows `w`
+///     ...                       // events.recv(), w.artboards(), w.mark_self_write(..)
+///     w.stop()
+///     let _ = std.tasks.Task.join_ok(move loop_task)
+/// }
+/// std.sync.Channel.release(move events)
+/// w.close()
+/// ```
+pub struct WorkspaceWatcher {
+    priv root: str,
+    priv state: std.sync.Shared<std.sync.Mutex<State>>,
+    priv hub: std.sync.Shared<std.sync.Mutex<Hub>>,
+    priv guard: SelfWriteGuard,
+}
+
+/// Scans `root`. It is canonicalized, so every path in events and in
+/// [[watcher.WorkspaceWatcher.artboards]] is canonical.
+pub fn WorkspaceWatcher.start(root: str) -> WorkspaceWatcher needs { std.sys.Fs } fails { WatchError } {
+    let canonical: str = try { std.sys.Fs.resolve(root)? } catch {
+        e => fail WatchError.Io { path: root.clone(), source: e },
+    }
+    require_directory(canonical)?
+    let state: State = State.scan(canonical)?
+    WorkspaceWatcher {
+        root: canonical,
+        state: std.sync.Shared.new_mutex(state),
+        hub: std.sync.Shared.new_mutex(Hub { sinks: Vec.new_linear<std.sync.Sink<WatchEvent>>(), rescan: false, stopped: false }),
+        guard: SelfWriteGuard.new(),
+    }
+}
+
+/// Another handle on the same watcher; end each with [[watcher.WorkspaceWatcher.close]].
+pub fn WorkspaceWatcher.share(w: WorkspaceWatcher) -> WorkspaceWatcher {
+    WorkspaceWatcher {
+        root: w.root.clone(),
+        state: w.state.share(),
+        hub: w.hub.share(),
+        guard: w.guard.share(),
+    }
+}
+
+/// Releases this handle. It does not stop the loop: call [[watcher.WorkspaceWatcher.stop]] first.
+pub fn WorkspaceWatcher.close(move w: WorkspaceWatcher) {
+    let WorkspaceWatcher { root: _, state, hub, guard } = move w
+    std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.release_mutex_with(move hub) { move h => release_hub(move h) }
+    guard.release()
+}
+
+priv fn release_hub(move h: Hub) {
+    let Hub { sinks, rescan: _, stopped: _ } = move h
+    std.Vec.drain_with(move sinks, { move sink => std.sync.Sink.release(move sink) })
+}
+
+/// A new channel carrying every later event. It is unbounded, so nothing is dropped; it closes
+/// (`recv` fails `ChannelClosed`) once the watcher stops. Release it with
+/// `std.sync.Channel.release` when done.
+pub fn WorkspaceWatcher.subscribe(w: WorkspaceWatcher) -> std.sync.Channel<WatchEvent> {
+    let events: std.sync.Channel<WatchEvent> = std.sync.Channel.new(0)
+    let sink: std.sync.Sink<WatchEvent> = events.sink()
+    std.sync.Shared.with_mutex(w.hub, { mut h => add_sink(mut h, move sink) })
+    events
+}
+
+priv fn add_sink(mut h: Hub, move sink: std.sync.Sink<WatchEvent>) {
+    if h.stopped { std.sync.Sink.close(sink) }
+    h.sinks.push_linear(move sink)
+}
+
+/// Shared handle to the guard consulted before emitting events; release it when done.
+pub fn WorkspaceWatcher.self_write_guard(w: WorkspaceWatcher) -> SelfWriteGuard {
+    w.guard.share()
+}
+
+/// Marks `content` as our own write to `path` (relative paths resolve against the root). Call it
+/// before writing so the notification is recognised however fast it arrives.
+pub fn WorkspaceWatcher.mark_self_write(w: WorkspaceWatcher, path: str, content: [u8]) needs { std.sys.Fs, std.sys.Clock } {
+    w.guard.mark_self_write(w.resolve(path), content)
+}
+
+/// Current artboards in deck order.
+pub fn WorkspaceWatcher.artboards(w: WorkspaceWatcher) -> Vec<DiscoveredArtboard> {
+    std.sync.Shared.with_mutex(w.state, { mut s => s.sorted_artboards() })
+}
+
+/// Artboards (in deck order) that depend on `asset` (relative paths resolve against the root).
+pub fn WorkspaceWatcher.dependents_of(w: WorkspaceWatcher, asset: str) -> Vec<str> {
+    let wanted: str = w.resolve(asset)
+    std.sync.Shared.with_mutex(w.state, { mut s => s.dependents(wanted) })
+}
+
+/// Asks the loop to re-scan the whole workspace and emit whatever changed.
+pub fn WorkspaceWatcher.rescan(w: WorkspaceWatcher) {
+    std.sync.Shared.with_mutex(w.hub, { mut h => h.rescan = true })
+}
+
+/// Ends [[watcher.WorkspaceWatcher.run]] and closes every subscription.
+pub fn WorkspaceWatcher.stop(w: WorkspaceWatcher) {
+    std.sync.Shared.with_mutex(w.hub, { mut h => h.close_all() })
+}
+
+/// Canonical workspace root.
+pub fn WorkspaceWatcher.root(w: WorkspaceWatcher) -> str { w.root.clone() }
+
+priv fn WorkspaceWatcher.resolve(w: WorkspaceWatcher, path: str) -> str {
+    if is_absolute_path(path) { path.clone() } else { normalize_path(join_path(w.root, path)) }
+}
+
+priv fn WorkspaceWatcher.stopped(w: WorkspaceWatcher) -> bool {
+    std.sync.Shared.with_mutex(w.hub, { mut h => h.stopped })
+}
+
+priv fn WorkspaceWatcher.take_rescan(w: WorkspaceWatcher) -> bool {
+    std.sync.Shared.with_mutex(w.hub, { mut h => std.mem.replace<bool>(mut h.rescan, false) })
+}
+
+priv fn WorkspaceWatcher.process(w: WorkspaceWatcher, paths: Set<str>, rescan: bool) needs { std.sys.Fs, std.sys.Clock } {
+    let events: Vec<WatchEvent> = std.sync.Shared.with_mutex(w.state, { mut s => s.apply(w.guard, paths, rescan) })
+    if events.is_empty() { return }
+    std.sync.Shared.with_mutex(w.hub, { mut h => h.publish(events) })
+}
+
+/// Handles whatever changed without a notification, and returns how long looking took.
+fn WorkspaceWatcher.sweep(w: WorkspaceWatcher) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let started: u64 = std.sys.Clock.now()
+    let paths: Set<str> = std.sync.Shared.with_mutex(w.state, { mut s => s.unnoticed() })
+    let took: u64 = std.sys.Clock.now() - started
+    if paths.len() > 0 { w.process(paths, false) }
+    took
+}
+
+/// Moves what the OS reported within `wait_ms` into `paths`; false when it reported nothing.
+priv fn poll_os(mut os: watch.Watch, wait_ms: u64, mut paths: Set<str>, mut rescan: bool) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let batch: Vec<watch.Event> = []
+    let overflows: Vec<watch.Overflow> = []
+    let failed: bool = false
+    if (try os.next_batch(mut batch, wait_ms)) is .Err(_) {
+        failed = true
+    }
+    let dropped: u64 = os.take_overflow(mut overflows)
+    for event in batch {
+        let _ = paths.insert(normalize_path(event.path))
+    }
+    if dropped > 0 || failed { rescan = true }
+    if failed { std.time.sleep(std.time.Duration { ns: (wait_ms * 1000000).to_i64() }) }
+    batch.len() > 0 || dropped > 0
+}
+
+priv fn watch_loop(w: WorkspaceWatcher, mut os: watch.Watch) needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    // Whatever changed between the scan and attaching is caught here.
+    let _ = w.sweep()
+    let sweep_every: u64 = SWEEP_INTERVAL.ns.to_u64()
+    let quiet_since: u64 = std.sys.Clock.now()
+    loop {
+        if w.stopped() { break }
+        let rescan: bool = w.take_rescan()
+        let paths: Set<str> = Set.new()
+        let seen: bool = poll_os(mut os, CONTROL_POLL_MS, mut paths, mut rescan)
+        if !seen && !rescan {
+            if std.sys.Clock.now() - quiet_since >= sweep_every {
+                let took: u64 = w.sweep()
+                sweep_every = std.num.max(SWEEP_INTERVAL.ns.to_u64(), took.saturating_mul(SWEEP_DUTY))
+                quiet_since = std.sys.Clock.now()
+            }
+            continue
+        }
+        let started: u64 = std.sys.Clock.now()
+        loop {
+            let elapsed: u64 = std.sys.Clock.now() - started
+            if elapsed >= MAX_BATCH_DELAY.ns.to_u64() { break }
+            let remaining: u64 = (MAX_BATCH_DELAY.ns.to_u64() - elapsed + 999999) / 1000000
+            let window: u64 = std.num.min(DEBOUNCE_WINDOW.ns.to_u64() / 1000000, remaining)
+            if !poll_os(mut os, window, mut paths, mut rescan) { break }
+        }
+        w.process(paths, rescan)
+        quiet_since = std.sys.Clock.now()
+    }
+}
+
+/// Watches the workspace on the calling thread until [[watcher.WorkspaceWatcher.stop]], then
+/// returns. Run it once per watcher.
+pub fn WorkspaceWatcher.run(w: WorkspaceWatcher) needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { WatchError } {
+    let config: watch.Config = watch.Config.new()
+    config.coalesce_ms = 0
+    let os: watch.Watch = try { watch.Watch.open(move config)? } catch {
+        e => {
+            w.stop()
+            fail WatchError.Notify { message: "${e}" }
+        },
+    }
+    defer watch.Watch.close(move os)
+    if os.attach(w.root) is .None {
+        w.stop()
+        fail WatchError.Notify { message: "cannot watch ${w.root}" }
+    }
+    watch_loop(w, mut os)
+}
+
+/// [[watcher.WorkspaceWatcher.run]] as the body of a `fork`: the failure, if any, is returned as
+/// text instead of a typed failure.
+pub fn watch_until_stopped(w: WorkspaceWatcher) -> Option<str> needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    try {
+        w.run()?
+        Option<str>.None
+    } catch {
+        e => Option<str>.Some("${e}"),
+    }
+}

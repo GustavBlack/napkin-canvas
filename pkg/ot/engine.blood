@@ -35,8 +35,9 @@ struct Cx {
     varied: bool
 }
 
+/// `of` is 0 until it is read, then 1 for a lookup of GSUB and 2 for one of GPOS.
 @derive(Copy)
-struct Look { ready: bool, reverse: bool, props: u32, first: u32, n: u32, digest: Digest }
+struct Look { of: u32, reverse: bool, props: u32, first: u32, n: u32, digest: Digest }
 
 /// One subtable, found through any extension: where it and its coverage are.
 @derive(Copy)
@@ -98,6 +99,12 @@ struct Eng {
     chars: Vec<u64>
     advances: Vec<u64>
     ptem: f32
+    /// For the subtables of `morx`, and of `kerx` or `kern`.
+    chains: Vec<Option<AatSub>>
+    kerns: Vec<Option<AatSub>>
+    /// The glyphs that have been in the run, kept when there are `many`.
+    met: Vec<u32>
+    many: bool
 }
 
 @inline(always)
@@ -227,13 +234,15 @@ priv fn sub_coverage(t: [u8], kind: u32, at: u64) -> u64 {
 @overflow(wrap)
 fn Eng.find(mut e: Eng, x: Cx, index: u32) -> Look {
     let slot = (x.slot + index).to_u64()
-    if e.looks[slot].ready { return e.looks[slot] }
+    // Lookups name others by number, and in a damaged font that may be one there is not.
+    if index >= r16(x.t, x.list) || slot >= e.looks.len() { return Look { of: x.which + 1, reverse: false, props: 0, first: 0, n: 0, digest: EMPTY_DIGEST } }
+    if e.looks[slot].of == x.which + 1 { return e.looks[slot] }
     let t = x.t
     let at = o16(t, x.list, x.list + 2 + index.to_u64() * 2)
     let type = r16(t, at)
     let flag = r16(t, at + 2)
     let n = r16l(t, at + 4)
-    let look = Look { ready: true, reverse: false, props: flag, first: e.subs.len().to_u32(), n: 0, digest: EMPTY_DIGEST }
+    let look = Look { of: x.which + 1, reverse: false, props: flag, first: e.subs.len().to_u32(), n: 0, digest: EMPTY_DIGEST }
     if (flag & USE_MARK_SET) != 0 { look.props = flag + (r16(t, at + 6 + n * 2) << 16) }
     let ext: u32 = if x.which == 0 { 7 } else { 9 }
     for i in 0..n {
@@ -486,6 +495,20 @@ priv const PEEK_SLOW: u32 = 0
 priv const PEEK_END: u32 = 1
 priv const PEEK_ONE: u32 = 2
 priv const PEEK_TWO: u32 = 3
+/// The first is known, the second may be passed over: only good for telling that no rule can match.
+priv const PEEK_FIRST: u32 = 4
+
+/// Whether one of a set's rules may go on with class `k`: HarfBuzz looks at 64 bits, not at the rules.
+@overflow(wrap)
+priv fn may_go_on(t: [u8], set: u64, chained: bool, k: u32) -> bool {
+    for i in 0..r16l(t, set) {
+        let r = o16(t, set, set + 2 + i * 2)
+        let at = if chained { r + 2 + r16l(t, r) * 2 } else { r }
+        if r >= t.len() || r16(t, at) <= 1 { return true }
+        if (r16(t, at + (if chained { 2u64 } else { 4 })) ^ k) & 63 == 0 { return true }
+    }
+    false
+}
 
 priv fn peek(x: Cx, e: Eng) -> Peek {
     let it = e.iter(true, e.b.idx, M_ANY, 0, NIL)
@@ -498,7 +521,7 @@ priv fn peek(x: Cx, e: Eng) -> Peek {
     p.state = PEEK_ONE
     if it.next(x, e) {
         let b = e.b.info[it.idx]
-        if may_skip(x, e.mark_cov, it, b) != SKIP_NO { p.state = PEEK_SLOW; return p }
+        if may_skip(x, e.mark_cov, it, b) != SKIP_NO { p.state = PEEK_FIRST; return p }
         p.second = b.id
         p.stop2 = it.idx + 1
         p.state = PEEK_TWO
@@ -524,6 +547,10 @@ priv fn rule_set(x: Cx, mut e: Eng, set: u64, how: u32, data: u64) -> bool {
     let n = r16l(x.t, set)
     if n == 0 { return false }
     let p = if n <= 4 { Peek { state: PEEK_SLOW, first: 0, second: 0, stop1: 0, stop2: 0 } } else { peek(x, e) }
+    if p.state == PEEK_FIRST {
+        if how == M_CLASS && !may_go_on(x.t, set, false, class_of(x.t, data, p.first)) { e.b.unsafe_to_concat(e.b.idx, p.stop1); return false }
+        p.state = PEEK_SLOW
+    }
     if p.state == PEEK_SLOW {
         for i in 0..n {
             let r = o16(x.t, set, set + 2 + i * 2)
@@ -572,6 +599,10 @@ priv fn chain_set(x: Cx, mut e: Eng, set: u64, how: u32, back_data: u64, data: u
     let n = r16l(x.t, set)
     if n == 0 { return false }
     let p = if n <= 4 { Peek { state: PEEK_SLOW, first: 0, second: 0, stop1: 0, stop2: 0 } } else { peek(x, e) }
+    if p.state == PEEK_FIRST {
+        if how == M_CLASS && !may_go_on(x.t, set, true, class_of(x.t, data, p.first)) { e.b.unsafe_to_concat(e.b.idx, p.stop1); return false }
+        p.state = PEEK_SLOW
+    }
     let concat = false
     let stop: u64 = 0
     let classes = how == M_CLASS && p.state >= PEEK_ONE

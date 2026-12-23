@@ -18,10 +18,8 @@
 #include <vector>
 
 #ifdef __APPLE__
-#include <malloc/malloc.h>
 #include <sys/sysctl.h>
 #else
-#include <malloc.h>
 #include <unistd.h>
 #endif
 #include "include/codec/SkCodec.h"
@@ -1145,13 +1143,5 @@ NK uint64_t nk_memory_size() {
 #else
     long pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGESIZE);
     return pages > 0 && size > 0 ? static_cast<uint64_t>(pages) * static_cast<uint64_t>(size) : 0;
-#endif
-}
-// Freed memory the allocator keeps for later goes back to the system.
-NK void nk_trim() {
-#ifdef __APPLE__
-    malloc_zone_pressure_relief(nullptr, 0);
-#elif defined(__GLIBC__)
-    malloc_trim(0);
 #endif
 }

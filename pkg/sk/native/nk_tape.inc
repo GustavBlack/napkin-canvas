@@ -306,7 +306,7 @@ private:
         sync_matrix();
         begin(T_SAVE);
         last.push_back(last.back());
-        if (p.getImageFilter() || (cf && !luma) || !p.asBlendMode() || (this->getTotalMatrix().hasPerspective() && rec.fBackdrop)) {
+        if (p.getImageFilter() || (cf && !luma) || !p.asBlendMode()) {
             sub_box = dev;
             if (rec.fBounds && !this->getTotalMatrix().hasPerspective() && (!p.getImageFilter() || p.canComputeFastBounds())) {
                 SkRect s, r = p.getImageFilter() ? p.computeFastBounds(*rec.fBounds, &s) : *rec.fBounds;

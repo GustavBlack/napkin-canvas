@@ -1,0 +1,388 @@
+/// Plays a `gfx.Picture` into a texture on the graphics card.
+///
+///     let g = gpu.Gpu.new(device, queue)?
+///     g.draw(texture, w, h, picture, matrix)
+///
+/// What it has no way of its own to draw, `Cpu` draws: letters, once for each size; blurs; and
+/// whatever is rare, as textures that stay while frames ask for them.
+namespace gpu
+
+pub enum GpuError {
+    /// Metal's compiler or the device refused; its words.
+    Refused(str)
+}
+
+/// What drawing needs from Metal.
+pub bundle Metal = { mac.Metal, Put }
+
+/// An image on the graphics card.
+@derive(Copy)
+struct Texture {
+    raw: u64
+    w: i32
+    h: i32
+    /// Of the image, which is larger when the texture could not be.
+    real_w: i32
+    real_h: i32
+}
+@derive(Copy)
+priv struct Held { t: Texture, used: u64, bytes: u64, own: bool }
+/// Bytes of images nobody has asked for lately.
+const IMAGE_BYTES: u64 = 512 * 1024 * 1024
+/// Frames on their way at once.
+const FRAMES: u64 = 3
+const MASK_PAGES: u64 = 6
+
+priv struct Slot { commands: u64 = 0, buffer: u64 = 0, bytes: u64 = 0 }
+priv struct Spare { raw: u64, w: i32, h: i32, used: u64 }
+priv struct MaskTexture { raw: u64, h: u32, used: u64 }
+
+/// One thread at a time. Give it back with `free`.
+pub struct Gpu {
+    device: u64
+    priv queue: u64
+    /// Longest side of a texture.
+    most: i32
+    priv pipes: Vec<u64>
+    priv blank: u64
+    l: Lists = Lists {}
+    letters: Letters = Letters {}
+    blurs: Vec<Blur> = []
+    kept: Vec<Kept> = []
+    drawn: Vec<Drawn> = []
+    chains: Chains = Chains {}
+    pen: gfx.Stroker
+    dashed: gfx.Path
+    tiles: Vec<u32> = []
+    tile_pages: Vec<(u32, [f32; 2])> = []
+    priv images: Map<u32, Held> = Map.new()
+    priv image_bytes: u64 = 0
+    /// Textures that still need their smaller sizes.
+    priv fresh: Vec<u64> = []
+    priv spares: Vec<Spare> = []
+    priv masks: Vec<MaskTexture> = []
+    priv slots: Vec<Slot> = []
+    /// Counts frames.
+    tick: u64 = 1
+    priv failed: bool = false
+    /// Of the last frame.
+    by_hand: ByHand = ByHand {}
+}
+/// What of a frame the CPU drew.
+@derive(Copy, Eq, Show)
+pub struct ByHand {
+    /// Operations and pictures, and how many of them were not there from an earlier frame.
+    ops: u32 = 0
+    new: u32 = 0
+    /// Everything, because something in it needs the ground it is drawn on.
+    whole: bool = false
+}
+pub fn Gpu.by_hand(g: Gpu) -> ByHand { g.by_hand }
+
+priv const P_SHAPE: u64 = 0
+priv const P_GLYPH: u64 = 1
+priv const P_DOT: u64 = 2
+priv const P_PEN: u64 = 3
+priv const P_EDGE: u64 = 4
+
+/// `device` and `queue` are Metal's, and stay the caller's.
+pub fn Gpu.new(device: u64, queue: u64) -> Gpu needs { Metal } fails { GpuError } {
+    if device == 0 || queue == 0 { fail GpuError.Refused("no graphics device") }
+    let why = Vec.zeroed_u8(2000)
+    let n: u64 = 0
+    let library = mac.Metal.new_library(device, PROGRAM, mut why, mut n)
+    if library == 0 { fail GpuError.Refused(std.text.from_utf8_lossy(why.view_of()[0..n])) }
+    let pipes: Vec<u64> = []
+    for (v, f, format, how) in [
+        ("shape_corner", "shape_pixel", mac.PX_COLOR, mac.DRAW_OVER), ("glyph_corner", "glyph_pixel", mac.PX_COLOR, mac.DRAW_OVER),
+        ("dot_corner", "dot_pixel", mac.PX_COLOR, mac.DRAW_OVER), ("pen_corner", "pen_pixel", mac.PX_SUMS, mac.DRAW_MAX),
+        ("edge_corner", "edge_pixel", mac.PX_SUMS, mac.DRAW_ADD),
+    ] { pipes.push(mac.Metal.new_pipeline(library, v, f, format, how)) }
+    mac.Metal.free(library)
+    let blank = mac.Metal.new_texture(device, mac.PX_COLOR, 1, 1, 0, 0)
+    let _ = mac.Metal.write_texture(blank, 0, 0, 1, 1, [0u8, 0, 0, 0])
+    let whole = blank != 0
+    for p in pipes { if p == 0 { whole = false } }
+    if !whole {
+        for p in pipes { mac.Metal.free(p) }
+        mac.Metal.free(blank)
+        fail GpuError.Refused("a pipeline could not be made")
+    }
+    let slots: Vec<Slot> = []
+    for _ in 0..FRAMES { slots.push(Slot {}) }
+    Gpu {
+        device, queue, most: mac.Metal.max_size(device).to_i32(), pipes, blank, slots, pen: gfx.new_stroker(), dashed: gfx.Path.new(),
+    }
+}
+/// Waits for the frames under way.
+pub fn Gpu.free(move g: Gpu) needs { Metal } {
+    g.wait()
+    for s in g.slots {
+        mac.Metal.free(s.commands)
+        mac.Metal.free(s.buffer)
+    }
+    for p in g.pipes { mac.Metal.free(p) }
+    for p in g.letters.pages { mac.Metal.free(p.raw) }
+    for b in g.blurs { mac.Metal.free(b.t.raw) }
+    for k in g.kept { mac.Metal.free(k.t.raw) }
+    for s in g.spares { mac.Metal.free(s.raw) }
+    for m in g.masks { mac.Metal.free(m.raw) }
+    for h in g.images.values_view() { mac.Metal.free(h.t.raw) }
+    mac.Metal.free(g.blank)
+}
+pub fn Gpu.wait(g: Gpu) needs { Metal } { for s in g.slots { if s.commands != 0 { mac.Metal.wait(s.commands) } } }
+/// A frame did not make it: the device is gone or out of memory. Make another `Gpu`.
+pub fn Gpu.is_broken(g: Gpu) -> bool { g.failed }
+/// How long the GPU worked on the last frame. Waits for it.
+pub fn Gpu.last_ns(g: Gpu) -> u64 needs { Metal } {
+    let c = g.slots[(g.tick - 1) % FRAMES].commands
+    if c == 0 { return 0 }
+    mac.Metal.wait(c)
+    mac.Metal.time_ns(c)
+}
+
+/// Puts the pixels of an image on the GPU ahead of time, under its number, until `drop_image`.
+/// Images nobody brings are fetched from `Cpu` when a picture has them.
+pub fn Gpu.bring(mut g: Gpu, i: gfx.Image, px: Pixels) -> bool needs { Metal } {
+    g.drop_image(i)
+    g.keep_image(i, px, true) is .Some(_)
+}
+pub fn Gpu.drop_image(mut g: Gpu, i: gfx.Image) needs { Metal } {
+    if g.images.get_view(i.id) is .Some(h) {
+        let (raw, bytes) = (h.t.raw, h.bytes)
+        mac.Metal.free(raw)
+        g.image_bytes -= bytes
+        g.fresh.retain { t => t != raw }
+        let _ = g.images.remove(i.id)
+    }
+}
+priv fn Gpu.keep_image(mut g: Gpu, i: gfx.Image, px: Pixels, own: bool) -> Option<Texture> needs { Metal } {
+    if px.w <= 0 || px.h <= 0 || px.w > g.most || px.h > g.most || px.bytes.len() != px.w.to_u64() * px.h.to_u64() * 4 { return .None }
+    let raw = mac.Metal.new_texture(g.device, mac.PX_COLOR, px.w.to_u32(), px.h.to_u32(), 1, 0)
+    if raw == 0 { return .None }
+    let _ = mac.Metal.write_texture(raw, 0, 0, px.w.to_u32(), px.h.to_u32(), px.bytes)
+    if px.w > 1 || px.h > 1 { g.fresh.push(raw) }
+    let t = Texture { raw, w: px.w, h: px.h, real_w: std.num.max(i.w, 1), real_h: std.num.max(i.h, 1) }
+    let bytes = px.bytes.len() * 4 / 3
+    g.image_bytes += bytes
+    g.images.insert(i.id, Held { t, used: g.tick, bytes, own })
+    .Some(t)
+}
+/// The texture of an image.
+fn Gpu.texture(mut g: Gpu, i: gfx.Image) -> Option<Texture> needs { Metal, Cpu } {
+    if i.is_none() { return .None }
+    if g.images.get_view(i.id) is .Some(h) {
+        let now = Held { used: g.tick, ..h.to_owned() }
+        g.images.insert(i.id, now)
+        return .Some(now.t)
+    }
+    let .Some(px) = Cpu.image(i, g.most) else { return .None }
+    g.keep_image(i, px, false)
+}
+/// A texture to draw into, of this size.
+fn Gpu.spare(mut g: Gpu, w: i32, h: i32) -> u64 needs { Metal } {
+    for k in 0..g.spares.len() {
+        if g.spares[k].w == w && g.spares[k].h == h && g.spares[k].used != g.tick {
+            g.spares[k].used = g.tick
+            return g.spares[k].raw
+        }
+    }
+    let raw = mac.Metal.new_texture(g.device, mac.PX_COLOR, w.to_u32(), h.to_u32(), 0, 1)
+    if raw != 0 { g.spares.push(Spare { raw, w, h, used: g.tick }) }
+    raw
+}
+
+/// Draws `p` with the matrix `m` into `target`, a texture of `w * h` px that can be drawn into. What
+/// was there stays where the picture has nothing. Does not wait for the GPU, except when three frames
+/// are under way already. False when nothing was drawn.
+pub fn Gpu.draw(mut g: Gpu, target: u64, w: i32, h: i32, p: gfx.Picture, m: gfx.Matrix) -> bool needs { Metal, Cpu } {
+    if target == 0 || w <= 0 || h <= 0 || g.failed { return false }
+    g.by_hand = ByHand {}
+    let start = g.open_frame(target, w, h, m)
+    g.play(p, start)
+    if g.l.lost {
+        g.by_hand.whole = true
+        // Something in it needs the ground it is drawn on
+        start = g.open_frame(target, w, h, m)
+        g.by_cpu(p, m, gfx.IRect { l: 0, t: 0, r: w, b: h }, start)
+    }
+    let ok = g.send()
+    g.tick += 1
+    g.tidy()
+    ok
+}
+priv fn Gpu.open_frame(mut g: Gpu, target: u64, w: i32, h: i32, m: gfx.Matrix) -> Now {
+    g.l.reset()
+    let all = gfx.Rect { l: 0.0, t: 0.0, r: w.to_f32(), b: h.to_f32() }
+    g.l.open.push(Pass { target, w, h })
+    g.l.clips.push(Clip { rect: four(all) })
+    g.l.clip_pages.push(NO_PAGE)
+    Now { m, clip: 0, box: all }
+}
+
+/// Gives back what frames no longer ask for.
+priv fn Gpu.tidy(mut g: Gpu) needs { Metal } {
+    let now = g.tick
+    let i: u64 = 0
+    while i < g.kept.len() { if g.kept[i].used + KEPT_FOR < now { g.forget(i) } else { i += 1 } }
+    i = 0
+    while i < g.spares.len() {
+        if g.spares[i].used + KEPT_FOR < now {
+            mac.Metal.free(g.spares[i].raw)
+            let _ = g.spares.try_remove(i)
+        } else { i += 1 }
+    }
+    while g.masks.len() > 0 && g.masks[g.masks.len() - 1].used + 120 < now {
+        mac.Metal.free(g.masks[g.masks.len() - 1].raw)
+        g.masks.truncate(g.masks.len() - 1)
+    }
+    while g.image_bytes > IMAGE_BYTES {
+        let old: Option<(u32, u64)> = .None
+        for id in g.images.keys_view() {
+            let .Some(h) = g.images.get_view(id) else { continue }
+            if h.own || h.used + 1 >= now { continue }
+            if old is .Some(o) { if o.1 <= h.used { continue } }
+            old = .Some((id, h.used))
+        }
+        let .Some(o) = old else { return }
+        g.drop_image(gfx.Image { id: o.0 })
+    }
+}
+
+// ---- To the graphics card
+
+priv fn after(at: u64, items: u64, size: u64) -> u64 { (at + items * size + 255) / 256 * 256 }
+
+/// A texture of masks of at least this height.
+priv fn Gpu.mask_texture(mut g: Gpu, i: u64, h: u32) -> u64 needs { Metal } {
+    let need = std.num.min((h + 511) / 512 * 512, MASK_SIDE)
+    if i < g.masks.len() {
+        if g.masks[i].h >= need {
+            g.masks[i].used = g.tick
+            return g.masks[i].raw
+        }
+        mac.Metal.free(g.masks[i].raw)
+        let raw = mac.Metal.new_texture(g.device, mac.PX_SUMS, MASK_SIDE, need, 0, 1)
+        g.masks[i] = MaskTexture { raw, h: need, used: g.tick }
+        return raw
+    }
+    let raw = mac.Metal.new_texture(g.device, mac.PX_SUMS, MASK_SIDE, need, 0, 1)
+    g.masks.push(MaskTexture { raw, h: need, used: g.tick })
+    raw
+}
+
+/// Encodes and commits what the lists hold.
+priv fn Gpu.send(mut g: Gpu) -> bool needs { Metal } {
+    let l = std.mem.replace(mut g.l, Lists {})
+    let ok = g.send_lists(l)
+    g.l = move l
+    ok
+}
+priv fn Gpu.send_lists(mut g: Gpu, l: Lists) -> bool needs { Metal } {
+    let k = g.tick % FRAMES
+    if g.slots[k].commands != 0 {
+        mac.Metal.wait(g.slots[k].commands)
+        if mac.Metal.state(g.slots[k].commands) == 2 { g.failed = true }
+        mac.Metal.free(g.slots[k].commands)
+        g.slots[k].commands = 0
+    }
+    if g.failed { return false }
+    let shapes: u64 = 0
+    let glyphs = after(shapes, l.shapes.len(), std.mem.size_of<Shape>())
+    let points = after(glyphs, l.glyphs.len(), std.mem.size_of<Glyph>())
+    let clips = after(points, l.points.len(), std.mem.size_of<Spot>())
+    let holes = after(clips, l.clips.len(), std.mem.size_of<Clip>())
+    let stops = after(holes, l.holes.len(), std.mem.size_of<Hole>())
+    let pieces = after(stops, l.stops.len(), std.mem.size_of<Stop>())
+    let bytes = pieces
+    for p in l.pages { bytes = after(after(bytes, p.pens.len(), std.mem.size_of<Piece>()), p.edges.len(), std.mem.size_of<Piece>()) }
+    bytes += 256
+    if g.slots[k].bytes < bytes || g.slots[k].bytes > bytes * 8 + 4194304 {
+        mac.Metal.free(g.slots[k].buffer)
+        let size = bytes + bytes / 2 + 65536
+        g.slots[k].buffer = mac.Metal.new_buffer(g.device, size)
+        g.slots[k].bytes = if g.slots[k].buffer == 0 { 0 } else { size }
+        if g.slots[k].buffer == 0 { return false }
+    }
+    let b = g.slots[k].buffer
+    Put.shapes(b, shapes, l.shapes, std.mem.size_of<Shape>())
+    Put.glyphs(b, glyphs, l.glyphs, std.mem.size_of<Glyph>())
+    Put.points(b, points, l.points, std.mem.size_of<Spot>())
+    Put.clips(b, clips, l.clips, std.mem.size_of<Clip>())
+    Put.holes(b, holes, l.holes, std.mem.size_of<Hole>())
+    Put.stops(b, stops, l.stops, std.mem.size_of<Stop>())
+    let at = pieces
+    for p in l.pages {
+        Put.pieces(b, at, p.pens, std.mem.size_of<Piece>())
+        at = after(at, p.pens.len(), std.mem.size_of<Piece>())
+        Put.pieces(b, at, p.edges, std.mem.size_of<Piece>())
+        at = after(at, p.edges.len(), std.mem.size_of<Piece>())
+    }
+    let commands = mac.Metal.new_commands(g.queue)
+    if commands == 0 {
+        g.failed = true
+        return false
+    }
+    for t in g.fresh { mac.Metal.make_mips(commands, t) }
+    g.fresh.clear()
+    // Masks first: everything else reads them
+    let masks: Vec<u64> = []
+    let at = pieces
+    for i in 0..l.pages.len() {
+        let raw = g.mask_texture(i, l.pages[i].h)
+        masks.push(raw)
+        let pens = at
+        let edges = after(pens, l.pages[i].pens.len(), std.mem.size_of<Piece>())
+        at = after(edges, l.pages[i].edges.len(), std.mem.size_of<Piece>())
+        if raw == 0 { continue }
+        let pass = mac.Metal.new_pass(commands, raw, 1, 0.0, 0.0, 0.0, 0.0)
+        if pass == 0 { continue }
+        Put.view(pass, [MASK_SIDE.to_f32(), g.masks[i].h.to_f32(), 0.0, 0.0], 4, 0)
+        for (from, n, pipe) in [(pens, l.pages[i].pens.len(), P_PEN), (edges, l.pages[i].edges.len(), P_EDGE)] {
+            if n == 0 { continue }
+            mac.Metal.pipeline(pass, g.pipes[pipe])
+            mac.Metal.buffer(pass, b, from, 1)
+            mac.Metal.quads(pass, 0, n.to_u32())
+        }
+        mac.Metal.end_pass(pass)
+    }
+    let ok = true
+    for p in l.done { ok = g.send_pass(commands, p, l, b, [shapes, glyphs, points, clips, holes, stops], masks) && ok }
+    for p in l.open { ok = g.send_pass(commands, p, l, b, [shapes, glyphs, points, clips, holes, stops], masks) && ok }
+    mac.Metal.commit(commands)
+    g.slots[k].commands = commands
+    ok
+}
+priv fn Gpu.send_pass(g: Gpu, commands: u64, p: Pass, l: Lists, b: u64, at: [u64; 6], masks: [u64]) -> bool needs { Metal } {
+    let c = p.clear ?? gfx.TRANSPARENT
+    let q = premultiplied(c)
+    let pass = mac.Metal.new_pass(commands, p.target, if p.clear is .Some(_) { 1 } else { 0 }, q[0].to_f64(), q[1].to_f64(), q[2].to_f64(), q[3].to_f64())
+    if pass == 0 { return false }
+    Put.view(pass, [p.w.to_f32(), p.h.to_f32(), p.x.to_f32(), p.y.to_f32()], 4, 0)
+    mac.Metal.buffer(pass, b, at[3], 2)
+    mac.Metal.buffer(pass, b, at[4], 3)
+    mac.Metal.buffer(pass, b, at[5], 4)
+    mac.Metal.texture(pass, g.blank, 1)
+    let kind: u8 = 255
+    let bound: [u64; 3] = [0, g.blank, 0]
+    for s in p.batches {
+        if s.kind != kind {
+            kind = s.kind
+            mac.Metal.pipeline(pass, g.pipes[if kind == SHAPES { P_SHAPE } else if kind == GLYPHS { P_GLYPH } else { P_DOT }])
+            mac.Metal.buffer(pass, b, at[kind], 1)
+        }
+        let page = if s.page != NO_PAGE && s.page.to_u64() < masks.len() { masks[s.page.to_u64()] } else { 0 }
+        let want = [s.image, page, s.colors]
+        for i in 0..3 {
+            let t = if want[i] == 0 { g.blank } else { want[i] }
+            if bound[i] != t {
+                bound[i] = t
+                mac.Metal.texture(pass, t, i.to_u32())
+            }
+        }
+        if kind == DOTS { Put.dots(pass, l.dots.view_of()[s.dots.to_u64()..(s.dots + 1).to_u64()], std.mem.size_of<Dots>(), 5) }
+        mac.Metal.quads(pass, s.from, s.count)
+    }
+    mac.Metal.end_pass(pass)
+    true
+}

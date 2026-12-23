@@ -80,7 +80,7 @@ A frame costs the same with 200 slides on the board as with 20, and an agent tha
 - **Built for agents.** Agents edit the files with their normal tools and see the result immediately. They share one board over MCP or HTTP with live cursors, advisory claims, `@agent` mentions, headless screenshots and vector PDF export.
 - **Lossless round-trip editing.** Click an element and nudge it, resize it, or type over its text, Cyrillic included. The change is written back as an exact byte-range patch, so a text tweak is a one-line git diff and the rest of the file keeps its formatting.
 - **Board tools for marking up.** Notes, stickies, text, pen, marker, shapes, arrows between cards, named areas and an eraser. They are for commenting on the work, not for drawing a design by hand.
-- **Fast with many artboards.** Every artboard compiles to a cached vector display list (`SkPicture`) and keeps a small thumbnail; the ones on screen get a GPU texture sized to how large they are drawn. Those textures are painted on worker threads, so the thread that draws frames only ever blits: a frame is a handful of textured quads, and sharp pixels cost memory by the screen, not by the deck.
+- **Fast with many artboards.** Every artboard compiles to a cached vector recording and keeps a small thumbnail; the ones on screen get a GPU texture sized to how large they are drawn. Those textures are painted on worker threads, so the thread that draws frames only ever blits: a frame is a handful of textured quads, and sharp pixels cost memory by the screen, not by the deck.
 
 ---
 
@@ -539,7 +539,7 @@ docker compose up -d --build
 ## Limits
 
 - **No JavaScript.** Artboards are rendered, never executed. Charts and anything else a script would draw have to be inline SVG or an image.
-- **It is not a browser.** The engine is our own and young. It is judged against Chrome with the reference tests of [Web Platform Tests](https://web-platform-tests.org): of the 18,184 static tests for CSS, SVG and HTML rendering that Chrome passes, it passes 16,918 (93%). What designs are made of is in there: flexbox, grid with subgrid, tables, floats, `position: sticky`, container queries, custom properties, gradients, shadows, masks, filters, blending, 2D and 3D transforms, counters, columns, vertical writing and CSS on SVG. Ruby, `<iframe>` and running animations are not: a page is drawn as it looks once its animations have finished. If a design has to match Chrome pixel for pixel, check it in Chrome.
+- **It is not a browser.** The engine is our own and young. It is judged against Chrome with the reference tests of [Web Platform Tests](https://web-platform-tests.org): of the 18,184 static tests for CSS, SVG and HTML rendering that Chrome passes, it passes 16,918 (93%). What designs are made of is in there: flexbox, grid with subgrid, tables, floats, `position: sticky`, container queries, custom properties, gradients, shadows, masks, filters, blending, 2D and 3D transforms, counters, columns, vertical writing, anchor positioning and CSS on SVG. Ruby, MathML, `<iframe>` and running animations are not: a page is drawn as it looks once its animations have finished. If a design has to match Chrome pixel for pixel, check it in Chrome.
 - **The native app is macOS on Apple Silicon only.** Linux and Windows get the headless commands and the Web UI.
 - **No installer yet.** You build it from source, and it assumes you already run a coding agent.
 - **Version 0.1.** The HTTP API, the MCP tool names and `board.json` can still change.
@@ -558,7 +558,7 @@ Everything is written in Blood, in `pkg/`, except two thin wrappers: `sk` over S
 | [`watcher`](pkg/watcher), [`web`](pkg/web), [`server`](pkg/server), [`mcp`](pkg/mcp) | The file watcher, HTTP and SSE, every operation agents call, and the stdio MCP bridge. |
 | [`app`](pkg/app), [`napkin`](pkg/napkin) | The native macOS app, and the `napkin` binary with its commands. |
 
-How a frame is drawn: each artboard is laid out once and recorded into a resolution-independent `SkPicture` in CSS pixels. When zoomed out, mipmapped rasters of that picture are blitted instead. A frame is a camera transform plus picture and image draws, so its cost depends on the number of visible cards, not on DOM size. A file change re-records only the artboards that depend on it. See [ARCHITECTURE.md](ARCHITECTURE.md) for the design principles and ownership rules.
+How a frame is drawn: each artboard is laid out once and recorded into a resolution-independent recording in CSS pixels. When zoomed out, mipmapped rasters of that picture are blitted instead. A frame is a camera transform plus picture and image draws, so its cost depends on the number of visible cards, not on DOM size. A file change re-records only the artboards that depend on it. See [ARCHITECTURE.md](ARCHITECTURE.md) for the design principles and ownership rules.
 
 ---
 
@@ -575,8 +575,8 @@ scripts/build.sh
 | # | Metric | How it is measured |
 |---|---|---|
 | 1 | Cold load per slide | parse, styles, layout and text, mean / p50 / p95; the first slide (which also reads the fonts) is reported separately |
-| 2 | Display-list compile | `SkPicture` recording per slide |
-| 3 | Hot reload | surgical text patch → re-parse + re-layout → new `SkPicture` (watcher debounce excluded) |
+| 2 | Display-list compile | recording per slide |
+| 3 | Hot reload | surgical text patch → re-parse + re-layout → new recording (watcher debounce excluded) |
 | 4 | Pan/zoom frame time | `draw_canvas_scene` on an offscreen Apple Silicon Metal GPU surface (1440×900, per-frame `flush_submit_and_sync_cpu`) |
 | 5 | Hit-test | 1,000 seeded random queries, µs per query |
 | 6 | Headless PNG | 1920×1080 at 1× and 0.5×, mean ms and size |

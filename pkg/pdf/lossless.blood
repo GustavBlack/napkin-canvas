@@ -1,0 +1,194 @@
+/// The lossless pass: smaller streams, no needless whitespace, no object twice, none unused.
+namespace pdf
+
+/// Maximum decompressed size of any single PDF stream inspected during optimization (128 MiB).
+priv const MAX_STREAM_BYTES: u64 = 134_217_728
+
+/// Maximum number of deduplication fixed-point iterations.
+priv const MAX_DEDUP_PASSES: u64 = 8
+
+/// Overhead of inserting `/Filter/FlateDecode` into an uncompressed stream dictionary.
+priv const FLATE_DICT_OVERHEAD: u64 = 20
+
+priv fn lossless_compact(src: [u8], mut doc: ParsedPdf) -> bool {
+    let changed = false
+    for o in mut doc.objs {
+        if recompress(src, mut o) { changed = true }
+    }
+    if compact_bodies(src, mut doc) { changed = true }
+    if dedup_objects(src, mut doc, true) { changed = true }
+    if gc_and_renumber(src, mut doc) { changed = true }
+    changed
+}
+
+/// Compresses a plain non-image stream and re-deflates a `/FlateDecode` one, keeping only strictly
+/// smaller payloads. Never touches `/DCTDecode` or any other image filter, nor streams with
+/// `/DecodeParms`.
+priv fn recompress(src: [u8], mut o: PdfObj) -> bool {
+    if o.stream is .Absent { return false }
+    let data = piece_bytes(src, o.stream)
+    let body = piece_bytes(src, o.body)
+    let .Some(spans) = parse_dict_entries(body) else { return false }
+    if data.len() > MAX_STREAM_BYTES || find_dict_entry(body, spans, b"/DecodeParms").is_some() { return false }
+    let entries = DictEntries { entries: [] }
+    let best: Vec<u8> = []
+    match parse_filter(find_dict_entry(body, spans, b"/Filter")) {
+        .None => {
+            if data.len() < 32 || entry_is(body, spans, b"/Subtype", b"/Image") { return false }
+            best = deflate_zlib_best(data)
+            if best.len() + FLATE_DICT_OVERHEAD >= data.len() { return false }
+            entries = DictEntries.from_spans(body, spans)
+            entries.set(b"/Filter", b"/FlateDecode")
+        },
+        .Flate => {
+            let .Some(raw) = inflate_zlib(data, MAX_STREAM_BYTES) else { return false }
+            best = deflate_zlib_best(raw)
+            if best.len() >= data.len() { return false }
+            entries = DictEntries.from_spans(body, spans)
+        },
+        .Unsupported => return false,
+    }
+    entries.set_number(b"/Length", best.len())
+    o.body = .Own(entries.build())
+    o.stream = .Own(best)
+    true
+}
+
+/// Compacts insignificant whitespace in object bodies and trailer.
+priv fn compact_bodies(src: [u8], mut doc: ParsedPdf) -> bool {
+    let changed = false
+    let compacted = std.bytes.Bytes.new()
+    for o in mut doc.objs {
+        compacted.clear()
+        compact_pdf_tokens(piece_bytes(src, o.body), mut compacted)
+        if !compacted.view_of().eq(piece_bytes(src, o.body)) {
+            o.body = .Own(compacted.view_of().to_vec())
+            changed = true
+        }
+    }
+    compacted.clear()
+    compact_pdf_tokens(doc.trailer_dict, mut compacted)
+    if !compacted.view_of().eq(doc.trailer_dict) {
+        doc.trailer_dict = compacted.into_vec()
+        changed = true
+    }
+    changed
+}
+
+/// Objects whose place in the document is their meaning: two equal pages are still two pages.
+priv fn is_structural_pdf_object(body: [u8]) -> bool {
+    let .Some(spans) = parse_dict_entries(body) else { return false }
+    if find_dict_entry(body, spans, b"/Parent").is_some() { return true }
+    let .Some(kind) = find_dict_entry(body, spans, b"/Type") else { return false }
+    kind.eq(b"/Page") || kind.eq(b"/Pages") || kind.eq(b"/Catalog") || kind.eq(b"/Annot")
+        || kind.eq(b"/Outlines") || kind.eq(b"/StructTreeRoot") || kind.eq(b"/StructElem")
+        || kind.eq(b"/Metadata") || kind.eq(b"/OCG") || kind.eq(b"/OCMD")
+}
+
+/// Iteratively merges equivalent non-structural objects: streams, and dictionaries too when
+/// `include_non_streams`.
+priv fn dedup_objects(src: [u8], mut doc: ParsedPdf, include_non_streams: bool) -> bool {
+    let roots: Vec<bool> = Vec.filled(doc.count, false)
+    let refs: Vec<u64> = []
+    collect_refs(doc.trailer_dict, mut refs)
+    for id in refs {
+        if id < doc.count { roots[id] = true }
+    }
+    // A stream's bytes do not change from one pass to the next; its dictionary may.
+    let stream_hash: Vec<u64> = Vec.filled(doc.count, 0u64)
+    for o in doc.objs {
+        if !(o.stream is .Absent) { stream_hash[o.id] = hash_bytes(piece_bytes(src, o.stream), 1) }
+    }
+
+    let any_changed = false
+    for _ in 0..MAX_DEDUP_PASSES {
+        let remap = equivalent_objects(src, doc, roots, stream_hash, include_non_streams)
+        if remap.is_empty() { break }
+        any_changed = true
+        doc.objs.retain { o => !remap.contains(o.id) }
+        apply_remap(src, mut doc, remap)
+    }
+    any_changed
+}
+
+/// Maps every object equivalent to one with a lower number to that one.
+priv fn equivalent_objects(src: [u8], doc: ParsedPdf, roots: Vec<bool>, stream_hash: Vec<u64>, include_non_streams: bool) -> Remap {
+    let n = doc.objs.len()
+    let order: Vec<u64> = Vec.from_fn(n, { i => i })
+    order.sort_unstable_by { a, b => doc.objs[a].id.cmp(doc.objs[b].id) }
+
+    // The canonical bodies one after another, and where each lies.
+    let keys = std.bytes.Bytes.new()
+    let key_at: Vec<(u64, u64)> = Vec.filled(n, (0u64, 0u64))
+    let seen = seen_new()
+    let remap = Remap.new(doc.count)
+    for i in order {
+        let id = doc.objs[i].id
+        let is_stream = !(doc.objs[i].stream is .Absent)
+        if roots[id] || (!is_stream && !include_non_streams) { continue }
+        let body = piece_bytes(src, doc.objs[i].body)
+        if is_structural_pdf_object(body) { continue }
+        let from = keys.len()
+        if include_non_streams { canonicalize_pdf_value(body, 0, mut keys) } else { keys.push_bytes(body) }
+        key_at[i] = (from, keys.len())
+        let key = keys.view_range(from, keys.len())
+        let earlier = seen_or_insert(mut seen, hash_bytes(key, stream_hash[id]), i, { j =>
+            (doc.objs[j].stream is .Absent) != is_stream
+                && keys.view_range(key_at[j].0, key_at[j].1).eq(key)
+                && piece_bytes(src, doc.objs[j].stream).eq(piece_bytes(src, doc.objs[i].stream))
+        })
+        if earlier is .Some(j) { remap.insert(id, doc.objs[j].id) }
+    }
+    remap
+}
+
+/// Renumbers the references in every body and in the trailer.
+priv fn apply_remap(src: [u8], mut doc: ParsedPdf, remap: Remap) {
+    if remap.is_empty() { return }
+    let out = std.bytes.Bytes.new()
+    for o in mut doc.objs {
+        out.clear()
+        rewrite_pdf_refs(piece_bytes(src, o.body), remap, mut out)
+        if !out.view_of().eq(piece_bytes(src, o.body)) { o.body = .Own(out.view_of().to_vec()) }
+    }
+    out.clear()
+    rewrite_pdf_refs(doc.trailer_dict, remap, mut out)
+    doc.trailer_dict = out.into_vec()
+}
+
+/// Drops unreferenced objects and renumbers the remaining ones densely, 1..=N.
+priv fn gc_and_renumber(src: [u8], mut doc: ParsedPdf) -> bool {
+    let index: Vec<u64> = Vec.filled(doc.count, NO_OBJECT)
+    for i in 0..doc.objs.len() { index[doc.objs[i].id] = i }
+
+    let visited: Vec<bool> = Vec.filled(doc.count, false)
+    let pending: Vec<u64> = []
+    collect_refs(doc.trailer_dict, mut pending)
+    while pending.try_pop() is .Some(id) {
+        if id >= doc.count || visited[id] || index[id] == NO_OBJECT { continue }
+        visited[id] = true
+        collect_refs(piece_bytes(src, doc.objs[index[id]].body), mut pending)
+    }
+
+    let before_len = doc.objs.len()
+    doc.objs.retain { o => visited[o.id] }
+    doc.objs.sort_by { a, b => a.id.cmp(b.id) }
+
+    let new_count = doc.objs.len() + 1
+    let remap = Remap.new(doc.count)
+    for i in 0..doc.objs.len() {
+        let id = doc.objs[i].id
+        if id != i + 1 { remap.insert(id, i + 1) }
+    }
+    if remap.is_empty() && doc.objs.len() == before_len && new_count == doc.count { return false }
+
+    apply_remap(src, mut doc, remap)
+    for i in 0..doc.objs.len() { doc.objs[i].id = i + 1 }
+    if parse_dict_entries(doc.trailer_dict) is .Some(spans) {
+        let entries = DictEntries.from_spans(doc.trailer_dict, spans)
+        entries.set_number(b"/Size", new_count)
+        doc.trailer_dict = entries.build()
+        doc.count = new_count
+    }
+    true
+}

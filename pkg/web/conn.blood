@@ -1,0 +1,170 @@
+/// One non-blocking connection: waiting with a timeout, buffered reads, complete writes.
+namespace web
+
+/// Longest single wait, so a stop or a cancellation is noticed soon.
+priv const SLICE_MS: u64 = 50
+
+struct Conn {
+    priv fd: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv wants_write: bool,
+    /// Bytes received and not yet used.
+    pub inbox: std.bytes.Bytes,
+    /// The peer closed its side, or the socket failed.
+    pub closed: bool,
+}
+
+/// Takes `fd` over. `.None` (and `fd` closed) when the system has no descriptor left to watch it
+/// with. A socket that cannot be set up is marked closed.
+fn Conn.open(move fd: std.os.Fd) -> Option<Conn> needs { std.sys.Net, std.sys.Poll } {
+    match move (try std.sys.Poll.open()) {
+        .Ok(poller) => {
+            let c: Conn = Conn { fd, poller, wants_write: false, inbox: std.bytes.Bytes.new(), closed: false }
+            let ready: Result<(), std.sys.IoError> = try {
+                std.sys.Net.set_nonblocking(c.fd, true)?
+                std.sys.Poll.register_fd(mut c.poller, c.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+            }
+            if ready is .Err(_) { c.closed = true }
+            .Some(move c)
+        },
+        .Err(_) => {
+            std.sys.Net.close_quiet(move fd)
+            .None
+        },
+    }
+}
+
+/// Closes the socket.
+fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll } {
+    let Conn { fd, poller, wants_write: _, inbox: _, closed: _ } = move c
+    let p = poller
+    std.sys.Poll.close(mut p) ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Waits up to `ms` for the socket to be readable (or writable). False on timeout.
+fn Conn.wait(mut c: Conn, writable: bool, ms: u64) -> bool needs { std.sys.Poll } {
+    let done: Result<bool, std.sys.IoError> = try {
+        if writable != c.wants_write {
+            let interest: std.sys.Interest = std.sys.Interest.of(if writable { .Writable } else { .Readable })
+            std.sys.Poll.modify_fd(mut c.poller, c.fd.borrow(), std.sys.Token { raw: 1 }, interest)?
+            c.wants_write = writable
+        }
+        let events: Vec<std.sys.PollEvent> = []
+        let n: u64 = std.sys.Poll.wait(mut c.poller, mut events, .Some(ms * 1000000))?
+        n > 0
+    }
+    match done {
+        .Ok(ready) => ready,
+        .Err(_) => {
+            c.closed = true
+            true
+        },
+    }
+}
+
+/// Appends what has arrived to `inbox` without waiting; returns how many bytes.
+fn Conn.fill(mut c: Conn) -> u64 needs { std.sys.Net } {
+    if c.closed { return 0 }
+    match (try std.sys.Net.recv_upto(c.fd, mut c.inbox, 65536)) {
+        .Ok(n) => {
+            if n == 0 { c.closed = true }
+            n
+        },
+        .Err(e) => {
+            if !(e.kind is .WouldBlock) { c.closed = true }
+            0
+        },
+    }
+}
+
+/// How one bounded step of reading went.
+@derive(Copy)
+enum ReadStep {
+    Data,
+    /// Nothing yet; the deadline has not passed.
+    Waiting,
+    /// Nothing more will come: timed out, closed or cancelled.
+    Over,
+}
+
+/// Reads what is there, or waits one short slice for it.
+fn Conn.read_step(mut c: Conn, deadline_ns: u64) -> ReadStep needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if c.fill() > 0 { return .Data }
+    if c.closed || std.tasks.scope_cancelled() { return .Over }
+    let now: u64 = std.sys.Clock.now()
+    if now >= deadline_ns { return .Over }
+    let left: u64 = (deadline_ns - now) / 1000000 + 1
+    let _ = c.wait(false, std.num.min(left, SLICE_MS))
+    .Waiting
+}
+
+/// Waits for more input until `deadline_ns` (monotonic). False when nothing more will come.
+fn Conn.read_more(mut c: Conn, deadline_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        match c.read_step(deadline_ns) {
+            .Data => return true,
+            .Over => return false,
+            .Waiting => {},
+        }
+    }
+}
+
+/// Removes the first `n` bytes of `inbox`.
+fn Conn.consume(mut c: Conn, n: u64) {
+    if n >= c.inbox.len() {
+        c.inbox.clear()
+        return
+    }
+    let rest: std.bytes.Bytes = std.bytes.Bytes.with_capacity(c.inbox.len() - n)
+    rest.push_bytes(c.inbox.view_range(n, c.inbox.len()))
+    c.inbox = rest
+}
+
+/// Writes all of `data`. False when the peer is gone or stops reading for `timeout_ms`.
+fn Conn.write(mut c: Conn, data: std.bytes.Bytes, timeout_ms: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let at: u64 = 0
+    let deadline: u64 = std.sys.Clock.now() + timeout_ms * 1000000
+    while at < data.len() {
+        if c.closed { return false }
+        match (try std.sys.Net.send_from(c.fd, data, at)) {
+            .Ok(n) => {
+                if n > 0 {
+                    at += n
+                    deadline = std.sys.Clock.now() + timeout_ms * 1000000
+                    continue
+                }
+            },
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) {
+                    c.closed = true
+                    return false
+                }
+            },
+        }
+        if std.sys.Clock.now() >= deadline || std.tasks.scope_cancelled() {
+            c.closed = true
+            return false
+        }
+        let _ = c.wait(true, SLICE_MS)
+    }
+    true
+}
+
+/// Ends our side, then reads and discards what the peer is still sending, so that closing does
+/// not reset the connection before the reply is read.
+fn Conn.linger(mut c: Conn, ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    std.sys.Net.shutdown_write(c.fd) ?? ()
+    let deadline: u64 = std.sys.Clock.now() + ms * 1000000
+    let discarded: u64 = 0
+    while !c.closed && discarded < 268435456 {
+        c.inbox.clear()
+        if !c.read_more(deadline) { break }
+        discarded += c.inbox.len()
+    }
+}
+
+/// One pending connection of a listening socket, without waiting.
+fn Conn.accept(c: Conn) -> std.os.Fd from {} needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.accept_nonblocking(c.fd)?
+}

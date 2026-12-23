@@ -1,0 +1,232 @@
+/// Overflow diagnostics and a compact tree of an artboard, from the same boxes hit-testing uses.
+namespace doc
+
+/// Smallest side (CSS px) of a box worth reporting.
+priv const MIN_BOX_SIZE: f64 = 0.5
+/// Overflow (CSS px) up to which it is taken for rounding.
+priv const OVERFLOW_EPSILON: f64 = 1.0
+priv const MAX_ISSUES: u64 = 50
+priv const MAX_TREE_LINES: u64 = 250
+/// Characters of text shown for an element.
+priv const MAX_SNIPPET_CHARS: u64 = 60
+
+priv const EDGE_NAMES: [str; 4] = ["left", "top", "right", "bottom"]
+
+/// Tags reported whenever an ancestor's `overflow` cuts them.
+priv fn is_content(tag: str) -> bool {
+    match tag {
+        "img" | "svg" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "span" | "a" | "li" | "button" | "label" | "td" | "th" => true
+        _ => false
+    }
+}
+
+/// An element that leaves the artboard or is cut by an ancestor.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct OverflowIssue {
+    pub selector: str
+    pub tag: str
+    pub line: u64
+    /// `"viewport"` (extends past the artboard) or `"clipped"` (cut by an ancestor's `overflow`).
+    pub kind: str
+    /// Some of `left`, `top`, `right`, `bottom`; never empty.
+    pub edges: Vec<str>
+    pub rect: model.Rect
+    /// The viewport or clip that was exceeded.
+    pub bounds: model.Rect
+    /// Excess in CSS px: left, top, right, bottom.
+    pub overflow_px: Vec<f64>
+    @std.Json(omit_empty: true)
+    pub text_snippet: Option<str>
+}
+
+/// Elements that overflow the viewport or are cut by an ancestor: the worst first, one per selector
+/// and kind, at most 50.
+pub fn diagnose_overflows(d: ArtboardDoc) -> Vec<OverflowIssue> {
+    let out: Vec<OverflowIssue> = []
+    for (_, issue) in move diagnose(d, collect_boxes(d)) { out.push(issue) }
+    out
+}
+
+/// Rendered elements from `<body>` down, one per line and indented:
+///
+/// `<tag>[#<id>][.<class>..] [<w>x<h> @<x>,<y>][ L<line>][ "<text>"][ [OVERFLOW <edges>]]`
+///
+/// `display: none` subtrees are left out. After 250 lines a last one says how many are missing.
+pub fn artboard_tree(d: ArtboardDoc, max_depth: Option<u64>) -> str {
+    let boxes = collect_boxes(d)
+    let marks: Map<u32, [bool; 4]> = Map.new()
+    for (node, issue) in diagnose(d, boxes) {
+        let mask = marks.lookup(node) ?? [false, false, false, false]
+        for i in 0..4 { if issue.edges.contains(EDGE_NAMES[i]) { mask[i] = true } }
+        marks.insert(node, mask)
+    }
+
+    let base_depth: u64 = 0
+    let found = false
+    for b in boxes {
+        if !b.rendered || b.tag == "html" { continue }
+        if !found || b.tag == "body" {
+            base_depth = b.depth
+            found = true
+        }
+        if b.tag == "body" { break }
+    }
+
+    let out = ""
+    let (lines, skipped) = (0u64, 0u64)
+    for b in boxes {
+        if !b.rendered || b.tag == "html" { continue }
+        let depth = if b.depth > base_depth { b.depth - base_depth } else { 0 }
+        if max_depth is .Some(limit) { if depth > limit { continue } }
+        if lines >= MAX_TREE_LINES {
+            skipped += 1
+            continue
+        }
+        if lines > 0 { out.push("\n") }
+        lines += 1
+        for _ in 0..depth { out.push("  ") }
+        let hit = build_hit(d, b)
+        out.push(hit.tag)
+        if hit.id_attr is .Some(id) { out.push("#$id") }
+        for class in hit.classes { out.push(".$class") }
+        out.push(" [${whole(b.rect.w)}x${whole(b.rect.h)} @${whole(b.rect.x)},${whole(b.rect.y)}]")
+        if hit.line > 0 { out.push(" L${hit.line}") }
+        if text_snippet(hit.text) is .Some(snippet) { out.push(" \"${snippet.replace("\"", "\\\"")}\"") }
+        if marks.lookup(b.node_id) is .Some(mask) {
+            let edges: Vec<str> = []
+            for i in 0..4 { if mask[i] { edges.push(EDGE_NAMES[i].clone()) } }
+            if edges.len() > 0 { out.push(" [OVERFLOW ${std.text.join(edges, ",")}]") }
+        }
+    }
+    if skipped > 0 { out.push("\n... ($skipped more elements)") }
+    out
+}
+
+priv fn whole(v: f64) -> i64 { std.f64.round(v).to_i64() }
+
+priv fn diagnose(d: ArtboardDoc, boxes: Vec<LayoutBox>) -> Vec<(u32, OverflowIssue)> {
+    let viewport = model.Rect { x: 0.0, y: 0.0, w: d.viewport[0].to_f64(), h: d.viewport[1].to_f64() }
+    let issues: Vec<(u32, OverflowIssue)> = []
+    for b in boxes {
+        if !b.rendered || b.tag == "html" || b.tag == "body" { continue }
+        if b.rect.w <= MIN_BOX_SIZE || b.rect.h <= MIN_BOX_SIZE { continue }
+
+        let nothing: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+        let clip = b.clip ?? viewport
+        let inner_clip = b.clip.is_some() && !approx_eq(clip, viewport)
+        let clipped = if inner_clip { excess(b.rect, clip) } else { nothing }
+        let spilled = excess(b.rect, viewport)
+        if inner_clip {
+            // An edge cut inside the artboard does not reach past it.
+            if clip.x > viewport.x + OVERFLOW_EPSILON { spilled[0] = 0.0 }
+            if clip.y > viewport.y + OVERFLOW_EPSILON { spilled[1] = 0.0 }
+            if clip.x + clip.w < viewport.w - OVERFLOW_EPSILON { spilled[2] = 0.0 }
+            if clip.y + clip.h < viewport.h - OVERFLOW_EPSILON { spilled[3] = 0.0 }
+        }
+        if clipped == nothing && spilled == nothing { continue }
+
+        let hit = build_hit(d, b)
+        let snippet = text_snippet(hit.text)
+        let shown = snippet.is_some() || is_content(b.tag)
+        if clipped != nothing && shown && !(b.tag == "img" && d.covers(b.node_id)) {
+            issues.push((b.node_id, issue_of(hit, "clipped", clipped, clip, snippet)))
+        }
+        if spilled != nothing && (shown || d.is_meaningful(b.node_id)) {
+            issues.push((b.node_id, issue_of(hit, "viewport", spilled, viewport, snippet)))
+        }
+    }
+    issues.sort_by({ a, b => worse_first(a.1, b.1) })
+    let seen: Set<str> = Set.new()
+    let out: Vec<(u32, OverflowIssue)> = []
+    for (node, issue) in move issues {
+        let key = "${issue.kind} ${issue.selector}"
+        if seen.contains(key) { continue }
+        seen.insert(key)
+        out.push((node, issue))
+        if out.len() == MAX_ISSUES { break }
+    }
+    out
+}
+
+/// How far `r` goes past each edge of `bounds`, 0 where it is within a rounding error.
+priv fn excess(r: model.Rect, bounds: model.Rect) -> [f64; 4] {
+    let out: [f64; 4] = [bounds.x - r.x, bounds.y - r.y, (r.x + r.w) - (bounds.x + bounds.w), (r.y + r.h) - (bounds.y + bounds.h)]
+    for i in 0..4 { if !(out[i] > OVERFLOW_EPSILON) { out[i] = 0.0 } }
+    out
+}
+
+priv fn issue_of(hit: model.ElementHit, kind: str, over: [f64; 4], bounds: model.Rect, snippet: Option<str>) -> OverflowIssue {
+    let edges: Vec<str> = []
+    for i in 0..4 { if over[i] > 0.0 { edges.push(EDGE_NAMES[i].clone()) } }
+    OverflowIssue {
+        selector: hit.selector.clone(),
+        tag: hit.tag.clone(),
+        line: hit.line,
+        kind: kind.clone(),
+        edges,
+        rect: hit.rect,
+        bounds,
+        overflow_px: [over[0], over[1], over[2], over[3]],
+        text_snippet: snippet.clone(),
+    }
+}
+
+priv fn worst(i: OverflowIssue) -> f64 {
+    let m: f64 = 0.0
+    for v in i.overflow_px { m = std.f64.max(m, v) }
+    m
+}
+
+priv fn worse_first(a: OverflowIssue, b: OverflowIssue) -> std.Ordering {
+    let (p, q) = (worst(a), worst(b))
+    if p != q { return if p > q { .Less } else { .Greater } }
+    if a.line != b.line { return std.Ord.cmp(a.line, b.line) }
+    if a.selector != b.selector { return std.Ord.cmp(a.selector, b.selector) }
+    std.Ord.cmp(a.kind, b.kind)
+}
+
+priv fn approx_eq(a: model.Rect, b: model.Rect) -> bool {
+    std.f64.abs(a.x - b.x) <= OVERFLOW_EPSILON && std.f64.abs(a.y - b.y) <= OVERFLOW_EPSILON
+        && std.f64.abs((a.x + a.w) - (b.x + b.w)) <= OVERFLOW_EPSILON
+        && std.f64.abs((a.y + a.h) - (b.y + b.h)) <= OVERFLOW_EPSILON
+}
+
+/// The image, or the frame around it, crops on purpose.
+fn ArtboardDoc.covers(d: ArtboardDoc, node: u32) -> bool {
+    for n in [node, d.tree.nodes[node.to_u64()].parent] {
+        if n == dom.NONE { continue }
+        let i = d.styles.entry(n).style
+        if i != css.NONE && d.styles.all[i.to_u64()].fit is .Cover { return true }
+    }
+    false
+}
+
+/// Paints something of its own, or is a leaf.
+fn ArtboardDoc.is_meaningful(d: ArtboardDoc, node: u32) -> bool {
+    let i = d.styles.entry(node).style
+    if i != css.NONE {
+        let s = d.styles.all.get_view(i.to_u64()) ?? return false
+        if s.background.a > 0.0 { return true }
+        for l in s.backgrounds { if !(l.image is .None) { return true } }
+        for e in s.border { if !(e.style is .None) && !(e.style is .Hidden) { return true } }
+    }
+    for c in d.tree.children(node) { if d.tree.nodes[c.to_u64()].kind is .Element { return false } }
+    true
+}
+
+/// Text with whitespace collapsed and cut to 60 characters.
+priv fn text_snippet(text: Option<str>) -> Option<str> {
+    let t = collapse((text.clone() ?? ""))
+    if t == "" { return .None }
+    if t.char_count() <= MAX_SNIPPET_CHARS { return .Some(t) }
+    let out = ""
+    let n: u64 = 0
+    for ch in t.chars() {
+        n += 1
+        if n == MAX_SNIPPET_CHARS { break }
+        out.push_char(ch)
+    }
+    out.push("…")
+    .Some(out)
+}

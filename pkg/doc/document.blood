@@ -1,0 +1,307 @@
+namespace doc
+
+/// Default artboard viewport in CSS pixels (16:9 slide).
+pub const DEFAULT_VIEWPORT: [u32; 2] = [1920, 1080]
+
+pub enum HtmlError {
+    Io { path: str, source: std.sys.IoError }
+    NotUtf8(str)
+    InvalidBasePath(str)
+    NoPath
+    InvalidViewport { width: u32, height: u32, scale: f32 }
+}
+
+impl std.Show for HtmlError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Io { path, source } => {
+                s.push("failed to read $path: ")
+                src.push_io_error(mut s, source)
+            }
+            .NotUtf8(path) => s.push("$path is not valid UTF-8")
+            .InvalidBasePath(path) => s.push("cannot build a file:// base URL for $path")
+            .NoPath => s.push("artboard has no backing file on disk")
+            .InvalidViewport { width, height, scale } => s.push("invalid viewport ${width}x$height at scale $scale")
+        }
+    }
+}
+
+/// One HTML artboard: source text, the laid out document, and the source map between them. It
+/// holds Skia images: give it back with `free`.
+pub struct ArtboardDoc {
+    /// Canonical path of the backing `.html` file (if loaded from disk).
+    pub path: Option<str>
+    /// Exact source text (byte offsets in `source_map` index into this).
+    pub html: str
+    /// SHA-256 hex of `html`.
+    pub revision: str
+    /// Layout viewport in CSS pixels.
+    pub viewport: [u32; 2]
+    /// Device pixels per CSS pixel.
+    pub scale: f32
+    pub source_map: src.SourceMap
+    /// `update_text_in_place` changed `html` and left `source_map` behind.
+    pub source_map_dirty: bool = false
+    /// Local files (stylesheets, `@import`s, images, fonts) the document loaded, canonicalised.
+    pub loaded_assets: Vec<str>
+    pub tree: dom.Tree
+    pub styles: css.Styles
+    pub layout: layout.Layout
+    pub assets: vg.Assets
+    priv net: FileNet
+    /// URL relative links resolve against; empty without one.
+    priv base: str
+    priv sheets: Vec<css.Sheet>
+    priv imports: Map<str, str>
+    priv web: Vec<txt.WebFace>
+    priv natural: Vec<layout.Natural>
+    priv id: u64
+}
+
+/// Loads an artboard from disk, with everything it links to.
+pub fn ArtboardDoc.from_file(mut e: Engine, path: str, viewport: [u32; 2], scale: f32) -> ArtboardDoc
+needs { sk.Lib, std.sys.Fs } fails { HtmlError } {
+    validate_viewport(viewport, scale)?
+    let canonical = canonicalize(path)?
+    let html = read_html(canonical)?
+    let revision = content_revision(html)
+    from_canonical(mut e, move canonical, move html, move revision, viewport, scale)?
+}
+
+/// Builds an artboard backed by `path` from `html` already read and its known `revision`.
+pub fn ArtboardDoc.from_file_with_html(mut e: Engine, path: str, move html: str, move revision: str, viewport: [u32; 2], scale: f32) -> ArtboardDoc
+needs { sk.Lib, std.sys.Fs } fails { HtmlError } {
+    validate_viewport(viewport, scale)?
+    let canonical = canonicalize(path)?
+    from_canonical(mut e, move canonical, move html, move revision, viewport, scale)?
+}
+
+/// Builds an artboard from an HTML string. With `base_dir`, relative URLs resolve against that
+/// directory; without it, only absolute `file:` and `data:` URLs load.
+pub fn ArtboardDoc.from_html(mut e: Engine, move html: str, base_dir: Option<str>, viewport: [u32; 2], scale: f32) -> ArtboardDoc
+needs { sk.Lib, std.sys.Fs } fails { HtmlError } {
+    validate_viewport(viewport, scale)?
+    let base = ""
+    if base_dir is .Some(dir) {
+        let real = canonicalize(dir)?
+        if !real.starts_with("/") { fail HtmlError.InvalidBasePath(real) }
+        base = url_of_path(real)
+        if !base.ends_with("/") { base.push("/") }
+    }
+    let revision = content_revision(html)
+    ArtboardDoc.build(mut e, .None, move html, move revision, move base, viewport, scale)
+}
+
+priv fn from_canonical(mut e: Engine, move path: str, move html: str, move revision: str, viewport: [u32; 2], scale: f32) -> ArtboardDoc
+needs { sk.Lib, std.sys.Fs } fails { HtmlError } {
+    if !path.starts_with("/") { fail HtmlError.InvalidBasePath(path) }
+    let base = url_of_path(path)
+    ArtboardDoc.build(mut e, .Some(path), move html, move revision, move base, viewport, scale)
+}
+
+fn ArtboardDoc.build(mut e: Engine, move path: Option<str>, move html: str, move revision: str, move base: str, viewport: [u32; 2], scale: f32) -> ArtboardDoc
+needs { sk.Lib, std.sys.Fs } {
+    e.docs += 1
+    let d = ArtboardDoc {
+        path,
+        source_map: src.SourceMap.parse(html),
+        tree: dom.parse(html),
+        html,
+        revision,
+        viewport,
+        scale,
+        loaded_assets: [],
+        styles: css.Styles { entries: [], all: [], svg: [], calcs: [], matrices: [], urls: [] },
+        layout: layout.Layout { boxes: [], text: [], of_node: [], width: 0.0, height: 0.0 },
+        assets: vg.Assets {},
+        net: FileNet {},
+        base,
+        sheets: [],
+        imports: Map.new(),
+        web: [],
+        natural: [],
+        id: e.docs,
+    }
+    d.load_sheets()
+    d.restyle(mut e)
+    d.relayout(mut e)
+    d
+}
+
+/// Gives back the images it holds.
+pub fn ArtboardDoc.free(move d: ArtboardDoc) needs { sk.Lib } { free_assets(d.assets) }
+
+priv fn free_assets(a: vg.Assets) needs { sk.Lib } {
+    for item in a.items { if !item.image.is_none() { item.image.free() } }
+}
+
+/// Builds the document again from `html`, reading linked stylesheets and assets from disk.
+pub fn ArtboardDoc.reload_html(mut d: ArtboardDoc, mut e: Engine, move html: str) needs { sk.Lib, std.sys.Fs } {
+    let revision = content_revision(html)
+    let fresh = ArtboardDoc.build(mut e, d.path.clone(), move html, move revision, d.base.clone(), d.viewport, d.scale)
+    free_assets(d.assets)
+    d = move fresh
+}
+
+/// Reads the backing file again; rebuilds and answers true only if its content changed. Always
+/// leaves `source_map` in step with `html`.
+pub fn ArtboardDoc.reload_from_disk(mut d: ArtboardDoc, mut e: Engine) -> bool needs { sk.Lib, std.sys.Fs } fails { HtmlError } {
+    let .Some(path) = d.path.clone() else { fail HtmlError.NoPath }
+    let html = read_html(path)?
+    if content_revision(html) == d.revision {
+        d.sync_source_map()
+        return false
+    }
+    d.reload_html(mut e, move html)
+    true
+}
+
+/// Parses `source_map` again if `update_text_in_place` skipped it.
+pub fn ArtboardDoc.sync_source_map(mut d: ArtboardDoc) {
+    if d.source_map_dirty {
+        d.source_map = src.SourceMap.parse(d.html)
+        d.source_map_dirty = false
+    }
+}
+
+/// Rebuilds from the current `html`: for when a file it depends on changed.
+pub fn ArtboardDoc.reload_assets(mut d: ArtboardDoc, mut e: Engine) needs { sk.Lib, std.sys.Fs } {
+    let html = d.html.clone()
+    d.reload_html(mut e, move html)
+}
+
+/// Whether the document loaded `path` (compared after canonicalisation).
+pub fn ArtboardDoc.depends_on(d: ArtboardDoc, path: str) -> bool needs { std.sys.Fs } {
+    let real: str = std.sys.Fs.resolve(path) catch { _ => path.clone() }
+    d.loaded_assets.contains(real)
+}
+
+/// Changes the viewport (CSS px) and scale, then styles and lays out again. Values that make no
+/// sense are clamped.
+pub fn ArtboardDoc.set_viewport(mut d: ArtboardDoc, mut e: Engine, viewport: [u32; 2], scale: f32) needs { sk.Lib, std.sys.Fs } {
+    let v: [u32; 2] = [std.num.max(viewport[0], 1), std.num.max(viewport[1], 1)]
+    let k = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
+    if v == d.viewport && k == d.scale { return }
+    d.viewport = v
+    d.scale = k
+    d.restyle(mut e)
+    d.relayout(mut e)
+}
+
+/// Changes the text of one plain element without parsing the page again, then lays it out.
+///
+/// Works only when `selector` finds an element whose single child is text (and which is not
+/// `<style>` and the like); the text's own leading and trailing whitespace stays, as in
+/// `src.patch_text`. Otherwise answers `.Err(new_html)` and nothing has changed, so the caller can
+/// fall back to `reload_html`.
+///
+/// `sync_source_map: false` is for previews while typing, when nobody looks at byte spans.
+pub fn ArtboardDoc.update_text_in_place(
+    mut d: ArtboardDoc,
+    mut e: Engine,
+    selector: str,
+    new_text: str,
+    move new_html: str,
+    new_revision: Option<str>,
+    sync_source_map: bool,
+) -> Result<(), str> needs { sk.Lib } {
+    let .Some(node) = find_element_node_id(d, selector) else { return .Err(new_html) }
+    match d.tree.nodes[node.to_u64()].tag {
+        "script" | "style" | "textarea" | "title" | "option" | "noscript" | "template" => return .Err(new_html)
+        _ => ()
+    }
+    let child = d.tree.nodes[node.to_u64()].first_child
+    if child == dom.NONE || d.tree.nodes[child.to_u64()].next != dom.NONE { return .Err(new_html) }
+    if !(d.tree.nodes[child.to_u64()].kind is .Text) { return .Err(new_html) }
+    let old = d.tree.nodes[child.to_u64()].text.clone()
+    let trimmed = old.trim()
+    if trimmed == "" { return .Err(new_html) }
+    let lead = old.find(trimmed) ?? 0
+    let text = "${old[0..lead]}$new_text${old[lead + trimmed.len()..old.len()]}"
+    d.tree.set_text(child, move text)
+    d.relayout(mut e)
+    d.revision = new_revision.clone() ?? content_revision(new_html)
+    d.source_map_dirty = !sync_source_map
+    if sync_source_map { d.source_map = src.SourceMap.parse(new_html) }
+    d.html = new_html
+    .Ok(())
+}
+
+/// The typeface the text of element `node_id` is set in: that of the first glyphs in its own
+/// lines, or in those of the nearest ancestor that has any. `sk.NO_FACE` without text.
+pub fn ArtboardDoc.text_face(d: ArtboardDoc, node_id: u64) -> sk.Face {
+    if node_id >= d.tree.nodes.len() { return sk.NO_FACE }
+    let node = node_id.to_u32()
+    while node != dom.NONE {
+        let id = d.box_of(node)
+        if id != layout.NONE {
+            let t = d.layout.boxes[id.to_u64()].text
+            if t != layout.NONE {
+                let runs = d.layout.text[t.to_u64()].runs
+                return if runs.len() == 0 { sk.NO_FACE } else { runs[0].face }
+            }
+        }
+        node = d.tree.nodes[node.to_u64()].parent
+    }
+    sk.NO_FACE
+}
+
+pub fn ArtboardDoc.base_url(d: ArtboardDoc) -> Option<str> { if d.base == "" { .None } else { .Some(d.base.clone()) } }
+
+/// The local files the document asked for that could not be read, as whole paths.
+pub fn ArtboardDoc.missing_files(d: ArtboardDoc) -> Vec<str> { d.net.missing_files.clone() }
+
+/// Sub-resource requests that failed (missing files, blocked network URLs, bad data URIs).
+pub fn ArtboardDoc.net_failures(d: ArtboardDoc) -> Vec<NetFailure> { d.net.failures.clone() }
+
+/// The `<title>` with whitespace collapsed, if there is one.
+pub fn ArtboardDoc.title(d: ArtboardDoc) -> Option<str> {
+    let root = d.tree.root()
+    let id = root
+    while id != dom.NONE {
+        let n = d.tree.nodes.get_view(id.to_u64()) ?? return .None
+        if n.tag == "title" && n.ns is .Html {
+            let text = collapse(d.tree.text_content(id))
+            return if text == "" { .None } else { .Some(text) }
+        }
+        id = d.tree.next_preorder(id, root)
+    }
+    .None
+}
+
+/// Viewport in device pixels.
+pub fn ArtboardDoc.physical_size(d: ArtboardDoc) -> [u32; 2] {
+    [device_px(d.viewport[0], d.scale), device_px(d.viewport[1], d.scale)]
+}
+
+priv fn device_px(v: u32, scale: f32) -> u32 { std.f32.max(1.0, std.f32.round(v.to_f32() * scale)).to_u32() }
+
+/// Draws the page with its top left corner at the canvas origin, in CSS px.
+pub fn ArtboardDoc.draw(d: ArtboardDoc, mut e: Engine, c: sk.Canvas, scale: f32, pdf: bool) needs { sk.Lib } {
+    d.enter(mut e)
+    let o = paint.Options { scale, pdf, width: d.viewport[0].to_f32(), height: d.viewport[1].to_f32() }
+    paint.draw(c, d.tree, d.styles, d.layout, mut e.fonts, d.assets, o)
+}
+
+/// SHA-256 hex digest of an artboard's source text (the `revision` stored on cards).
+pub fn content_revision(html: str) -> str { src.sha256_hex(html) }
+
+priv fn validate_viewport(viewport: [u32; 2], scale: f32) fails { HtmlError } {
+    if viewport[0] == 0 || viewport[1] == 0 || !scale.is_finite() || scale <= 0.0 {
+        fail HtmlError.InvalidViewport { width: viewport[0], height: viewport[1], scale }
+    }
+}
+
+priv fn canonicalize(path: str) -> str needs { std.sys.Fs } fails { HtmlError } {
+    std.sys.Fs.resolve(path) catch { e => fail HtmlError.Io { path: path.clone(), source: e } }
+}
+
+priv fn read_html(path: str) -> str needs { std.sys.Fs } fails { HtmlError } {
+    let bytes = std.sys.Fs.read(path) catch { e => fail HtmlError.Io { path: path.clone(), source: e } }
+    bytes.into_str() catch { _ => fail HtmlError.NotUtf8(path.clone()) }
+}
+
+/// The box of an element, or `layout.NONE`.
+fn ArtboardDoc.box_of(d: ArtboardDoc, node: u32) -> u32 {
+    if node.to_u64() < d.layout.of_node.len() { d.layout.of_node[node.to_u64()] } else { layout.NONE }
+}

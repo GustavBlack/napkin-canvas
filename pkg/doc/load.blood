@@ -1,0 +1,277 @@
+/// Everything a document pulls in: stylesheets, `@import`s, fonts and images.
+namespace doc
+
+priv const MAX_IMPORT_ROUNDS: u64 = 16
+
+/// Collects the document's stylesheets in order and reads what they import.
+fn ArtboardDoc.load_sheets(mut d: ArtboardDoc) needs { std.sys.Fs } {
+    let root = d.tree.root()
+    let base = d.base.clone()
+    let base_seen = false
+    let id = root
+    while id != dom.NONE {
+        if d.tree.nodes[id.to_u64()].kind is .Element && d.tree.nodes[id.to_u64()].ns is .Html {
+            match d.tree.nodes[id.to_u64()].tag {
+                "base" => if !base_seen {
+                    if d.attr(id, "href") is .Some(href) && resolve_url(base, href) is .Some(url) {
+                        base = url
+                        base_seen = true
+                    }
+                }
+                "link" => d.load_link(id, base)
+                _ => ()
+            }
+        }
+        if d.tree.nodes[id.to_u64()].tag == "style" && css_type(d.attr(id, "type") ?? "") {
+            d.sheets.push(css.Sheet { text: d.tree.text_content(id), base: base.clone(), media: d.attr(id, "media") ?? "" })
+        }
+        id = d.tree.next_preorder(id, root)
+    }
+    d.base = base
+    let todo: Vec<str> = []
+    for s in d.sheets { todo.append_move(css.imports(s)) }
+    for _ in 0..MAX_IMPORT_ROUNDS {
+        if todo.len() == 0 { break }
+        let next: Vec<str> = []
+        for url in todo {
+            if d.imports.contains(url) { continue }
+            let text = d.load_text(url) ?? ""
+            next.append_move(css.imports(css.Sheet { text: text.clone(), base: url.clone() }))
+            d.imports.insert(url.clone(), text)
+        }
+        todo = next
+    }
+}
+
+priv fn css_type(kind: str) -> bool {
+    let k = kind.trim()
+    k == "" || k.eq_ignore_ascii_case("text/css")
+}
+
+fn ArtboardDoc.load_link(mut d: ArtboardDoc, id: u32, base: str) needs { std.sys.Fs } {
+    let rel = (d.attr(id, "rel") ?? "").ascii_lower_str().split_whitespace()
+    if !rel.contains("stylesheet") || rel.contains("alternate") || !css_type(d.attr(id, "type") ?? "") { return }
+    if d.attr(id, "disabled").is_some() { return }
+    let href = d.attr(id, "href") ?? ""
+    if href.trim() == "" { return }
+    let .Some(url) = resolve_url(base, href) else { return }
+    if d.load_text(url) is .Some(text) {
+        d.sheets.push(css.Sheet { text, base: url, media: d.attr(id, "media") ?? "" })
+    }
+}
+
+fn ArtboardDoc.attr(d: ArtboardDoc, id: u32, name: str) -> Option<str> {
+    match d.tree.attr(id, name) {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+}
+
+fn ArtboardDoc.load_text(mut d: ArtboardDoc, url: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(bytes) = d.net.load(url) else { return .None }
+    let start: u64 = if bytes.len() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf { 3 } else { 0 }
+    .Some(std.text.from_utf8_lossy(bytes.view_of()[start..bytes.len()]))
+}
+
+/// Computes styles and loads the fonts and images they name.
+fn ArtboardDoc.restyle(mut d: ArtboardDoc, mut e: Engine) needs { sk.Lib, std.sys.Fs } {
+    d.styles = d.cascade(e.units)
+    d.load_fonts(mut e)
+    if d.styles.wants.len() > 0 {
+        d.enter(mut e)
+        // Sizes in the document's own fonts are only true for it.
+        let own = d.web.len() > 0
+        let units: Vec<css.Units> = if own { [] } else { e.units.clone() }
+        for key in d.styles.wants { units.push(e.fonts.units(key)) }
+        d.styles = d.cascade(units)
+        if !own { e.units = units }
+    }
+    d.load_images(mut e)
+    d.loaded_assets = d.net.loaded_files.clone()
+}
+
+fn ArtboardDoc.cascade(d: ArtboardDoc, units: Vec<css.Units>) -> css.Styles {
+    let env = css.Env { width: d.viewport[0].to_f32(), height: d.viewport[1].to_f32(), scale: d.scale }
+    css.compute(d.tree, css.Input {
+        sheets: d.sheets.clone(),
+        imports: d.imports.clone(),
+        env,
+        base: d.base.clone(),
+        units: units.clone(),
+    })
+}
+
+fn ArtboardDoc.relayout(mut d: ArtboardDoc, mut e: Engine) needs { sk.Lib } {
+    d.enter(mut e)
+    d.layout = layout.compute(d.tree, d.styles, mut e.fonts, d.natural, d.viewport[0].to_f32(), d.viewport[1].to_f32())
+}
+
+/// Puts the document's own fonts into the engine.
+fn ArtboardDoc.enter(d: ArtboardDoc, mut e: Engine) {
+    if e.current == d.id { return }
+    e.fonts.clear_web()
+    for w in d.web { e.fonts.add_web(w.face, w.rule.clone()) }
+    e.current = d.id
+}
+
+fn ArtboardDoc.load_fonts(mut d: ArtboardDoc, mut e: Engine) needs { sk.Lib, std.sys.Fs } {
+    d.web = []
+    for i in 0..d.styles.fonts.len() {
+        for j in 0..d.styles.fonts[i].sources.len() {
+            let face = sk.NO_FACE
+            match d.styles.fonts[i].sources[j].clone() {
+                .Url { url, format } => if known_font_format(format) && d.net.load(url) is .Some(bytes) { face = e.face(bytes) }
+                .Local(name) => {
+                    let f = sk.Face.find(name, 400, 5, 0)
+                    if !f.is_none() && f.family().eq_ignore_ascii_case(name) { face = f }
+                }
+            }
+            if !face.is_none() {
+                d.web.push(txt.WebFace { face, rule: d.styles.fonts[i].clone() })
+                break
+            }
+        }
+    }
+    if e.current == d.id { e.current = 0 }
+}
+
+priv fn known_font_format(format: str) -> bool {
+    match format.ascii_lower_str() {
+        "" | "truetype" | "opentype" | "woff" | "woff2" | "collection" | "truetype-variations" | "opentype-variations"
+        | "woff-variations" | "woff2-variations" => true
+        _ => false
+    }
+}
+
+/// Loads `url` once as a raster or an SVG.
+fn ArtboardDoc.load_image(mut d: ArtboardDoc, mut e: Engine, url: str) needs { sk.Lib, std.sys.Fs } {
+    if url == "" || url.starts_with("#") || d.assets.find(url).is_some() { return }
+    let .Some(bytes) = d.net.load(url) else { return }
+    let nan = 0.0f32 / 0.0f32
+    match e.raster(bytes) {
+        .Some(r) => d.assets.add(vg.Asset {
+            url: url.clone(),
+            image: r.image,
+            w: r.w.to_f32(),
+            h: r.h.to_f32(),
+            ratio: if r.h == 0 { nan } else { r.w.to_f32() / r.h.to_f32() },
+        })
+        .None => {
+            let .Some(svg) = vg.open(bytes, url) else {
+                d.net.fail_with(url, "not an image this build can decode")
+                return
+            }
+            let size = vg.natural(svg.tree, svg.styles, svg_root(svg.tree))
+            let links = svg_links(svg.tree, url)
+            d.assets.add(vg.Asset { url: url.clone(), image: sk.NO_IMAGE, svg: .Some(svg), w: size.w, h: size.h, ratio: size.ratio })
+            for link in links { d.load_image(mut e, link) }
+        }
+    }
+}
+
+/// The first `<svg>` of a tree.
+pub fn svg_root(t: dom.Tree) -> u32 {
+    let root = t.root()
+    let id = root
+    while id != dom.NONE {
+        if t.nodes[id.to_u64()].tag == "svg" { return id }
+        id = t.next_preorder(id, root)
+    }
+    root
+}
+
+/// Images inside an SVG. Files it names are its own business only as `data:` URLs, as in browsers.
+priv fn svg_links(t: dom.Tree, base: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let root = t.root()
+    let id = root
+    while id != dom.NONE {
+        if t.nodes[id.to_u64()].tag == "image" {
+            let href: str = match t.attr(id, "href") {
+                .Some(v) => v.to_owned()
+                .None => match t.attr(id, "xlink:href") {
+                    .Some(v) => v.to_owned()
+                    .None => ""
+                }
+            }
+            if resolve_url(base, href) is .Some(url) && url.starts_with("data:") { out.push(url) }
+        }
+        id = t.next_preorder(id, root)
+    }
+    out
+}
+
+/// Loads every image of the page and measures the replaced elements.
+fn ArtboardDoc.load_images(mut d: ArtboardDoc, mut e: Engine) needs { sk.Lib, std.sys.Fs } {
+    let root = d.tree.root()
+    let nan = 0.0f32 / 0.0f32
+    d.natural = []
+    let id = root
+    while id != dom.NONE {
+        let link = ""
+        match d.tree.nodes[id.to_u64()].tag {
+            "img" => link = d.image_source(id)
+            "video" => link = d.attr(id, "poster") ?? ""
+            "image" => link = d.attr(id, "href") ?? (d.attr(id, "xlink:href") ?? "")
+            "embed" => link = d.attr(id, "src") ?? ""
+            "object" => link = d.attr(id, "data") ?? ""
+            "input" => if (d.attr(id, "type") ?? "").eq_ignore_ascii_case("image") { link = d.attr(id, "src") ?? "" }
+            _ => ()
+        }
+        if link.trim() != "" && resolve_url(d.base, link) is .Some(url) {
+            d.load_image(mut e, url)
+            if d.assets.find(url) is .Some(a) {
+                let n = layout.Natural { node: id, w: a.w, h: a.h, ratio: a.ratio }
+                d.natural.push(n)
+            }
+        }
+        if d.tree.nodes[id.to_u64()].tag == "svg" && !(d.tree.nodes[d.tree.nodes[id.to_u64()].parent.to_u64()].ns is .Svg) {
+            let size = vg.natural(d.tree, d.styles, id)
+            d.natural.push(layout.Natural { node: id, w: size.w, h: size.h, ratio: size.ratio })
+        }
+        id = d.tree.next_preorder(id, root)
+    }
+    for url in style_images(d.styles) { d.load_image(mut e, url) }
+}
+
+/// What an `<img>` shows at this scale: `<picture>` sources are left to `src` and `srcset`.
+fn ArtboardDoc.image_source(d: ArtboardDoc, id: u32) -> str {
+    let set = d.attr(id, "srcset") ?? ""
+    let best = d.attr(id, "src") ?? ""
+    if set.trim() == "" { return best }
+    let best_x: f32 = if best == "" { 0.0 } else { 1.0 }
+    for candidate in set.split(",") {
+        let parts = candidate.split_whitespace()
+        if parts.len() == 0 { continue }
+        let x: f32 = 1.0
+        if parts.len() > 1 {
+            let d1 = parts[1].clone()
+            if !d1.ends_with("x") { continue }
+            x = std.num.parse_f32(d1[0..d1.len() - 1]) catch { _ => continue }
+        }
+        // The smallest that is dense enough, or the densest there is.
+        let better = if best_x < d.scale { x > best_x } else { x >= d.scale && x < best_x }
+        if best == "" || better {
+            best = parts[0].clone()
+            best_x = x
+        }
+    }
+    best
+}
+
+priv fn style_images(s: css.Styles) -> Vec<str> {
+    let out: Vec<str> = []
+    for st in s.all {
+        for l in st.backgrounds { push_picture(mut out, l.image) }
+        for l in st.masks { push_picture(mut out, l.image) }
+        push_picture(mut out, st.text.list_image)
+        if st.content is .Some(items) {
+            for c in items { if c is .Image(p) { push_picture(mut out, p) } }
+        }
+    }
+    out
+}
+
+priv fn push_picture(mut out: Vec<str>, p: css.Picture) {
+    if p is .Url(url) { if !out.contains(url) { out.push(url.clone()) } }
+}

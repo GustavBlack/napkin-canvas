@@ -1,0 +1,391 @@
+/// The boards this machine has opened, and where each one is.
+///
+/// A board lives where its artboards live: a folder of `.html` files, with the board itself
+/// (card positions, notes, media) in `<folder>/.canvas-data`. Every `napkin open` and
+/// `napkin serve` notes the folder in one small file, `~/.napkin/boards.json` (`NAPKIN_HOME`
+/// moves it). `find_boards` finds the ones made before the list existed.
+///
+/// The list only points at folders. Taking a board off it never touches the folder.
+namespace model
+
+/// The folder a board keeps its data in, inside the folder of artboards.
+pub const DATA_DIR_NAME: str = ".canvas-data"
+/// Boards remembered; the ones opened longest ago are dropped past this.
+pub const BOARDS_REMEMBERED: u64 = 200
+
+/// One board on the list.
+@derive(Eq, std.Json)
+pub struct BoardRecord {
+    /// The folder of artboards, or the data folder of a server run without one.
+    pub folder: str,
+    /// Where the board's data is: `<folder>/.canvas-data` unless it was opened with another.
+    @std.Json(rename: "dataDir")
+    pub data_dir: str,
+    /// The project the folder's artboards are mirrored onto.
+    pub project: str,
+    /// When it was last opened, in Unix milliseconds. For a board found by `find_boards` and
+    /// never opened since, when it was last changed.
+    @std.Json(rename: "openedMs")
+    pub opened_ms: u64,
+    /// How many times it has been opened.
+    pub opens: u32 = 0,
+}
+
+/// What to call the board: its folder's name.
+pub fn BoardRecord.name(r: BoardRecord) -> str {
+    let folder: str = r.folder.clone()
+    if file_name_of(folder) is .Some(last) && last == DATA_DIR_NAME {
+        folder = parent_of(r.folder) ?? r.folder.clone()
+    }
+    file_name_of(folder) ?? folder
+}
+
+/// Whether the data is somewhere other than `<folder>/.canvas-data`.
+pub fn BoardRecord.has_custom_data_dir(r: BoardRecord) -> bool {
+    !same_path(r.data_dir, std.path.join(r.folder, DATA_DIR_NAME)) && !same_path(r.data_dir, r.folder)
+}
+
+@derive(std.Json)
+priv struct ListFile {
+    boards: Vec<BoardRecord> = [],
+}
+
+/// The list file. Reading never fails: a missing or damaged file is an empty list.
+@derive(Eq, Show)
+pub struct BoardList {
+    priv path: str,
+}
+
+/// The list kept in `home` (`<home>/boards.json`).
+pub fn BoardList.at(home: str) -> BoardList { BoardList { path: std.path.join(home, "boards.json") } }
+
+/// This user's list: in `NAPKIN_HOME` when that is set, else `~/.napkin`. `.None` when there
+/// is no home folder to keep it in.
+pub fn BoardList.for_user() -> Option<BoardList> needs { std.sys.Env } {
+    if std.sys.Env.var("NAPKIN_HOME") is .Some(home) && home.len() > 0 { return .Some(BoardList.at(home)) }
+    let .Some(home) = home_dir() else { return .None }
+    .Some(BoardList.at(std.path.join(home, ".napkin")))
+}
+
+pub fn BoardList.file(l: BoardList) -> str { l.path.clone() }
+
+/// The folder the list is kept in, for other files that go with it.
+pub fn BoardList.home(l: BoardList) -> str { parent_of(l.path) ?? "." }
+
+/// Every board on the list, the most recently opened first.
+pub fn BoardList.records(l: BoardList) -> Vec<BoardRecord> needs { std.sys.Fs } {
+    let boards: Vec<BoardRecord> = read_list(l.path).boards
+    newest_first(mut boards)
+    boards
+}
+
+/// Notes that `folder` was opened just now.
+pub fn BoardList.note_opened(l: BoardList, folder: str, data_dir: str, project: str)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let now: u64 = now_ms()
+    let _ = change_list(l, { mut boards =>
+        let opens: u32 = match take_board(mut boards, folder) {
+            .Some(old) => old.opens,
+            .None => 0,
+        }
+        boards.push(BoardRecord {
+            folder: folder.clone(),
+            data_dir: data_dir.clone(),
+            project: project.clone(),
+            opened_ms: now,
+            opens: std.u32.saturating_add(opens, 1),
+        })
+        true
+    })?
+}
+
+/// Adds a board found on disk, dated by its last change. Returns whether it was new.
+pub fn BoardList.add_found(l: BoardList, folder: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Looked at before the lock is taken: the closure below only edits the list.
+    let data_dir: str = std.path.join(folder, DATA_DIR_NAME)
+    let projects: Vec<str> = projects_in(data_dir)
+    let project: str = if projects.contains("default") || projects.len() == 0 {
+        "default"
+    } else {
+        projects[0].clone()
+    }
+    let opened_ms: u64 = changed_ms(data_dir, project) ?? 0
+    change_list(l, { mut boards =>
+        let new: bool = board_at(boards, folder) is .None
+        if new {
+            boards.push(BoardRecord {
+                folder: folder.clone(),
+                data_dir: data_dir.clone(),
+                project: project.clone(),
+                opened_ms,
+            })
+        }
+        new
+    })?
+}
+
+/// Takes `folder` off the list. Returns whether it was on it.
+pub fn BoardList.forget(l: BoardList, folder: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    change_list(l, { mut boards => take_board(mut boards, folder) is .Some(_) })?
+}
+
+/// Takes every board whose folder is gone off the list, and returns those folders.
+pub fn BoardList.forget_missing(l: BoardList) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lock: std.os.Fd = lock_list(l)?
+    defer std.sys.close_quiet(move lock)
+    let list: ListFile = read_list(l.path)
+    let gone: Vec<str> = []
+    let kept: Vec<BoardRecord> = []
+    for board in list.boards {
+        if is_dir(board.folder) { kept.push(board.clone()) } else { gone.push(board.folder.clone()) }
+    }
+    if gone.len() != 0 { write_list(l, mut kept)? }
+    gone
+}
+
+priv fn read_list(path: str) -> ListFile needs { std.sys.Fs } {
+    try {
+        let bytes: Vec<u8> = std.sys.Fs.read(path)?
+        std.json.decode_bytes<ListFile>(bytes)?
+    } catch {
+        std.sys.IoError { .. } => ListFile {},
+        std.json.Bad { .. } => ListFile {},
+    }
+}
+
+priv fn newest_first(mut boards: Vec<BoardRecord>) {
+    boards.sort_by({ a, b => std.Ord.cmp(b.opened_ms, a.opened_ms) })
+}
+
+/// Two apps starting at once take turns.
+priv fn lock_list(l: BoardList) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let home: str = l.home()
+    std.sys.Fs.make_dir_all(home)?
+    locked_file(std.path.join(home, "boards.lock"))?
+}
+
+priv fn write_list(l: BoardList, mut boards: Vec<BoardRecord>)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    newest_first(mut boards)
+    boards.truncate(BOARDS_REMEMBERED)
+    let text: str = std.json.encode_pretty(ListFile { boards: boards.clone() })
+    text.push("\n")
+    std.sys.Fs.write_durable(l.path, text, .Stable)?
+}
+
+/// Reads the list, applies `change` and writes it back when `change` returns true.
+priv fn change_list(l: BoardList, change: (mut Vec<BoardRecord>) -> bool) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lock: std.os.Fd = lock_list(l)?
+    defer std.sys.close_quiet(move lock)
+    let list: ListFile = read_list(l.path)
+    let boards: Vec<BoardRecord> = list.boards.clone()
+    if !change(mut boards) { return false }
+    write_list(l, mut boards)?
+    true
+}
+
+priv fn board_at(boards: Vec<BoardRecord>, folder: str) -> Option<u64> {
+    for i in 0..boards.len() {
+        if same_path(boards[i].folder, folder) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn take_board(mut boards: Vec<BoardRecord>, folder: str) -> Option<BoardRecord> {
+    let .Some(at) = board_at(boards, folder) else { return .None }
+    try { .Some(boards.remove(at)?) } catch { std.NotFound { .. } => .None }
+}
+
+/// A board on the list, with what is in it right now.
+@derive(Eq)
+pub struct BoardSummary {
+    pub record: BoardRecord,
+    pub name: str,
+    /// Whether the folder is still there.
+    pub exists: bool,
+    /// The folder is there but its board file cannot be read, so the counts are unknown.
+    pub unreadable: bool,
+    pub artboards: u64,
+    /// Everything on the board: artboards, notes, images, drawings.
+    pub cards: u64,
+    /// Every project in the data folder, for a board that has more than its own.
+    pub projects: Vec<str>,
+    /// When the board was last saved.
+    pub changed_ms: Option<u64>,
+}
+
+/// One line about the board: `58 artboards · opened 2 hours ago`.
+pub fn BoardSummary.detail(s: BoardSummary, now_ms: u64) -> str {
+    if !s.exists { return "folder is gone" }
+    if s.unreadable { return "cannot be read" }
+    let count: str = if s.artboards == 0 {
+        if s.cards == 0 { "empty" } else if s.cards == 1 { "1 card" } else { "${s.cards} cards" }
+    } else if s.artboards == 1 {
+        "1 artboard"
+    } else {
+        "${s.artboards} artboards"
+    }
+    // A board found on disk and never opened since is dated by its last change.
+    let verb: str = if s.record.opens == 0 { "changed" } else { "opened" }
+    "${count} · ${verb} ${ago(s.record.opened_ms, now_ms)}"
+}
+
+/// Looks at what `record` points to. Reads the board file; changes nothing.
+pub fn summarize(record: BoardRecord) -> BoardSummary needs { std.sys.Fs } {
+    let exists: bool = is_dir(record.folder)
+    let unreadable: bool = false
+    let artboards: u64 = 0
+    let cards: u64 = 0
+    if exists {
+        let read: Result<Board, ModelError> = try Store.new(record.data_dir).get(record.project)
+        match read {
+            .Ok(board) => {
+                for card in board.cards {
+                    if card.kind is .Artboard { artboards += 1 }
+                }
+                cards = board.cards.len()
+            },
+            .Err(_) => unreadable = true,
+        }
+    }
+    BoardSummary {
+        record: record.clone(),
+        name: record.name(),
+        exists,
+        unreadable,
+        artboards,
+        cards,
+        projects: projects_in(record.data_dir),
+        changed_ms: changed_ms(record.data_dir, record.project),
+    }
+}
+
+/// The projects kept in a data folder, by name.
+priv fn projects_in(data_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let projects: str = std.path.join(data_dir, "projects")
+    let names: Vec<str> = []
+    for entry in entries_of(projects) {
+        if is_file(std.path.join(std.path.join(projects, entry.name), "board.json")) {
+            names.push(entry.name.clone())
+        }
+    }
+    names.sort()
+    names
+}
+
+priv fn changed_ms(data_dir: str, project: str) -> Option<u64> needs { std.sys.Fs } {
+    let file: str = std.path.join(std.path.join(std.path.join(data_dir, "projects"), project), "board.json")
+    try {
+        let ns: i64 = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file))?.modified.ns
+        if ns < 0 { .None } else { .Some((ns / 1_000_000).to_u64()) }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// Folders skipped by `find_boards` wherever they are: nobody keeps a deck in them, and they
+/// are where most of a disk's files are.
+priv const NEVER_SEARCHED: [str; 4] = ["node_modules", "target", "Library", "Applications"]
+
+/// Every folder under `root`, at most `max_depth` folders down, that holds a board (has a
+/// `.canvas-data/projects` folder). Hidden folders and links are not followed.
+pub fn find_boards(root: str, max_depth: u64) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    walk(root, max_depth, mut found)
+    found.sort_by({ a, b => path_order(a, b) })
+    found
+}
+
+priv fn walk(dir: str, depth_left: u64, mut found: Vec<str>) needs { std.sys.Fs } {
+    if is_dir(std.path.join(std.path.join(dir, DATA_DIR_NAME), "projects")) { found.push(dir.clone()) }
+    if depth_left == 0 { return }
+    for entry in entries_of(dir) {
+        if entry.name.starts_with(".") || never_searched(entry.name) { continue }
+        // A link to a folder is listed as a link, so it is not followed.
+        if entry.kind is .Dir { walk(std.path.join(dir, entry.name), depth_left - 1, mut found) }
+    }
+}
+
+priv fn never_searched(name: str) -> bool {
+    for skipped in NEVER_SEARCHED {
+        if skipped == name { return true }
+    }
+    false
+}
+
+/// Where new boards go unless another place is chosen: `~/Napkin`.
+pub fn new_boards_dir() -> Option<str> needs { std.sys.Env } {
+    let .Some(home) = home_dir() else { return .None }
+    .Some(std.path.join(home, "Napkin"))
+}
+
+/// Why a new board cannot be made as the folder `name` in `place`, or `.None` when it can.
+pub fn new_board_problem(place: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let wanted: str = trimmed(name)
+    if wanted.len() == 0 { return .Some("Give the board a name.") }
+    if wanted.contains("/") || wanted.contains(":") || wanted.contains("\0") {
+        return .Some("A name cannot contain / or :")
+    }
+    if wanted.starts_with(".") { return .Some("A name that starts with a dot would make a hidden folder.") }
+    if wanted.len() > 200 { return .Some("That name is too long.") }
+    if path_exists(std.path.join(place, wanted)) { return .Some("There is already a folder called ${wanted} here.") }
+    .None
+}
+
+/// `name`, or `name 2`, `name 3`, ... : the first that is not taken in `place`.
+pub fn free_board_name(place: str, name: str) -> str needs { std.sys.Fs } {
+    let candidate: str = name.clone()
+    let n: u64 = 2
+    while path_exists(std.path.join(place, candidate)) {
+        candidate = "${name} ${n}"
+        n += 1
+    }
+    candidate
+}
+
+/// The user's home folder.
+pub fn home_dir() -> Option<str> needs { std.sys.Env } {
+    let .Some(home) = std.sys.Env.var("HOME") else { return .None }
+    if home.len() == 0 { .None } else { .Some(home) }
+}
+
+/// `path` as a person would write it: `~/Documents/deck` for a folder in their home.
+pub fn display_path(path: str) -> str needs { std.sys.Env } {
+    let .Some(home) = home_dir() else { return path.clone() }
+    let all: Vec<str> = parts(path)
+    let head: Vec<str> = parts(home)
+    if !parts_start_with(all, head) { return path.clone() }
+    if all.len() == head.len() { return "~" }
+    "~/${std.text.join(all.slice(head.len(), all.len()), "/")}"
+}
+
+/// How long ago `then_ms` was, seen from `now_ms`: `just now`, `5 min ago`, `yesterday`,
+/// `3 weeks ago`.
+pub fn ago(then_ms: u64, now_ms: u64) -> str {
+    let minutes: u64 = if now_ms > then_ms { (now_ms - then_ms) / 60_000 } else { 0 }
+    let hours: u64 = minutes / 60
+    let days: u64 = minutes / 1440
+    if minutes < 1 {
+        "just now"
+    } else if minutes < 60 {
+        "${minutes} min ago"
+    } else if hours < 24 {
+        plural_ago(hours, "hour")
+    } else if days == 1 {
+        "yesterday"
+    } else if days < 14 {
+        plural_ago(days, "day")
+    } else if days < 60 {
+        plural_ago(days / 7, "week")
+    } else if days < 730 {
+        plural_ago(days / 30, "month")
+    } else {
+        plural_ago(days / 365, "year")
+    }
+}
+
+priv fn plural_ago(n: u64, unit: str) -> str {
+    let s: str = if n == 1 { "" } else { "s" }
+    "${n} ${unit}${s} ago"
+}

@@ -785,6 +785,27 @@ priv struct Parser {
     best_run: Vec<Option<model.ByteSpan>>
     foreign: Vec<bool>
     stack: Vec<u64>
+    /// How many elements of each name are on the stack, so that looking for one that is not there
+    /// costs nothing however deep the page nests.
+    open: Map<str, u64> = Map.new()
+}
+
+/// How deep elements nest, as in `dom`: past this they are siblings.
+const MAX_DEPTH: u64 = 512
+
+priv fn Parser.is_open(p: Parser, name: str) -> bool { (p.open.lookup(name) ?? 0) > 0 }
+
+priv fn Parser.enter(mut p: Parser, e: u64) {
+    p.open.insert(p.elems[e].tag.clone(), (p.open.lookup(p.elems[e].tag) ?? 0) + 1)
+    p.stack.push(e)
+}
+
+/// Takes the innermost element off the stack.
+priv fn Parser.leave(mut p: Parser) -> u64 {
+    let e: u64 = p.stack[p.stack.len() - 1]
+    p.stack.truncate(p.stack.len() - 1)
+    p.open.insert(p.elems[e].tag.clone(), (p.open.lookup(p.elems[e].tag) ?? 1) - 1)
+    e
 }
 
 priv fn Parser.run(mut p: Parser, html: str) {
@@ -830,7 +851,10 @@ priv fn Parser.start_tag(mut p: Parser, html: str, lt: u64) -> u64 {
     let in_foreign: bool = p.stack.len() > 0 && p.foreign[p.stack[p.stack.len() - 1]]
     if !in_foreign { p.implicit_close(tag.name, lt) }
     let parent: Option<u64> = .None
-    if p.stack.len() > 0 { parent = .Some(p.stack[p.stack.len() - 1]) }
+    if p.stack.len() > 0 {
+        let top = p.stack[p.stack.len() - 1]
+        parent = if p.stack.len() > MAX_DEPTH && p.elems[top].parent is .Some(above) { .Some(above) } else { .Some(top) }
+    }
     let foreign: bool = in_foreign || tag.name == "svg" || tag.name == "math"
     let index: u64 = p.elems.len()
     let name: str = tag.name.clone()
@@ -874,20 +898,19 @@ priv fn Parser.start_tag(mut p: Parser, html: str, lt: u64) -> u64 {
         p.elems[index].byte_span.end = len
         return len
     }
-    p.stack.push(index)
+    p.enter(index)
     tag_end
 }
 
 priv fn Parser.end_tag(mut p: Parser, html: str, lt: u64) -> u64 {
     let .Some(tag) = parse_tag(html, lt + 2) else { return html.len() }
-    if tag.name != "br" {
+    if tag.name != "br" && p.is_open(tag.name) {
         let k: u64 = p.stack.len()
         while k > 0 {
             k -= 1
             if p.elems[p.stack[k]].tag == tag.name {
                 p.pop_to(k + 1, lt)
-                let e: u64 = p.stack[k]
-                p.stack.truncate(k)
+                let e = p.leave()
                 p.elems[e].byte_span.end = tag.end
                 break
             }
@@ -899,13 +922,15 @@ priv fn Parser.end_tag(mut p: Parser, html: str, lt: u64) -> u64 {
 /// Pops elements until the stack has `depth` entries, closing them at `at`.
 priv fn Parser.pop_to(mut p: Parser, depth: u64, at: u64) {
     while p.stack.len() > depth {
-        let e: u64 = p.stack[p.stack.len() - 1]
-        p.stack.truncate(p.stack.len() - 1)
+        let e = p.leave()
         p.elems[e].byte_span.end = at
     }
 }
 
 priv fn Parser.close_in_scope(mut p: Parser, targets: [str], at: u64, boundaries: [str]) {
+    let any = false
+    for name in targets { any = any || p.is_open(name) }
+    if !any { return }
     let k: u64 = p.stack.len()
     while k > 0 {
         k -= 1
@@ -922,8 +947,7 @@ priv fn Parser.close_top(mut p: Parser, targets: [str], at: u64) {
     if p.stack.len() == 0 { return }
     let top: u64 = p.stack[p.stack.len() - 1]
     if in_list(targets, p.elems[top].tag) {
-        p.stack.truncate(p.stack.len() - 1)
-        p.elems[top].byte_span.end = at
+        p.elems[p.leave()].byte_span.end = at
     }
 }
 
@@ -1145,6 +1169,11 @@ priv fn shortest_bucket(b: Buckets, tag: str, g: Segment) -> u64 {
     best
 }
 
+/// How many elements `build_selectors` may look at in search of short selectors. Real pages need a
+/// small part of it; a page of ten thousand like elements inside each other gets full paths, which
+/// are as good and longer.
+const SELECTOR_WORK: u64 = 10_000_000
+
 priv fn build_selectors(elems: [SourceElement], tree: Tree) -> Vec<str> {
     let n: u64 = elems.len()
     let id_counts: Map<str, u64> = Map.new()
@@ -1168,6 +1197,7 @@ priv fn build_selectors(elems: [SourceElement], tree: Tree) -> Vec<str> {
         segments.push(g)
     }
     let out: Vec<str> = []
+    let budget: u64 = SELECTOR_WORK
     for i in 0..n {
         if unique_id(elems[i], id_counts) is .Some(anchor) {
             out.push(anchor.clone())
@@ -1183,7 +1213,7 @@ priv fn build_selectors(elems: [SourceElement], tree: Tree) -> Vec<str> {
                 chain.push(anchor.clone())
                 break
             }
-            if in_list(STRUCTURAL_ELEMENTS, elems[p].tag) && is_unique(i, depth, elems, tree, segments, buckets) {
+            if in_list(STRUCTURAL_ELEMENTS, elems[p].tag) && is_unique(i, depth, elems, tree, segments, buckets, mut budget) {
                 break
             }
             chain.push(segments[p].text.clone())
@@ -1216,7 +1246,8 @@ priv fn join_chain(chain: [str]) -> str {
 
 /// Whether the segments of element `i` and those of the `depth - 1` elements around it fit no other
 /// element. Starts from the segment that fits the fewest and looks up and down from there.
-priv fn is_unique(i: u64, depth: u64, elems: [SourceElement], tree: Tree, segments: [Segment], buckets: Buckets) -> bool {
+priv fn is_unique(i: u64, depth: u64, elems: [SourceElement], tree: Tree, segments: [Segment], buckets: Buckets, mut budget: u64) -> bool {
+    if budget == 0 { return false }
     let around: Vec<u64> = [i]
     while around.len() < depth {
         let .Some(p) = elems[around[around.len() - 1]].parent else { return false }
@@ -1227,6 +1258,8 @@ priv fn is_unique(i: u64, depth: u64, elems: [SourceElement], tree: Tree, segmen
         if buckets.lists[segments[around[k]].bucket].len() < buckets.lists[segments[around[rare]].bucket].len() { rare = k }
     }
     let found: Vec<u64> = []
+    let work = buckets.lists[segments[around[rare]].bucket].len() * depth + 1
+    budget = if budget > work { budget - work } else { 0 }
     for c in buckets.lists[segments[around[rare]].bucket] {
         let at: Option<u64> = .Some(c)
         let k = rare

@@ -196,7 +196,7 @@ One binary covers everything. `napkin <command> --help` lists every flag.
 | `napkin boards` | Lists the boards you have opened, the most recent first, with the folder each one is saved in. `--scan [DIR]` finds boards already on disk (your home folder by default), `--forget FOLDER` and `--prune` take boards off the list without touching their folders, `--json`. |
 | `napkin mcp` | Stdio MCP bridge to a running server. `--url` (env `NAPKIN_URL`), `--agent` (env `NAPKIN_AGENT`). Stdout carries only JSON-RPC; logs go to stderr. |
 | `napkin shot FILE` | Renders a PNG headlessly. `-o`, `--width`, `--height`, `--scale 0.1–4`, `--selector` (crop to an element), `--json`. |
-| `napkin pdf INPUTS... -o OUT` | Exports `.html` files and folders as one multi-page vector PDF (preserving selectable text, embedded fonts, vectors, clickable `http(s)`/`mailto`/`tel` links, and Quartz-safe soft shadows). Folders expand in natural order (`2` before `10`) at each artboard's declared viewport. Flags: `--width`, `--height`, `--compression original\|lossless\|share`, `--json`. |
+| `napkin pdf INPUTS... -o OUT` | Exports `.html` files and folders as one multi-page vector PDF with selectable text, embedded fonts and clickable `http(s)`/`mailto`/`tel` links. Folders expand in natural order (`2` before `10`) at each artboard's declared viewport. Flags: `--width`, `--height`, `--compression original\|lossless\|share`, `--json`. |
 | `napkin inspect FILE` | Prints JSON for every element: tag, selector, box, computed styles, text, 1-based line and byte spans. Filter with `--selector`, hit-test with `--x --y`; `--limit` defaults to 100. |
 | `napkin patch FILE --selector CSS` | Edits one element in place with `--text`, `--style K=V` (repeatable; `K=` removes it), `--nudge DX,DY`, `--resize W,H` (`640,` or `,360` for one axis), `--hide`, `--show` or `--delete`. Add `--dry-run` to preview, `--json` for machine output. |
 | `napkin api OP [JSON]` | Calls `POST {url}/api/{op}?project=…` with the `X-Canvas-Agent` header and pretty-prints the response. Exits non-zero on an API error. The body can be inline JSON, `-` (stdin) or `@file.json`. MCP tool names like `board_get` work too. |
@@ -204,22 +204,22 @@ One binary covers everything. `napkin <command> --help` lists every flag.
 
 `shot`, `pdf`, `inspect` and `patch` work on files directly and need no server. Errors print `error: …` to stderr and exit with code 1; usage errors exit with 2.
 
-### PDF Compression Modes
+### PDF export
 
-All PDF export entry points share the same vector exporter (`napkin pdf --compression MODE`, `POST /api/export.pdf` `compression`, `GET /export/{project}/{file}.pdf?compression=MODE[&cardIds=...]`, MCP `export_pdf`, the Web UI **PDF** dialog, and the native app **PDF** popover / `Cmd+E`). Every mode preserves selectable text (including Cyrillic), embedded fonts, vectors, page order/geometry, clickable `http(s)`/`mailto`/`tel` links, bookmarks when present, and the macOS Quartz `/SMask` soft-shadow fix:
+Every way to export a PDF uses the same exporter: `napkin pdf --compression MODE`, `POST /api/export.pdf` with `compression`, `GET /export/{project}/{file}.pdf?compression=MODE[&cardIds=...]`, the MCP tool `export_pdf`, the **PDF** dialog of the Web UI, and the **PDF** popover or `Cmd+E` in the app. The PDF is written by our own package, [`pdfw`](pkg/pdfw).
 
-| Mode | Behavior |
+- **Vectors stay vectors.** Text, shapes, borders, gradients, SVG, clips, masks, opacity and blend modes are drawn, not photographed, and print sharply at any size. Only what PDF has no words for becomes pixels, at 150 dpi of the page: blurred shadows, `filter`, `backdrop-filter`, SVG noise and colour emoji. Text under a filter can still be selected.
+- **Text copies as it was written.** The exporter knows the characters behind every glyph, so ligatures, contextual punctuation (`10-20` in Inter), Arabic, Chinese and emoji come out of the PDF as they went in.
+- **Fonts are embedded as subsets.** Only the glyphs the deck uses go into the file.
+- **Links work:** `http(s)`, `mailto` and `tel`.
+- **Files are small.** The four slides of `examples/demo-deck` take 122 KB. Nothing is written twice: a photo or a logo on every page is in the file once.
+- **Large decks work.** `original` goes to disk page by page, and files past 2 GB are valid.
+
+| Mode | What it does |
 |---|---|
-| `original` *(default)* | Current full-quality export with no extra lossy encoding or downsampling. |
-| `lossless` | Preserves image data and resolution (never repacks JPEG coefficients to progressive). Re-deflates eligible non-JPEG streams with maximum zlib compression, compacts dictionary whitespace, iteratively deduplicates equivalent resources, drops unreferenced objects, and renumbers objects densely. Renders pixel-identically to `original` on macOS Quartz. |
-| `share` | Opt-in photographic optimization. Downscales oversized opaque RGB photos with Lanczos3 to fit `2880×1620` (75% of 4K, orientation-aware, never upscaling) and encodes them once as optimized baseline JPEG quality 86 (4:2:0). Skips small/already-efficient assets, QR codes, line art, masks, and transparency, keeps smaller originals, and applies lossless compaction. |
-
-Four things are done to every exported PDF, in every mode:
-
-- **Fonts are embedded as subsets.** Only the glyphs the deck uses go into the file. (One full-width space used to pull in a whole 55 MB CJK fallback font.)
-- **Decks with many large photos export as valid files.** Past 2 GB, Skia's object positions wrap around and the cross-reference table it writes is wrong. Viewers rebuild it silently, but the exporter's own passes could not read the file, so `share` on a photo-heavy deck (which stores every photo losslessly before shrinking it) returned that multi-gigabyte intermediate file untouched. The table is now put right first: a 58-page deck of 5120×2880 renders went from 2.3 GB to 150 MB in `share`, against 212 MB in `lossless`.
-- **Gradients and images under `opacity`, a mask, a filter or a blend mode look the same in every viewer.** Skia draws such a layer as a form with its own coordinates, and Preview, Quick Look and Safari place the patterns inside it relative to the page instead, so a photo under a mask came out upside down at twice the size. The exporter rewrites those forms to use the page's coordinates, which every viewer reads the same way. A gradient with transparent stops inside such a layer gets the same treatment, plus a soft mask that fits the page, because those viewers cut a mask off at the page's size in points.
-- **Copied text keeps its punctuation.** A font may swap in another glyph by context, the way Inter and San Francisco use a raised colon and hyphen between digits, and such a glyph is not in the font's character map; `10-20` used to copy out of the PDF as `10 20`. The exporter works out what those glyphs stand for from the font's substitution tables. Fonts that do this with Apple's `morx` tables instead of OpenType `GSUB` (Zapfino, Hoefler Text) are not covered.
+| `original` *(default)* | The file as it is drawn. Opaque images other than JPEGs are stored as JPEG at quality 90, images with transparency without loss. |
+| `lossless` | The same pictures, packed harder. Usually a few percent smaller. Files over 1 GB are left as they are. |
+| `share` | For sending: photos larger than `2880×1620` (75% of 4K) are scaled down to fit, and photos are stored as JPEG at quality 86 when that is smaller. QR codes, line art, small images and transparency are left alone. Files over 4 GB are refused with a message; export fewer slides at a time. |
 
 ---
 
@@ -538,7 +538,7 @@ docker compose up -d --build
 ## Limits
 
 - **No JavaScript.** Artboards are rendered, never executed. Charts and anything else a script would draw have to be inline SVG or an image.
-- **It is not a browser.** The engine is our own and young. It is judged against Chrome with the reference tests of [Web Platform Tests](https://web-platform-tests.org): of the 18,184 static tests for CSS, SVG and HTML rendering that Chrome passes, it passes 13,412 (74%). What designs are made of is in there: flexbox, grid with subgrid, tables, floats, `position: sticky`, container queries, custom properties, gradients, shadows, masks, filters, blending, 2D and 3D transforms, counters and CSS on SVG. Vertical writing, multi-column layout and ruby are not there yet. If a design has to match Chrome pixel for pixel, check it in Chrome.
+- **It is not a browser.** The engine is our own and young. It is judged against Chrome with the reference tests of [Web Platform Tests](https://web-platform-tests.org): of the 18,184 static tests for CSS, SVG and HTML rendering that Chrome passes, it passes 16,444 (90%). What designs are made of is in there: flexbox, grid with subgrid, tables, floats, `position: sticky`, container queries, custom properties, gradients, shadows, masks, filters, blending, 2D and 3D transforms, counters, columns, vertical writing and CSS on SVG. Ruby, `<iframe>` and running animations are not: a page is drawn as it looks once its animations have finished. If a design has to match Chrome pixel for pixel, check it in Chrome.
 - **The native app is macOS on Apple Silicon only.** Linux and Windows get the headless commands and the Web UI.
 - **No installer yet.** You build it from source, and it assumes you already run a coding agent.
 - **Version 0.1.** The HTTP API, the MCP tool names and `board.json` can still change.
@@ -553,7 +553,7 @@ Everything is written in Blood, in `pkg/`, except two thin wrappers: `sk` over S
 |---|---|
 | [`model`](pkg/model), [`src`](pkg/src) | The board as data (cards, edges, areas, claims, mentions, card codes, wires, undo, the atomic `board.json`), and one HTML file as bytes (every element and text run mapped to its exact span, the surgical patches, the inline text editor). |
 | [`dom`](pkg/dom), [`css`](pkg/css), [`txt`](pkg/txt), [`layout`](pkg/layout), [`vg`](pkg/vg), [`paint`](pkg/paint), [`doc`](pkg/doc) | The engine: HTML5 parser, cascade, text shaping and line breaking, boxes, SVG, drawing. `doc` puts them together for one artboard and answers inspect and hit tests. |
-| [`render`](pkg/render), [`pdf`](pkg/pdf) | The picture and texture caches, PNG and PDF export, and the interface: board, tool bars, panels, home screen. |
+| [`render`](pkg/render), [`pdfw`](pkg/pdfw), [`pdf`](pkg/pdf) | The picture and texture caches, PNG and PDF export, and the interface: board, tool bars, panels, home screen. |
 | [`watcher`](pkg/watcher), [`web`](pkg/web), [`server`](pkg/server), [`mcp`](pkg/mcp) | The file watcher, HTTP and SSE, every operation agents call, and the stdio MCP bridge. |
 | [`app`](pkg/app), [`napkin`](pkg/napkin) | The native macOS app, and the `napkin` binary with its commands. |
 

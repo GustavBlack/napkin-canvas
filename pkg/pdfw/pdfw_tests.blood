@@ -203,6 +203,79 @@ test "numbers are short" {
     for v in [0.0f64, 1.0, -0.5, 12.3456, -0.0001, 1000000.0, 0.1] { put_places(mut o, v, 3); o.push(' ') }
     assert o.eq(b"0 1 -.5 12.346 0 1000000 .1 ")
 }
+test "a file taken away in parts is the same file" {
+    let whole: Vec<u8> = []
+    for parts in [false, true] {
+        let c = Canvas.new("t", "t", 144.0)
+        let file: Vec<u8> = []
+        for i in 0..3u32 {
+            c.page(100.0, 100.0)
+            c.draw_path(path_of_rect(i.to_f32(), 5.0, 20.0, 20.0), Paint.fill(BLACK))
+            c.end_page()
+            if parts { file.push_bytes(c.drain()) }
+        }
+        assert !parts || file.len() > 100
+        file.push_bytes(c.finish())
+        if parts { assert file == whole } else { whole = file }
+    }
+}
+
+/// Notes where the objects in this part of a file are, by number.
+priv fn note_objects(part: [u8], mut at: Map<u64, u64>, from: u64) {
+    for i in 4..part.len() {
+        if part[i] != 'o' || !part[i - 1].eq(' ') || i + 4 > part.len() || !part[i..i + 4].eq(b"obj\n") || part[i - 2] != '0' { continue }
+        let k = i - 3
+        let n: u64 = 0
+        let unit: u64 = 1
+        while k > 0 && part[k - 1] >= '0' && part[k - 1] <= '9' {
+            n += (part[k - 1] - '0').to_u64() * unit
+            unit *= 10
+            k -= 1
+        }
+        at.insert(n, from + k)
+    }
+}
+/// Draws a page around a JPEG of `size` bytes `pages` times, taking the file away as it grows, and looks
+/// whether every object is where the table says. `before` pretends that so much was written earlier.
+priv fn long_file(pages: u32, size: u64, before: u64) -> u64 {
+    let jpeg: Vec<u8> = []
+    jpeg.push_bytes(b"\xff\xd8\xff\xc0\x00\x0b\x08\x00\x10\x00\x10\x01\x01\x11\x00\xff\xda")
+    jpeg.resize_u8(size, 7)
+    let c = Canvas.new("t", "t", 144.0)
+    let at: Map<u64, u64> = Map.new()
+    let gone = before
+    c.f.gone = before
+    for i in 0..pages {
+        jpeg[100] = (i & 255).to_u8()
+        jpeg[101] = (i >> 8).to_u8()
+        c.page(100.0, 100.0)
+        let image = c.jpeg(jpeg)
+        c.draw_image(image, gfx.Rect { l: 0.0, t: 0.0, r: 16.0, b: 16.0 }, gfx.Rect { l: 0.0, t: 0.0, r: 50.0, b: 50.0 }, 1, Paint.fill(BLACK))
+        c.end_page()
+        let part = c.drain()
+        note_objects(part, mut at, gone)
+        gone += part.len()
+    }
+    let part = c.finish()
+    note_objects(part, mut at, gone)
+    let text = std.text.from_utf8_lossy(part)
+    let table = text.find("xref\n0 ") ?? 0
+    assert text.contains("startxref\n${gone + table}\n")
+    // Rows of 20 bytes, the first for object 0.
+    let row = find(part, b" 65535 f \n", table) ?? 0
+    let seen: u64 = 0
+    while find(part, b" 00000 n \n", row + 20) == .Some(row + 20) {
+        row += 20
+        seen += 1
+        let said: u64 = 0
+        for d in part[row - 10..row] { said = said * 10 + (d - '0').to_u64() }
+        assert said == (at.lookup(seen) ?? 0)
+    }
+    assert seen > pages.to_u64() * 3
+    gone + part.len()
+}
+test "the table of a file past 2 GB is right" { assert long_file(5, 3000, 5_000_000_000) > 5_000_000_000 }
+
 test "a JPEG goes in as it is" {
     let j: Vec<u8> = b"\xff\xd8\xff\xc0\x00\x0b\x08\x00\x07\x00\x09\x01\x01\x11\x00\xff\xd9".to_vec()
     let i = jpeg_info(j)
@@ -361,4 +434,29 @@ test "a layer does not take over what was set before it" {
     assert count(s, b"0 g\n20 0 9 9 re\nf\n") + count(s, b"0 0 0 rg\n20 0 9 9 re\nf\n") == 2
     assert count(s, b"[] 0 d\n0 30 m") == 2
     assert find(s, b"gs\nq\n0 ", 0).is_some()
+}
+
+test "marks of direction are no part of copied text" {
+    assert has_order_marks("a\u{202d}b") && !has_order_marks("a\u{200d}b\u{5d0}")
+    assert without_order_marks("\u{202d}a 3\u{202c}\u{200f}") == "a 3"
+}
+
+test "a mask that is turned around has the page for its box" {
+    let c = canvas()
+    c.save_layer(Paint.alpha(1.0))
+    c.draw_path(path_of_rect(10.0, 10.0, 50.0, 50.0), Paint.fill(BLACK))
+    c.save_layer(Paint { blend: DST_OUT, ..Paint.alpha(0.5) })
+    c.draw_path(path_of_rect(10.0, 10.0, 50.0, 20.0), Paint.fill(BLACK))
+    c.restore()
+    c.restore()
+    let text = std.text.from_utf8_lossy(c.finish())
+    let at = text.find("/TR ") ?? 0
+    assert at > 0
+    // What the mask says is as large as the page, and half of what was drawn.
+    let mask = text[..at].rfind("/S /Alpha /G ") ?? 0
+    let id = text[mask + 13..mask + 13 + (text[mask + 13..].find(" ") ?? 0)].clone()
+    let form = text[(text.find("\n$id 0 obj") ?? 0)..]
+    let page = text.find("/MediaBox [") ?? 0
+    let size = text[page + 11..page + 11 + (text[page + 11..].find("]") ?? 0)].trim().clone()
+    assert form[0..200].contains("/BBox [$size") && text.contains("/ca .5")
 }

@@ -260,7 +260,7 @@ hb_font_t* hb_of(Face* f) {
         hb_face_set_upem(face, f->upem);
         hb_font_t* font = hb_font_create(face);
         hb_face_destroy(face);
-        hb_font_set_scale(font, f->upem, f->upem);
+        hb_font_set_scale(font, f->upem * 64, f->upem * 64);
         hb_ot_font_set_funcs(font);
         int n = f->tf->getVariationDesignPosition({});
         if (n > 0) {
@@ -481,6 +481,13 @@ NK void nk_draw_paint(SkCanvas* c, const NkPaint* p) { c->drawPaint(to_paint(p))
 NK void nk_draw_rect(SkCanvas* c, float x, float y, float w, float h, const NkPaint* p) {
     c->drawRect(SkRect::MakeXYWH(x, y, w, h), to_paint(p));
 }
+// By its edges, which width and height would round: 0 draws a rect, 1 an oval, 2 clips to it, 3 cuts it out.
+NK void nk_box(SkCanvas* c, int32_t what, float l, float t, float r, float b, const NkPaint* p) {
+    SkRect q = SkRect::MakeLTRB(l, t, r, b);
+    if (what == 0) c->drawRect(q, to_paint(p));
+    else if (what == 1) c->drawOval(q, to_paint(p));
+    else c->clipRect(q, what == 3 ? SkClipOp::kDifference : SkClipOp::kIntersect, true);
+}
 NK void nk_draw_rrect(SkCanvas* c, const float* r, size_t, const NkPaint* p) { c->drawRRect(rr(r), to_paint(p)); }
 NK void nk_draw_drrect(SkCanvas* c, const float* o, size_t, const float* i, size_t, const NkPaint* p) {
     c->drawDRRect(rr(o), rr(i), to_paint(p));
@@ -586,6 +593,28 @@ NK Path* nk_path_new() {
     Path* raw = p.get();
     pool().paths.push_back(std::move(p));
     return raw;
+}
+// Skia's own verbs: 0 move, 1 line, 2 quad, 3 conic, 4 cubic, 5 close.
+NK Path* nk_path_raw(const uint8_t* verbs, size_t nv, const float* xy, size_t n, const float* w, size_t nw, int32_t even_odd) {
+    Path* p = nk_path_new();
+    auto pts = reinterpret_cast<const SkPoint*>(xy);
+    size_t at = 0, k = 0, count = n / 2;
+    static const uint8_t takes[] = {1, 1, 2, 2, 3, 0};
+    for (size_t i = 0; i < nv; i++) {
+        if (verbs[i] > 5 || at + takes[verbs[i]] > count || (verbs[i] == 3 && k >= nw)) break;
+        const SkPoint* q = pts + at;
+        switch (verbs[i]) {
+            case 0: p->b.moveTo(q[0]); break;
+            case 1: p->b.lineTo(q[0]); break;
+            case 2: p->b.quadTo(q[0], q[1]); break;
+            case 3: p->b.conicTo(q[0], q[1], w[k++]); break;
+            case 4: p->b.cubicTo(q[0], q[1], q[2]); break;
+            default: p->b.close();
+        }
+        at += takes[verbs[i]];
+    }
+    p->b.setFillType(even_odd ? SkPathFillType::kEvenOdd : SkPathFillType::kWinding);
+    return p;
 }
 static Path* path_of(const SkPath& s) {
     Path* p = nk_path_new();
@@ -736,6 +765,9 @@ NK SkColorFilter* nk_cf_table(const uint8_t* a, size_t, const uint8_t* r, size_t
 NK SkColorFilter* nk_cf_luma() { return keep(SkLumaColorFilter::Make()); }
 NK SkColorFilter* nk_cf_to_linear(int32_t back) {
     return keep(back ? SkColorFilters::LinearToSRGBGamma() : SkColorFilters::SRGBToLinearGamma());
+}
+NK SkColorFilter* nk_cf_blend(float r, float g, float b, float a, int32_t mode) {
+    return keep(SkColorFilters::Blend(SkColor4f{r, g, b, a}, nullptr, static_cast<SkBlendMode>(mode)));
 }
 NK SkColorFilter* nk_cf_compose(SkColorFilter* outer, SkColorFilter* inner) {
     return keep(SkColorFilters::Compose(sk_ref_sp(outer), sk_ref_sp(inner)));
@@ -1007,7 +1039,7 @@ NK int64_t nk_shape(Face* f, float size, const char* text, size_t n, uint32_t st
     unsigned count = 0;
     hb_glyph_info_t* info = hb_buffer_get_glyph_infos(b, &count);
     hb_glyph_position_t* pos = hb_buffer_get_glyph_positions(b, &count);
-    float k = (size > 0 ? size : 1.0f) / f->upem;
+    float k = (size > 0 ? size : 1.0f) / (f->upem * 64.0f);
     std::vector<NkGlyph> out(count);
     for (unsigned i = 0; i < count; i++)
         out[i] = {info[i].codepoint, info[i].cluster, pos[i].x_offset * k, -pos[i].y_offset * k,

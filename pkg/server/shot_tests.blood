@@ -1,0 +1,118 @@
+/// Cached pictures, the problems reported with them, and pictures and PDFs over plain GET.
+namespace server
+
+test "a shot is cached until its page or stylesheet changes" {
+    provide { sk.Lib, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } { with_deck(.ShotCache) }
+}
+
+fn play_shot_cache(h: Harness, s: CanvasServer) needs { PlayServices } fails { Trouble } {
+    let shot = "{'cardId':'1A','scale':0.5}"
+    let first = h.ok("artboard.shot", "Fable", shot)?
+    assert first.at("cached") == "false"
+    let second = h.ok("artboard.shot", "Fable", shot)?
+    assert second.at("cached") == "true"
+    assert second.at("pngBase64") == first.at("pngBase64")
+    assert second.at("revision") == first.at("revision")
+
+    h.ok("artboard.patch", "Fable", "{'cardId':'1A','selector':'h1','text':'Patched Cover'}")?
+    let patched = h.ok("artboard.shot", "Fable", shot)?
+    assert patched.at("cached") == "false"
+    assert h.ok("artboard.shot", "Fable", shot)?.at("cached") == "true"
+
+    // Changing linked tokens.css drops dependent documents and their cached shots.
+    write_file("${h.workspace}/tokens.css", TOKENS.replace("height: 100px", "height: 180px"))?
+    s.state.worker.invalidate("${h.workspace}/tokens.css")
+    let restyled = h.ok("artboard.shot", "Fable", shot)?
+    assert restyled.at("cached") == "false"
+    assert restyled.at("pngBase64") != patched.at("pngBase64")
+    // Cached again once the watcher, which reports the same change, has been heard.
+    assert eventually(3000, { => try h.cached("1A") })?
+}
+
+priv fn Harness.cached(h: Harness, code: str) -> bool needs { std.sys.Net } fails { Trouble } {
+    h.ok("artboard.shot", "Fable", "{'cardId':'$code','scale':0.5}")?.at("cached") == "true"
+}
+
+test "inspect, shot and tree report overflows and missing files" {
+    provide { sk.Lib, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } { with_deck(.Diagnostics) }
+}
+
+fn play_diagnostics(h: Harness) needs { PlayServices } fails { Trouble } {
+    write_file("${h.workspace}/diag.html", "<!doctype html>\n<html>\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"canvas-viewport\" content=\"800x600\">\n  <title>Diagnostics</title>\n  <style>\n    body { margin: 0; width: 800px; height: 600px; }\n    .spill { position: absolute; left: 700px; top: 520px; width: 250px; height: 150px; background: #2563eb; color: #fff; }\n  </style>\n</head>\n<body>\n  <div class=\"spill\">Overflowing banner</div>\n  <img class=\"missing\" src=\"./does-not-exist.png\" width=\"120\" height=\"80\">\n</body>\n</html>\n")?
+    let id = h.ok("artboard.open", "Fable", "{'path':'diag.html'}")?.at("id")
+    let inspected = h.ok("artboard.inspect", "Fable", "{'cardId':'$id'}")?
+    assert inspected.count("overflows") > 0
+    assert inspected.at("overflows.0.kind") == "viewport"
+    assert inspected.at("netFailures").contains("does-not-exist.png")
+
+    // The same with a picture, fresh and cached.
+    let shot = h.ok("artboard.shot", "Fable", "{'cardId':'$id','scale':0.5}")?
+    assert shot.at("cached") == "false"
+    assert shot.count("overflows") == inspected.count("overflows")
+    assert shot.count("netFailures") == inspected.count("netFailures")
+    let again = h.ok("artboard.shot", "Fable", "{'cardId':'$id','scale':0.5}")?
+    assert again.at("cached") == "true"
+    assert again.at("overflows") == shot.at("overflows")
+    assert again.at("netFailures") == shot.at("netFailures")
+
+    // artboard.tree returns an indented hierarchy with [OVERFLOW ...] and counts.
+    let out = h.ok("artboard.tree", "Fable", "{'cardId':'$id'}")?
+    let tree = out.at("tree")
+    assert tree.starts_with("body [")
+    assert tree.contains("  div.spill") && tree.contains("[OVERFLOW right,bottom]")
+    assert out.at("overflows") == "${inspected.count("overflows")}"
+    assert out.at("netFailures") == "${inspected.count("netFailures")}"
+    assert h.ok("artboard.tree", "", "{'cardId':'$id','maxDepth':0}")?.at("tree").lines().len() == 1
+}
+
+test "pictures and PDFs over GET" {
+    provide { sk.Lib, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } { with_deck(.Downloads) }
+}
+
+fn play_downloads(h: Harness) needs { PlayServices } fails { Trouble } {
+    let id = h.card("1A", "id")?
+    let revision = h.card("1A", "revision")?
+    // Without ?rev=, image/png with private, no-cache and an ETag.
+    let plain = h.get("/render/deck/$id?scale=0.5")?
+    assert plain.status == 200
+    assert plain.head.contains("content-type: image/png")
+    assert plain.head.contains("cache-control: private, no-cache")
+    assert size_of_png(plain.body.view_of())? == (960, 540)
+    let etag = plain.field("etag")
+    assert etag != ""
+    // A matching ?rev= may be kept for good.
+    let fixed = h.get("/render/deck/$id?rev=$revision&scale=0.5")?
+    assert fixed.status == 200
+    assert fixed.head.contains("cache-control: private, max-age=31536000, immutable")
+    let same = h.raw("GET /render/deck/$id?rev=$revision&scale=0.5 HTTP/1.1\r\nHost: 127.0.0.1:${h.port}\r\nIf-None-Match: $etag\r\nConnection: close\r\n\r\n")?
+    assert same.status == 304
+    assert same.body.len() == 0
+
+    let deck = h.get("/export/deck/deck.pdf")?
+    assert deck.status == 200
+    assert deck.field("content-type") == "application/pdf"
+    assert deck.field("content-disposition") == "attachment; filename=\"deck.pdf\""
+    assert deck.text().starts_with("%PDF-")
+    assert deck.field("x-canvas-pdf-compression") == "original"
+    assert deck.field("x-canvas-pdf-pages") == "2"
+    let one = h.get("/export/deck/one.pdf?compression=lossless&cardIds=1A")?
+    assert one.status == 200
+    assert one.field("x-canvas-pdf-compression") == "lossless"
+    assert one.field("x-canvas-pdf-pages") == "1"
+    assert one.field("x-canvas-pdf-bytes") == "${one.body.len()}"
+
+    let lossless = h.ok("export.pdf", "", "{'compression':'lossless','out':'exports/lossless.pdf'}")?
+    assert lossless.at("compression") == "lossless"
+    assert lossless.at("pages") == "2"
+    assert lossless.num("bytes") > 0.0
+    assert lossless.num("bytes") <= deck.body.len().to_f64()
+    let share = h.ok("export.pdf", "", "{'compression':'share','cardIds':['1A'],'out':'exports/share.pdf'}")?
+    assert share.at("compression") == "share"
+    assert share.at("pages") == "1"
+
+    // Unknown compression, and unsafe or non-PDF names, are refused.
+    assert h.get("/export/deck/deck.pdf?compression=bogus")?.status == 400
+    assert h.status("export.pdf", "{'compression':'bogus'}")? == 400
+    assert h.get("/export/deck/deck.txt")?.status == 400
+    assert h.get("/export/deck/..%2Fescape.pdf")?.status == 400
+}

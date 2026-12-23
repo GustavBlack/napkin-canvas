@@ -1,0 +1,297 @@
+/// Paths: the graphics card adds up what they cover in a texture of masks, and draws through that.
+///
+/// A round pen's stroke is made of the pieces of its line, each as far as the pen reaches, the farthest
+/// counting. It takes only the tiles it touches. Everything else is an outline, filled by its edges.
+namespace gpu
+
+/// Width and height of a texture of masks.
+const MASK_SIDE: u32 = 4096
+const TILE: i32 = 64
+/// How far a chain of lines may be from its curve, in px.
+const FLAT: f32 = 0.0125
+/// Lines in one path; a longer one goes to the CPU.
+const MOST_LINES: u64 = 400000
+
+/// A path as chains of lines, in device px.
+struct Chains {
+    at: Vec<gfx.Point> = []
+    /// Where each chain begins in `at`.
+    from: Vec<u64> = []
+}
+fn Chains.clear(mut c: Chains) {
+    c.at.clear()
+    c.from.clear()
+}
+priv fn steps(bend: f32) -> u64 { if bend.is_finite() { std.num.clamp(std.f32.sqrt(bend / FLAT).ceil().to_u64(), 1, 500) } else { 1 } }
+priv fn away(a: gfx.Point, b: gfx.Point, c: gfx.Point) -> f32 { length(a.x - 2.0 * b.x + c.x, a.y - 2.0 * b.y + c.y) }
+
+/// Curves that `seen` has nothing of become one line. `closed` ends every chain where it began.
+fn Chains.read(mut c: Chains, p: gfx.Path, m: gfx.Matrix, seen: gfx.Rect, closed: bool) {
+    c.clear()
+    let k: u64 = 0
+    let w: u64 = 0
+    let first = gfx.ORIGIN
+    let last = gfx.ORIGIN
+    let open = false
+    for v in p.verbs {
+        if v == gfx.V_MOVE {
+            if open && closed { c.at.push(first) }
+            open = false
+            first = m.map(p.pts[k])
+            last = first
+            k += 1
+            continue
+        }
+        if v == gfx.V_CLOSE {
+            // A dot, when there is nothing else to close
+            if !open { c.from.push(c.at.len()); c.at.push(first) }
+            c.at.push(first)
+            last = first
+            open = false
+            continue
+        }
+        if !open {
+            c.from.push(c.at.len())
+            c.at.push(last)
+            first = last
+            open = true
+        }
+        if v == gfx.V_LINE {
+            last = m.map(p.pts[k])
+            c.at.push(last)
+            k += 1
+            continue
+        }
+        let n: u64 = if v == gfx.V_CUBIC { 3 } else { 2 }
+        let q: [gfx.Point; 4] = [last, last, last, last]
+        for i in 0..n { q[i + 1] = m.map(p.pts[k + i]) }
+        k += n
+        let far = !meets(gfx.bounds_or_empty(q[0..n + 1]), seen)
+        if v == gfx.V_CONIC {
+            let weight = p.weights[w]
+            w += 1
+            if !far {
+                let quads: [gfx.Point; 65] = [gfx.ORIGIN; 65]
+                let parts = gfx.quads_of_conic(gfx.Conic { p: [q[0], q[1], q[2]], w: weight }, FLAT, mut quads)
+                for i in 0..parts { c.quad(quads[2 * i], quads[2 * i + 1], quads[2 * i + 2]) }
+            } else { c.at.push(q[1]); c.at.push(q[2]) }
+        } else if far {
+            for i in 1..(n + 1) { c.at.push(q[i]) }
+        } else if n == 2 { c.quad(q[0], q[1], q[2]) } else {
+            let s = steps(0.75 * std.f32.max(away(q[0], q[1], q[2]), away(q[1], q[2], q[3])))
+            for i in 1..s {
+                let t = i.to_f32() / s.to_f32()
+                let u = 1.0 - t
+                let (a, b, d, e) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t)
+                c.at.push(gfx.Point { x: a * q[0].x + b * q[1].x + d * q[2].x + e * q[3].x, y: a * q[0].y + b * q[1].y + d * q[2].y + e * q[3].y })
+            }
+            c.at.push(q[3])
+        }
+        last = q[n]
+    }
+    if open && closed { c.at.push(first) }
+}
+priv fn Chains.quad(mut c: Chains, a: gfx.Point, b: gfx.Point, e: gfx.Point) {
+    let s = steps(0.25 * away(a, b, e))
+    for i in 1..s {
+        let t = i.to_f32() / s.to_f32()
+        let u = 1.0 - t
+        c.at.push(gfx.Point { x: u * u * a.x + 2.0 * u * t * b.x + t * t * e.x, y: u * u * a.y + 2.0 * u * t * b.y + t * t * e.y })
+    }
+    c.at.push(e)
+}
+
+/// Whole px around `r` that are within `box`; `None` for none.
+fn whole(r: gfx.Rect, box: gfx.Rect) -> Option<gfx.IRect> {
+    let q = gfx.Rect { l: std.f32.max(r.l, box.l), t: std.f32.max(r.t, box.t), r: std.f32.min(r.r, box.r), b: std.f32.min(r.b, box.b) }
+    if !(q.l < q.r && q.t < q.b) { return .None }
+    .Some(gfx.IRect { l: q.l.floor().to_i32(), t: q.t.floor().to_i32(), r: q.r.ceil().to_i32(), b: q.b.ceil().to_i32() })
+}
+
+/// A place for a mask: its page, and the way there from the device.
+priv fn Gpu.mask_room(mut g: Gpu, r: gfx.IRect) -> Option<(u32, [f32; 2])> {
+    let (w, h) = (r.width().to_u32(), r.height().to_u32())
+    if w > MASK_SIDE || h > MASK_SIDE { return .None }
+    let at = g.l.room.place(w, h)
+    if g.l.pages.is_empty() || at is .None {
+        if g.l.pages.len() >= MASK_PAGES { return .None }
+        g.l.room.clear()
+        at = g.l.room.place(w, h)
+        g.l.pages.push(MaskPage {})
+    }
+    let .Some((x, y)) = at else { return .None }
+    let n = g.l.pages.len() - 1
+    g.l.pages[n].h = std.num.max(g.l.pages[n].h, y + h)
+    .Some((n.to_u32(), [(x.to_i32() - r.l).to_f32(), (y.to_i32() - r.t).to_f32()]))
+}
+
+/// The mask of a filled path in `box`: where it is, and how to read it. `None` when there is no room.
+struct Filled { r: gfx.IRect, page: u32, shift: [f32; 2], kind: u32 }
+enum Fill {
+    Nothing
+    Done(Filled)
+    TooMuch
+}
+/// `g.chains` filled.
+fn Gpu.fill_chains(mut g: Gpu, even_odd: bool, aa: bool, box: gfx.Rect) -> Fill {
+    if g.chains.at.len() > MOST_LINES { return .TooMuch }
+    let .Some(all) = gfx.bounds_of(g.chains.at) else { return .Nothing }
+    let .Some(r) = whole(all, box) else { return .Nothing }
+    let .Some((page, shift)) = g.mask_room(r) else { return .TooMuch }
+    let b = four(r.to_rect())
+    let n = g.chains.from.len()
+    for c in 0..n {
+        let end = if c + 1 < n { g.chains.from[c + 1] } else { g.chains.at.len() }
+        for i in (g.chains.from[c] + 1)..end { put_edge(mut g.l.pages[page.to_u64()].edges, g.chains.at[i - 1], g.chains.at[i], b, shift) }
+    }
+    .Done(Filled { r, page, shift, kind: MASKED | (if even_odd { EVEN_ODD } else { 0 }) | (if aa { 0 } else { HARD }) })
+}
+/// What `b` sees of an edge: left of it only the height counts, right of it nothing.
+priv fn put_edge(mut o: Vec<Piece>, p: gfx.Point, q: gfx.Point, b: [f32; 4], shift: [f32; 2]) {
+    if p.y == q.y || (p.y <= b[1] && q.y <= b[1]) || (p.y >= b[3] && q.y >= b[3]) || (p.x >= b[2] && q.x >= b[2]) { return }
+    let (x0, y0, x1, y1) = (p.x.to_f64(), p.y.to_f64(), q.x.to_f64(), q.y.to_f64())
+    let k = (x1 - x0) / (y1 - y0)
+    let (top, bottom) = (b[1].to_f64(), b[3].to_f64())
+    let (ya, yb) = (std.num.clamp(y0, top, bottom), std.num.clamp(y1, top, bottom))
+    let (xa, xb) = (if ya == y0 { x0 } else { x0 + (ya - y0) * k }, if yb == y1 { x1 } else { x0 + (yb - y0) * k })
+    let (left, right) = (b[0].to_f64(), b[2].to_f64())
+    if xa >= left && xb >= left && xa <= right && xb <= right { return edge(mut o, xa, ya, xb, yb, b, shift) }
+    // In up to three parts: left of the box, in it, right of it
+    let cuts: [f64; 4] = [0.0, 1.0, 1.0, 1.0]
+    let n: u64 = 1
+    if xa != xb {
+        let (s, t) = ((left - xa) / (xb - xa), (right - xa) / (xb - xa))
+        for v in [std.f64.min(s, t), std.f64.max(s, t)] {
+            if v > 0.0 && v < 1.0 {
+                cuts[n] = v
+                n += 1
+            }
+        }
+    }
+    cuts[n] = 1.0
+    for i in 0..n {
+        let (s, t) = (cuts[i], cuts[i + 1])
+        let (u, v) = (xa + (xb - xa) * s, xa + (xb - xa) * t)
+        let mid = (u + v) * 0.5
+        if mid >= right { continue }
+        let (h, j) = (ya + (yb - ya) * s, ya + (yb - ya) * t)
+        if mid < left { edge(mut o, left - 1.0, h, left - 1.0, j, b, shift) } else { edge(mut o, u, h, v, j, b, shift) }
+    }
+}
+@inline
+priv fn edge(mut o: Vec<Piece>, x0: f64, y0: f64, x1: f64, y1: f64, b: [f32; 4], shift: [f32; 2]) {
+    let p = Piece { a: [x0.to_f32(), y0.to_f32()], b: [x1.to_f32(), y1.to_f32()], box: b, shift }
+    if p.a[1] != p.b[1] { o.push(p) }
+}
+fn Gpu.put_mask(mut g: Gpu, f: Filled, ink: Ink, now: Now) {
+    let s = shape_with(ink, now)
+    s.outer = four(f.r.to_rect())
+    s.mask = f.shift
+    s.kind |= f.kind
+    g.put(s, ink.image, f.page, now)
+}
+
+/// A path as its paint says. False when it has to be drawn another way.
+fn Gpu.path(mut g: Gpu, p: gfx.Path, paint: gfx.Paint, now: Now) -> bool needs { Metal, Cpu } {
+    if !gfx.p_finite(p) || p.verbs.is_empty() { return true }
+    if gfx.as_oval(p) || gfx.as_rrect(p) is .Some(_) {
+        let q = if gfx.as_oval(p) { gfx.RRect.from_oval(p.bounds()) } else { gfx.as_rrect(p) ?? gfx.RRect.from_rect(p.bounds()) }
+        if g.round_rect(q, .None, paint, now) { return true }
+    }
+    let .Some(ink) = g.ink(paint, now.m) else { return false }
+    if paint.style == gfx.STROKE && !paint.has_dash() && paint.aa != 0 {
+        if even_scale(now.m) is .Some(k) {
+            let round = paint.cap == gfx.CAP_ROUND && paint.join == gfx.JOIN_ROUND
+            if round || paint.width <= 0.0 {
+                let half = if paint.width > 0.0 { paint.width * k * 0.5 } else { 0.5 }
+                let near = now.box.outset(half + 2.0, half + 2.0)
+                g.chains.read(p, now.m, near, false)
+                return g.pen(half, ink, now)
+            }
+        }
+    }
+    let even_odd = p.even_odd
+    if paint.style == gfx.FILL { g.chains.read(p, now.m, now.box, true) } else {
+        // The pen works in the picture's units and is told how large those are
+        let back = now.m.invert() ?? gfx.IDENTITY
+        let thin = paint.width <= 0.0 && paint.style == gfx.STROKE
+        let q = paint.clone()
+        if thin {
+            let .Some(k) = even_scale(now.m) else { return false }
+            q.width = 1.0 / k
+        }
+        let _ = gfx.outline_path(mut g.pen, mut g.dashed, p, q, now.m, .Some(back.map_rect(now.box)))
+        even_odd = g.pen.outer.even_odd
+        g.chains.read(g.pen.outer, now.m, now.box, true)
+    }
+    match g.fill_chains(even_odd, paint.aa != 0, now.box) {
+        .Nothing => true
+        .Done(f) => {
+            g.put_mask(f, ink, now)
+            true
+        }
+        .TooMuch => false
+    }
+}
+
+/// All that a round pen reaches on its way along `g.chains`.
+priv fn Gpu.pen(mut g: Gpu, half: f32, ink: Ink, now: Now) -> bool {
+    if g.chains.at.len() > MOST_LINES { return false }
+    let .Some(all) = gfx.bounds_of(g.chains.at) else { return true }
+    let .Some(r) = whole(all.outset(half + 1.0, half + 1.0), now.box) else { return true }
+    let small = r.width() <= TILE * 2 && r.height() <= TILE * 2
+    let side = if small { TILE * 2 } else { TILE }
+    let cols = ((r.width() + side - 1) / side).to_u64()
+    let rows = ((r.height() + side - 1) / side).to_u64()
+    if cols * rows > 100000 { return false }
+    g.tiles.clear()
+    g.tile_pages.clear()
+    for _ in 0..(cols * rows) { g.tiles.push(0) }
+    let seen = r.to_rect().outset(half + 2.0, half + 2.0)
+    // Half the diagonal of a tile, and as far as the pen reaches from its line
+    let near = side.to_f32() * 0.70711 + half + 1.0
+    let n = g.chains.from.len()
+    for c in 0..n {
+        let end = if c + 1 < n { g.chains.from[c + 1] } else { g.chains.at.len() }
+        let a = g.chains.at[g.chains.from[c]]
+        for i in (g.chains.from[c] + 1)..end {
+            let b = g.chains.at[i]
+            // Steps too small to see are left out
+            if i + 1 < end && std.f32.abs(b.x - a.x) < 0.1 && std.f32.abs(b.y - a.y) < 0.1 { continue }
+            let from = a
+            a = b
+            let len = length(b.x - from.x, b.y - from.y)
+            let d = if len > 0.0 { gfx.Point { x: (b.x - from.x) / len, y: (b.y - from.y) / len } } else { gfx.ORIGIN }
+            let .Some((lo, hi)) = span(from, d, len, seen) else { continue }
+            let p = gfx.Point { x: from.x + d.x * lo, y: from.y + d.y * lo }
+            let q = if hi == len { b } else { gfx.Point { x: from.x + d.x * hi, y: from.y + d.y * hi } }
+            let reach = gfx.Rect { l: p.x, t: p.y, r: q.x, b: q.y }.sorted().outset(half + 1.0, half + 1.0)
+            let .Some(w) = whole(reach, r.to_rect()) else { continue }
+            let (x0, x1) = (((w.l - r.l) / side).to_u64(), ((w.r - 1 - r.l) / side).to_u64())
+            let (y0, y1) = (((w.t - r.t) / side).to_u64(), ((w.b - 1 - r.t) / side).to_u64())
+            let long = x1 > x0 && y1 > y0
+            for y in y0..(y1 + 1) {
+                for x in x0..(x1 + 1) {
+                    let t = gfx.IRect { l: r.l + x.to_i32() * side, t: r.t + y.to_i32() * side, r: 0, b: 0 }
+                    t.r = std.num.min(t.l + side, r.r)
+                    t.b = std.num.min(t.t + side, r.b)
+                    if long {
+                        let (mx, my) = (t.l.to_f32() + side.to_f32() * 0.5 - p.x, t.t.to_f32() + side.to_f32() * 0.5 - p.y)
+                        if std.f32.abs(mx * d.y - my * d.x) > near { continue }
+                    }
+                    let slot = g.tiles[y * cols + x]
+                    if slot == 0 {
+                        let .Some((page, shift)) = g.mask_room(t) else { return false }
+                        g.tile_pages.push((page, shift))
+                        slot = g.tile_pages.len().to_u32()
+                        g.tiles[y * cols + x] = slot
+                        g.put_mask(Filled { r: t, page, shift, kind: MASKED }, ink, now)
+                    }
+                    let (page, shift) = g.tile_pages[slot.to_u64() - 1]
+                    g.l.pages[page.to_u64()].pens.push(Piece { a: [p.x, p.y], b: [q.x, q.y], box: four(t.to_rect()), shift, half_width: half })
+                }
+            }
+        }
+    }
+    true
+}

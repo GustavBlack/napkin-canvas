@@ -6,6 +6,8 @@ priv const NONE: u32 = 0xffffffff
 /// Slant of a synthesized oblique, as Chrome draws it.
 priv const OBLIQUE: f32 = -0.25
 priv const BOLD_FROM: f32 = 600.0
+/// Degrees from which a style is slanted.
+priv const SLANT_FROM: f32 = 14.0
 
 /// A face at one place in its design space, with what is synthesized on top.
 @derive(Copy)
@@ -41,8 +43,13 @@ pub struct Want {
     weight: f32
     stretch: f32
     slant: css.Slant
+    /// Degrees; 14 for `italic`.
+    slope: f32
     size: f32
     optical: bool
+    /// What may be synthesized.
+    fake_bold: bool
+    fake_italic: bool
 }
 
 priv struct SystemFamily {
@@ -120,6 +127,15 @@ priv fn slant_rank(want: css.Slant, have: i32) -> f32 {
     }
     order[std.num.clamp(have, 0, 2).to_u64()]
 }
+/// The same for a web font, which has a range of slopes.
+priv fn slope_rank(want: f32, min: f32, max: f32) -> f32 {
+    if want >= min && want <= max { return 0.0 }
+    let steep = std.f32.abs(want) >= SLANT_FROM
+    let sign: f32 = if want < 0.0 { -1.0 } else { 1.0 }
+    let near = if want < min { min } else { max }
+    let more = (near - want) * sign > 0.0
+    std.f32.abs(near - want) + if more == steep { 0.0 } else { 200.0 }
+}
 /// One number that orders by width, then slant, then weight.
 priv fn rank(stretch: f32, slant: f32, weight: f32) -> f64 {
     stretch.to_f64() * 1.0e8 + slant.to_f64() * 1.0e5 + weight.to_f64()
@@ -134,7 +150,7 @@ priv fn axes_of(mut c: FaceCache, face: sk.Face) -> Vec<sk.Axis> needs { sk.Lib 
 
 /// Sets the design axes a style asks for. `weight` and `stretch` are already within what the face
 /// claims.
-priv fn move_axes(mut c: FaceCache, face: sk.Face, weight: f32, stretch: f32, slant: css.Slant, w: Want, first: Vec<css.Setting>, last: Vec<css.Setting>) -> sk.Face needs { sk.Lib } {
+priv fn move_axes(mut c: FaceCache, face: sk.Face, weight: f32, stretch: f32, slope: Option<f32>, w: Want, first: Vec<css.Setting>, last: Vec<css.Setting>) -> sk.Face needs { sk.Lib } {
     let axes = axes_of(mut c, face)
     if axes.is_empty() { return face }
     let tags: Vec<u32> = []
@@ -149,10 +165,9 @@ priv fn move_axes(mut c: FaceCache, face: sk.Face, weight: f32, stretch: f32, sl
             v = stretch * 100.0
         } else if a.tag == T_OPSZ && w.optical {
             v = w.size
-        } else if a.tag == T_SLNT && !(slant is .Normal) {
-            v = -14.0
-        } else if a.tag == T_ITAL && slant is .Italic {
-            v = 1.0
+        } else if slope is .Some(deg) {
+            if a.tag == T_SLNT { v = 0.0 - deg }
+            if a.tag == T_ITAL { v = if deg >= SLANT_FROM { 1.0 } else { 0.0 } }
         }
         for s in first { if s.tag == a.tag { v = s.value } }
         for s in last { if s.tag == a.tag { v = s.value } }
@@ -211,6 +226,7 @@ priv fn add_inst(mut c: FaceCache, i: Inst, ranges: Vec<(u32, u32)>) -> u32 need
 /// split the characters between them by `unicode-range`.
 priv fn web_faces(mut f: Fonts, family: str, w: Want, variations: Vec<css.Setting>) -> Vec<u32> needs { sk.Lib } {
     let best: f64 = 1.0e30
+    for i in 0..f.web.len() { if !f.web[i].ranged && std.text.eq_fold(f.web[i].rule.family, family) { find_ranges(mut f, i) } }
     for x in f.web {
         if std.text.eq_fold(x.rule.family, family) { best = std.f64.min(best, web_rank(x.rule, w)) }
     }
@@ -222,17 +238,36 @@ priv fn web_faces(mut f: Fonts, family: str, w: Want, variations: Vec<css.Settin
         let r = f.web[i].rule.clone()
         let weight = std.f32.max(r.weight_min, std.f32.min(w.weight, r.weight_max))
         let stretch = std.f32.max(r.stretch_min, std.f32.min(w.stretch, r.stretch_max))
-        let slant = if r.slant is .Normal { css.Slant.Normal } else { w.slant }
-        let face = move_axes(mut f.cache, clean_face(mut f.cache, f.web[i]), weight, stretch, slant, w, r.variations, variations)
+        let slope = std.f32.max(r.slope_min, std.f32.min(w.slope, r.slope_max))
+        let face = move_axes(mut f.cache, clean_face(mut f.cache, f.web[i]), weight, stretch, .Some(slope), w, r.variations, variations)
         out.push(add_inst(mut f.cache, Inst {
             face,
-            skew: if r.slant is .Normal && !(w.slant is .Normal) { OBLIQUE } else { 0.0 },
-            bold: w.weight >= BOLD_FROM && r.weight_max < BOLD_FROM,
+            // What an axis of its own gives, `auto` leaves at that.
+            skew: if w.fake_italic && w.slope >= SLANT_FROM && r.slope_max < SLANT_FROM && !(r.slope_auto && r.slope_max > r.slope_min) { OBLIQUE } else { 0.0 },
+            bold: w.fake_bold && w.weight >= BOLD_FROM && r.weight_max < BOLD_FROM && !(r.weight_auto && r.weight_max > r.weight_min) && f.web[i].face.style().weight < 600,
             scale: r.size_adjust,
             web: i.to_u32(),
         }, r.ranges))
     }
     out
+}
+/// `auto` descriptors take the ranges of the font's axes.
+priv fn find_ranges(mut f: Fonts, i: u64) needs { sk.Lib } {
+    f.web[i].ranged = true
+    let r = f.web[i].rule.clone()
+    if !r.weight_auto && !r.stretch_auto && !r.slope_auto { return }
+    for a in axes_of(mut f.cache, clean_face(mut f.cache, f.web[i])) {
+        if a.tag == T_WGHT && r.weight_auto {
+            f.web[i].rule.weight_min = a.min
+            f.web[i].rule.weight_max = a.max
+        } else if a.tag == T_WDTH && r.stretch_auto {
+            f.web[i].rule.stretch_min = a.min / 100.0
+            f.web[i].rule.stretch_max = a.max / 100.0
+        } else if a.tag == T_SLNT && r.slope_auto {
+            f.web[i].rule.slope_min = 0.0 - a.max
+            f.web[i].rule.slope_max = 0.0 - a.min
+        }
+    }
 }
 priv fn clean_face(mut c: FaceCache, x: WebFace) -> sk.Face needs { sk.Lib } {
     if c.web.lookup(x.face.key()) is .Some(y) { return y }
@@ -241,7 +276,7 @@ priv fn clean_face(mut c: FaceCache, x: WebFace) -> sk.Face needs { sk.Lib } {
     y
 }
 priv fn web_rank(r: css.FontFace, w: Want) -> f64 {
-    rank(stretch_rank(w.stretch, r.stretch_min, r.stretch_max), slant_rank(w.slant, slant_number(r.slant)), weight_rank(w.weight, r.weight_min, r.weight_max))
+    rank(stretch_rank(w.stretch, r.stretch_min, r.stretch_max), slope_rank(w.slope, r.slope_min, r.slope_max), weight_rank(w.weight, r.weight_min, r.weight_max))
 }
 
 /// Index into `known`, or `NONE` when the system has no such family.
@@ -300,19 +335,34 @@ priv fn postscript_face(name: str) -> sk.Face needs { sk.Lib } {
     }
     sk.NO_FACE
 }
+/// The face that `local()` names: by its full name or its PostScript name.
+pub fn local_face(name: str) -> sk.Face needs { sk.Lib } {
+    if name.starts_with(".") { return sk.NO_FACE }
+    let want = std.text.ascii_lower_str(name).replace(" ", "").replace("-", "")
+    for fam in sk.families() {
+        let own = std.text.ascii_lower_str(fam).replace(" ", "")
+        if !want.starts_with(own) { continue }
+        for s in sk.family_styles(fam) {
+            let face = sk.Face.find(fam, s.weight, s.width, s.slant)
+            if !face.is_none() && (std.text.eq_fold(name_entry(face, 6), name) || std.text.eq_fold(name_entry(face, 4), name)) { return face }
+        }
+    }
+    postscript_face(name)
+}
 priv fn be16(t: Vec<u8>, i: u64) -> u64 { if i + 1 < t.len() { t[i].to_u64() * 256 + t[i + 1].to_u64() } else { 0 } }
-/// Name 6 of the `name` table; it is always ASCII.
-priv fn postscript_name(face: sk.Face) -> str needs { sk.Lib } {
+priv fn postscript_name(face: sk.Face) -> str needs { sk.Lib } { name_entry(face, 6) }
+/// A name of the `name` table, of which only the ASCII counts.
+priv fn name_entry(face: sk.Face, id: u64) -> str needs { sk.Lib } {
     let t = face.table(sk.tag("name"))
     let base = be16(t, 4)
     for i in 0..be16(t, 2) {
         let r = 6 + i * 12
-        if be16(t, r + 6) != 6 { continue }
+        if be16(t, r + 6) != id || (be16(t, r) == 3 && be16(t, r + 4) != 0x409) { continue }
         let at = base + be16(t, r + 10)
         let out: str = ""
         for j in at..std.num.min(at + be16(t, r + 8), t.len()) {
             let c = t[j]
-            if c > 32 && c < 127 { out.push_byte(c) }
+            if c >= 32 && c < 127 { out.push_byte(c) }
         }
         return out
     }
@@ -356,12 +406,12 @@ priv fn dress(mut c: FaceCache, face: sk.Face, have: sk.FaceStyle, w: Want, vari
     for a in axes { if a.tag == T_WGHT && a.max >= 700.0 { any_weight = true } }
     let moved = face
     if any_weight || !variations.is_empty() {
-        moved = move_axes(mut c, face, if any_weight { w.weight } else { have.weight.to_f32() }, w.stretch, .Normal, w, [], variations)
+        moved = move_axes(mut c, face, if any_weight { w.weight } else { have.weight.to_f32() }, w.stretch, .None, w, [], variations)
     }
     Inst {
         face: moved,
-        skew: if have.slant == 0 && !(w.slant is .Normal) { OBLIQUE } else { 0.0 },
-        bold: w.weight >= BOLD_FROM && have.weight.to_f32() < BOLD_FROM && !any_weight,
+        skew: if have.slant == 0 && !(w.slant is .Normal) && w.fake_italic { OBLIQUE } else { 0.0 },
+        bold: w.fake_bold && w.weight >= BOLD_FROM && have.weight.to_f32() < BOLD_FROM && !any_weight,
     }
 }
 
@@ -465,6 +515,8 @@ priv fn grow(mut f: Fonts, set: u32) -> bool needs { sk.Lib } {
                 for k in web { f.cache.sets[si].insts.push(k) }
                 return true
             }
+            // The system's hidden fonts have no names for pages.
+            if name.starts_with(".") { continue }
             if std.text.eq_fold(name, "BlinkMacSystemFont") || std.text.eq_fold(name, "system-ui") { name = generic_name(.SystemUi, area) }
         }
         if system_inst(mut f, name, w, variations) is .Some(k) {
@@ -478,7 +530,12 @@ priv fn grow(mut f: Fonts, set: u32) -> bool needs { sk.Lib } {
 /// The face set of a style.
 priv fn face_set(mut f: Fonts, t: css.TextStyle) -> u32 needs { sk.Lib } {
     let h = mix_f(mix_f(mix_f(slant_number(t.slant).to_u64(), t.weight), t.stretch), t.size)
-    h = mix(h, if t.optical_sizing { 1 } else { 2 })
+    let slope = match t.slant {
+        .Normal => 0.0
+        .Italic => SLANT_FROM
+        .Oblique => t.slope
+    }
+    h = mix_f(mix(h, (if t.optical_sizing { 1 } else { 2 }) + if t.fake_bold { 4 } else { 0 } + if t.fake_italic { 8 } else { 0 }), slope)
     for x in t.families {
         h = match x {
             .Name(n) => std.hash.wyhash(n, h)
@@ -491,7 +548,7 @@ priv fn face_set(mut f: Fonts, t: css.TextStyle) -> u32 needs { sk.Lib } {
     let k = f.cache.sets.len().to_u32()
     f.cache.sets.push(FaceSet {
         families: t.families.clone(),
-        want: Want { weight: t.weight, stretch: t.stretch, slant: t.slant, size: t.size, optical: t.optical_sizing },
+        want: Want { weight: t.weight, stretch: t.stretch, slant: t.slant, slope, size: t.size, optical: t.optical_sizing, fake_bold: t.fake_bold, fake_italic: t.fake_italic },
         variations: t.variations.clone(),
         lang: t.lang.clone(),
     })

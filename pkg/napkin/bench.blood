@@ -1,0 +1,379 @@
+/// `napkin bench`: how long the engine takes over a deck.
+namespace napkin
+
+/// Blood has no way to ask how a program was built. `blood build` optimizes unless told not to.
+const PROFILE: str = "release"
+
+/// Summary statistics over samples (same unit as the samples).
+@derive(Copy, Eq, Show)
+struct Stats {
+    n: u64 = 0
+    mean: f64 = 0.0
+    p50: f64 = 0.0
+    p95: f64 = 0.0
+    p99: f64 = 0.0
+    min: f64 = 0.0
+    max: f64 = 0.0
+}
+
+fn stats_of(samples: Vec<f64>) -> Stats {
+    let sorted: Vec<f64> = []
+    let sum = 0.0
+    for v in samples { if v.is_finite() { sorted.push(v) } }
+    sorted.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let n = sorted.len()
+    if n == 0 { return Stats {} }
+    for v in sorted { sum += v }
+    Stats {
+        n,
+        mean: sum / n.to_f64(),
+        p50: percentile(sorted, 50.0),
+        p95: percentile(sorted, 95.0),
+        p99: percentile(sorted, 99.0),
+        min: sorted[0],
+        max: sorted[n - 1],
+    }
+}
+
+/// Nearest-rank percentile of an ascending, non-empty list.
+fn percentile(sorted: Vec<f64>, p: f64) -> f64 {
+    let rank = std.f64.ceil(p / 100.0 * sorted.len().to_f64()).to_u64()
+    sorted[std.num.clamp(rank, 1, sorted.len()) - 1]
+}
+
+/// `samples`, `mean<unit>`, `p50<unit>`, ... after `fields`, all on one level: tools such as
+/// `scripts/bench_vs_chromium.py` pick metrics by key and prefer the shortest match.
+fn with_stats(fields: Vec<(str, std.json.Value)>, s: Stats, unit: str) -> std.json.Value {
+    let all = fields.clone()
+    all.push(("samples", jint(s.n)))
+    for (name, value) in [("mean", s.mean), ("p50", s.p50), ("p95", s.p95), ("p99", s.p99), ("min", s.min), ("max", s.max)] {
+        all.push(("$name$unit", jfloat(round3(value))))
+    }
+    jobject(all)
+}
+
+fn stats_json(s: Stats, unit: str) -> std.json.Value { with_stats([], s, unit) }
+
+/// `mean .. p50 .. p95 ..`
+fn triple(s: Stats, unit: str) -> str {
+    "mean ${right(fixed(s.mean, 3), 8)} $unit  p50 ${right(fixed(s.p50, 3), 8)}  p95 ${right(fixed(s.p95, 3), 8)}"
+}
+
+/// Tiny deterministic generator so hit-test queries are the same run to run.
+@derive(Copy)
+struct Lcg { state: u64 }
+
+fn Lcg.next_unit(mut g: Lcg) -> f64 {
+    g.state = g.state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (g.state >> 11).to_f64() / 9007199254740992.0
+}
+
+/// Peak resident memory of this process in MiB.
+fn peak_rss_mb() -> Option<f64> {
+    if std.perf.peak_rss_bytes() is .Some(bytes) { .Some(bytes.to_f64() / 1048576.0) } else { .None }
+}
+
+/// One slide of the deck, read once into memory.
+struct SourceSlide {
+    rel_path: str
+    dir: str
+    html: str
+    viewport: [u32; 2]
+}
+
+fn build(mut e: doc.Engine, s: SourceSlide) -> doc.ArtboardDoc needs { sk.Lib, std.sys.Fs } fails { Failure } {
+    try { doc.ArtboardDoc.from_html(mut e, s.html.clone(), .Some(s.dir.clone()), s.viewport, 1.0)? } catch {
+        why => fail failure("cannot load ${s.rel_path}: $why")
+    }
+}
+
+fn record(mut c: render.ArtboardCache, d: doc.ArtboardDoc) needs { sk.Lib } fails { Failure } {
+    let picture = try { c.paint_to_picture(d)? } catch { why => fail failure("recording failed: $why") }
+    picture.free()
+}
+
+/// Hot-reload latency samples.
+struct HotReload {
+    selector: str
+    patch: Stats
+    relayout: Stats
+    record: Stats
+    total: Stats
+    in_place: Option<Stats>
+}
+
+/// Edit-to-picture latency at the top level, per-stage numbers under `breakdown`.
+fn HotReload.json(h: HotReload) -> std.json.Value {
+    with_stats([
+        ("selector", jstr(h.selector)),
+        ("breakdown", jobject([
+            ("patch", stats_json(h.patch, "Ms")),
+            ("relayout", stats_json(h.relayout, "Ms")),
+            ("record", stats_json(h.record, "Ms")),
+        ])),
+        ("inPlaceText", if h.in_place is .Some(s) { stats_json(s, "Ms") } else { .Null }),
+    ], h.total, "Ms")
+}
+
+fn text_to_edit(d: doc.ArtboardDoc) -> Option<model.ElementHit> {
+    for element in doc.inspect_elements(d) {
+        if !element.editable_text || element.text_span is .None { continue }
+        if !trimmed(element.text.clone() ?? "").is_empty() { return .Some(element.clone()) }
+    }
+    .None
+}
+
+/// Rewrites one text element in memory again and again, then parses, lays out and records the
+/// artboard: the engine work behind a file save showing up on the canvas (the watcher's debounce
+/// and disk I/O are not included).
+fn bench_hot_reload(mut c: render.ArtboardCache, source: SourceSlide) -> HotReload
+    needs { sk.Lib, std.sys.Fs, std.sys.Clock }
+    fails { Failure }
+{
+    let warmup: u64 = 3
+    let iterations: u64 = 40
+    let d = build(mut c.engine, source)?
+    let target = text_to_edit(d) ?? fail failure("${source.rel_path} has no editable text to patch")
+    let original = target.text.clone() ?? ""
+    let patches: Vec<f64> = []
+    let relayouts: Vec<f64> = []
+    let records: Vec<f64> = []
+    let totals: Vec<f64> = []
+    let in_place: Vec<f64> = []
+    let other = build(mut c.engine, source)?
+    for i in 0..warmup + iterations {
+        let text = "$original $i"
+        let patch = src.StylePatch { selector: .Some(target.selector.clone()), text: .Some(text.clone()) }
+        let t0 = now_ms()
+        let result = try { src.apply_patch(source.html, patch)? } catch { why => fail failure("patching ${target.selector} failed: $why") }
+        let t1 = now_ms()
+        d.reload_html(mut c.engine, result.html.clone())
+        let t2 = now_ms()
+        record(mut c, d)?
+        let t3 = now_ms()
+        if i >= warmup {
+            patches.push(t1 - t0)
+            relayouts.push(t2 - t1)
+            records.push(t3 - t2)
+            totals.push(t3 - t0)
+        }
+        let started = now_ms()
+        if other.update_text_in_place(mut c.engine, target.selector, text, result.html.clone(), .None, false) is .Ok(_) {
+            record(mut c, other)?
+            if i >= warmup { in_place.push(now_ms() - started) }
+        }
+    }
+    d.free()
+    other.free()
+    HotReload {
+        selector: target.selector.clone(),
+        patch: stats_of(patches),
+        relayout: stats_of(relayouts),
+        record: stats_of(records),
+        total: stats_of(totals),
+        in_place: if in_place.is_empty() { .None } else { .Some(stats_of(in_place)) },
+    }
+}
+
+/// Screenshots at one scale.
+struct ShotBench {
+    scale: f32
+    width: u32
+    height: u32
+    stats: Stats
+    average_bytes: u64
+}
+
+fn bench_shots(mut c: render.ArtboardCache, docs: Vec<doc.ArtboardDoc>, scale: f32) -> ShotBench
+    needs { sk.Lib, std.sys.Clock }
+    fails { Failure }
+{
+    let shots = std.num.clamp(docs.len(), 4, 12)
+    let samples: Vec<f64> = []
+    let bytes: u64 = 0
+    let (width, height): (u32, u32) = (0, 0)
+    // The first shot only warms up.
+    for i in 0..shots + 1 {
+        let started = now_ms()
+        let at = if i == 0 { 0 } else { (i - 1) % docs.len() }
+        let shot = try { render.render_artboard_png(mut c, docs[at], scale, .None)? } catch { why => fail failure("screenshot failed: $why") }
+        if i == 0 { continue }
+        samples.push(now_ms() - started)
+        bytes += shot.png.len()
+        width = shot.width
+        height = shot.height
+    }
+    ShotBench { scale, width, height, stats: stats_of(samples), average_bytes: bytes / shots }
+}
+
+struct HitBench {
+    stats: Stats
+    queries: u64
+    hits: u64
+}
+
+fn bench_hits(d: doc.ArtboardDoc) -> HitBench {
+    let w = d.viewport[0].to_f64()
+    let h = d.viewport[1].to_f64()
+    for _ in 0..20 { let _ = doc.hit_test(d, w / 2.0, h / 2.0) }
+    let numbers = Lcg { state: 0x5eedcafef00d }
+    let samples: Vec<f64> = []
+    let hits: u64 = 0
+    for _ in 0..1000 {
+        let x = numbers.next_unit() * w
+        let y = numbers.next_unit() * h
+        let started = std.perf.now_ns()
+        let found = doc.hit_test(d, x, y)
+        samples.push((std.perf.now_ns() - started).to_f64() / 1000.0)
+        if found is .Some(_) { hits += 1 }
+    }
+    HitBench { stats: stats_of(samples), queries: samples.len(), hits }
+}
+
+fn progress(json: bool, message: str) needs { std.sys.Stdio } { if !json { note("  · $message") } }
+
+fn row(label: str, value: str) needs { std.sys.Stdio } { println("  ${padded(label, 38)} $value") }
+
+fn read_deck(place: str) -> (str, Vec<SourceSlide>) needs { std.sys.Fs, Sys } fails { Failure } {
+    let deck = try { existing_dir(place)? } catch {
+        Failure { message } => fail failure("$message (run from the napkin-canvas checkout or pass --deck <DIR>)")
+    }
+    let found = try { watcher.discover_artboards(deck)? } catch { why => fail failure("cannot scan $deck: $why") }
+    if found.is_empty() { fail failure("no .html artboards in $deck") }
+    let slides: Vec<SourceSlide> = []
+    for board in found {
+        slides.push(SourceSlide {
+            rel_path: board.rel_path.clone(),
+            dir: (try std.path.parent(board.path)).ok() ?? deck.clone(),
+            html: read_text(board.path)?,
+            viewport: board.viewport,
+        })
+    }
+    (deck, slides)
+}
+
+fn run_bench(args: BenchArgs) needs { sk.Lib, std.sys.Fs, std.sys.Stdio, std.sys.Clock, Sys } fails { Failure } {
+    let slides = args.slides
+    let json = args.json
+    let (deck, sources) = read_deck(args.deck)?
+    if !json { println("napkin bench  $deck  (${sources.len()} source slides tiled to $slides, $PROFILE build)") }
+    let cache = render.ArtboardCache.new()
+
+    progress(json, "cold load (parse + stylo + taffy + parley)")
+    let docs: Vec<doc.ArtboardDoc> = []
+    let loads: Vec<f64> = []
+    let first_load = 0.0
+    for i in 0..slides {
+        let started = now_ms()
+        docs.push(build(mut cache.engine, sources[i % sources.len()])?)
+        let taken = now_ms() - started
+        // The first load pays one-time setup; it is reported apart.
+        if i == 0 { first_load = taken }
+        if i > 0 || slides == 1 { loads.push(taken) }
+    }
+    let load = stats_of(loads)
+
+    progress(json, "SkPicture display lists")
+    let warmup_started = now_ms()
+    record(mut cache, docs[0])?
+    let first_record = now_ms() - warmup_started
+    let records: Vec<f64> = []
+    for d in docs {
+        let started = now_ms()
+        record(mut cache, d)?
+        records.push(now_ms() - started)
+    }
+    let recorded = stats_of(records)
+
+    progress(json, "hot reload (patch + relayout + record)")
+    let hot = bench_hot_reload(mut cache, sources[0])?
+
+    progress(json, "pan/zoom 1440x900 x${args.frames} frames")
+    let gpu = open_gpu()
+    let sweep = try { render.bench_pan_zoom_frames(mut cache, docs, [1440, 900], args.frames, gpu)? } catch {
+        why => fail failure("pan/zoom benchmark failed: $why")
+    }
+    if !gpu.is_none() { gpu.free() }
+    let pan = stats_of(sweep.samples_ms)
+    let fps = if pan.mean > 0.0 { 1000.0 / pan.mean } else { 0.0 }
+
+    progress(json, "hit-test (1000 queries)")
+    let hit = bench_hits(docs[std.num.min(1, docs.len() - 1)])
+
+    progress(json, "PNG screenshots @1x and @0.5x")
+    let shots: Vec<ShotBench> = []
+    for scale in [1.0f32, 0.5f32] { shots.push(bench_shots(mut cache, docs, scale)?) }
+
+    progress(json, "vector PDF export")
+    let pdf_started = now_ms()
+    let file = try { render.export_deck_pdf_bytes_with(mut cache, docs, .Original)? } catch { why => fail failure("PDF export failed: $why") }
+    let pdf_ms = now_ms() - pdf_started
+    let pdf_each = pdf_ms / slides.to_f64()
+    for d in move docs { d.free() }
+    cache.free()
+    let rss = peak_rss_mb()
+
+    if json {
+        // Objects keyed `scale1x` / `scale05x` (not a list) so every number is addressable.
+        let pngs: Vec<(str, std.json.Value)> = []
+        for s in shots {
+            pngs.push((if s.scale == 1.0 { "scale1x" } else { "scale05x" }, with_stats([
+                ("scale", jfloat(s.scale.to_f64())),
+                ("width", jint(s.width.to_u64())),
+                ("height", jint(s.height.to_u64())),
+                ("avgBytes", jint(s.average_bytes)),
+            ], s.stats, "Ms")))
+        }
+        print_json(jobject([
+            ("deck", jstr(deck)),
+            ("profile", jstr(PROFILE)),
+            ("sourceSlides", jint(sources.len())),
+            ("slides", jint(slides)),
+            ("viewport", jsize(sources[0].viewport)),
+            ("coldLoad", with_stats([("firstMs", jfloat(round3(first_load)))], load, "Ms")),
+            ("pictureRecord", with_stats([("warmupMs", jfloat(round3(first_record)))], recorded, "Ms")),
+            ("hotReload", hot.json()),
+            ("panZoom", with_stats([
+                ("available", jbool(true)),
+                ("backend", jstr(sweep.backend)),
+                ("frames", jint(sweep.frames)),
+                ("warmupFrames", jint(sweep.warmup_frames)),
+                ("viewport", jsize(sweep.viewport)),
+                ("fps", jfloat(round2(fps))),
+            ], pan, "Ms")),
+            ("hitTest", jobject([
+                ("queries", jint(hit.queries)),
+                ("hits", jint(hit.hits)),
+                ("meanUs", jfloat(round3(hit.stats.mean))),
+                ("distribution", stats_json(hit.stats, "Us")),
+            ])),
+            ("png", jobject(pngs)),
+            ("pdf", jobject([
+                ("pages", jint(slides)),
+                ("totalMs", jfloat(round3(pdf_ms))),
+                ("msPerPage", jfloat(round3(pdf_each))),
+                ("bytes", jint(file.len())),
+            ])),
+            ("peakRssMb", if rss is .Some(mb) { jfloat(round2(mb)) } else { .Null }),
+        ]))
+        return
+    }
+
+    println("")
+    row("1 cold load / slide", triple(load, "ms"))
+    row("  first slide (fonts + stylo init)", "${fixed(first_load, 1)} ms")
+    row("2 SkPicture record / slide", triple(recorded, "ms"))
+    row("  first record (font manager init)", "${fixed(first_record, 1)} ms")
+    row("3 hot reload (edit -> new picture)", triple(hot.total, "ms"))
+    // Last selector step only (`div.brand-mark`, not the whole ancestor chain).
+    let steps = hot.selector.split(">")
+    row("  edits ${trimmed(steps[steps.len() - 1])}", "patch ${fixed(hot.patch.mean, 3)} · relayout ${fixed(hot.relayout.mean, 2)} · record ${fixed(hot.record.mean, 2)} ms")
+    if hot.in_place is .Some(s) { row("  in-place text (no re-parse)", triple(s, "ms")) }
+    row("4 pan/zoom 1440x900 x${sweep.frames} (${sweep.backend})", "${triple(pan, "ms")}  (${fixed(fps, 0)} fps)")
+    row("5 hit-test (${hit.queries} queries)", triple(hit.stats, "µs"))
+    for s in shots {
+        row("6 PNG ${s.width}x${s.height} @${scale_words(s.scale)}x", "${triple(s.stats, "ms")}  ~${human_bytes(s.average_bytes)}")
+    }
+    row("7 PDF $slides pages", "${fixed(pdf_ms, 1)} ms total · ${fixed(pdf_each, 2)} ms/page · ${human_bytes(file.len())}")
+    row("8 peak RSS", if rss is .Some(mb) { "${fixed(mb, 1)} MB" } else { "unavailable" })
+}

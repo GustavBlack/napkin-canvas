@@ -11,8 +11,8 @@ hb=14.5.1
 
 case "$(uname -sm)" in
   "Darwin arm64") target=aarch64-apple-darwin; features=ganesh-jpegd-jpege-metal-pdf-textlayout ;;
-  "Linux x86_64") target=x86_64-unknown-linux-gnu; features=ganesh-jpegd-jpege-pdf-textlayout ;;
-  "Linux aarch64") target=aarch64-unknown-linux-gnu; features=ganesh-jpegd-jpege-pdf-textlayout ;;
+  "Linux x86_64") target=x86_64-unknown-linux-gnu; features=jpegd-jpege-pdf-textlayout ;;
+  "Linux aarch64") target=aarch64-unknown-linux-gnu; features=jpegd-jpege-pdf-textlayout ;;
   *) echo "no prebuilt Skia for $(uname -sm)" >&2; exit 1 ;;
 esac
 name="skia-binaries-30669978c3f39a73e8a7-$target-$features.tar.gz"
@@ -42,8 +42,8 @@ if [ ! -s "$lib/libskia.a" ]; then
   rm -rf "$tmp"
 fi
 
-flags="-std=c++20 -O2 -DNDEBUG -fvisibility=hidden -fno-rtti -Wall -DSK_GANESH"
-[ "$(uname -s)" = Darwin ] && flags="$flags -DSK_METAL -mmacosx-version-min=15.0"
+flags="-std=c++20 -O2 -DNDEBUG -fvisibility=hidden -fno-rtti -Wall"
+[ "$(uname -s)" = Darwin ] && flags="$flags -DSK_GANESH -DSK_METAL -mmacosx-version-min=15.0"
 # shellcheck disable=SC2086
 ${CXX:-clang++} $flags -I"$cache/skia-$skia_tag" -I"$cache/harfbuzz-$hb" -c "$here/nk_skia.cpp" -o "$lib/nk_skia.o"
 rm -f "$lib/libnkskia.a"

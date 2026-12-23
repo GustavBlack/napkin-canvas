@@ -1,0 +1,140 @@
+/// Board operations: reading it, and adding, changing, removing and connecting cards.
+namespace server
+
+priv fn board_get(ctx: Ctx) -> str needs { std.sys.Fs, std.sys.Clock } fails { ServerError } {
+    let board = board_of(ctx)?
+    let (agents, claims) = ctx.hub.agents_and_claims()
+    let out = Obj.new()
+    out.text("project", ctx.project)
+    out.put("areas", model.areas(board))
+    out.put("cards", board.cards)
+    out.put("edges", board.edges)
+    out.put("mentions", model.extract_mentions(board, ctx.agent, false))
+    out.put("agents", agents)
+    out.put("claims", claims)
+    out.put("selection", ctx.hub.selection())
+    if !board.excluded_artboards.is_empty() { out.put("excludedArtboards", board.excluded_artboards) }
+    out.finish()
+}
+
+priv fn card_add(ctx: Ctx, input: Input) -> str needs { OpServices } fails { ServerError } {
+    let add: model.CardAddInput = Input.as_model<model.CardAddInput>(input)?
+    check_viewport(add.viewport)?
+    if add.kind is .Artboard {
+        let .Some(raw) = add.html_path else { fail ServerError.bad_request("An artboard needs htmlPath") }
+        let file = html_file(ctx, raw)?
+        let page = probe(ctx, file)?
+        add.html_path = .Some(file.clone())
+        add.revision = .Some(page.revision)
+        add.viewport = .Some(add.viewport ?? page.viewport ?? [1920, 1080])
+        if add.title.is_none() { add.title = .Some(page.title ?? file_stem(file)) }
+    } else if add.kind is .Image {
+        let .Some(raw) = add.image else { fail ServerError.bad_request("An image card needs image (a path or URL)") }
+        let image = image_ref(ctx, raw)?
+        if !is_url(image) {
+            if add.w.is_none() && add.h.is_none() {
+                let (w, h) = image_frame(size_of_image(image))
+                add.w = .Some(w)
+                add.h = .Some(h)
+            }
+            if add.title.is_none() { add.title = .Some(file_stem(image)) }
+        }
+        add.image = .Some(image)
+    }
+    let coded = (add.kind is .Artboard || add.kind is .Image) && add.code.is_none()
+    let added: Result<model.Card, model.ModelError> = try ctx.state.store.transact(ctx.project) { mut board =>
+        if coded { add.code = .Some(model.sheet_code(model.next_sheet_number(board), 0)) }
+        board.add_card(add, ctx.agent)?
+    }
+    let card = from_board(move added)?
+    focus(ctx, card, .None)
+    to_json(card)
+}
+
+priv fn size_of_image(file: str) -> Option<[u32; 2]> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_os(std.path.OsPath.from_str(file)) catch { _ => return .None }
+    image_size(bytes)
+}
+
+/// On-board size of an image card: as for artboards, 480 wide (less for tall images).
+priv fn image_frame(size: Option<[u32; 2]>) -> (f64, f64) { model.artboard_frame(size ?? [320, 240]) }
+
+priv fn card_update(ctx: Ctx, input: Input) -> str needs { OpServices } fails { ServerError } {
+    let patch: model.CardUpdate = Input.as_model<model.CardUpdate>(input)?
+    check_viewport(patch.viewport)?
+    if patch.html_path is .Some(raw) {
+        let file = html_file(ctx, raw)?
+        if patch.revision.is_none() { patch.revision = .Some(probe(ctx, file)?.revision) }
+        patch.html_path = .Some(file)
+    }
+    if patch.image is .Some(raw) { patch.image = .Some(image_ref(ctx, raw)?) }
+    let updated: Result<model.Card, model.ModelError> = try ctx.state.store.update_card(ctx.project, patch, ctx.agent)
+    let card = from_board(move updated)?
+    focus(ctx, card, .None)
+    to_json(card)
+}
+
+priv fn card_delete(ctx: Ctx, input: Input) -> str needs { OpServices } fails { ServerError } {
+    let ids: Vec<str> = []
+    if input.text("id") is .Some(id) { ids.push(id) }
+    for id in input.texts("ids") ?? [] { ids.push(id.clone()) }
+    let kind = Input.part<model.CardKind>(input, "kind")
+    if ids.is_empty() && kind.is_none() { fail ServerError.bad_request("Pass at least one of id, ids or kind") }
+    // An empty `ids` is easy to send by accident (a lost selection, a retry after a reconnect),
+    // so wiping a whole kind has to be asked for in so many words.
+    if ids.is_empty() && !(input.flag("all") ?? false) {
+        fail ServerError.bad_request("This would delete every card of that kind. Pass ids to delete specific cards, or \"all\": true to delete them all")
+    }
+    let deleted: Result<str, model.ModelError> = try ctx.state.store.transact(ctx.project) { mut board =>
+        let before = board.clone()
+        let gone = board.delete_cards(ids, kind)
+        if gone.is_empty() && !ids.is_empty() && kind.is_none() {
+            fail model.ModelError.CardNotFound { name: std.text.join(ids, ", "), known: "Nothing was deleted." }
+        }
+        deletion(before, board, gone)
+    }
+    from_board(move deleted)?
+}
+
+/// The cards and edges a deletion took, so it can be undone with `board.restore`.
+priv fn deletion(before: model.Board, after: model.Board, gone: Vec<str>) -> str {
+    let cards: Vec<str> = []
+    for card in before.cards { if gone.contains(card.id) { cards.push(to_json(card)) } }
+    let edges: Vec<str> = []
+    for edge in before.edges { if after.edge(edge.id).is_none() { edges.push(to_json(edge)) } }
+    let out = Obj.new()
+    out.raw("ids", texts_json(gone))
+    out.raw("cards", json_array(cards))
+    out.raw("edges", json_array(edges))
+    out.finish()
+}
+
+priv fn connect(ctx: Ctx, input: Input) -> str needs { OpServices } fails { ServerError } {
+    let edge: Result<model.Edge, model.ModelError> = try ctx.state.store.connect(ctx.project, input.text("from") ?? "", input.text("to") ?? "")
+    to_json(from_board(move edge)?)
+}
+
+priv fn disconnect(ctx: Ctx, input: Input) -> str needs { OpServices } fails { ServerError } {
+    let id = input.text("id") ?? ""
+    let removed: Result<bool, model.ModelError> = try ctx.state.store.disconnect(ctx.project, id)
+    let out = Obj.new()
+    out.text("id", id)
+    out.flag("removed", from_board(move removed)?)
+    out.finish()
+}
+
+priv fn board_restore(ctx: Ctx, input: Input) -> str needs { OpServices } fails { ServerError } {
+    let cards: Vec<model.Card> = Input.part<Vec<model.Card>>(input, "cards") ?? []
+    let edges: Vec<model.Edge> = Input.part<Vec<model.Edge>>(input, "edges") ?? []
+    let restored: Result<model.Board, model.ModelError> = try ctx.state.store.restore(ctx.project, cards, edges, input.flag("replace") ?? false, input.texts("unlink") ?? [])
+    to_json(from_board(move restored)?)
+}
+
+priv fn draw(ctx: Ctx, input: Input) -> str needs { OpServices } fails { ServerError } {
+    let sketch: model.DrawInput = Input.as_model<model.DrawInput>(input)?
+    if sketch.items.is_empty() { fail ServerError.bad_request("draw needs at least one item") }
+    let outcome: Result<model.DrawResult, model.ModelError> = try ctx.state.store.draw_sketch(ctx.project, sketch, ctx.agent)
+    let drawn = from_board(move outcome)?
+    if !drawn.cards.is_empty() { focus(ctx, drawn.cards[0], .None) }
+    to_json(drawn)
+}

@@ -1,0 +1,117 @@
+namespace server
+
+priv fn reload(card: str) -> model.BoardEvent {
+    .ArtboardReloaded { project: "p", card_id: card.clone(), html_path: "/$card.html", revision: "r" }
+}
+
+priv fn empty_board() -> model.BoardEvent { .Board { project: "p", board: model.Board.default(), areas: [] } }
+
+/// The sequence number of the next event when it is there now and a `presence` one.
+priv fn presence_now(s: Subscription) -> Option<u64> {
+    match s.next(0) {
+        .Event(e) => if e.event is .Presence { .. } { .Some(e.seq) } else { .None }
+        _ => .None
+    }
+}
+
+test "the ring coalesces snapshots and keeps reloads" {
+    let hub = ProjectHub.new("p")
+    defer ProjectHub.release(move hub)
+    assert hub.publish(reload("a")) == 1
+    let _ = hub.publish(empty_board())
+    let _ = hub.publish(reload("b"))
+    let _ = hub.publish(empty_board())
+    let (events, next) = hub.events_since(0, [])
+    assert next == 4
+    let seqs: Vec<u64> = []
+    for e in events { seqs.push(e.seq) }
+    assert seqs == [1, 3, 4]
+    let (only, _) = hub.events_since(1, ["artboard_reloaded"])
+    assert only.len() == 1
+    assert only[0].seq == 3
+    // A since from a previous server life replays the ring.
+    let (replayed, _) = hub.events_since(999, [])
+    assert replayed.len() == 3
+    // Pings are live-only.
+    assert hub.publish(.Ping { timestamp_ms: 1 }) == 0
+    assert hub.seq() == 4
+}
+
+test "presence events come only on a visible change" {
+    provide { std.sys.Clock.Fixed } {
+        let hub = ProjectHub.new("p")
+        defer ProjectHub.release(move hub)
+        let events = hub.subscribe()
+        defer Subscription.close(move events)
+        hub.touch("Codex", .None, false)
+        assert presence_now(events) == .Some(1)
+        // Refreshing last_seen alone is silent.
+        hub.touch("Codex", .None, false)
+        assert presence_now(events).is_none()
+        hub.set_status("Codex", .Editing)
+        assert presence_now(events) == .Some(2)
+    }
+}
+
+priv fn wait_for_broadcast(hub: ProjectHub) -> Option<EventWaitOutput> needs { std.sys.Clock } {
+    hub.wait_events(.None, ["broadcast"], 10_000, { => true })
+}
+
+test "a wait wakes at once and times out" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let hub = ProjectHub.new("p")
+        defer ProjectHub.release(move hub)
+        scope {
+            let waiter = fork { wait_for_broadcast(hub) }
+            std.tasks.sleep(std.time.millis(50)) ?? ()
+            // An event of another type does not end the filtered wait.
+            let _ = hub.publish(reload("x"))
+            std.tasks.sleep(std.time.millis(20)) ?? ()
+            let started = std.sys.Clock.now()
+            let _ = hub.broadcast_message("Fable", "hello", .None)
+            let heard = std.tasks.Task.join_ok(move waiter)
+            assert std.sys.Clock.now() - started < 1_000_000_000
+            let .Some(out) = heard else {
+                assert false
+                return
+            }
+            assert !out.timed_out
+            assert out.events.len() == 1
+            assert out.events[0].contains("\"type\":\"broadcast\"")
+            assert out.events[0].contains("\"text\":\"hello\"")
+            assert out.next == hub.seq()
+            let quiet = hub.wait_events(.Some(out.next), [], 80, { => true })
+            assert (quiet is .Some(o)) && o.timed_out && o.events.is_empty()
+            assert hub.wait_events(.Some(out.next), [], 5_000, { => false }).is_none()
+        }
+    }
+}
+
+test "maintenance drops expired claims" {
+    provide { std.sys.Clock.Fixed } {
+        let hub = ProjectHub.new("p")
+        defer ProjectHub.release(move hub)
+        let _ = hub.claim("card", "Codex", .None, 10)?
+        let events = hub.subscribe()
+        defer Subscription.close(move events)
+        let later = model.now_ms() + 60_000
+        assert hub.maintain(later, IDLE_AGENT_MS)
+        assert presence_now(events).is_some()
+        let (_, claims) = hub.agents_and_claims()
+        assert claims.is_empty()
+        assert !hub.maintain(later, IDLE_AGENT_MS)
+    }
+}
+
+test "a listener that falls behind is told so" {
+    let hub = ProjectHub.new("p")
+    defer ProjectHub.release(move hub)
+    let events = hub.subscribe()
+    defer Subscription.close(move events)
+    for _ in 0..BROADCAST_CAPACITY + 5 { let _ = hub.publish(reload("a")) }
+    let heard: u64 = 0
+    while events.next(0) is .Event(_) { heard += 1 }
+    assert heard == BROADCAST_CAPACITY
+    let _ = hub.publish(reload("b"))
+    assert events.next(0) is .Event(_)
+}

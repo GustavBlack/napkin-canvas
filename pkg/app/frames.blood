@@ -1,15 +1,25 @@
-/// Skia drawing into the window's Metal layer.
+/// Drawing into the window's Metal layer.
 namespace app
 
-/// Keeps decoded photos and artboard textures on the GPU instead of uploading them again on every
-/// frame of a deck with many pictures.
+/// With Skia: keeps decoded photos on the GPU instead of uploading them again on every frame of a
+/// deck with many pictures.
 priv const GPU_CACHE_BYTES: u64 = 512 * 1024 * 1024
+/// Frames that may fail one after another before Skia takes over.
+priv const MOST_FAILURES: u64 = 3
 
-/// The one GPU context of the window. Freed after everything uploaded through it.
+/// What drawing a frame needs.
+pub bundle Drawing = { gpu.Metal, mac.Sys, mac.Waker, sk.Lib }
+
+/// The one thing that draws in the window. Freed after everything uploaded through it.
 pub struct Frames {
-    pub gpu: sk.Gpu
-    /// Whether the programs that draw artboards have been compiled.
+    /// One, or none when Skia draws: without `NAPKIN_GPU=metal`, or on a device that `gpu` cannot use.
+    own: Vec<gpu.Gpu> = []
+    skia: sk.Gpu
+    /// Whether Skia's programs that draw artboards have been compiled.
     warmed: bool = false
+    failures: u64 = 0
+    /// The textures are gone: whoever uploaded some has to do it again.
+    pub lost: bool = false
     /// Of the last frame: waiting for a drawable, then drawing and flushing it.
     pub waited_ns: u64 = 0
     pub drew_ns: u64 = 0
@@ -18,57 +28,113 @@ pub struct Frames {
 
 /// A frame being drawn, in points.
 pub struct Frame {
-    surface: sk.Surface
-    pub canvas: sk.Canvas
+    drawable: mac.Drawable
+    pub canvas: gfx.Canvas
 }
 
-pub fn Frames.new() -> Frames needs { mac.Sys, sk.Lib } fails { AppError } {
-    let gpu = sk.Gpu.new(mac.metal_device(), mac.metal_queue())
-    if gpu.is_none() { fail AppError.Metal("failed to create the Skia Metal context") }
-    gpu.set_cache_limit(GPU_CACHE_BYTES)
-    Frames { gpu }
+pub fn Frames.new() -> Frames needs { Drawing, std.sys.Env } fails { AppError } {
+    if (std.sys.Env.var("NAPKIN_GPU") ?? "") == "metal" {
+        match move (try gpu.Gpu.new(mac.metal_device(), mac.metal_queue())) {
+            .Ok(g) => return Frames { own: [move g], skia: sk.Gpu.new(0, 0) }
+            .Err(_) => {}
+        }
+    }
+    let skia = skia_gpu()
+    if skia.is_none() { fail AppError.Metal("failed to create a Metal context") }
+    Frames { skia }
 }
 
-pub fn Frames.free(move f: Frames) needs { sk.Lib } { f.gpu.free() }
+priv fn skia_gpu() -> sk.Gpu needs { mac.Sys, sk.Lib } {
+    let g = sk.Gpu.new(mac.metal_device(), mac.metal_queue())
+    if !g.is_none() { g.set_cache_limit(GPU_CACHE_BYTES) }
+    g
+}
+
+pub fn Frames.free(move f: Frames) needs { gpu.Metal, sk.Lib } {
+    let Frames { own, skia, .. } = move f
+    Vec.drain_with(move own, { move g => g.free() })
+    if !skia.is_none() { skia.free() }
+}
+
+/// Puts a painted image on the GPU, so that drawing it is one quad with no upload. Consumes it.
+pub fn Frames.upload(mut f: Frames, painted: sk.Image, mipmapped: bool) -> render.Blit needs { gpu.Metal, sk.Lib } {
+    if f.own.is_empty() { return if f.skia.is_none() { render.Blit.of(painted) } else { render.Blit.of(render.upload_texture(f.skia, painted, mipmapped)) } }
+    let name = render.name_of(painted)
+    let there = if render.pixels_of(painted, f.own[0].most()) is .Some(px) { f.own[0].bring(name, px, mipmapped) } else { false }
+    if !there { return render.Blit.of(painted) }
+    painted.free()
+    render.Blit { image: name }
+}
+/// Lets go of what was uploaded and is not among `names`.
+pub fn Frames.keep_only(mut f: Frames, names: Vec<u32>) needs { gpu.Metal } { if !f.own.is_empty() { f.own[0].keep_only(names) } }
 
 /// The next frame, or `None` when the layer has none to give right now: ask for a redraw. Each one
 /// is shown by `finish`.
-pub fn Frames.begin(mut f: Frames) -> Option<Frame> needs { mac.Sys, mac.Waker, sk.Lib } {
+pub fn Frames.begin(mut f: Frames) -> Option<Frame> needs { mac.Sys, mac.Waker } {
     let asked = mac.now_ns()
     let .Some(drawable) = mac.next_drawable() else { return .None }
     f.began_ns = mac.now_ns()
     f.waited_ns = f.began_ns - asked
-    // Text contrast and gamma as Chromium has them on macOS, so glyphs match a browser's.
-    let surface = f.gpu.wrap_texture(drawable.texture, drawable.width.to_i32(), drawable.height.to_i32(), 0.0, 0.0)
-    if surface.is_none() {
-        mac.discard_drawable()
-        return .None
+    let scale = mac.scale_factor().to_f32()
+    let canvas = render.frame_canvas((drawable.width.to_f32() / scale, drawable.height.to_f32() / scale), scale)
+    .Some(Frame { drawable, canvas })
+}
+
+/// Shows it. `ui` has the images it names.
+pub fn Frames.finish(mut f: Frames, move frame: Frame, ui: render.Ui) needs { Drawing } {
+    let Frame { drawable, canvas } = move frame
+    let p = canvas.finish()
+    let drawn = if f.own.is_empty() { f.by_skia(drawable, p, ui) } else {
+        provide { render.SkiaPixels(ui.images) } { f.own[0].draw(drawable.texture, drawable.width.to_i32(), drawable.height.to_i32(), p, gfx.IDENTITY) }
     }
+    f.drew_ns = mac.now_ns() - f.began_ns
+    if drawn {
+        f.failures = 0
+        return mac.present()
+    }
+    mac.discard_drawable()
+    f.failures += 1
+    if !f.own.is_empty() && (f.own[0].is_broken() || f.failures >= MOST_FAILURES) { f.renew() }
+    if f.failures <= MOST_FAILURES * 2 { mac.request_redraw() }
+}
+
+/// The device let go of a frame: starts over, with Skia when that does not help.
+priv fn Frames.renew(mut f: Frames) needs { Drawing } {
+    f.lost = true
+    if (try f.own.pop()) is .Ok(old) { old.free() }
+    if f.failures < MOST_FAILURES {
+        match move (try gpu.Gpu.new(mac.metal_device(), mac.metal_queue())) {
+            .Ok(g) => return f.own.push(move g)
+            .Err(_) => {}
+        }
+    }
+    f.skia = skia_gpu()
+}
+
+priv fn Frames.by_skia(mut f: Frames, to: mac.Drawable, p: gfx.Picture, ui: render.Ui) -> bool needs { sk.Lib } {
+    if f.skia.is_none() { return false }
+    // Text contrast and gamma as Chromium has them on macOS, so glyphs match a browser's.
+    let surface = f.skia.wrap_texture(to.texture, to.width.to_i32(), to.height.to_i32(), 0.0, 0.0)
+    if surface.is_none() { return false }
     let canvas = surface.canvas()
     if !f.warmed { f.warm_up(canvas) }
-    let scale = mac.scale_factor().to_f32()
-    canvas.scale(scale, scale)
-    .Some(Frame { surface, canvas })
+    canvas.play(p, ui.images)
+    let _ = f.skia.flush(false)
+    surface.free()
+    true
 }
 
 /// Flushed on its own, or the scene's clear would discard it undrawn.
-fn Frames.warm_up(mut f: Frames, canvas: sk.Canvas) needs { sk.Lib } {
+priv fn Frames.warm_up(mut f: Frames, canvas: sk.Canvas) needs { sk.Lib } {
     f.warmed = true
     let tile = sk.Surface.raster(64, 64, 0.0, 0.0)
     if tile.is_none() { return }
     tile.canvas().clear(sk.WHITE)
-    let texture = render.upload_texture(f.gpu, tile.snapshot(), true)
+    let texture = render.upload_texture(f.skia, tile.snapshot(), true)
     tile.free()
     render.warm_up_artboard_blits(canvas, texture)
-    let _ = f.gpu.flush(false)
+    let _ = f.skia.flush(false)
     texture.free()
-}
-
-pub fn Frames.finish(mut f: Frames, move frame: Frame) needs { mac.Sys, mac.Waker, sk.Lib } {
-    let _ = f.gpu.flush(false)
-    frame.surface.free()
-    f.drew_ns = mac.now_ns() - f.began_ns
-    mac.present()
 }
 
 /// Window size in points.

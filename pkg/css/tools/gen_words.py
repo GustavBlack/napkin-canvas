@@ -79,7 +79,7 @@ markers stroke
 use-script no-change reset-size central hanging mathematical ideographic alphabetic text-after-edge text-before-edge
 root empty link any-link visited checked disabled read-only read-write required optional valid invalid placeholder-shown default indeterminate focus focus-within focus-visible target defined
 is where has matches -webkit-any -moz-any nth-child nth-last-child nth-of-type nth-last-of-type first-child last-child only-child first-of-type last-of-type only-of-type lang dir host host-context open popover-open modal fullscreen autofill -webkit-autofill user-valid user-invalid in-range out-of-range playing paused target-within local-link past future current state picture-in-picture -webkit-full-screen seeking stalled buffering muted volume-locked
-before after marker placeholder first-line first-letter selection backdrop -webkit-input-placeholder -moz-placeholder file-selector-button cue grammar-error spelling-error target-text highlight part slotted details-content
+before after marker placeholder first-line first-letter selection backdrop -webkit-input-placeholder -webkit-file-upload-button -webkit-slider-runnable-track -webkit-slider-thumb -webkit-progress-bar -webkit-progress-value -webkit-meter-bar -webkit-meter-optimum-value -webkit-meter-suboptimum-value -webkit-meter-even-less-good-value -moz-placeholder file-selector-button cue grammar-error spelling-error target-text highlight part slotted details-content
 n odd even of
 button-face canvas canvastext linktext visitedtext activetext buttonface buttontext buttonborder field fieldtext highlighttext selecteditem selecteditemtext mark marktext graytext accentcolor accentcolortext -webkit-link -webkit-activelink
 buttonhighlight buttonshadow activeborder activecaption appworkspace background captiontext inactiveborder inactivecaption inactivecaptiontext infobackground infotext menutext scrollbar threeddarkshadow threedface threedhighlight threedlightshadow threedshadow window windowframe windowtext -webkit-focus-ring-color
@@ -138,7 +138,7 @@ border-image-source border-image-slice border-image-width border-image-outset bo
 corner-top-left-shape corner-top-right-shape corner-bottom-right-shape corner-bottom-left-shape
 perspective perspective-origin backface-visibility transform-style clip object-view-box resize overflow-clip-margin
 offset-path offset-distance offset-rotate offset-anchor offset-position
-shape-outside shape-margin shape-image-threshold anchor-name anchor-scope position-anchor position-area margin-trim
+shape-outside shape-margin shape-image-threshold anchor-name anchor-scope position-anchor position-area margin-trim baseline-source
 column-count column-width column-fill column-span
 column-rule-width column-rule-style column-rule-color column-rule-break column-rule-inset-cap-start column-rule-inset-cap-end column-rule-inset-junction-start column-rule-inset-junction-end column-rule-visibility-items
 row-rule-width row-rule-style row-rule-color row-rule-break row-rule-inset-cap-start row-rule-inset-cap-end row-rule-inset-junction-start row-rule-inset-junction-end row-rule-visibility-items

@@ -1,0 +1,261 @@
+/// Rects, rounded rects, lines, dots and images: shapes the graphics card knows from their numbers.
+namespace gpu
+
+/// A rounded rect with circles for corners, ready for the device.
+@derive(Copy)
+struct Round { r: gfx.Rect, radii: [f32; 4] }
+
+/// `k` times as large, when its corners are circles.
+fn round_of(q: gfx.RRect, k: f32) -> Option<Round> {
+    let radii = ZERO
+    for i in 0..4 {
+        let c = q.radii[i]
+        if std.f32.abs(c.x - c.y) * k > 0.02 { return .None }
+        radii[i] = c.x * k
+    }
+    // Each quarter of the rect is told by its own corner alone
+    for i in 0..4 { if radii[i] * 2.0 > std.f32.min(q.rect.width(), q.rect.height()) * k + 0.01 { return .None } }
+    .Some(Round { r: gfx.Rect { l: q.rect.l * k, t: q.rect.t * k, r: q.rect.r * k, b: q.rect.b * k }, radii })
+}
+/// Larger by `d` all around. Square corners stay so unless `soft`.
+fn Round.grown(q: Round, d: f32, soft: bool) -> Round {
+    let radii = ZERO
+    for i in 0..4 { radii[i] = if q.radii[i] > 0.0 { std.f32.max(q.radii[i] + d, 0.0) } else if soft && d > 0.0 { d } else { 0.0 } }
+    Round { r: q.r.outset(d, d), radii }
+}
+/// What a pen of width `2 * h` draws along `q`; the second is what stays free inside.
+fn ring(q: Round, h: f32, join: i32) -> (Round, Round) {
+    let inner = q.grown(-h, false)
+    if inner.r.is_empty() { inner = Round { r: gfx.NO_RECT, radii: ZERO } }
+    (q.grown(h, join == gfx.JOIN_ROUND), inner)
+}
+
+fn shape_with(i: Ink, now: Now) -> Shape {
+    Shape { outer: ZERO, color: i.color, to_paint: i.to_paint, paint_at: i.paint_at, info: i.info, part: i.part, kind: i.kind, clip: now.clip }
+}
+/// Where it reaches on the device.
+priv fn reach(s: Shape) -> gfx.Rect {
+    let r = gfx.Rect { l: s.outer[0], t: s.outer[1], r: s.outer[2], b: s.outer[3] }
+    gfx.Matrix { sx: s.turn[0], ky: s.turn[1], kx: -s.turn[1], sy: s.turn[0], tx: s.turn[2], ty: s.turn[3] }.map_rect(r)
+}
+fn meets(a: gfx.Rect, b: gfx.Rect) -> bool { a.l < b.r + 1.0 && b.l < a.r + 1.0 && a.t < b.b + 1.0 && b.t < a.b + 1.0 }
+fn Gpu.put(mut g: Gpu, s: Shape, image: u64, page: u32, now: Now) {
+    if s.color[3] <= 0.0 && s.color[0] <= 0.0 && s.color[1] <= 0.0 && s.color[2] <= 0.0 { return }
+    let r = reach(s)
+    if !r.is_finite() || !meets(r, now.box) { return }
+    g.l.shapes.push(s)
+    let at = g.l.shapes.len() - 1
+    g.l.took(SHAPES, at, image, 0, s.clip, page)
+}
+
+/// How a shape gets to the device: a scale for its numbers, then a turn and a movement.
+@derive(Copy)
+struct Way { k: f32, turn: [f32; 4] }
+/// `None` when a rounded rect does not stay one with its frame turned and nothing else.
+fn way_of(m: gfx.Matrix) -> Option<Way> {
+    let .Some(k) = even_scale(m) else { return .None }
+    if m.sx * m.sy - m.kx * m.ky <= 0.0 { return .None }
+    let turn: [f32; 4] = [m.sx / k, m.ky / k, m.tx, m.ty]
+    if std.f32.abs(turn[1]) < 0.000001 { turn = [1.0, 0.0, m.tx, m.ty] }
+    .Some(Way { k, turn })
+}
+
+/// A rounded rect, filled or drawn with a pen, or what is between it and `hole`. False when it has to be drawn
+/// another way.
+fn Gpu.round_rect(mut g: Gpu, q: gfx.RRect, hole: Option<gfx.RRect>, p: gfx.Paint, now: Now) -> bool needs { Metal, Cpu } {
+    if q.kind == gfx.RR_EMPTY && p.style == gfx.FILL { return true }
+    if p.style != gfx.FILL && (p.has_dash() || p.join == gfx.JOIN_BEVEL || (p.join == gfx.JOIN_MITER && p.miter < 1.4143)) { return false }
+    let pen: f32 = 0.0
+    let (outer, inner) = (Round { r: gfx.NO_RECT, radii: ZERO }, Round { r: gfx.NO_RECT, radii: ZERO })
+    let turn = STILL
+    if now.m.is_scale_translate() || (p.style == gfx.FILL && now.m.keeps_rects()) {
+        // Straight on the device, so that edges on whole pixels are exactly there
+        let .Some(d) = q.transform(now.m) else { return p.style == gfx.FILL }
+        let .Some(o) = round_of(d, 1.0) else { return false }
+        outer = o
+        if hole is .Some(h) {
+            if h.transform(now.m) is .Some(e) {
+                let .Some(i) = round_of(e, 1.0) else { return false }
+                inner = i
+            }
+        }
+        if p.style != gfx.FILL {
+            let .Some(k) = even_scale(now.m) else { return false }
+            pen = k
+        }
+    } else {
+        let .Some(w) = way_of(now.m) else { return false }
+        let .Some(o) = round_of(q, w.k) else { return false }
+        outer = o
+        if hole is .Some(h) {
+            let .Some(i) = round_of(h, w.k) else { return false }
+            inner = i
+        }
+        turn = w.turn
+        pen = w.k
+    }
+    let half = if p.width > 0.0 { p.width * pen * 0.5 } else { 0.5 }
+    if p.style == gfx.STROKE {
+        let (o, i) = ring(outer, half, p.join)
+        outer = o
+        inner = i
+    }
+    if p.style == gfx.FILL_AND_STROKE { outer = outer.grown(half, p.join == gfx.JOIN_ROUND) }
+    if p.blur > 0.0 { return turn == STILL && hole is .None && g.blurred(outer, inner, p, now) }
+    let .Some(ink) = g.ink(p, now.m) else { return false }
+    let s = shape_with(ink, now)
+    s.outer = four(outer.r)
+    s.outer_r = outer.radii
+    s.inner = four(inner.r)
+    s.inner_r = inner.radii
+    s.turn = turn
+    if p.aa == 0 { s.kind |= HARD }
+    g.put(s, ink.image, NO_PAGE, now)
+    true
+}
+
+/// One straight line of a pen, with its dashes.
+fn Gpu.line(mut g: Gpu, a: gfx.Point, b: gfx.Point, p: gfx.Paint, now: Now) -> bool needs { Metal, Cpu } {
+    let .Some(k) = even_scale(now.m) else { return false }
+    let .Some(ink) = g.ink(p, now.m) else { return false }
+    let half = if p.width > 0.0 { p.width * k * 0.5 } else { 0.5 }
+    let from = now.m.map(a)
+    let to = now.m.map(b)
+    let (dx, dy) = (to.x - from.x, to.y - from.y)
+    let len = length(dx, dy)
+    if !len.is_finite() { return true }
+    let along = if len > 0.0 { gfx.Point { x: dx / len, y: dy / len } } else { gfx.Point { x: 1.0, y: 0.0 } }
+    let s = shape_with(ink, now)
+    if p.aa == 0 { s.kind |= HARD }
+    if !p.has_dash() {
+        if len == 0.0 && p.cap == gfx.CAP_BUTT { return true }
+        g.stick(s, ink.image, from, along, 0.0, len, half, p.cap, now)
+        return true
+    }
+    let dash = p.dashes()
+    let total = dash.total * k
+    // Only the dashes that can be seen: where the line is within the clip
+    let .Some((lo, hi)) = span(from, along, len, now.box.outset(half + 2.0, half + 2.0)) else { return true }
+    if !(total > 0.0) || (hi - lo) / total * dash.lengths.len().to_f32() > 20000.0 { return false }
+    let at = dash.phase * k
+    let begin = -at + ((lo + at) / total).floor() * total
+    while begin < hi {
+        let x = begin
+        for i in 0..dash.lengths.len() {
+            let n = dash.lengths[i] * k
+            if i % 2 == 0 && x + n >= 0.0 && x <= len && x + n >= lo && x <= hi {
+                let (f, t) = (std.f32.max(x, 0.0), std.f32.min(x + n, len))
+                if t > f || (t == f && p.cap != gfx.CAP_BUTT && n == 0.0) { g.stick(s, ink.image, from, along, f, t, half, p.cap, now) }
+            }
+            x += n
+        }
+        begin += total
+    }
+    true
+}
+/// From where to where along a line it is inside of `r`.
+fn span(a: gfx.Point, d: gfx.Point, len: f32, r: gfx.Rect) -> Option<(f32, f32)> {
+    let (lo, hi) = (0.0f32, len)
+    for (p, v, l, h) in [(a.x, d.x, r.l, r.r), (a.y, d.y, r.t, r.b)] {
+        if v == 0.0 {
+            if p < l || p > h { return .None }
+        } else {
+            let (s, t) = ((l - p) / v, (h - p) / v)
+            lo = std.f32.max(lo, std.f32.min(s, t))
+            hi = std.f32.min(hi, std.f32.max(s, t))
+        }
+    }
+    if lo <= hi { .Some((lo, hi)) } else { .None }
+}
+priv fn Gpu.stick(mut g: Gpu, s0: Shape, image: u64, o: gfx.Point, d: gfx.Point, from: f32, to: f32, half: f32, cap: i32, now: Now) {
+    let s = s0
+    let more = if cap == gfx.CAP_BUTT { 0.0 } else { half }
+    if cap == gfx.CAP_ROUND { s.outer_r = [half, half, half, half] }
+    if d.y == 0.0 || d.x == 0.0 {
+        let (a, b) = (gfx.Point { x: o.x + d.x * from, y: o.y + d.y * from }, gfx.Point { x: o.x + d.x * to, y: o.y + d.y * to })
+        let r = gfx.Rect { l: a.x, t: a.y, r: b.x, b: b.y }.sorted()
+        s.outer = four(if d.y == 0.0 { r.outset(more, half) } else { r.outset(half, more) })
+    } else {
+        s.outer = [from - more, -half, to + more, half]
+        s.turn = [d.x, d.y, o.x, o.y]
+    }
+    g.put(s, image, NO_PAGE, now)
+}
+
+fn Gpu.dots(mut g: Gpu, at: [gfx.Point], p: gfx.Paint, now: Now) -> bool {
+    if !is_plain(p) || !(p.shader is .None) || p.aa == 0 { return false }
+    let .Some(k) = even_scale(now.m) else { return false }
+    if now.m.kx != 0.0 && p.cap != gfx.CAP_ROUND { return false }
+    let from = g.l.points.len()
+    for q in at { g.l.points.push(Spot { x: q.x, y: q.y }) }
+    let n = g.l.dots.len()
+    let m = now.m
+    g.l.dots.push(Dots {
+        color: premultiplied(p.color), m: [m.sx, m.ky, m.kx, m.sy], at: [m.tx, m.ty], half_size: if p.width > 0.0 { p.width * k * 0.5 } else { 0.5 },
+        round: if p.cap == gfx.CAP_ROUND { 1 } else { 0 }, clip: now.clip,
+    })
+    g.l.took(DOTS, from, 0, 0, now.clip, NO_PAGE)
+    let o = g.l.open.len() - 1
+    let b = g.l.open[o].batches.len() - 1
+    g.l.open[o].batches[b].count = at.len().to_u32()
+    g.l.open[o].batches[b].dots = n.to_u32()
+    true
+}
+
+fn Gpu.image_op(mut g: Gpu, o: gfx.ImageOp, p: gfx.Paint, now: Now) -> bool needs { Metal, Cpu } {
+    if !is_plain(p) { return false }
+    if o.image.w <= 0 || o.image.h <= 0 { return true }
+    let .Some(t) = g.texture(o.image) else { return false }
+    if o.nine != [0; 4] {
+        g.nine(t, o.nine, o.dst, .None, p.color.a, now)
+        return true
+    }
+    let part = if o.strict { o.src.outset(-0.5, -0.5) } else { gfx.Rect { l: -FAR, t: -FAR, r: FAR, b: FAR } }
+    g.stretch(t, o.src, o.dst, part, o.sampling, if p.aa == 0 { CENTERS } else { 0 }, .None, p.color.a, now)
+}
+/// Draws `src` of an image so that it fills `dst`; `how` is more for `Shape.kind`. With a `tint` the image only
+/// says how strong that is.
+fn Gpu.stretch(mut g: Gpu, t: Texture, src: gfx.Rect, dst: gfx.Rect, part: gfx.Rect, sampling: i32, how: u32, tint: Option<[f32; 4]>, a: f32, now: Now) -> bool {
+    if src.is_empty() || dst.is_empty() { return true }
+    let (kx, ky) = (dst.width() / src.width(), dst.height() / src.height())
+    let place = now.m.concat(gfx.scale_translate(kx, ky, dst.l - src.l * kx, dst.t - src.t * ky))
+    if place.invert() is .None { return true }
+    let .Some(ink) = image_ink(t, place, sampling, gfx.TILE_CLAMP, part, a) else { return false }
+    let s = shape_with(ink, now)
+    if now.m.keeps_rects() { s.outer = four(now.m.map_rect(dst)) } else {
+        let .Some(w) = way_of(now.m) else { return false }
+        s.outer = [dst.l * w.k, dst.t * w.k, dst.r * w.k, dst.b * w.k]
+        s.turn = w.turn
+    }
+    s.kind |= how
+    if tint is .Some(c) {
+        s.kind += BY_ALPHA - BY_IMAGE
+        s.color = c
+    }
+    g.put(s, t.raw, NO_PAGE, now)
+    true
+}
+/// Nine parts, cut at `cuts` (left, top, right, bottom of the middle one): the corners keep their size.
+fn Gpu.nine(mut g: Gpu, t: Texture, cuts: [i32; 4], d: gfx.Rect, tint: Option<[f32; 4]>, a: f32, now: Now) {
+    let xs: [f32; 4] = [0.0, cuts[0].to_f32(), cuts[2].to_f32(), t.real_w.to_f32()]
+    let ys: [f32; 4] = [0.0, cuts[1].to_f32(), cuts[3].to_f32(), t.real_h.to_f32()]
+    let to_x = squeezed(xs, d.l, d.r)
+    let to_y = squeezed(ys, d.t, d.b)
+    for j in 0..3 {
+        for i in 0..3 {
+            let src = gfx.Rect { l: xs[i], t: ys[j], r: xs[i + 1], b: ys[j + 1] }
+            let dst = gfx.Rect { l: to_x[i], t: to_y[j], r: to_x[i + 1], b: to_y[j + 1] }
+            let _ = g.stretch(t, src, dst, gfx.Rect { l: -FAR, t: -FAR, r: FAR, b: FAR }, gfx.LINEAR, CENTERS, tint, a, now)
+        }
+    }
+}
+/// Where the four lines of a nine-part image go: the outer parts keep their size, or share what there is.
+priv fn squeezed(at: [f32; 4], lo: f32, hi: f32) -> [f32; 4] {
+    let (a, b) = (at[1] - at[0], at[3] - at[2])
+    let room = hi - lo
+    if a + b > room {
+        let mid = if a + b > 0.0 { lo + a * room / (a + b) } else { lo }
+        return [lo, mid, mid, hi]
+    }
+    [lo, lo + a, hi - b, hi]
+}

@@ -5,17 +5,25 @@
 //! - [`input`]: the pointer/keyboard interaction state machine ([`input::CanvasInteraction`]).
 //! - [`edit_mode`]: live artboard documents, display-list cache and lossless source editing
 //!   ([`edit_mode::ArtboardManager`]).
-//! - [`app`]: the `winit` application tying it together with the embedded `canvas-server`.
+//! - [`app`]: one open board, with its embedded `canvas-server`.
 //! - `boards_menu`: the menu under the board's name: where it is saved, and the other boards.
+//! - `home`: the home screen, every board as a card; `previews`: the pictures on the cards.
+//! - `shell`: the event loop and the window, lent to the home screen or to a board.
 //!
-//! Entry point: [`run_app`].
+//! Entry points: [`run_app`] (a board) and [`run_home`] (the home screen).
 
 pub mod app;
 mod boards_menu;
 pub mod edit_mode;
+mod home;
 pub mod input;
+#[cfg(target_os = "macos")]
+mod mac_open;
 pub mod metal;
+mod previews;
 pub(crate) mod qa;
+mod shell;
+mod text_keys;
 
 use std::path::PathBuf;
 
@@ -37,6 +45,17 @@ pub struct AppConfig {
     pub port: u16,
     /// Initial light/dark chrome.
     pub theme: canvas_render::ThemeMode,
+}
+
+/// How the home screen starts, and how it opens boards.
+#[derive(Debug, Clone)]
+pub struct HomeConfig {
+    /// Address the agent server of an open board listens on.
+    pub host: String,
+    /// Port of that server; a free one is picked when it is taken, or when it is `0`.
+    pub port: u16,
+    /// Light or dark to start with; `None` follows the system.
+    pub theme: Option<canvas_render::ThemeMode>,
 }
 
 /// Everything that can stop the app or fail an edit.
@@ -88,7 +107,18 @@ pub enum AppError {
 /// at `http://{host}:{port}`, and runs until the window closes. Must be called on the main
 /// thread (AppKit requirement).
 pub fn run_app(config: AppConfig) -> Result<(), AppError> {
-    app::run(config)
+    let home = HomeConfig {
+        host: config.host.clone(),
+        port: config.port,
+        theme: Some(config.theme),
+    };
+    shell::run(home, Some(config))
+}
+
+/// Opens the window on the home screen: the boards on this machine's list, to open one or make
+/// a new one. Runs until the window closes. Must be called on the main thread.
+pub fn run_home(config: HomeConfig) -> Result<(), AppError> {
+    shell::run(config, None)
 }
 
 #[cfg(test)]

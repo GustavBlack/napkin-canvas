@@ -5,7 +5,9 @@
 pub mod artboard;
 pub mod bench;
 pub mod export;
+mod fallback_text;
 pub(crate) mod glyph_text;
+pub mod home;
 pub mod hud;
 pub mod note_text;
 pub mod overlays;
@@ -27,13 +29,15 @@ pub use export::{
     export_pictures_pdf_with, record_artboard_picture, render_artboard_png, render_picture_png,
     write_bytes_atomic,
 };
+pub use home::{HomeCard, HomeConnect, HomeDialog, HomeField, HomeLayout, HomeView, draw_home};
 pub use hud::{
-    HUD_AGENT_PREFIX, HUD_BOARDS, HUD_BOARDS_COPY, HUD_BOARDS_MENU, HUD_BOARDS_OPEN_PREFIX,
-    HUD_BOARDS_REVEAL, HUD_BOARDS_ROWS, HUD_EXIT_EDIT, HUD_EXPORT_PDF, HUD_INSPECTOR, HUD_MARGIN,
-    HUD_MINIMAP, HUD_PDF_MENU, HUD_PDF_MODE_LOSSLESS, HUD_PDF_MODE_ORIGINAL, HUD_PDF_MODE_SHARE,
-    HUD_PDF_SCOPE_ALL, HUD_PDF_SCOPE_SELECTED, HUD_THEME_TOGGLE, HUD_TOAST, HUD_TOOL_OPTIONS,
-    HUD_ZOOM_FIT, HUD_ZOOM_IN, HUD_ZOOM_OUT, HUD_ZOOM_RESET, HudHitTarget, MinimapProjection,
-    draw_hud, hud_figure, hud_hit_test, hud_ink_color, hud_layout, minimap_projection,
+    HUD_AGENT_PREFIX, HUD_BOARDS, HUD_BOARDS_COPY, HUD_BOARDS_HOME, HUD_BOARDS_MENU,
+    HUD_BOARDS_OPEN_PREFIX, HUD_BOARDS_REVEAL, HUD_BOARDS_ROWS, HUD_EXIT_EDIT, HUD_EXPORT_PDF,
+    HUD_INSPECTOR, HUD_MARGIN, HUD_MINIMAP, HUD_PDF_MENU, HUD_PDF_MODE_LOSSLESS,
+    HUD_PDF_MODE_ORIGINAL, HUD_PDF_MODE_SHARE, HUD_PDF_SCOPE_ALL, HUD_PDF_SCOPE_SELECTED,
+    HUD_THEME_TOGGLE, HUD_TOAST, HUD_TOOL_OPTIONS, HUD_ZOOM_FIT, HUD_ZOOM_IN, HUD_ZOOM_OUT,
+    HUD_ZOOM_RESET, HudHitTarget, MinimapProjection, draw_hud, hud_figure, hud_hit_test,
+    hud_ink_color, hud_layout, minimap_projection,
 };
 pub use note_text::{NoteEdit, NoteTextLayout, text_card_fit, text_card_font_size};
 pub use overlays::{

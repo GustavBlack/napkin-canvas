@@ -14,6 +14,7 @@ use canvas_model::types::{
 use skia_safe::paint::{Cap, Join};
 use skia_safe::{BlurStyle, Canvas, ClipOp, Color4f, MaskFilter, PathBuilder, PathEffect, RRect};
 
+use crate::fallback_text;
 use crate::overlays::element_label;
 use crate::scene::{
     ActiveTool, BoardsMenu, SceneState, SkRect, Weight, c4, centered_baseline, css_color,
@@ -38,6 +39,8 @@ pub const HUD_BOARDS: &str = "boards";
 pub const HUD_BOARDS_MENU: &str = "boards-menu";
 pub const HUD_BOARDS_REVEAL: &str = "boards-menu:reveal";
 pub const HUD_BOARDS_COPY: &str = "boards-menu:copy";
+/// The way back to the home screen, at the top of the board menu.
+pub const HUD_BOARDS_HOME: &str = "boards-menu:home";
 /// Prefix of another board's row in the board menu (`boards-menu:open:2`).
 pub const HUD_BOARDS_OPEN_PREFIX: &str = "boards-menu:open:";
 /// Most other boards the board menu lists.
@@ -108,7 +111,7 @@ pub struct HudHitTarget {
 }
 
 impl HudHitTarget {
-    fn new(id: impl Into<String>, r: SkRect) -> Self {
+    pub(crate) fn new(id: impl Into<String>, r: SkRect) -> Self {
         Self {
             id: id.into(),
             rect: Rect::new(
@@ -367,6 +370,45 @@ fn finite_or(v: f32, or: f32) -> f32 {
 // Painter
 // ---------------------------------------------------------------------------
 
+/// Elevated HUD panel: soft shadow, background, hairline border.
+pub(crate) fn draw_panel(canvas: &Canvas, theme: &Theme, r: SkRect, radius: f32) {
+    let rr = RRect::new_rect_xy(r, radius, radius);
+    let alpha = if is_dark(theme) { 0.35 } else { 0.10 };
+    let mut shadow = fill(Color4f::new(0.0, 0.0, 0.0, alpha));
+    shadow.set_mask_filter(MaskFilter::blur(BlurStyle::Normal, 8.0, true));
+    let mut lifted = rr;
+    lifted.offset((0.0, 2.0));
+    canvas.draw_rrect(lifted, &shadow);
+    canvas.draw_rrect(rr, &fill(c4(theme.hud_bg)));
+    canvas.draw_rrect(rr, &stroke(c4(theme.hud_border), 1.0));
+}
+
+/// The logo mark, `size` px square, with its top left corner at `(x, y)`.
+pub(crate) fn draw_logo(canvas: &Canvas, theme: &Theme, x: f32, y: f32, size: f32) {
+    let k = size / 18.0;
+    let white = Color4f::new(1.0, 1.0, 1.0, 1.0);
+    let square = SkRect::from_xywh(x, y, size, size);
+    canvas.draw_rrect(
+        RRect::new_rect_xy(square, 5.0 * k, 5.0 * k),
+        &fill(c4(theme.accent)),
+    );
+    let bar = |bx: f32, w: f32, h: f32| SkRect::from_xywh(x + bx * k, y + 4.5 * k, w * k, h * k);
+    canvas.draw_rect(bar(4.5, 5.0, 9.0), &fill(white));
+    canvas.draw_rect(bar(10.5, 3.0, 4.0), &fill(with_alpha(white, 0.8)));
+}
+
+/// A keyboard shortcut as macOS writes it (`⌘O`), or spelled out when the UI font has no
+/// glyph for the key.
+pub(crate) fn command_key(key: &str) -> String {
+    let covered = crate::theme::ui_typeface(false)
+        .is_some_and(|face| crate::theme::typeface_covers(&face, "⌘"));
+    if covered {
+        format!("⌘{key}")
+    } else {
+        format!("Cmd+{key}")
+    }
+}
+
 struct Hud<'s, 'a> {
     canvas: &'s Canvas,
     state: &'s SceneState<'a>,
@@ -379,18 +421,8 @@ impl Hud<'_, '_> {
         Color4f::new(1.0, 1.0, 1.0, 1.0)
     }
 
-    /// Elevated HUD panel: soft shadow, background, hairline border.
     fn panel(&self, r: SkRect, radius: f32) {
-        let rr = RRect::new_rect_xy(r, radius, radius);
-        let alpha = if is_dark(self.theme) { 0.35 } else { 0.10 };
-        let mut shadow = fill(Color4f::new(0.0, 0.0, 0.0, alpha));
-        shadow.set_mask_filter(MaskFilter::blur(BlurStyle::Normal, 8.0, true));
-        let mut lifted = rr;
-        lifted.offset((0.0, 2.0));
-        self.canvas.draw_rrect(lifted, &shadow);
-        self.canvas.draw_rrect(rr, &fill(c4(self.theme.hud_bg)));
-        self.canvas
-            .draw_rrect(rr, &stroke(c4(self.theme.hud_border), 1.0));
+        draw_panel(self.canvas, self.theme, r, radius);
     }
 
     /// Text button with an optional leading icon.
@@ -448,33 +480,19 @@ impl Hud<'_, '_> {
         } else {
             self.state.project_name
         };
-        let name = ellipsize(&bold, name, (max_w - fixed).max(40.0));
-        let width = fixed + text_width(&bold, &name);
+        let name = fallback_text::cut_end(&bold, name, (max_w - fixed).max(40.0));
+        let name_w = fallback_text::width(&bold, &name);
+        let width = fixed + name_w;
         let r = SkRect::from_xywh(m, m, width, BAR_H);
         self.panel(r, BAR_H / 2.0);
         targets.push(HudHitTarget::new(HUD_BOARDS, r));
         let cy = r.center_y();
 
         // Logo mark.
-        let logo = SkRect::from_xywh(r.left() + 10.0, cy - 9.0, 18.0, 18.0);
-        self.canvas
-            .draw_rrect(RRect::new_rect_xy(logo, 5.0, 5.0), &fill(c4(theme.accent)));
-        self.canvas.draw_rect(
-            SkRect::from_xywh(logo.left() + 4.5, logo.top() + 4.5, 5.0, 9.0),
-            &fill(self.white()),
-        );
-        self.canvas.draw_rect(
-            SkRect::from_xywh(logo.left() + 10.5, logo.top() + 4.5, 3.0, 4.0),
-            &fill(with_alpha(self.white(), 0.8)),
-        );
-        let mut x = logo.right() + 8.0;
-        self.canvas.draw_str(
-            &name,
-            (x, centered_baseline(&bold, cy)),
-            &bold,
-            &fill(c4(theme.text)),
-        );
-        x += text_width(&bold, &name);
+        draw_logo(self.canvas, theme, r.left() + 10.0, cy - 9.0, 18.0);
+        let mut x = r.left() + 10.0 + 18.0 + 8.0;
+        fallback_text::draw(self.canvas, &bold, &name, x, cy, c4(theme.text));
+        x += name_w;
         // A chevron: the name opens the board menu, and points up while it is open.
         let (tip, open) = (x + 8.0, self.state.boards_menu.is_some());
         let rise = if open { -2.0 } else { 2.0 };
@@ -695,12 +713,12 @@ impl Hud<'_, '_> {
         } else {
             lead += 14.0;
         }
-        let body = ellipsize(
+        let body = fallback_text::cut_end(
             &font,
             &text.replace('\n', " "),
             (max_w - lead - 14.0).max(24.0),
         );
-        let w = (lead + text_width(&font, &body) + 14.0).min(max_w);
+        let w = (lead + fallback_text::width(&font, &body) + 14.0).min(max_w);
         let r = SkRect::from_xywh(m, y, w, h);
         self.panel(r, h / 2.0);
         let cy = r.center_y();
@@ -731,12 +749,7 @@ impl Hud<'_, '_> {
                 x += 14.0;
             }
         }
-        self.canvas.draw_str(
-            &body,
-            (x, centered_baseline(&font, cy)),
-            &font,
-            &fill(c4(theme.text)),
-        );
+        fallback_text::draw(self.canvas, &font, &body, x, cy, c4(theme.text));
         targets.push(HudHitTarget::new(HUD_TOAST, r));
     }
 
@@ -1173,8 +1186,9 @@ impl Hud<'_, '_> {
         let x0 = HUD_MARGIN;
         let y0 = HUD_MARGIN + BAR_H + 8.0;
         // Everything but the rows, then as many rows as the window has room for.
+        let home_h = 32.0 + 12.0;
         let here_h = 20.0 + 18.0 + 18.0 + 8.0 + 26.0;
-        let fixed_h = pad + here_h + 12.0 + 10.0 + 22.0 + 18.0 + pad - 4.0;
+        let fixed_h = pad + home_h + here_h + 12.0 + 10.0 + 22.0 + 18.0 + pad - 4.0;
         let room = vh - HUD_MARGIN - y0;
         let fit = ((room - fixed_h) / (row_h + row_gap)).floor().max(0.0) as usize;
         let rows = menu.others.len().min(HUD_BOARDS_ROWS).min(fit);
@@ -1200,6 +1214,41 @@ impl Hud<'_, '_> {
         let x = x0 + pad;
         let mut y = y0 + pad;
 
+        // Back to every board.
+        let home = SkRect::from_xywh(x, y, inner_w, 32.0);
+        canvas.draw_rrect(
+            RRect::new_rect_xy(home, 8.0, 8.0),
+            &fill(with_alpha(border, 0.25)),
+        );
+        canvas.draw_rrect(RRect::new_rect_xy(home, 8.0, 8.0), &stroke(border, 1.0));
+        let mut chevron = PathBuilder::new();
+        chevron
+            .move_to((home.left() + 14.5, home.center_y() - 4.0))
+            .line_to((home.left() + 10.5, home.center_y()))
+            .line_to((home.left() + 14.5, home.center_y() + 4.0));
+        canvas.draw_path(&chevron.detach(), &icon_stroke(text, 1.5));
+        canvas.draw_str(
+            "All boards",
+            (
+                home.left() + 24.0,
+                centered_baseline(&title_font, home.center_y()),
+            ),
+            &title_font,
+            &fill(text),
+        );
+        let key = command_key("O");
+        canvas.draw_str(
+            &key,
+            (
+                home.right() - 10.0 - text_width(&label_font, &key),
+                centered_baseline(&label_font, home.center_y()),
+            ),
+            &label_font,
+            &fill(muted),
+        );
+        targets.push(HudHitTarget::new(HUD_BOARDS_HOME, home));
+        y += home_h;
+
         // Where this board is saved.
         canvas.draw_str(
             "THIS BOARD IS SAVED IN",
@@ -1208,12 +1257,8 @@ impl Hud<'_, '_> {
             &fill(muted),
         );
         y += 20.0;
-        canvas.draw_str(
-            ellipsize_start(&path_font, &menu.folder, inner_w),
-            (x, centered_baseline(&path_font, y + 8.0)),
-            &path_font,
-            &fill(text),
-        );
+        let folder = fallback_text::cut_start(&path_font, &menu.folder, inner_w);
+        fallback_text::draw(canvas, &path_font, &folder, x, y + 8.0, text);
         y += 18.0;
         let agents = format!("Agents connect to {}", menu.server);
         canvas.draw_str(
@@ -1280,18 +1325,12 @@ impl Hud<'_, '_> {
                 &small,
                 &fill(muted),
             );
-            canvas.draw_str(
-                ellipsize(&title_font, &row.name, inner_w - 32.0 - detail_w),
-                (tx, rect.top() + 18.0),
-                &title_font,
-                &fill(text),
-            );
-            canvas.draw_str(
-                ellipsize_start(&small, &row.folder, inner_w - 20.0),
-                (tx, rect.top() + 35.0),
-                &small,
-                &fill(muted),
-            );
+            let name = fallback_text::cut_end(&title_font, &row.name, inner_w - 32.0 - detail_w);
+            let at = (tx, rect.top() + 18.0);
+            fallback_text::draw_at(canvas, &title_font, &name, at, text);
+            let folder = fallback_text::cut_start(&small, &row.folder, inner_w - 20.0);
+            let at = (tx, rect.top() + 35.0);
+            fallback_text::draw_at(canvas, &small, &folder, at, muted);
             targets.push(HudHitTarget::new(
                 format!("{HUD_BOARDS_OPEN_PREFIX}{idx}"),
                 rect,
@@ -1301,10 +1340,10 @@ impl Hud<'_, '_> {
         let hidden = menu.more + menu.others.len() - rows;
         let footer = match (rows, hidden) {
             (0, 0) => "Other folders you open will be listed here.".to_owned(),
-            (0, more) => format!("{more} other boards. In a terminal: napkin boards"),
+            (0, more) => format!("{more} other boards, in All boards."),
             (_, 0) => "Click a board to open it in a new window.".to_owned(),
             (_, more) => {
-                format!("Click a board to open it. {more} more in a terminal: napkin boards")
+                format!("Click a board to open it in a new window. {more} more in All boards.")
             }
         };
         canvas.draw_str(
@@ -1549,7 +1588,7 @@ fn format_px(v: f64) -> String {
 // Icons (16px, centred)
 // ---------------------------------------------------------------------------
 
-fn icon_stroke(color: Color4f, w: f32) -> skia_safe::Paint {
+pub(crate) fn icon_stroke(color: Color4f, w: f32) -> skia_safe::Paint {
     let mut p = stroke(color, w);
     p.set_stroke_cap(Cap::Round);
     p.set_stroke_join(Join::Round);
@@ -1581,7 +1620,7 @@ fn draw_figure_icon(canvas: &Canvas, figure: Figure, r: SkRect, color: Color4f) 
 
 /// `text` cut at the start to fit `max_width`: the end of a path is the part that tells
 /// folders apart.
-fn ellipsize_start(font: &skia_safe::Font, text: &str, max_width: f32) -> String {
+pub(crate) fn ellipsize_start(font: &skia_safe::Font, text: &str, max_width: f32) -> String {
     if text_width(font, text) <= max_width {
         return text.to_owned();
     }
@@ -1704,7 +1743,7 @@ fn draw_tool_icon(canvas: &Canvas, tool: ActiveTool, cx: f32, cy: f32, color: Co
     }
 }
 
-fn draw_moon(canvas: &Canvas, x: f32, y: f32, color: Color4f) {
+pub(crate) fn draw_moon(canvas: &Canvas, x: f32, y: f32, color: Color4f) {
     let mut b = PathBuilder::new();
     b.add_circle((x, y), 6.0, None);
     let disc = b.detach();
@@ -1717,7 +1756,7 @@ fn draw_moon(canvas: &Canvas, x: f32, y: f32, color: Color4f) {
     canvas.restore();
 }
 
-fn draw_sun(canvas: &Canvas, x: f32, y: f32, color: Color4f) {
+pub(crate) fn draw_sun(canvas: &Canvas, x: f32, y: f32, color: Color4f) {
     canvas.draw_circle((x, y), 3.2, &fill(color));
     let ray = icon_stroke(color, 1.4);
     for k in 0..8 {
@@ -1873,7 +1912,7 @@ mod tests {
 
                 // A window too short for six rows shows the ones that fit.
                 let shown = if viewport.1 < 600.0 {
-                    5
+                    4
                 } else {
                     others.min(HUD_BOARDS_ROWS)
                 };
@@ -1898,7 +1937,7 @@ mod tests {
                     );
                     assert_eq!(hud_hit_test(&open, t.rect.center()).unwrap().id, t.id);
                 }
-                for id in [HUD_BOARDS_REVEAL, HUD_BOARDS_COPY] {
+                for id in [HUD_BOARDS_HOME, HUD_BOARDS_REVEAL, HUD_BOARDS_COPY] {
                     assert!(open.iter().any(|t| t.id == id), "{id} at {viewport:?}");
                 }
             }

@@ -2,8 +2,8 @@
 //!
 //! Inert unless `NAPKIN_QA_SOCK` is explicitly set in the environment. When enabled, a local
 //! `0600` Unix domain socket accepts one JSON command per connection, forwards it to the main
-//! AppKit thread through [`EventLoopProxy::wake_up`], and returns the live [`CanvasApp`] state
-//! after the Metal frame has been presented.
+//! AppKit thread through [`EventLoopProxy::wake_up`], and returns the state of the
+//! screen in front (`"screen"` is `"board"` or `"home"`) after the Metal frame has been presented.
 
 #[cfg(unix)]
 use std::io::{BufRead, BufReader, Write};

@@ -1,5 +1,6 @@
-//! The native macOS canvas window: a `winit` application drawing the whole board through
-//! [`MetalSurface`] at display refresh rate, with the agent server embedded.
+//! One open board: its window content drawn through [`MetalSurface`] at display refresh rate,
+//! with the agent server embedded. The [`crate::shell`] owns the event loop and lends the
+//! window to the board or to the home screen.
 //!
 //! Threads:
 //! - **main** (AppKit): window, input, Blitz documents ([`ArtboardManager`]), Skia drawing.
@@ -27,28 +28,25 @@ use canvas_render::hud::{
     HUD_INSPECTOR_FONT_SMALLER, HUD_INSPECTOR_HIDE, HUD_INSPECTOR_PIN_AGENT,
 };
 use canvas_render::{
-    ActiveTool, CARET_BLINK_MS, HUD_AGENT_PREFIX, HUD_BOARDS, HUD_BOARDS_COPY, HUD_BOARDS_MENU,
-    HUD_BOARDS_OPEN_PREFIX, HUD_BOARDS_REVEAL, HUD_EXIT_EDIT, HUD_EXPORT_PDF, HUD_INSPECTOR,
-    HUD_MINIMAP, HUD_PDF_MENU, HUD_PDF_MODE_LOSSLESS, HUD_PDF_MODE_ORIGINAL, HUD_PDF_MODE_SHARE,
-    HUD_PDF_SCOPE_ALL, HUD_PDF_SCOPE_SELECTED, HUD_THEME_TOGGLE, HUD_TOAST, HUD_ZOOM_FIT,
-    HUD_ZOOM_IN, HUD_ZOOM_OUT, HUD_ZOOM_RESET, HudHitTarget, NoteEdit, NoteTextLayout,
-    PdfCompression, SceneState, Theme, draw_canvas_scene, hud_figure, hud_hit_test, hud_ink_color,
-    minimap_projection, reset_caret_blink, visible_world_rect, world_to_screen_rect,
+    ActiveTool, CARET_BLINK_MS, HUD_AGENT_PREFIX, HUD_BOARDS, HUD_BOARDS_COPY, HUD_BOARDS_HOME,
+    HUD_BOARDS_MENU, HUD_BOARDS_OPEN_PREFIX, HUD_BOARDS_REVEAL, HUD_EXIT_EDIT, HUD_EXPORT_PDF,
+    HUD_INSPECTOR, HUD_MINIMAP, HUD_PDF_MENU, HUD_PDF_MODE_LOSSLESS, HUD_PDF_MODE_ORIGINAL,
+    HUD_PDF_MODE_SHARE, HUD_PDF_SCOPE_ALL, HUD_PDF_SCOPE_SELECTED, HUD_THEME_TOGGLE, HUD_TOAST,
+    HUD_ZOOM_FIT, HUD_ZOOM_IN, HUD_ZOOM_OUT, HUD_ZOOM_RESET, HudHitTarget, NoteEdit,
+    NoteTextLayout, PdfCompression, SceneState, Theme, ThemeMode, draw_canvas_scene, hud_figure,
+    hud_hit_test, hud_ink_color, minimap_projection, reset_caret_blink, visible_world_rect,
+    world_to_screen_rect,
 };
 use canvas_render::{text_card_fit, text_card_font_size};
 use canvas_server::{AppState, CanvasServerHandle, ServerConfig, bind_server};
 use tokio::runtime::Runtime;
 use tokio::sync::broadcast::error::RecvError;
-use winit::application::ApplicationHandler;
 use winit::cursor::{Cursor, CursorIcon};
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::event_loop::EventLoopProxy;
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
-use winit::window::{
-    ImeCapabilities, ImeEnableRequest, ImeRequest, ImeRequestData, Window, WindowAttributes,
-    WindowId,
-};
+use winit::window::{ImeCapabilities, ImeEnableRequest, ImeRequest, ImeRequestData, Window};
 
 use crate::boards_menu::{self, OpenMenu};
 use crate::edit_mode::{ArtboardManager, resolve_source_path, stepped_font_size};
@@ -56,12 +54,13 @@ use crate::input::{
     AppCommand, CanvasInteraction, CursorHint, DragAction, KEY_ZOOM_STEP, ResizeHandle, ToolMode,
 };
 use crate::metal::{MetalError, MetalSurface};
-use crate::qa::QaDriver;
+use crate::shell::Stage;
+use crate::text_keys;
 use crate::{AppConfig, AppError};
 
 /// Waits for a program started from the menu on a thread of its own, so that it leaves no
 /// finished process behind however long this window stays open.
-fn reap(mut child: std::process::Child) -> std::io::Result<()> {
+pub(crate) fn reap(mut child: std::process::Child) -> std::io::Result<()> {
     std::thread::Builder::new()
         .name("canvas-child".into())
         .spawn(move || {
@@ -106,19 +105,6 @@ const FAST_CAMERA_SETTLE: Duration = Duration::from_millis(140);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 /// Undo steps kept for board edits.
 const BOARD_HISTORY_CAPACITY: usize = 200;
-
-/// Runs the canvas until its window closes (see [`crate::run_app`]).
-pub(crate) fn run(config: AppConfig) -> Result<(), AppError> {
-    let event_loop = EventLoop::new()?;
-    let app = CanvasApp::new(config, event_loop.create_proxy())?;
-    let fatal = app.fatal_slot();
-    event_loop.run_app(Box::new(app))?;
-    let error = fatal.lock().unwrap_or_else(PoisonError::into_inner).take();
-    match error {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
-}
 
 // ---------------------------------------------------------------------------------------------
 // Board persistence
@@ -408,7 +394,7 @@ pub fn cursor_icon(hint: CursorHint) -> CursorIcon {
 /// The key string [`CanvasInteraction::on_shortcut`] expects for a key event. Letters, digits,
 /// and common punctuation use their physical key code so shortcuts (`Cmd+Z`, `V`, `H`, `Shift+1`,
 /// …) work identically on non-Latin keyboard layouts such as Russian.
-fn shortcut_key(event: &KeyEvent) -> String {
+pub(crate) fn shortcut_key(event: &KeyEvent) -> String {
     shortcut_key_for(&event.logical_key, event.physical_key)
 }
 
@@ -478,7 +464,7 @@ fn transfer_undo_origin(from: &mut Vec<UndoOrigin>, to: &mut Vec<UndoOrigin>, ta
 }
 
 #[cfg(target_os = "macos")]
-fn activate_macos_app(window: &dyn Window) {
+pub(crate) fn activate_macos_app(window: &dyn Window) {
     use objc2::MainThreadMarker;
     use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSView};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -500,7 +486,7 @@ fn activate_macos_app(window: &dyn Window) {
 }
 
 #[cfg(target_os = "macos")]
-fn macos_window_number(window: &dyn Window) -> Option<i64> {
+pub(crate) fn macos_window_number(window: &dyn Window) -> Option<i64> {
     use objc2_app_kit::NSView;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let handle = window.window_handle().ok()?;
@@ -513,7 +499,7 @@ fn macos_window_number(window: &dyn Window) -> Option<i64> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn macos_window_number(_window: &dyn Window) -> Option<i64> {
+pub(crate) fn macos_window_number(_window: &dyn Window) -> Option<i64> {
     None
 }
 
@@ -547,7 +533,6 @@ pub struct CanvasApp {
     save_health: SaveHealth,
     /// The failure currently shown; stays up until a save goes through.
     save_error: Option<String>,
-    fatal: Arc<Mutex<Option<AppError>>>,
 
     window: Option<Box<dyn Window>>,
     metal: Option<MetalSurface>,
@@ -608,8 +593,8 @@ pub struct CanvasApp {
     clipboard: Option<arboard::Clipboard>,
     cursor_shown: CursorIcon,
     next_tick: Option<Instant>,
-    qa: Option<QaDriver>,
-    qa_quit: bool,
+    /// Asked to go to the home screen; the shell takes the window there.
+    wants_home: bool,
 }
 
 impl std::fmt::Debug for CanvasApp {
@@ -649,7 +634,6 @@ impl CanvasApp {
 
         // Subscribe before reading the board so nothing published in between is missed.
         let (events_tx, events) = mpsc::channel();
-        let qa = QaDriver::from_env(proxy.clone());
         let raster_pool = canvas_render::RasterPool::for_this_machine({
             let proxy = proxy.clone();
             move || proxy.wake_up()
@@ -700,7 +684,6 @@ impl CanvasApp {
             saver,
             save_health,
             save_error: None,
-            fatal: Arc::new(Mutex::new(None)),
             window: None,
             metal: None,
             server_board: board.clone(),
@@ -740,14 +723,8 @@ impl CanvasApp {
             clipboard: None,
             cursor_shown: CursorIcon::Default,
             next_tick: None,
-            qa,
-            qa_quit: false,
+            wants_home: false,
         })
-    }
-
-    /// Where an unrecoverable error (window or Metal creation) is left for [`crate::run_app`].
-    pub fn fatal_slot(&self) -> Arc<Mutex<Option<AppError>>> {
-        Arc::clone(&self.fatal)
     }
 
     /// `http://host:port` agents connect to.
@@ -755,9 +732,96 @@ impl CanvasApp {
         &self.server_url
     }
 
-    fn fail(&self, error: AppError) {
-        tracing::error!(%error, "canvas cannot continue");
-        *self.fatal.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
+    /// Whether this is the board kept as `project` in `data_dir`, shown from `folder`.
+    pub(crate) fn shows(&self, folder: &Path, data_dir: &Path, project: &str) -> bool {
+        self.workspace == folder
+            && self.config.data_dir == data_dir
+            && self.config.project == project
+    }
+
+    pub(crate) fn workspace(&self) -> &Path {
+        &self.workspace
+    }
+
+    pub(crate) fn board_name(&self) -> &str {
+        &self.board_name
+    }
+
+    pub(crate) fn theme_mode(&self) -> ThemeMode {
+        self.theme.mode
+    }
+
+    /// Whether the person asked for the home screen since the last call.
+    pub(crate) fn take_wants_home(&mut self) -> bool {
+        std::mem::take(&mut self.wants_home)
+    }
+
+    /// Puts the board in `window`: the first time framed whole, afterwards as it was left.
+    pub(crate) fn enter(&mut self, stage: Stage, theme: ThemeMode, first: bool) {
+        let Stage {
+            window,
+            metal,
+            modifiers,
+        } = stage;
+        window.set_title(&format!("Napkin Canvas — {}", self.board_name));
+        window.set_cursor(Cursor::Icon(CursorIcon::Default));
+        self.cursor_shown = CursorIcon::Default;
+        self.window = Some(window);
+        self.metal = Some(metal);
+        self.theme = Theme::for_mode(theme);
+        self.set_modifiers(modifiers);
+        self.last_frame = None;
+        self.sync_manager();
+        if first {
+            let viewport = self.viewport();
+            self.interaction.fit_all(&self.board, viewport);
+        }
+        self.request_redraw();
+    }
+
+    /// Hands the window over, with nothing half done: typed text is kept, menus are closed
+    /// and no button or key counts as held. The board and its server go on running.
+    pub(crate) fn leave(&mut self) -> Option<Stage> {
+        self.commit_text();
+        self.close_menus();
+        self.hud_press = None;
+        self.minimap_drag = false;
+        self.middle_pan = false;
+        let modifiers = self.modifiers;
+        self.set_modifiers(ModifiersState::empty());
+        self.interaction.set_space_held(false);
+        self.sync_ime();
+        Some(Stage {
+            window: self.window.take()?,
+            metal: self.metal.take()?,
+            modifiers,
+        })
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.board.cards.is_empty()
+    }
+
+    pub(crate) fn show_toast(&mut self, text: impl Into<String>) {
+        self.toast(text);
+    }
+
+    fn set_modifiers(&mut self, modifiers: ModifiersState) {
+        self.modifiers = modifiers;
+        let primary = self.primary_modifier();
+        self.interaction
+            .set_modifiers(modifiers.shift_key(), primary, modifiers.alt_key());
+    }
+
+    /// Finishes whatever text is being typed, in an artboard or on the board.
+    fn commit_text(&mut self) {
+        if self.manager.inline_editor().is_some() {
+            self.interaction.set_inline_editing(false);
+            let selected = self.interaction.selected_element.clone();
+            let active = self.interaction.active_artboard_id.clone();
+            self.execute(vec![AppCommand::CommitInlineTextEdit], selected, active);
+        }
+        self.commit_card_text();
     }
 
     // -- small helpers ------------------------------------------------------------------------
@@ -1813,6 +1877,7 @@ impl CanvasApp {
         match id {
             HUD_BOARDS => self.toggle_boards_menu(),
             HUD_BOARDS_MENU => {}
+            HUD_BOARDS_HOME => self.wants_home = true,
             HUD_BOARDS_REVEAL => self.reveal_board_folder(),
             HUD_BOARDS_COPY => self.copy_board_folder(),
             HUD_EXPORT_PDF => self.execute(vec![AppCommand::ExportPdf], None, None),
@@ -2062,6 +2127,10 @@ impl CanvasApp {
         let shift = self.modifiers.shift_key();
         let alt = self.modifiers.alt_key();
 
+        if pressed && primary && !shift && !alt && shortcut_key(&event) == "o" {
+            self.wants_home = true;
+            return;
+        }
         if self.text_editor().is_some() {
             if pressed {
                 self.on_editor_key(&event, primary, shift, alt);
@@ -2214,65 +2283,9 @@ impl CanvasApp {
                 self.execute(vec![AppCommand::CommitInlineTextEdit], selected, active);
                 return;
             }
-            Key::Named(NamedKey::Backspace) => {
-                self.edit_text(|e| {
-                    if e.selected_range().is_none() {
-                        if primary {
-                            e.move_home(true);
-                        } else if alt {
-                            e.move_word_left(true);
-                        }
-                    }
-                    if e.selected_range().is_some() {
-                        e.delete_selection();
-                    } else {
-                        e.backspace();
-                    }
-                });
-            }
-            Key::Named(NamedKey::Delete) => {
-                self.edit_text(|e| {
-                    if e.selected_range().is_none() {
-                        if primary {
-                            e.move_end(true);
-                        } else if alt {
-                            e.move_word_right(true);
-                        }
-                    }
-                    if e.selected_range().is_some() {
-                        e.delete_selection();
-                    } else {
-                        e.delete_forward();
-                    }
-                });
-            }
-            Key::Named(NamedKey::ArrowLeft) => {
-                self.edit_text(|e| {
-                    if primary {
-                        e.move_home(shift);
-                    } else if alt {
-                        e.move_word_left(shift);
-                    } else {
-                        e.move_left(shift);
-                    }
-                });
-            }
-            Key::Named(NamedKey::ArrowRight) => {
-                self.edit_text(|e| {
-                    if primary {
-                        e.move_end(shift);
-                    } else if alt {
-                        e.move_word_right(shift);
-                    } else {
-                        e.move_right(shift);
-                    }
-                });
-            }
-            Key::Named(NamedKey::ArrowUp | NamedKey::Home) => {
-                self.edit_text(|e| e.move_home(shift));
-            }
-            Key::Named(NamedKey::ArrowDown | NamedKey::End) => {
-                self.edit_text(|e| e.move_end(shift));
+            Key::Named(named) if text_keys::is_edit_key(*named) => {
+                let named = *named;
+                self.edit_text(|e| text_keys::edit(e, named, primary, shift, alt));
             }
             _ if primary => self.on_editor_shortcut_code(physical_key, shift),
             _ => {
@@ -2719,40 +2732,15 @@ impl CanvasApp {
         deadline
     }
 
-    /// Processes any queued local QA commands (`NAPKIN_QA_SOCK`), then renders a Metal frame so
-    /// the window reflects the new state before replying.
-    fn drain_qa(&mut self, event_loop: &dyn ActiveEventLoop) {
-        let mut pending = Vec::new();
-        if let Some(qa) = &self.qa {
-            while let Some(req) = qa.try_recv() {
-                pending.push(req);
-            }
-        }
-        if pending.is_empty() {
-            return;
-        }
-        self.drain_events();
-        for req in pending {
-            let reply = self.handle_qa_command(&req.payload);
-            let _ = req.reply.send(reply);
-            if self.qa_quit {
-                self.shutdown();
-                event_loop.exit();
-                return;
-            }
-        }
-    }
-
-    fn handle_qa_command(&mut self, cmd: &serde_json::Value) -> serde_json::Value {
+    pub(crate) fn handle_qa_command(&mut self, cmd: &serde_json::Value) -> serde_json::Value {
         let op = cmd.get("op").and_then(|v| v.as_str()).unwrap_or("");
+        self.drain_events();
         match op {
             "state" => {
-                self.drain_events();
                 self.redraw();
                 self.qa_state_json()
             }
             "redraw" => {
-                self.drain_events();
                 if self.manager.inline_preview_dirty() {
                     self.manager.refresh_inline_preview();
                 }
@@ -2881,6 +2869,10 @@ impl CanvasApp {
                     .unwrap_or(false);
                 let shift = cmd.get("shift").and_then(|v| v.as_bool()).unwrap_or(false);
                 let alt = cmd.get("alt").and_then(|v| v.as_bool()).unwrap_or(false);
+                if primary && !shift && !alt && key.eq_ignore_ascii_case("o") {
+                    self.wants_home = true;
+                    return serde_json::json!({ "ok": true });
+                }
                 let viewport = self.viewport();
                 self.dispatch(|i, board, history| {
                     i.on_shortcut(key, primary, shift, alt, board, viewport, history)
@@ -2974,10 +2966,6 @@ impl CanvasApp {
                 self.redraw();
                 self.qa_state_json()
             }
-            "quit" => {
-                self.qa_quit = true;
-                serde_json::json!({ "ok": true })
-            }
             other => serde_json::json!({ "ok": false, "error": format!("unknown op: {other}") }),
         }
     }
@@ -3027,6 +3015,8 @@ impl CanvasApp {
         });
         serde_json::json!({
             "ok": true,
+            "screen": "board",
+            "server": self.server_url,
             "window_id": window_id,
             "viewport": [vw, vh],
             "scale_factor": self.scale_factor(),
@@ -3063,7 +3053,7 @@ impl CanvasApp {
     }
 
     /// Commits pending text and stops the embedded server.
-    fn shutdown(&mut self) {
+    pub(crate) fn shutdown(&mut self) {
         if self.manager.inline_editor().is_some() {
             let mut queue = VecDeque::new();
             self.commit_inline(&mut queue);
@@ -3130,66 +3120,18 @@ fn spawn_event_bridge(
     });
 }
 
-impl ApplicationHandler for CanvasApp {
-    fn can_create_surfaces(&mut self, event_loop: &dyn ActiveEventLoop) {
-        if self.window.is_some() {
-            return;
-        }
-        let attributes = WindowAttributes::default()
-            .with_title(format!("Napkin Canvas — {}", self.board_name))
-            .with_surface_size(LogicalSize::new(WINDOW_SIZE.0, WINDOW_SIZE.1))
-            .with_resizable(true);
-        let window = match event_loop.create_window(attributes) {
-            Ok(window) => window,
-            Err(error) => {
-                self.fail(AppError::Window(error.to_string()));
-                event_loop.exit();
-                return;
-            }
-        };
-        let size = window.surface_size();
-        match MetalSurface::new(window.as_ref(), size.width, size.height) {
-            Ok(metal) => self.metal = Some(metal),
-            Err(error) => {
-                self.fail(error.into());
-                event_loop.exit();
-                return;
-            }
-        }
-        #[cfg(target_os = "macos")]
-        activate_macos_app(window.as_ref());
-        window.focus_window();
-        self.window = Some(window);
-        self.sync_manager();
-        let viewport = self.viewport();
-        self.interaction.fit_all(&self.board, viewport);
-        self.request_redraw();
-    }
-
-    fn destroy_surfaces(&mut self, _event_loop: &dyn ActiveEventLoop) {
-        self.metal = None;
-    }
-
-    fn proxy_wake_up(&mut self, event_loop: &dyn ActiveEventLoop) {
+impl CanvasApp {
+    /// Something finished on another thread: a painted artboard, a save, an agent's event.
+    pub(crate) fn on_wake(&mut self) {
         if self.raster_pool.has_results() {
             self.request_redraw();
         }
         self.sync_save_health();
         self.drain_events();
-        self.drain_qa(event_loop);
     }
 
-    fn window_event(
-        &mut self,
-        event_loop: &dyn ActiveEventLoop,
-        _window_id: WindowId,
-        event: WindowEvent,
-    ) {
+    pub(crate) fn on_window_event(&mut self, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => {
-                self.shutdown();
-                event_loop.exit();
-            }
             WindowEvent::SurfaceResized(size) => {
                 if let Some(metal) = &mut self.metal {
                     metal.resize(size.width, size.height);
@@ -3265,13 +3207,7 @@ impl ApplicationHandler for CanvasApp {
                 self.request_redraw();
             }
             WindowEvent::ModifiersChanged(modifiers) => {
-                self.modifiers = modifiers.state();
-                let primary = self.primary_modifier();
-                self.interaction.set_modifiers(
-                    self.modifiers.shift_key(),
-                    primary,
-                    self.modifiers.alt_key(),
-                );
+                self.set_modifiers(modifiers.state());
                 self.update_cursor();
             }
             WindowEvent::KeyboardInput { event, .. } => self.on_key(event),
@@ -3291,12 +3227,8 @@ impl ApplicationHandler for CanvasApp {
         }
     }
 
-    fn about_to_wait(&mut self, event_loop: &dyn ActiveEventLoop) {
-        self.drain_qa(event_loop);
-        if self.qa_quit {
-            return;
-        }
-        let now = Instant::now();
+    /// Asks for the frames that are due, and returns when the next one is.
+    pub(crate) fn before_wait(&mut self, now: Instant) -> Option<Instant> {
         if self.interaction.is_animating() {
             self.request_redraw();
         }
@@ -3307,10 +3239,7 @@ impl ApplicationHandler for CanvasApp {
         if let Some(deadline) = self.next_deadline(now) {
             self.next_tick = Some(self.next_tick.map_or(deadline, |t| t.min(deadline)));
         }
-        event_loop.set_control_flow(match self.next_tick {
-            Some(tick) => ControlFlow::WaitUntil(tick),
-            None => ControlFlow::Wait,
-        });
+        self.next_tick
     }
 }
 

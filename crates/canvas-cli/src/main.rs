@@ -57,7 +57,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Open a folder of artboards in the native canvas app (embeds the collaboration server)
+    /// Open the native app: on a folder of artboards, or on the home screen with your boards
     Open(OpenArgs),
     /// Run the headless collaboration server (HTTP + SSE) for agents
     Serve(ServeArgs),
@@ -81,11 +81,11 @@ enum Command {
 
 #[derive(Debug, Args)]
 struct OpenArgs {
-    /// Folder of .html artboards to open, or the name of a board on `napkin boards`
-    #[arg(default_value = ".")]
-    dir: PathBuf,
+    /// Folder of .html artboards to open (`.` for this one), or the name of a board on
+    /// `napkin boards` [default: the home screen, which lists your boards]
+    dir: Option<PathBuf>,
     /// Board (project) the folder's artboards are mirrored onto
-    #[arg(long, default_value = "default", value_parser = parse_project)]
+    #[arg(long, default_value = "default", value_parser = parse_project, requires = "dir")]
     project: String,
     /// Address the embedded server listens on
     #[arg(long, default_value = "127.0.0.1")]
@@ -94,23 +94,24 @@ struct OpenArgs {
     #[arg(long, default_value_t = canvas_server::DEFAULT_PORT)]
     port: u16,
     /// Board data (board.json, media, exports) [default: <DIR>/.canvas-data]
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, value_name = "PATH", requires = "dir")]
     data_dir: Option<PathBuf>,
     /// Light theme
     #[arg(long, conflicts_with = "dark")]
     light: bool,
-    /// Dark theme (the default)
+    /// Dark theme (the default for a board; the home screen follows the system)
     #[arg(long)]
     dark: bool,
 }
 
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 impl OpenArgs {
-    fn theme(&self) -> ThemeMode {
-        if self.light {
-            ThemeMode::Light
-        } else {
-            ThemeMode::Dark
+    /// The theme asked for, if one was.
+    fn theme(&self) -> Option<ThemeMode> {
+        match (self.light, self.dark) {
+            (true, _) => Some(ThemeMode::Light),
+            (_, true) => Some(ThemeMode::Dark),
+            _ => None,
         }
     }
 }
@@ -454,8 +455,30 @@ fn fail(message: impl Into<String>) -> Failure {
     Failure(message.into())
 }
 
+/// Whether `exe` is the program inside a macOS app (`Name.app/Contents/MacOS/napkin`).
+fn in_app_bundle(exe: &Path) -> bool {
+    let mut up = exe.ancestors().skip(1);
+    let mut is = |name: &str| up.next().and_then(Path::file_name) == Some(name.as_ref());
+    is("MacOS")
+        && is("Contents")
+        && up
+            .next()
+            .and_then(Path::extension)
+            .is_some_and(|ext| ext == "app")
+}
+
+/// The command line. Finder and the Dock start the app without arguments, and that means the
+/// home screen; typed in a terminal, a bare `napkin` prints the help.
+fn command_line(args: Vec<std::ffi::OsString>, exe: Option<&Path>) -> Vec<std::ffi::OsString> {
+    if args.len() <= 1 && exe.is_some_and(in_app_bundle) {
+        return vec!["napkin".into(), "open".into()];
+    }
+    args
+}
+
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let exe = std::env::current_exe().ok();
+    let cli = Cli::parse_from(command_line(std::env::args_os().collect(), exe.as_deref()));
     let result = match cli.command {
         Command::Open(args) => run_open(args),
         Command::Serve(args) => run_serve(args),
@@ -584,12 +607,21 @@ fn run_open(args: OpenArgs) -> CliResult {
     {
         init_tracing("warn,canvas_app=info,canvas_server=info", true);
         let mut args = args;
+        let theme = args.theme();
+        let Some(dir) = args.dir.take() else {
+            return canvas_app::run_home(canvas_app::HomeConfig {
+                host: args.host,
+                port: args.port,
+                theme,
+            })
+            .map_err(|e| fail(format!("the canvas app stopped: {e}")));
+        };
         // `napkin open deck` opens ./deck when there is one, else the board called deck.
-        let workspace = match existing_dir(&args.dir) {
+        let workspace = match existing_dir(&dir) {
             Ok(workspace) => workspace,
             Err(not_a_folder) => {
                 let known = BoardList::for_user().map_or_else(Vec::new, |list| list.records());
-                let Some(board) = board_named(&known, &args.dir)? else {
+                let Some(board) = board_named(&known, &dir)? else {
                     let Failure(reason) = not_a_folder;
                     return Err(fail(format!(
                         "{reason}\nIt is not the name of a board either. `napkin boards` lists yours."
@@ -618,14 +650,13 @@ fn run_open(args: OpenArgs) -> CliResult {
             args.host,
             args.port
         );
-        let theme = args.theme();
         canvas_app::run_app(canvas_app::AppConfig {
             workspace_dir: workspace,
             data_dir,
             project: args.project,
             host: args.host,
             port: args.port,
-            theme,
+            theme: theme.unwrap_or_default(),
         })
         .map_err(|e| fail(format!("the canvas app stopped: {e}")))
     }
@@ -2232,6 +2263,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_app_starts_on_the_home_screen_and_a_bare_command_prints_help() {
+        let bundled = Path::new("/Applications/Napkin Canvas.app/Contents/MacOS/napkin");
+        let plain = Path::new("/usr/local/bin/napkin");
+        assert!(in_app_bundle(bundled) && !in_app_bundle(plain));
+        assert!(!in_app_bundle(Path::new("/src/MacOS/napkin")));
+        assert!(!in_app_bundle(Path::new("napkin")));
+
+        let args = |list: &[&str]| list.iter().map(Into::into).collect::<Vec<_>>();
+        assert_eq!(
+            command_line(args(&["napkin"]), Some(bundled)),
+            args(&["napkin", "open"])
+        );
+        assert_eq!(
+            command_line(args(&["napkin"]), Some(plain)),
+            args(&["napkin"])
+        );
+        // The same program run by an agent or a terminal does what it is told.
+        let mcp = args(&["napkin", "mcp", "--agent", "Claude"]);
+        assert_eq!(command_line(mcp.clone(), Some(bundled)), mcp);
+    }
+
     fn listed(folder: &str, opens: u32) -> BoardRecord {
         BoardRecord {
             folder: PathBuf::from(folder),
@@ -2341,12 +2394,12 @@ mod tests {
         let Command::Open(args) = parse(&["open"]) else {
             panic!("expected open");
         };
-        assert_eq!(args.dir, PathBuf::from("."));
+        assert_eq!(args.dir, None, "no folder means the home screen");
         assert_eq!(args.project, "default");
         assert_eq!(args.host, "127.0.0.1");
         assert_eq!(args.port, 4318);
         assert_eq!(args.data_dir, None);
-        assert_eq!(args.theme(), ThemeMode::Dark);
+        assert_eq!(args.theme(), None);
 
         let Command::Open(args) = parse(&[
             "open",
@@ -2363,17 +2416,29 @@ mod tests {
         ]) else {
             panic!("expected open");
         };
-        assert_eq!(args.dir, PathBuf::from("examples/demo-deck"));
+        assert_eq!(args.dir, Some(PathBuf::from("examples/demo-deck")));
         assert_eq!(args.project, "demo");
         assert_eq!(args.host, "0.0.0.0");
         assert_eq!(args.port, 5000);
         assert_eq!(args.data_dir, Some(PathBuf::from("/tmp/data")));
-        assert_eq!(args.theme(), ThemeMode::Light);
+        assert_eq!(args.theme(), Some(ThemeMode::Light));
 
         let Command::Open(args) = parse(&["open", "--dark"]) else {
             panic!("expected open");
         };
-        assert_eq!(args.theme(), ThemeMode::Dark);
+        assert_eq!(args.theme(), Some(ThemeMode::Dark));
+
+        let Command::Open(args) = parse(&["open", "."]) else {
+            panic!("expected open");
+        };
+        assert_eq!(args.dir, Some(PathBuf::from(".")));
+        // The home screen has no project or data folder of its own.
+        for flag in ["--project", "--data-dir"] {
+            assert_eq!(
+                parse_err(&["open", flag, "x"]),
+                clap::error::ErrorKind::MissingRequiredArgument
+            );
+        }
 
         assert_eq!(
             parse_err(&["open", "--light", "--dark"]),

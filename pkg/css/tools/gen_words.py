@@ -16,7 +16,7 @@ clip scroll overlay collapse
 row row-reverse column column-reverse nowrap wrap wrap-reverse balance pretty stable
 flex-start flex-end self-start self-end space-between space-around space-evenly anchor-center legacy
 min-content max-content fit-content -webkit-fit-content -webkit-max-content -webkit-min-content -webkit-fill-available -moz-available
-content-box border-box padding-box margin-box fill-box stroke-box view-box no-clip border-area text -webkit-text
+content-box border-box padding-box margin-box fill-box stroke-box view-box half-border-box no-clip border-area text -webkit-text
 subgrid masonry auto-fill auto-fit dense span
 solid dashed dotted double groove ridge inset outset wavy
 thin medium thick
@@ -129,7 +129,7 @@ grid-row-start grid-column-start grid-row-end grid-column-end table-layout
 background-color background-image background-position-x background-position-y background-size background-repeat background-origin background-clip background-attachment background-blend-mode
 mask-image mask-position-x mask-position-y mask-size mask-repeat mask-origin mask-clip mask-mode mask-composite
 box-shadow outline-width outline-style outline-color outline-offset opacity mix-blend-mode isolation zoom
-filter backdrop-filter translate rotate scale transform transform-origin clip-path will-change contain content-visibility contain-intrinsic-width contain-intrinsic-height
+filter backdrop-filter translate rotate scale transform transform-origin clip-path border-shape will-change contain content-visibility contain-intrinsic-width contain-intrinsic-height
 text-decoration-line text-decoration-style text-decoration-color text-decoration-thickness text-decoration-inset
 unicode-bidi text-box-trim box-decoration-break
 object-fit object-position

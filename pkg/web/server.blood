@@ -18,16 +18,22 @@ pub struct Server {
     /// Holds the listening socket until [[web.Server.serve]] takes it.
     priv listener: std.sync.Channel<std.os.Fd>,
     priv config: Config,
+    /// The IP address bound.
+    priv ip: str,
     priv port: u16,
     priv stop: Stop,
 }
 
-priv fn socket_address(host: str, port: u16) -> Option<std.sys.SocketAddr> {
-    if lower(host) == "localhost" { return .Some(std.sys.SocketAddr.localhost(port)) }
+/// The addresses `host` stands for, the preferred one first. `localhost` is two, in the order
+/// macOS resolves it.
+priv fn socket_addresses(host: str, port: u16) -> Vec<(str, std.sys.SocketAddr)> {
+    if lower(host) == "localhost" {
+        return [("::1", std.sys.SocketAddr.localhost_v6(port)), ("127.0.0.1", std.sys.SocketAddr.localhost(port))]
+    }
     let bare: str = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
-    if (try std.sys.Ipv4Addr.parse(bare)) is .Ok(ip) { return .Some(std.sys.SocketAddr.v4(ip, port)) }
-    if (try std.sys.Ipv6Addr.parse(bare)) is .Ok(ip) { return .Some(std.sys.SocketAddr.v6(ip, port)) }
-    .None
+    if (try std.sys.Ipv4Addr.parse(bare)) is .Ok(ip) { return [("$ip", std.sys.SocketAddr.v4(ip, port))] }
+    if (try std.sys.Ipv6Addr.parse(bare)) is .Ok(ip) { return [("$ip", std.sys.SocketAddr.v6(ip, port))] }
+    []
 }
 
 /// Binds `config.host:config.port`. Refuses a non-loopback host without a token unless
@@ -37,29 +43,31 @@ pub fn Server.bind(config: Config) -> Server needs { std.sys.Net } fails { BindE
     if !is_loopback_host(settled.host) && settled.token.is_none() && !settled.allow_insecure_no_auth {
         fail BindError.Insecure { host: settled.host.clone() }
     }
-    let .Some(address) = socket_address(settled.host, settled.port) else {
-        fail BindError.BadHost { host: settled.host.clone() }
-    }
-    let listener: std.os.Fd = try {
-        std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 1024 })?
-    } catch {
-        e => fail BindError.Listen { host: settled.host.clone(), port: settled.port, source: e },
-    }
-    let port: u16 = std.sys.Net.local_port(listener) ?? settled.port
     let slot: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(1)
-    match move slot.try_send(move listener) {
-        .Ok(_) => {},
-        .Err(unsent) => close_unsent(move unsent),
+    let why: BindError = BindError.BadHost { host: settled.host.clone() }
+    for (ip, address) in socket_addresses(settled.host, settled.port) {
+        match move (try std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 1024 })) {
+            .Ok(listener) => {
+                let port: u16 = std.sys.Net.local_port(listener) ?? settled.port
+                match move slot.try_send(move listener) {
+                    .Ok(_) => {},
+                    .Err(unsent) => close_unsent(move unsent),
+                }
+                return Server { listener: slot, config: settled, ip: ip.clone(), port, stop: Stop.new() }
+            },
+            .Err(e) => why = BindError.Listen { host: settled.host.clone(), port: settled.port, source: e },
+        }
     }
-    Server { listener: slot, config: settled, port, stop: Stop.new() }
+    std.sync.Channel.close_drain(move slot) { move fd => std.sys.Net.close_quiet(move fd) }
+    fail why
 }
 
 /// The port actually bound.
 pub fn Server.port(s: Server) -> u16 { s.port }
 
-/// `http://host:port`.
+/// `http://ip:port`, with the address actually bound.
 pub fn Server.url(s: Server) -> str {
-    let host: str = if s.config.host.contains(":") && !s.config.host.starts_with("[") { "[${s.config.host}]" } else { s.config.host.clone() }
+    let host: str = if s.ip.contains(":") { "[${s.ip}]" } else { s.ip.clone() }
     "http://$host:${s.port}"
 }
 
@@ -68,7 +76,7 @@ pub fn Server.stop_handle(s: Server) -> Stop { s.stop.share() }
 
 /// Releases a server, served or not.
 pub fn Server.close(move s: Server) needs { std.sys.Net } {
-    let Server { listener, config: _, port: _, stop } = move s
+    let Server { listener, config: _, ip: _, port: _, stop } = move s
     std.sync.Channel.close_drain(move listener) { move fd => std.sys.Net.close_quiet(move fd) }
     stop.release()
 }
@@ -76,24 +84,29 @@ pub fn Server.close(move s: Server) needs { std.sys.Net } {
 /// Serves on the calling task until the stop handle is raised: then the listener is closed,
 /// idle connections are closed, long polls and streams see [[web.Exchange.live]] turn false,
 /// and requests still running after `shutdown_grace_ms` have their tasks cancelled. Returns
-/// once all have ended. To serve in the background, `fork { server.serve() }` (it borrows the
+/// once all have ended. When every place is taken, a new connection gets the place of the one that
+/// has gone longest without sending a whole request; those being answered are left alone, and
+/// if there are no others the answer is 503. To serve in the background, `fork { server.serve() }` (it borrows the
 /// server) and raise [[web.Server.stop_handle]] when done. A server serves once.
 pub fn Server.serve(s: Server)
 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, web.Handler } {
     let .Ok(listener) = s.listener.try_recv() else { return }
-    let .Some(doorway) = Conn.open(move listener) else { return }
+    let .Some(doorway) = Conn.open(move listener, .None) else { return }
     let waiting: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(0)
     let open: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
     let refused: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(64)
+    // How a new worker gets its seat: a fork cannot take one along.
+    let places: std.sync.Channel<Seat> = std.sync.Channel.new(0)
     scope {
         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let seats = Vec.new_linear<Seat>()
         let doorman = fork { turn_away(refused) }
         while !s.stop.is_stopped() && !std.tasks.scope_cancelled() {
             let _ = doorway.wait(false, 50)
             loop {
                 match move (try doorway.accept()) {
                     .Ok(fd) => {
-                        if open.load(std.sync.Ordering.SeqCst) >= s.config.max_connections {
+                        if !s.has_room(open, seats) {
                             // Past the doorman's queue, the connection is just dropped.
                             match move refused.try_send(move fd) {
                                 .Ok(_) => {},
@@ -104,7 +117,10 @@ needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, web.Handler }
                         let now: u64 = open.fetch_add(1, std.sync.Ordering.SeqCst) + 1
                         // A task per open connection, so none waits behind another.
                         if now > workers.len() && workers.len() < s.config.max_connections {
-                            workers.push_linear(fork { worker(waiting, open, s.config, s.stop) })
+                            let seat = Seat.new()
+                            seats.push_linear(seat.share())
+                            if move places.send(move seat) is .Err(unsent) { release_unsent(move unsent) }
+                            workers.push_linear(fork { worker(waiting, open, places, s.config, s.stop) })
                         }
                         match move waiting.send(move fd) {
                             .Ok(_) => {},
@@ -135,9 +151,31 @@ needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, web.Handler }
         } else {
             std.Vec.drain_with(move workers, { move t => std.tasks.Task.cancel(move t) })
         }
+        std.Vec.drain_with(move seats, { move seat => seat.release() })
     }
     std.sync.Channel.close_drain(move waiting) { move fd => std.sys.Net.close_quiet(move fd) }
     std.sync.Channel.close_drain(move refused) { move fd => std.sys.Net.close_quiet(move fd) }
+    std.sync.Channel.close_drain(move places) { move seat => seat.release() }
+}
+
+/// How long a new connection waits for one of the others to count as slow.
+priv const ROOM_WAIT_MS: u64 = 1500
+
+/// Whether one more connection can be served, after taking a place from another if need be.
+priv fn Server.has_room(s: Server, open: std.sync.Atomic<u64>, seats: Vec<Seat>) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
+    let give_up: u64 = std.sys.Clock.now() / 1000000 + ROOM_WAIT_MS
+    while open.load(std.sync.Ordering.SeqCst) >= s.config.max_connections {
+        let now: u64 = std.sys.Clock.now() / 1000000
+        match make_room(seats, now) {
+            .Made => { let _ = open.fetch_sub(1, std.sync.Ordering.SeqCst) },
+            .Full => return false,
+            .Soon => {
+                if now > give_up || s.stop.is_stopped() || std.tasks.scope_cancelled() { return false }
+                std.tasks.sleep(std.time.millis(5)) ?? ()
+            },
+        }
+    }
+    true
 }
 
 priv fn close_unsent(move unsent: std.sync.SendError<std.os.Fd>) needs { std.sys.Net } {
@@ -147,40 +185,53 @@ priv fn close_unsent(move unsent: std.sync.SendError<std.os.Fd>) needs { std.sys
     }
 }
 
+priv fn release_unsent(move unsent: std.sync.SendError<Seat>) {
+    match move unsent {
+        .Full { item } => item.release(),
+        .Closed { item } => item.release(),
+    }
+}
+
 /// Answers the connections over the limit. Their requests are read before closing, or the
 /// reset would take the reply with it.
 priv fn turn_away(refused: std.sync.Channel<std.os.Fd>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let reply: std.bytes.Bytes = std.bytes.Bytes.new()
     reply.push_bytes(std.bytes.of_str("HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"))
     while (try refused.recv()).ok() is .Some(fd) {
-        let .Some(conn) = Conn.open(move fd) else { continue }
+        let .Some(conn) = Conn.open(move fd, .None) else { continue }
         let _ = conn.write(reply, 100)
         conn.linger(100)
         conn.close()
     }
 }
 
-priv fn worker(waiting: std.sync.Channel<std.os.Fd>, open: std.sync.Atomic<u64>, config: Config, stop: Stop)
+priv fn worker(waiting: std.sync.Channel<std.os.Fd>, open: std.sync.Atomic<u64>, places: std.sync.Channel<Seat>, config: Config, stop: Stop)
 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, web.Handler } {
+    let .Ok(seat) = try places.recv() else { return }
     while (try waiting.recv()).ok() is .Some(fd) {
-        serve_connection(move fd, config, stop)
-        let _ = open.fetch_sub(1, std.sync.Ordering.SeqCst)
+        serve_connection(move fd, seat, config, stop)
+        // A place taken away was counted out by whoever took it.
+        if seat.leave() { let _ = open.fetch_sub(1, std.sync.Ordering.SeqCst) }
     }
+    seat.release()
 }
 
-priv fn serve_connection(move fd: std.os.Fd, config: Config, stop: Stop)
+priv fn serve_connection(move fd: std.os.Fd, seat: Seat, config: Config, stop: Stop)
 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, web.Handler } {
-    let .Some(conn) = Conn.open(move fd) else { return }
+    let .Some(conn) = Conn.open(move fd, .Some(seat.share())) else { return }
     let ex: Exchange = Exchange.open_on(move conn, stop.share(), config.write_timeout_ms)
     let patience: u64 = config.header_timeout_ms
+    let _ = ex.conn.enter(.Head)
     while ex.serve_one(config, patience) {
         patience = config.idle_timeout_ms
+        if !ex.conn.enter(.Idle) { break }
     }
     ex.end()
 }
 
 priv fn Exchange.end(move ex: Exchange) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    if ex.unread { ex.conn.linger(2000) }
+    // Answered already, so it can go when its place is needed.
+    if ex.unread && ex.conn.enter(.Idle) { ex.conn.linger(2000) }
     let Exchange { conn, stop, write_timeout_ms: _, cors: _, http11: _, head_only: _, keep_alive: _, answer: _, streaming: _, unread: _ } = move ex
     conn.close()
     stop.release()
@@ -203,6 +254,7 @@ needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
 /// Replies to a request that will not be handled, and gives up on the connection.
 priv fn Exchange.refuse(mut ex: Exchange, status: u16, why: str)
 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !ex.conn.enter(.Busy) { return }
     ex.keep_alive = false
     ex.unread = true
     let response: Response = if status == 413 { Response.text(413, TOO_LARGE) } else { Response.text(status, why) }
@@ -219,6 +271,8 @@ needs { std.sys.Net, std.sys.Poll, std.sys.Clock, web.Handler } {
     ex.answer = .None
     ex.streaming = false
     if !ex.await_request(patience_ms) { return false }
+    // A first request has been awaited since the connection was made.
+    if ex.conn.stage is .Idle && !ex.conn.enter(.Head) { return false }
 
     // The head, against one deadline however slowly it trickles in.
     let deadline: u64 = std.sys.Clock.now() + config.header_timeout_ms * 1000000
@@ -240,6 +294,7 @@ needs { std.sys.Net, std.sys.Poll, std.sys.Clock, web.Handler } {
         ex.refuse(431, "Request head too large")
         return false
     }
+    if !ex.conn.enter(.Busy) { return false }
     let parsed: Result<Request, Reject> = try parse_head(ex.conn.inbox.view_of(), 0, size)
     ex.conn.consume(size)
     match move parsed {
@@ -326,6 +381,7 @@ needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
 /// Reads the whole body into `body`; `.Some` says why it could not.
 priv fn Exchange.read_body(mut ex: Exchange, layout: Framing, limit: u64, config: Config, mut body: std.bytes.Bytes) -> Option<Reject>
 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = ex.conn.enter(.Body)
     let outcome: Result<(), Reject> = try {
         if layout.chunked {
             read_chunked(mut ex.conn, limit, config.body_timeout_ms, mut body)?
@@ -336,7 +392,7 @@ needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
         }
     }
     match move outcome {
-        .Ok(_) => .None,
+        .Ok(_) => if ex.conn.enter(.Busy) { .None } else { .Some(stalled()) },
         .Err(bad) => .Some(bad),
     }
 }

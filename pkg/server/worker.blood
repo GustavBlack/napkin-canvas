@@ -148,21 +148,32 @@ priv enum Job {
 /// The queues of the workers. Whoever holds one runs each worker with
 /// [[server.run_doc_worker]] and gives it back with [[server.DocWorkers.release]] when they have
 /// ended.
-pub struct DocWorkers { priv queues: Vec<std.sync.Channel<Job>> }
+pub struct DocWorkers {
+    priv queues: Vec<std.sync.Channel<Job>>
+    /// Once raised no job is begun, and an export ends at its next page.
+    priv halt: web.Stop
+}
 
 pub fn DocWorkers.new(count: u64) -> DocWorkers {
     let queues = Vec.new_linear<std.sync.Channel<Job>>()
     for _ in 0..std.num.max(count, 1) { queues.push_linear(std.sync.Channel.new(QUEUED_JOBS)) }
-    DocWorkers { queues }
+    DocWorkers { queues, halt: web.Stop.new() }
 }
 
 pub fn DocWorkers.count(w: DocWorkers) -> u64 { w.queues.len() }
 
-/// Ends every worker after the jobs already queued.
-pub fn DocWorkers.shutdown(w: DocWorkers) { for i in 0..w.queues.len() { w.queues[i].close() } }
+/// Makes the workers halt with whatever else `stop` ends.
+fn DocWorkers.halt_with(mut w: DocWorkers, move stop: web.Stop) { std.mem.replace(mut w.halt, move stop).release() }
+
+/// Ends every worker after the job it is doing. Those waiting for a queued one are told so.
+pub fn DocWorkers.shutdown(w: DocWorkers) {
+    w.halt.stop()
+    for i in 0..w.queues.len() { w.queues[i].close() }
+}
 
 pub fn DocWorkers.release(move w: DocWorkers) {
-    let DocWorkers { queues } = move w
+    let DocWorkers { queues, halt } = move w
+    halt.release()
     Vec.drain_with(move queues, { move q => std.sync.Channel.close_drain(move q, { move job => drop_job(move job) }) })
 }
 
@@ -190,29 +201,35 @@ pub fn DocWorkers.shard_index(w: DocWorkers, path: str) -> u64 needs { std.sys.F
 /// How often a request looks whether its caller is still there.
 priv const ASK_SLICE_NS: u64 = 250_000_000
 
+/// How long the outcome of a patch is still waited for once nobody else would: it may be writing.
+priv const PATCH_GRACE_NS: u64 = 1_000_000_000
+
 /// Sends `work` to worker `shard` and waits for the answer. When `live` turns false the job is
-/// skipped if it has not begun, and this fails with an error nobody will read.
+/// skipped if it has not begun, and this fails: the caller has gone or the server is stopping.
 priv fn DocWorkers.ask(w: DocWorkers, shard: u64, move work: Work, live: () -> bool) -> Outcome fails { ServerError } {
     let answer: std.sync.Channel<Outcome> = std.sync.Channel.new(1)
     defer std.sync.Channel.release(move answer)
     let gone = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move gone)
+    let writes = work is .Patch { .. }
     let job = Job.Asked { work: move work, reply: Reply { to: answer.sink(), gone: gone.share() } }
     if move w.queues[shard].send(move job) is .Err(unsent) {
         drop_unsent(move unsent)
         fail stopped()
     }
+    let patience = ASK_SLICE_NS
     loop {
-        match move answer.recv_timeout(ASK_SLICE_NS) {
+        match move answer.recv_timeout(patience) {
             .Ok(outcome) => {
                 if outcome is .Failed(why) { fail why.clone() }
                 return move outcome
             }
             .Err(why) => {
-                if why is .Closed { fail stopped() }
+                if why is .Closed || gone.is_cancelled() { fail stopped() }
                 if !live() {
                     gone.cancel()
-                    fail stopped()
+                    if !writes { fail stopped() }
+                    patience = PATCH_GRACE_NS
                 }
             }
         }

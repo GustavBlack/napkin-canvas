@@ -1,0 +1,438 @@
+/// Paint order (CSS 2 appendix E, and what flexbox, grid and compositing add to it) as a flat list of
+/// steps. Drawing and hit testing both walk this list.
+namespace paint
+
+@derive(Copy, Eq, Show)
+priv enum Op {
+    /// The overflow clip of a box, until its `ClipOut`.
+    ClipIn
+    ClipOut
+    /// Transform and effects of a stacking context, until its `GroupOut`.
+    GroupIn
+    GroupOut
+    /// Shadows, backgrounds and borders.
+    Decor
+    /// The collapsed borders of a table.
+    Rules
+    /// The lines of a box.
+    Lines
+    /// An image, `<svg>` or form control.
+    Inside
+    Outline
+}
+
+@derive(Copy, Show)
+priv struct Step {
+    op: Op
+    id: u32
+    /// `Lines`: the inline box whose part of the text this is, or `NONE` for what is left after all
+    /// such parts. `GroupIn`: the index of its `GroupOut`.
+    more: u32 = layout.NONE
+}
+
+priv struct Plan {
+    steps: Vec<Step> = []
+    /// By box: the nearest box whose overflow clips it, following containing blocks.
+    clip: Vec<u32> = []
+    /// By box: an inline box painted apart from the text around it.
+    apart: Vec<bool> = []
+    /// By box: a stacking context with a blended child, which must not blend with what is outside.
+    blends: Vec<bool> = []
+    /// Steps for boxes with nothing to show too.
+    all: bool
+    /// Some box escapes the overflow clip of an ancestor.
+    escapes: bool = false
+}
+
+@derive(Copy)
+priv struct Item {
+    z: i32
+    at: u32
+    id: u32
+}
+
+priv fn style_of(s: css.Styles, b: layout.Box) -> view css.Style from s { s.all[b.style.to_u64()] }
+
+priv fn is_positioned(s: css.Styles, b: layout.Box) -> bool {
+    !b.anonymous && style_of(s, b).position != .Static
+}
+
+priv fn in_flex_or_grid(l: layout.Layout, b: layout.Box) -> bool {
+    if b.parent == layout.NONE { return false }
+    let k = l.boxes[b.parent.to_u64()].kind
+    k == .Flex || k == .Grid
+}
+
+/// Effects that need the box and all it holds as one group. Transforms are apart.
+priv fn has_effects(st: css.Style) -> bool {
+    st.opacity < 1.0 || st.blend != .Normal || !st.filters.is_empty() || !st.backdrop.is_empty() || has_mask(st)
+        || !(st.clip_path is .None)
+}
+priv fn has_mask(st: css.Style) -> bool {
+    for m in st.masks {
+        if !(m.image is .None) { return true }
+    }
+    false
+}
+
+priv fn is_context(s: css.Styles, l: layout.Layout, id: u32) -> bool {
+    if id == 0 { return true }
+    let b = l.boxes[id.to_u64()]
+    if b.anonymous { return false }
+    let st = style_of(s, b)
+    if st.position == .Fixed || st.position == .Sticky { return true }
+    if st.z.is_some() && (st.position != .Static || in_flex_or_grid(l, b)) { return true }
+    if !st.transforms.is_empty() && b.kind != .Inline { return true }
+    st.isolate || has_effects(st)
+}
+
+/// Whether a box is painted as an item of its stacking context and not with the flow around it.
+priv fn is_item(s: css.Styles, l: layout.Layout, id: u32) -> bool {
+    is_positioned(s, l.boxes[id.to_u64()]) || is_context(s, l, id)
+}
+
+priv fn is_float(s: css.Styles, l: layout.Layout, b: layout.Box) -> bool {
+    !b.anonymous && style_of(s, b).float != .None && !in_flex_or_grid(l, b)
+}
+
+/// Inline-blocks, and flex and grid items: painted in one go with the inline content.
+priv fn is_atomic(l: layout.Layout, b: layout.Box) -> bool {
+    if b.parent == layout.NONE || b.kind == .Inline || b.kind == .Marker { return false }
+    match l.boxes[b.parent.to_u64()].kind {
+        .Flex | .Grid | .Inline | .Lines => true
+        _ => false
+    }
+}
+
+/// The axes in which a box clips what is inside it. The root's overflow, or `<body>`'s when the root
+/// has none, belongs to the viewport.
+priv fn clip_axes(s: css.Styles, l: layout.Layout, id: u32) -> (bool, bool) {
+    let b = l.boxes[id.to_u64()]
+    if b.anonymous || id == 0 { return (false, false) }
+    let st = style_of(s, b)
+    let x = st.overflow_x != .Visible
+    let y = st.overflow_y != .Visible
+    if !(x || y) { return (false, false) }
+    match b.kind {
+        .Inline | .TableRow | .Marker => return (false, false)
+        _ => {}
+    }
+    if b.parent == 0 && is_body(s, l, id) {
+        let root = style_of(s, l.boxes[0])
+        if root.overflow_x == .Visible && root.overflow_y == .Visible { return (false, false) }
+    }
+    (x, y)
+}
+
+/// The first in-flow block child of the root: without a tree at hand (`hit`), that is `<body>`.
+priv fn is_body(s: css.Styles, l: layout.Layout, id: u32) -> bool {
+    for k in l.boxes[0].children {
+        let b = l.boxes[k.to_u64()]
+        if b.anonymous || b.pseudo != .None { continue }
+        return k == id
+    }
+    false
+}
+
+priv fn clips(s: css.Styles, l: layout.Layout, id: u32) -> bool {
+    let (x, y) = clip_axes(s, l, id)
+    x || y
+}
+
+/// Children in the order they are painted: `order` counts in flex and grid containers.
+priv fn kids(s: css.Styles, l: layout.Layout, id: u32) -> Vec<u32> {
+    let b = l.boxes[id.to_u64()]
+    let out = b.children.clone()
+    if b.kind != .Flex && b.kind != .Grid { return out }
+    let sorted = true
+    for k in out {
+        let kid = l.boxes[k.to_u64()]
+        if !kid.anonymous && style_of(s, kid).order != 0 { sorted = false }
+    }
+    if sorted { return out }
+    let items: Vec<Item> = []
+    for i in 0..out.len() {
+        let kid = l.boxes[out[i].to_u64()]
+        items.push(Item { z: if kid.anonymous { 0 } else { style_of(s, kid).order }, at: i.to_u32(), id: out[i] })
+    }
+    sort_items(mut items)
+    items.map { i => i.id }
+}
+
+priv fn sort_items(mut items: Vec<Item>) {
+    items.sort_by { a, b => if a.z == b.z { a.at.cmp(b.at) } else { a.z.cmp(b.z) } }
+}
+
+/// `all` keeps boxes that have nothing to draw, for hit testing and links.
+priv fn plan(s: css.Styles, l: layout.Layout, all: bool) -> Plan {
+    let n = l.boxes.len()
+    let p = Plan { all }
+    if n == 0 { return p }
+    p.steps.reserve(n * 2)
+    p.clip = Vec.filled(n, layout.NONE)
+    p.apart = Vec.filled(n, false)
+    p.blends = Vec.filled(n, false)
+    survey(s, l, mut p, 0, layout.NONE, 0)
+    context(s, l, mut p, 0, layout.NONE)
+    p
+}
+
+priv fn survey(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32, around: u32, holder: u32) {
+    let b = l.boxes[id.to_u64()]
+    let clip = around
+    if is_positioned(s, b) {
+        let pos = style_of(s, b).position
+        if pos == .Absolute || pos == .Fixed {
+            clip = if b.container == layout.NONE {
+                layout.NONE
+            } else if clips(s, l, b.container) {
+                b.container
+            } else {
+                p.clip[b.container.to_u64()]
+            }
+            if clip != around { p.escapes = true }
+        }
+    }
+    p.clip[id.to_u64()] = clip
+    if b.kind == .Inline && is_item(s, l, id) { p.apart[id.to_u64()] = true }
+    let inner = if clips(s, l, id) { id } else { clip }
+    if id != 0 && !b.anonymous && style_of(s, b).blend != .Normal { p.blends[holder.to_u64()] = true }
+    let next = if is_context(s, l, id) { id } else { holder }
+    for k in b.children { survey(s, l, mut p, k, inner, next) }
+}
+
+priv fn emit(mut p: Plan, step: Step) {
+    if !p.steps.is_empty() {
+        let last = p.steps[p.steps.len() - 1]
+        // Reopening the clip just closed, or closing one that held nothing.
+        let undone = (step.op == .ClipIn && last.op == .ClipOut) || (step.op == .ClipOut && last.op == .ClipIn)
+        if undone && last.id == step.id {
+            p.steps.truncate(p.steps.len() - 1)
+            return
+        }
+    }
+    p.steps.push(step)
+}
+
+/// Clips from just inside `outer` down to `inner`. `close_clips` takes the same two.
+priv fn open_clips(mut p: Plan, inner: u32, outer: u32) {
+    if inner == layout.NONE || inner == outer { return }
+    open_clips(mut p, p.clip[inner.to_u64()], outer)
+    emit(mut p, Step { op: .ClipIn, id: inner })
+}
+priv fn close_clips(mut p: Plan, inner: u32, outer: u32) {
+    let c = inner
+    while c != layout.NONE && c != outer {
+        emit(mut p, Step { op: .ClipOut, id: c })
+        c = p.clip[c.to_u64()]
+    }
+}
+
+priv fn is_within(p: Plan, inner: u32, outer: u32) -> bool {
+    if outer == layout.NONE { return true }
+    let c = inner
+    while c != layout.NONE {
+        if c == outer { return true }
+        c = p.clip[c.to_u64()]
+    }
+    false
+}
+
+/// The innermost clip that everything in a stacking context is under.
+priv fn shared_clip(s: css.Styles, l: layout.Layout, p: Plan, id: u32) -> u32 {
+    let own = p.clip[id.to_u64()]
+    if !p.escapes { return own }
+    let b = l.boxes[id.to_u64()]
+    if !b.anonymous && !style_of(s, b).transforms.is_empty() { return own }
+    widen_clip(l, p, id, own)
+}
+priv fn widen_clip(l: layout.Layout, p: Plan, id: u32, clip: u32) -> u32 {
+    let c = clip
+    for k in l.boxes[id.to_u64()].children {
+        while c != layout.NONE && !is_within(p, p.clip[k.to_u64()], c) { c = p.clip[c.to_u64()] }
+        c = widen_clip(l, p, k, c)
+    }
+    c
+}
+
+/// Everything in the stacking context of `id`, drawn while the clips up to `outer` are on.
+priv fn context(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32, outer: u32) {
+    let shared = shared_clip(s, l, p, id)
+    let own = p.clip[id.to_u64()]
+    open_clips(mut p, shared, outer)
+    let b = l.boxes[id.to_u64()]
+    let grouped = !b.anonymous && {
+        let st = style_of(s, b)
+        !st.transforms.is_empty() || has_effects(st) || (p.blends[id.to_u64()] && !is_solid(s, l, id))
+    }
+    let at = p.steps.len()
+    if grouped { p.steps.push(Step { op: .GroupIn, id }) }
+
+    let items: Vec<Item> = []
+    collect(s, l, id, mut items)
+    sort_items(mut items)
+
+    let inner = if clips(s, l, id) { id } else { own }
+    open_clips(mut p, own, shared)
+    decor(s, l, mut p, id)
+    close_clips(mut p, own, shared)
+    let next: u64 = 0
+    while next < items.len() && items[next].z < 0 {
+        item(s, l, mut p, items[next].id, shared)
+        next += 1
+    }
+    open_clips(mut p, inner, shared)
+    flow(s, l, mut p, id)
+    close_clips(mut p, inner, shared)
+    open_clips(mut p, own, shared)
+    outline(s, l, mut p, id)
+    close_clips(mut p, own, shared)
+    while next < items.len() {
+        item(s, l, mut p, items[next].id, shared)
+        next += 1
+    }
+
+    if grouped {
+        p.steps[at].more = p.steps.len().to_u32()
+        p.steps.push(Step { op: .GroupOut, id })
+    }
+    close_clips(mut p, shared, outer)
+}
+
+/// The root over an opaque page needs no layer of its own to blend in.
+priv fn is_solid(s: css.Styles, l: layout.Layout, id: u32) -> bool {
+    if id != 0 { return false }
+    if style_of(s, l.boxes[0]).background.a >= 1.0 { return true }
+    for k in l.boxes[0].children {
+        if is_body(s, l, k) { return !has_background(style_of(s, l.boxes[0])) && style_of(s, l.boxes[k.to_u64()]).background.a >= 1.0 }
+    }
+    false
+}
+
+/// The boxes a stacking context paints by `z-index`, in tree order.
+priv fn collect(s: css.Styles, l: layout.Layout, id: u32, mut out: Vec<Item>) {
+    for k in kids(s, l, id) {
+        if is_item(s, l, k) {
+            let own = is_context(s, l, k)
+            let z = if own { style_of(s, l.boxes[k.to_u64()]).z ?? 0 } else { 0 }
+            let counts = is_positioned(s, l.boxes[k.to_u64()]) || in_flex_or_grid(l, l.boxes[k.to_u64()])
+            out.push(Item { z: if counts { z } else { 0 }, at: out.len().to_u32(), id: k })
+            if own { continue }
+        }
+        collect(s, l, k, mut out)
+    }
+}
+
+priv fn item(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32, outer: u32) {
+    if is_context(s, l, id) {
+        context(s, l, mut p, id, outer)
+        return
+    }
+    let clip = p.clip[id.to_u64()]
+    open_clips(mut p, clip, outer)
+    atom(s, l, mut p, id)
+    close_clips(mut p, clip, outer)
+}
+
+/// A box and its flow in one go, as if it were a stacking context.
+priv fn atom(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32) {
+    decor(s, l, mut p, id)
+    let cut = clips(s, l, id)
+    if cut { emit(mut p, Step { op: .ClipIn, id }) }
+    flow(s, l, mut p, id)
+    if cut { emit(mut p, Step { op: .ClipOut, id }) }
+    outline(s, l, mut p, id)
+}
+
+priv fn flow(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32) {
+    if l.boxes[id.to_u64()].kind != .Inline {
+        walk(s, l, mut p, id, .Blocks)
+        rules(s, l, mut p, id)
+        walk(s, l, mut p, id, .Floats)
+    }
+    front(s, l, mut p, id)
+    walk(s, l, mut p, id, .Front)
+    walk(s, l, mut p, id, .Outlines)
+}
+
+@derive(Copy, Eq)
+priv enum Phase { Blocks, Floats, Front, Outlines }
+
+priv fn walk(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32, phase: Phase) {
+    for k in kids(s, l, id) {
+        if is_item(s, l, k) { continue }
+        let b = l.boxes[k.to_u64()]
+        if is_float(s, l, b) {
+            if phase == .Floats { atom(s, l, mut p, k) }
+            continue
+        }
+        if is_atomic(l, b) {
+            if phase == .Front { atom(s, l, mut p, k) }
+            continue
+        }
+        if phase == .Blocks { decor(s, l, mut p, k) }
+        let cut = clips(s, l, k)
+        if cut { emit(mut p, Step { op: .ClipIn, id: k }) }
+        if phase == .Front { front(s, l, mut p, k) }
+        walk(s, l, mut p, k, phase)
+        if phase == .Blocks { rules(s, l, mut p, k) }
+        if cut { emit(mut p, Step { op: .ClipOut, id: k }) }
+        if phase == .Outlines { outline(s, l, mut p, k) }
+    }
+}
+
+priv fn rules(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32) {
+    let b = l.boxes[id.to_u64()]
+    if b.kind == .Table && is_collapsed(s, b) { emit(mut p, Step { op: .Rules, id }) }
+}
+
+/// Text, images and controls directly in a box.
+priv fn front(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32) {
+    let b = l.boxes[id.to_u64()]
+    if b.kind == .Inline {
+        if p.apart[id.to_u64()] {
+            let host = lines_of(l, id)
+            if host != layout.NONE { emit(mut p, Step { op: .Lines, id: host, more: id }) }
+        }
+        return
+    }
+    if b.text != layout.NONE { emit(mut p, Step { op: .Lines, id }) }
+    if b.kind == .Replaced || (b.kind == .Marker && b.text == layout.NONE) { emit(mut p, Step { op: .Inside, id }) }
+}
+
+/// The box that holds the lines an inline box is on.
+priv fn lines_of(l: layout.Layout, id: u32) -> u32 {
+    let at = l.boxes[id.to_u64()].parent
+    while at != layout.NONE {
+        let b = l.boxes[at.to_u64()]
+        if b.text != layout.NONE { return at }
+        at = b.parent
+    }
+    layout.NONE
+}
+
+priv fn decor(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32) {
+    let b = l.boxes[id.to_u64()]
+    if b.kind == .Inline || b.kind == .Marker { return }
+    if p.all || id == 0 {
+        emit(mut p, Step { op: .Decor, id })
+        return
+    }
+    if b.anonymous { return }
+    let st = style_of(s, b)
+    if st.text.visibility != .Visible { return }
+    let w = b.border_w
+    if st.background.a > 0.0 || !st.backgrounds.is_empty() || !st.shadows.is_empty() || w[0] > 0.0 || w[1] > 0.0
+        || w[2] > 0.0 || w[3] > 0.0 {
+        emit(mut p, Step { op: .Decor, id })
+    }
+}
+
+priv fn outline(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32) {
+    let b = l.boxes[id.to_u64()]
+    if b.anonymous || b.kind == .Marker { return }
+    let st = style_of(s, b)
+    if st.outline.width > 0.0 && st.outline.color.a > 0.0 && st.text.visibility == .Visible {
+        emit(mut p, Step { op: .Outline, id })
+    }
+}

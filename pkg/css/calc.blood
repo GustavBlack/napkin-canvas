@@ -1,0 +1,697 @@
+namespace css
+
+// Numbers, lengths, percentages and angles, with the math functions of CSS Values 4.
+
+/// Postfix math on specified values.
+@derive(Copy)
+priv enum XOp {
+    Num(f32)
+    Px(f32)
+    Pct(f32)
+    Dim { v: f32, u: W }
+    Add
+    Sub
+    Mul
+    Div
+    Min(u32)
+    Max(u32)
+    /// low, value, high
+    Clamp
+    Hypot(u32)
+    /// value and step, with a rounding strategy
+    Round(W)
+    /// One or two operands, by name.
+    Call(W)
+}
+
+/// What a calculation comes to. Angles count as `Num` of degrees with `Deg`, times and
+/// resolutions are only told apart.
+@derive(Copy, Eq, Show)
+priv enum CT {
+    Num
+    Len
+    Pct
+    LenPct
+    Deg
+    Time
+    Res
+}
+
+/// px of an absolute or viewport unit, `.None` for one that depends on fonts.
+priv fn unit_scale(d: Db, u: W) -> Option<f32> {
+    let w = d.env.width / 100.0
+    let h = d.env.height / 100.0
+    match u {
+        .Px => .Some(1.0)
+        .In => .Some(96.0)
+        .Cm => .Some(96.0 / 2.54)
+        .Mm => .Some(96.0 / 25.4)
+        .Q => .Some(96.0 / 101.6)
+        .Pt => .Some(96.0 / 72.0)
+        .Pc => .Some(16.0)
+        .Vw | .Svw | .Lvw | .Dvw | .Vi | .Svi | .Lvi | .Dvi => .Some(w)
+        .Vh | .Svh | .Lvh | .Dvh | .Vb | .Svb | .Lvb | .Dvb => .Some(h)
+        .Vmin | .Svmin | .Lvmin | .Dvmin => .Some(std.f32.min(w, h))
+        .Vmax | .Svmax | .Lvmax | .Dvmax => .Some(std.f32.max(w, h))
+        _ => .None
+    }
+}
+/// Units that depend on the element: its font, or its query container.
+priv fn is_own_unit(mut d: Db, u: W) -> bool {
+    if u is .Cqw | .Cqh | .Cqi | .Cqb | .Cqmin | .Cqmax {
+        d.any_cq = true
+        return true
+    }
+    u is .Em | .Rem | .Ex | .Ch | .Cap | .Ic | .Lh | .Rlh | .Rex | .Rch | .Rcap | .Ric
+}
+priv fn deg_of(v: f32, u: W) -> Option<f32> {
+    match u {
+        .Deg => .Some(v)
+        .Grad => .Some(v * 0.9)
+        .Rad => .Some((v.to_f64() * 180.0 / std.f64.PI).to_f32())
+        .Turn => .Some(v * 360.0)
+        _ => .None
+    }
+}
+
+priv fn is_math(w: W) -> bool {
+    w is .Calc | .WebkitCalc | .Min | .Max | .Clamp | .Round | .Mod | .Rem | .Sin | .Cos | .Tan | .Asin | .Acos | .Atan | .Atan2 | .Pow | .Sqrt | .Hypot | .Log | .Exp | .Abs | .Sign
+}
+
+/// Pushes the program of the math function at the cursor.
+priv fn math_fn(mut d: Db, mut out: Vec<XOp>, depth: u32) -> CT fails { Bad } {
+    let f = fn_here(d)
+    let w = enter(mut d)
+    let ty = math_args(mut d, f, mut out, depth) catch {
+        Bad {} => {
+            leave(mut d, w)
+            fail Bad {}
+        }
+    }
+    close(mut d, w)?
+    ty
+}
+
+/// The type two terms have together.
+priv fn joined(a: CT, b: CT) -> CT fails { Bad } {
+    if a == b {
+        return a
+    }
+    if (a is .Len | .Pct | .LenPct) && (b is .Len | .Pct | .LenPct) {
+        return .LenPct
+    }
+    fail Bad {}
+}
+
+priv fn math_args(mut d: Db, f: W, mut out: Vec<XOp>, depth: u32) -> CT fails { Bad } {
+    if depth > 32 {
+        fail Bad {}
+    }
+    match f {
+        .Calc | .WebkitCalc => sum(mut d, mut out, depth)?
+        .Min | .Max | .Hypot => {
+            let ty = sum(mut d, mut out, depth)?
+            let n: u32 = 1
+            while eat_comma(mut d) {
+                let more = sum(mut d, mut out, depth)?
+                ty = joined(ty, more)?
+                n += 1
+            }
+            out.push(if f == .Min { .Min(n) } else if f == .Max { .Max(n) } else { .Hypot(n) })
+            ty
+        }
+        .Clamp => {
+            let open_low = eat_kw(mut d, .None)
+            if open_low {
+                out.push(.Num(std.f32.NEG_INFINITY))
+            }
+            let ty: Option<CT> = if open_low { .None } else { .Some(sum(mut d, mut out, depth)?) }
+            need_comma(mut d)?
+            let mid = sum(mut d, mut out, depth)?
+            let all = if ty is .Some(t) { joined(t, mid)? } else { mid }
+            need_comma(mut d)?
+            if eat_kw(mut d, .None) {
+                out.push(.Num(std.f32.INFINITY))
+            } else {
+                let hi = sum(mut d, mut out, depth)?
+                all = joined(all, hi)?
+            }
+            out.push(.Clamp)
+            all
+        }
+        .Round => {
+            let how: W = .Nearest
+            if kw_here(d) is .Nearest | .Up | .Down | .ToZero {
+                how = take_kw(mut d)
+                need_comma(mut d)?
+            }
+            let a = sum(mut d, mut out, depth)?
+            if eat_comma(mut d) {
+                let b = sum(mut d, mut out, depth)?
+                a = joined(a, b)?
+            } else {
+                if a != .Num {
+                    fail Bad {}
+                }
+                out.push(.Num(1.0))
+            }
+            out.push(.Round(how))
+            a
+        }
+        .Mod | .Rem | .Atan2 => {
+            let a = sum(mut d, mut out, depth)?
+            need_comma(mut d)?
+            let b = sum(mut d, mut out, depth)?
+            let ty = joined(a, b)?
+            out.push(.Call(f))
+            if f == .Atan2 { .Deg } else { ty }
+        }
+        .Pow => {
+            let a = sum(mut d, mut out, depth)?
+            need_comma(mut d)?
+            let b = sum(mut d, mut out, depth)?
+            if a != .Num || b != .Num {
+                fail Bad {}
+            }
+            out.push(.Call(f))
+            .Num
+        }
+        .Log => {
+            if sum(mut d, mut out, depth)? != .Num {
+                fail Bad {}
+            }
+            if eat_comma(mut d) {
+                if sum(mut d, mut out, depth)? != .Num {
+                    fail Bad {}
+                }
+            } else {
+                out.push(.Num(2.7182818))
+            }
+            out.push(.Call(f))
+            .Num
+        }
+        .Sin | .Cos | .Tan => {
+            let a = sum(mut d, mut out, depth)?
+            if a == .Num {
+                out.push(.Num(57.29578))
+                out.push(.Mul)
+            } else if a != .Deg {
+                fail Bad {}
+            }
+            out.push(.Call(f))
+            .Num
+        }
+        .Asin | .Acos | .Atan | .Sqrt | .Exp => {
+            if sum(mut d, mut out, depth)? != .Num {
+                fail Bad {}
+            }
+            out.push(.Call(f))
+            if f is .Sqrt | .Exp { .Num } else { .Deg }
+        }
+        .Abs => {
+            let a = sum(mut d, mut out, depth)?
+            out.push(.Call(f))
+            a
+        }
+        .Sign => {
+            let _ = sum(mut d, mut out, depth)?
+            out.push(.Call(f))
+            .Num
+        }
+        _ => fail Bad {}
+    }
+}
+
+priv fn sum(mut d: Db, mut out: Vec<XOp>, depth: u32) -> CT fails { Bad } {
+    let ty = product(mut d, mut out, depth)?
+    loop {
+        let t = peek(d)
+        if !(is_delim(t, '+') || is_delim(t, '-')) {
+            break ty
+        }
+        // `1px+2px` and `1px +2px` are not sums.
+        if (t.flags & F_SPACE) == 0 || (peek_at(d, 1).flags & F_SPACE) == 0 {
+            fail Bad {}
+        }
+        d.at += 1
+        let b = product(mut d, mut out, depth)?
+        ty = joined(ty, b)?
+        out.push(if t.ch == '+' { .Add } else { .Sub })
+    }
+}
+
+priv fn product(mut d: Db, mut out: Vec<XOp>, depth: u32) -> CT fails { Bad } {
+    let ty = term(mut d, mut out, depth)?
+    loop {
+        if eat_delim(mut d, '*') {
+            let b = term(mut d, mut out, depth)?
+            if ty == .Num {
+                ty = b
+            } else if b != .Num {
+                fail Bad {}
+            }
+            out.push(.Mul)
+        } else if eat_delim(mut d, '/') {
+            let b = term(mut d, mut out, depth)?
+            if b == ty && ty != .LenPct {
+                ty = .Num
+            } else if b != .Num {
+                fail Bad {}
+            }
+            out.push(.Div)
+        } else {
+            break ty
+        }
+    }
+}
+
+priv fn term(mut d: Db, mut out: Vec<XOp>, depth: u32) -> CT fails { Bad } {
+    let t = peek(d)
+    match t.kind {
+        .Number => {
+            d.at += 1
+            out.push(.Num(t.num))
+            .Num
+        }
+        .Percent => {
+            d.at += 1
+            out.push(.Pct(t.num))
+            .Pct
+        }
+        .Dimension => {
+            d.at += 1
+            if unit_scale(d, t.word) is .Some(k) {
+                out.push(.Px(t.num * k))
+                return .Len
+            }
+            if is_own_unit(mut d, t.word) {
+                out.push(.Dim { v: t.num, u: t.word })
+                return .Len
+            }
+            if deg_of(t.num, t.word) is .Some(v) {
+                out.push(.Num(v))
+                return .Deg
+            }
+            match t.word {
+                .S => {
+                    out.push(.Num(t.num))
+                    .Time
+                }
+                .Ms => {
+                    out.push(.Num(t.num / 1000.0))
+                    .Time
+                }
+                .Dppx | .X => {
+                    out.push(.Num(t.num))
+                    .Res
+                }
+                .Dpi => {
+                    out.push(.Num(t.num / 96.0))
+                    .Res
+                }
+                .Dpcm => {
+                    out.push(.Num(t.num * 2.54 / 96.0))
+                    .Res
+                }
+                _ => fail Bad {}
+            }
+        }
+        .Ident => {
+            d.at += 1
+            // Channel names of a relative colour.
+            if channel(d, t.word) is .Some(v) {
+                out.push(.Num(v))
+                return .Num
+            }
+            out.push(match t.word {
+                .E => .Num(2.7182818)
+                .Pi => .Num(3.1415927)
+                .Infinity => .Num(std.f32.INFINITY)
+                .NegInfinity => .Num(std.f32.NEG_INFINITY)
+                .Nan => .Num(std.f32.NAN)
+                _ => fail Bad {}
+            })
+            .Num
+        }
+        .Open => {
+            if t.ch != '(' {
+                fail Bad {}
+            }
+            let w = enter(mut d)
+            let ty = sum(mut d, mut out, depth + 1) catch {
+                Bad {} => {
+                    leave(mut d, w)
+                    fail Bad {}
+                }
+            }
+            close(mut d, w)?
+            ty
+        }
+        .Function => math_fn(mut d, mut out, depth + 1)?
+        _ => fail Bad {}
+    }
+}
+
+/// True when the program needs nothing that is only known while computing.
+priv fn is_constant(ops: Vec<XOp>) -> bool {
+    for op in ops {
+        if op is .Dim { .. } | .Pct(_) {
+            return false
+        }
+    }
+    true
+}
+
+/// A calculation as a value. `pct` answers that percentages are of a known one: a share, not a length.
+priv fn math_value(mut d: Db) -> (V, CT) fails { Bad } {
+    let ops: Vec<XOp> = []
+    let from = d.at
+    let ty = math_fn(mut d, mut ops, 0) catch {
+        Bad {} => {
+            d.at = from
+            fail Bad {}
+        }
+    }
+    if ty == .Pct {
+        return (.Pct(finite(eval_plain(ops))), ty)
+    }
+    if is_constant(ops) {
+        let v = finite(eval_plain(ops))
+        return (match ty {
+            .Len => .Px(px_cap(v))
+            .Deg => .Deg(v)
+            _ => .Num(v)
+        }, ty)
+    }
+    d.exprs.push(move ops)
+    (.Calc(d.exprs.len().to_u32() - 1), ty)
+}
+
+/// The longest length Chrome keeps, 2^25 px.
+@inline
+priv fn px_cap(v: f32) -> f32 {
+    std.f32.clamp(v, -33554432.0, 33554432.0)
+}
+/// The top level of a calculation turns NaN into 0 and keeps infinities within f32.
+priv fn finite(v: f32) -> f32 {
+    if v.is_nan() {
+        0.0
+    } else {
+        std.f32.clamp(v, -3.0e38, 3.0e38)
+    }
+}
+
+/// Runs a program whose lengths are all px and whose percentages are shares.
+priv fn eval_plain(ops: Vec<XOp>) -> f32 {
+    let st: Vec<f32> = Vec.with_capacity(8)
+    for op in ops {
+        match op {
+            .Num(v) => st.push(v)
+            .Px(v) => st.push(v)
+            .Pct(v) => st.push(v)
+            .Dim { v, u: _ } => st.push(v)
+            _ => math_step(op, mut st)
+        }
+    }
+    st.try_pop() ?? 0.0
+}
+
+priv fn pop_f(mut st: Vec<f32>) -> f32 {
+    st.try_pop() ?? 0.0
+}
+
+/// Applies one operator to a stack of plain numbers.
+priv fn math_step(op: XOp, mut st: Vec<f32>) {
+    match op {
+        .Add => {
+            let b = pop_f(mut st)
+            let a = pop_f(mut st)
+            st.push(a + b)
+        }
+        .Sub => {
+            let b = pop_f(mut st)
+            let a = pop_f(mut st)
+            st.push(a - b)
+        }
+        .Mul => {
+            let b = pop_f(mut st)
+            let a = pop_f(mut st)
+            st.push(a * b)
+        }
+        .Div => {
+            let b = pop_f(mut st)
+            let a = pop_f(mut st)
+            st.push(a / b)
+        }
+        .Min(n) => {
+            let m = pop_f(mut st)
+            for _ in 1..n {
+                let b = pop_f(mut st)
+                m = if m.is_nan() || b.is_nan() { std.f32.NAN } else { std.f32.min(m, b) }
+            }
+            st.push(m)
+        }
+        .Max(n) => {
+            let m = pop_f(mut st)
+            for _ in 1..n {
+                let b = pop_f(mut st)
+                m = if m.is_nan() || b.is_nan() { std.f32.NAN } else { std.f32.max(m, b) }
+            }
+            st.push(m)
+        }
+        .Clamp => {
+            let hi = pop_f(mut st)
+            let v = pop_f(mut st)
+            let lo = pop_f(mut st)
+            st.push(std.f32.max(lo, std.f32.min(v, hi)))
+        }
+        .Hypot(n) => {
+            let s: f64 = 0.0
+            for _ in 0..n {
+                let b = pop_f(mut st).to_f64()
+                s += b * b
+            }
+            st.push(s.sqrt().to_f32())
+        }
+        .Round(how) => {
+            let step = pop_f(mut st)
+            let v = pop_f(mut st)
+            st.push(round_to(v, step, how))
+        }
+        .Call(f) => {
+            let b = pop_f(mut st)
+            st.push(match f {
+                .Mod => {
+                    let a = pop_f(mut st)
+                    if b == 0.0 { std.f32.NAN } else { a - b * (a / b).floor() }
+                }
+                .Rem => {
+                    let a = pop_f(mut st)
+                    if b == 0.0 { std.f32.NAN } else { a - b * (a / b).trunc() }
+                }
+                .Atan2 => {
+                    let a = pop_f(mut st)
+                    (std.f64.atan2(a.to_f64(), b.to_f64()) * 180.0 / std.f64.PI).to_f32()
+                }
+                .Pow => {
+                    let a = pop_f(mut st)
+                    std.f64.pow(a.to_f64(), b.to_f64()).to_f32()
+                }
+                .Log => {
+                    let a = pop_f(mut st)
+                    if b == 2.7182818 { std.f64.ln(a.to_f64()).to_f32() } else { (std.f64.ln(a.to_f64()) / std.f64.ln(b.to_f64())).to_f32() }
+                }
+                .Sin => trig(b, f)
+                .Cos => trig(b, f)
+                .Tan => trig(b, f)
+                .Asin => (std.f64.asin(b.to_f64()) * 180.0 / std.f64.PI).to_f32()
+                .Acos => (std.f64.acos(b.to_f64()) * 180.0 / std.f64.PI).to_f32()
+                .Atan => (std.f64.atan(b.to_f64()) * 180.0 / std.f64.PI).to_f32()
+                .Sqrt => b.sqrt()
+                .Exp => std.f64.exp(b.to_f64()).to_f32()
+                .Abs => b.abs()
+                .Sign => if b > 0.0 { 1.0 } else if b < 0.0 { -1.0 } else { b }
+                _ => b
+            })
+        }
+        _ => {}
+    }
+}
+
+/// Degrees in; whole eighths of a turn come out exact.
+priv fn trig(deg: f32, f: W) -> f32 {
+    let r = deg.to_f64() * std.f64.PI / 180.0
+    let v = match f {
+        .Sin => std.f64.sin(r)
+        .Cos => std.f64.cos(r)
+        _ => std.f64.tan(r)
+    }
+    if v.abs() < 1.0e-12 { 0.0 } else { v.to_f32() }
+}
+
+priv fn round_to(v: f32, step: f32, how: W) -> f32 {
+    if step == 0.0 || step.is_nan() || v.is_nan() {
+        return std.f32.NAN
+    }
+    let s = step.abs()
+    if s.is_infinite() {
+        return if v.is_infinite() {
+            std.f32.NAN
+        } else if how == .Up && v > 0.0 {
+            std.f32.INFINITY
+        } else if how == .Down && v < 0.0 {
+            std.f32.NEG_INFINITY
+        } else {
+            0.0
+        }
+    }
+    let q = v / s
+    let r = match how {
+        .Up => q.ceil()
+        .Down => q.floor()
+        .ToZero => q.trunc()
+        _ => (q + 0.5).floor()
+    }
+    r * s
+}
+
+// Single values.
+
+/// A number, or a calculation of one.
+priv fn number(mut d: Db) -> V fails { Bad } {
+    let t = peek(d)
+    if t.kind == .Number {
+        d.at += 1
+        return .Num(t.num)
+    }
+    if t.kind == .Function && is_math(t.word) {
+        let from = d.at
+        let r = math_value(mut d)?
+        if r.1 == .Num {
+            return r.0
+        }
+        d.at = from
+    }
+    fail Bad {}
+}
+priv fn number_at_least(mut d: Db, low: f32) -> V fails { Bad } {
+    let v = number(mut d)?
+    if v is .Num(n) && n < low {
+        fail Bad {}
+    }
+    v
+}
+/// A number, or a percentage of 1.
+priv fn number_or_share(mut d: Db) -> V fails { Bad } {
+    let t = peek(d)
+    if t.kind == .Percent {
+        d.at += 1
+        return .Num(t.num)
+    }
+    if t.kind == .Function && is_math(t.word) {
+        let r = math_value(mut d)?
+        return match r.1 {
+            .Num => r.0
+            .Pct => if r.0 is .Pct(p) { .Num(p) } else { r.0 }
+            _ => fail Bad {}
+        }
+    }
+    number(mut d)?
+}
+priv fn integer(mut d: Db) -> V fails { Bad } {
+    let t = peek(d)
+    if t.kind == .Number {
+        if (t.flags & F_INT) == 0 {
+            fail Bad {}
+        }
+        d.at += 1
+        return .Num(t.num)
+    }
+    let v = number(mut d)?
+    if v is .Num(n) { .Num((n + 0.5).floor()) } else { v }
+}
+
+/// A length, and a percentage when `pct`. `neg` allows values below zero.
+priv fn length(mut d: Db, pct: bool, neg: bool) -> V fails { Bad } {
+    let t = peek(d)
+    match t.kind {
+        .Dimension => {
+            if t.num < 0.0 && !neg {
+                fail Bad {}
+            }
+            if unit_scale(d, t.word) is .Some(k) {
+                d.at += 1
+                return .Px(px_cap(t.num * k))
+            }
+            if is_own_unit(mut d, t.word) {
+                d.at += 1
+                return .Dim { v: t.num, u: t.word }
+            }
+        }
+        .Percent => {
+            if pct && (neg || t.num >= 0.0) {
+                d.at += 1
+                return .Pct(t.num)
+            }
+        }
+        .Number => {
+            if (t.num == 0.0 || d.svg_attr) && (neg || t.num >= 0.0) {
+                d.at += 1
+                return .Px(t.num)
+            }
+        }
+        .Function => {
+            if is_math(t.word) {
+                let from = d.at
+                let r = math_value(mut d)?
+                let ok = match r.1 {
+                    .Len => true
+                    .Pct | .LenPct => pct
+                    .Num => d.svg_attr
+                    _ => false
+                }
+                if ok {
+                    // Out of range is clamped for calculations, not refused.
+                    return match r.0 {
+                        .Px(v) => .Px(if neg { v } else { std.f32.max(v, 0.0) })
+                        .Pct(v) => .Pct(if neg { v } else { std.f32.max(v, 0.0) })
+                        .Num(v) => .Px(v)
+                        _ => r.0
+                    }
+                }
+                d.at = from
+            }
+        }
+        _ => {}
+    }
+    fail Bad {}
+}
+priv fn length_or(mut d: Db, pct: bool, neg: bool) -> Option<V> {
+    let v = length(mut d, pct, neg) catch {
+        Bad {} => { return .None }
+    }
+    .Some(v)
+}
+
+/// Degrees; a bare 0 is one where the old syntax allowed it.
+priv fn angle(mut d: Db, zero: bool) -> f32 fails { Bad } {
+    let t = peek(d)
+    match t.kind {
+        .Dimension => if deg_of(t.num, t.word) is .Some(v) {
+            d.at += 1
+            return v
+        }
+        .Number => if (zero && t.num == 0.0) || d.svg_attr {
+            d.at += 1
+            return t.num
+        }
+        .Function => if is_math(t.word) {
+            let r = math_value(mut d)?
+            if r.0 is .Deg(v) {
+                return v
+            }
+        }
+        _ => {}
+    }
+    fail Bad {}
+}

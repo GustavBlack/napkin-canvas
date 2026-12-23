@@ -1,0 +1,338 @@
+/// CSS gradients as Skia shaders.
+namespace paint
+
+@derive(Copy)
+priv struct Mark {
+    color: css.Color
+    at: f32
+    hint: bool = false
+}
+
+priv fn sk_color(c: css.Color) -> sk.Color { sk.Color { r: c.r, g: c.g, b: c.b, a: c.a } }
+
+/// Stops with places along a line `len` px long, as shares of it; for conic gradients the places
+/// are turns already and `len` is 1.
+priv fn place_stops(s: css.Styles, stops: Vec<css.Stop>, len: f32) -> Vec<Mark> {
+    let out: Vec<Mark> = Vec.with_capacity(stops.len())
+    let n = stops.len()
+    if n == 0 { return out }
+    let unset: Vec<bool> = Vec.with_capacity(n)
+    let last = std.f32.NEG_INFINITY
+    for i in 0..n {
+        let st = stops[i]
+        let at: f32 = 0.0
+        let open = false
+        match st.at {
+            .Auto => {
+                if i == 0 { at = 0.0 } else if i == n - 1 { at = 1.0 } else { open = true }
+            }
+            .Px(v) => at = if len > 0.0 { v / len } else { 0.0 }
+            .Pct(p) => at = p
+            _ => at = if len > 0.0 { px(s, st.at, len) / len } else { 0.0 }
+        }
+        if !open {
+            at = std.f32.max(at, last)
+            last = at
+        }
+        out.push(Mark { color: st.color, at, hint: st.hint })
+        unset.push(open)
+    }
+    let i: u64 = 1
+    while i < n {
+        if unset[i] {
+            let end = i
+            while unset[end] { end += 1 }
+            let from = out[i - 1].at
+            let step = (out[end].at - from) / (end - i + 1).to_f32()
+            for k in i..end { out[k].at = from + step * (k - i + 1).to_f32() }
+            i = end
+        }
+        i += 1
+    }
+    expand_hints(out)
+}
+
+/// A colour hint becomes nine stops on the curve the specification gives.
+priv fn expand_hints(marks: Vec<Mark>) -> Vec<Mark> {
+    let any = false
+    for m in marks {
+        if m.hint { any = true }
+    }
+    if !any { return marks.clone() }
+    let out: Vec<Mark> = Vec.with_capacity(marks.len() + 9)
+    for i in 0..marks.len() {
+        let m = marks[i]
+        if !m.hint {
+            out.push(m)
+            continue
+        }
+        if i == 0 || i + 1 >= marks.len() { continue }
+        let a = marks[i - 1]
+        let b = marks[i + 1]
+        let left = m.at - a.at
+        let right = b.at - m.at
+        if left == right { continue }
+        if left <= 0.0 {
+            out.push(Mark { color: b.color, at: m.at })
+            continue
+        }
+        if right <= 0.0 {
+            out.push(Mark { color: a.color, at: m.at })
+            continue
+        }
+        let at: [f32; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        if left > right {
+            for k in 0..7 { at[k] = a.at + left * (7.0 + k.to_f32()) / 13.0 }
+            at[7] = m.at + right / 3.0
+            at[8] = m.at + right * 2.0 / 3.0
+        } else {
+            at[0] = a.at + left / 3.0
+            at[1] = a.at + left * 2.0 / 3.0
+            for k in 0..7 { at[k + 2] = m.at + right * k.to_f32() / 13.0 }
+        }
+        let power = std.f32.ln(0.5) / std.f32.ln(left / (left + right))
+        for k in 0..9 {
+            let t = std.f32.pow((at[k] - a.at) / (left + right), power)
+            out.push(Mark { color: mix(a.color, b.color, t), at: at[k] })
+        }
+    }
+    out
+}
+
+/// Between two colours, premultiplied.
+priv fn mix(a: css.Color, b: css.Color, t: f32) -> css.Color {
+    let alpha = a.a + (b.a - a.a) * t
+    if !(alpha > 0.0) { return css.Color { r: b.r, g: b.g, b: b.b, a: 0.0 } }
+    css.Color {
+        r: (a.r * a.a * (1.0 - t) + b.r * b.a * t) / alpha,
+        g: (a.g * a.a * (1.0 - t) + b.g * b.a * t) / alpha,
+        b: (a.b * a.a * (1.0 - t) + b.b * b.a * t) / alpha,
+        a: alpha,
+    }
+}
+
+priv fn space_of(s: css.Space) -> i32 {
+    match s {
+        .Srgb => sk.IN_DESTINATION
+        .SrgbLinear => sk.IN_SRGB_LINEAR
+        .Lab => sk.IN_LAB
+        .Oklab => sk.IN_OKLAB
+        .Lch => sk.IN_LCH
+        .Oklch => sk.IN_OKLCH
+        .Hsl => sk.IN_HSL
+        .Hwb => sk.IN_HWB
+        .DisplayP3 => sk.IN_DISPLAY_P3
+    }
+}
+priv fn hue_of(h: css.Hue) -> i32 {
+    match h {
+        .Shorter => sk.HUE_SHORTER
+        .Longer => sk.HUE_LONGER
+        .Increasing => sk.HUE_INCREASING
+        .Decreasing => sk.HUE_DECREASING
+    }
+}
+
+/// What fills a gradient's image: a shader, or one colour when it has degenerated to that.
+@derive(Copy)
+priv enum Ink {
+    Shader(sk.Shader)
+    Flat(css.Color)
+}
+
+priv const CLEAR: css.Color = css.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+
+/// The shares of the gradient line where Skia's own line should start and end. Its stops have to lie
+/// within the line, and a repeating one repeats from the first to the last stop.
+priv fn span_of(marks: Vec<Mark>, repeating: bool) -> (f32, f32) {
+    let first = marks[0].at
+    let last = marks[marks.len() - 1].at
+    if repeating { return (first, last) }
+    (std.f32.min(first, 0.0), std.f32.max(last, 1.0))
+}
+
+priv fn sk_stops(g: css.Gradient, marks: Vec<Mark>, from: f32, to: f32, move matrix: Vec<f32>) -> sk.Stops {
+    let colors: Vec<sk.Color> = Vec.with_capacity(marks.len())
+    let positions: Vec<f32> = Vec.with_capacity(marks.len())
+    let k = 1.0 / (to - from)
+    for m in marks {
+        colors.push(sk_color(m.color))
+        positions.push(std.f32.clamp((m.at - from) * k, 0.0, 1.0))
+    }
+    if colors.len() == 1 {
+        colors.push(colors[0])
+        positions.push(1.0)
+    }
+    sk.Stops {
+        colors,
+        positions,
+        tile: if g.repeating { sk.TILE_REPEAT } else { sk.TILE_CLAMP },
+        space: space_of(g.space),
+        hue: hue_of(g.hue),
+        matrix,
+    }
+}
+
+/// The gradient over a tile `w` by `h` with its corner at `x, y`.
+priv fn gradient_ink(s: css.Styles, g: css.Gradient, x: f32, y: f32, w: f32, h: f32) -> Ink needs { sk.Lib } {
+    if g.stops.is_empty() { return .Flat(CLEAR) }
+    match g.kind {
+        .Linear(dir) => {
+            let (ex, ey) = linear_end(dir, w, h)
+            let half = std.f32.hypot(ex, ey)
+            let marks = place_stops(s, g.stops, half * 2.0)
+            let (from, to) = span_of(marks, g.repeating)
+            if !(to > from) || !(half > 0.0) { return .Flat(marks[marks.len() - 1].color) }
+            let x0 = x + (w / 2.0 - ex)
+            let y0 = y + (h / 2.0 - ey)
+            let dx = x + (w / 2.0 + ex) - x0
+            let dy = y + (h / 2.0 + ey) - y0
+            .Shader(sk.Shader.linear(x0 + dx * from, y0 + dy * from, x0 + dx * to, y0 + dy * to, sk_stops(g, marks, from, to, [])))
+        }
+        .Circle { extent, radius, at } => {
+            let cx = px(s, at.x, w)
+            let cy = px(s, at.y, h)
+            let r = match radius {
+                .Some(l) => px(s, l, w)
+                .None => {
+                    let (rx, ry) = side_radii(extent, cx, cy, w, h)
+                    match extent {
+                        .ClosestSide => std.f32.min(rx, ry)
+                        .FarthestSide => std.f32.max(rx, ry)
+                        _ => std.f32.hypot(rx, ry)
+                    }
+                }
+            }
+            radial_ink(s, g, x + cx, y + cy, r, r)
+        }
+        .Ellipse { extent, radii, at } => {
+            let cx = px(s, at.x, w)
+            let cy = px(s, at.y, h)
+            let (rx, ry) = match radii {
+                .Some(p) => (px(s, p.x, w), px(s, p.y, h))
+                .None => {
+                    let (a, b) = side_radii(extent, cx, cy, w, h)
+                    if extent == .ClosestSide || extent == .FarthestSide { (a, b) } else { (a * 1.4142135, b * 1.4142135) }
+                }
+            }
+            radial_ink(s, g, x + cx, y + cy, rx, ry)
+        }
+        .Conic { from_deg, at } => {
+            let marks = place_stops(s, g.stops, 1.0)
+            let (from, to) = span_of(marks, g.repeating)
+            if !(to > from) { return .Flat(marks[marks.len() - 1].color) }
+            let (sin, cos) = turn(from_deg - 90.0)
+            let m: Vec<f32> = [cos, sin, - sin, cos, x + px(s, at.x, w), y + px(s, at.y, h)]
+            .Shader(sk.Shader.sweep(0.0, 0.0, from * 360.0, to * 360.0, sk_stops(g, marks, from, to, m)))
+        }
+    }
+}
+
+/// Where a linear gradient ends, from the middle of the box; it starts at the opposite point. The
+/// steps are Chrome's, since rounding decides which side a pixel on a hard edge falls.
+priv fn linear_end(dir: css.LinearDir, w: f32, h: f32) -> (f32, f32) {
+    let hw = w / 2.0
+    let hh = h / 2.0
+    let slope: f32 = 0.0
+    let quarter: u32 = 0
+    match dir {
+        .Corner { x, y } => {
+            if x == 0 { return (0.0, y.to_f32() * hh) }
+            if y == 0 { return (x.to_f32() * hw, 0.0) }
+            // The 50% line runs through the other two corners.
+            if !(w > 0.0 && h > 0.0) { return (0.0, 0.0) }
+            slope = w / h
+            quarter = if x > 0 { if y < 0 { 0 } else { 1 } } else if y > 0 { 2 } else { 3 }
+        }
+        .Angle(deg) => {
+            let a = deg - 360.0 * std.f32.floor(deg / 360.0)
+            if a == 0.0 { return (0.0, - hh) }
+            if a == 90.0 { return (hw, 0.0) }
+            if a == 180.0 { return (0.0, hh) }
+            if a == 270.0 { return (- hw, 0.0) }
+            slope = std.f64.tan((90.0 - a).to_f64() * std.f64.PI / 180.0).to_f32()
+            quarter = if a < 90.0 { 0 } else if a < 180.0 { 1 } else if a < 270.0 { 2 } else { 3 }
+        }
+    }
+    // Upwards is positive here. The end lies where the line meets the one across it by the corner.
+    let across = -1.0 / slope
+    if dir is .Corner { x, y } {
+        // Mirrored for the corners whose line falls.
+        if quarter == 1 || quarter == 3 { slope = - slope }
+        across = -1.0 / slope
+    }
+    let kx = if quarter < 2 { hw } else { - hw }
+    let ky = if quarter == 0 || quarter == 3 { hh } else { - hh }
+    let c = ky - across * kx
+    let ex = c / (slope - across)
+    (ex, - (across * ex + c))
+}
+
+/// Distances from a centre to the nearer or farther side on each axis.
+priv fn side_radii(extent: css.Extent, cx: f32, cy: f32, w: f32, h: f32) -> (f32, f32) {
+    let l = std.f32.abs(cx)
+    let r = std.f32.abs(w - cx)
+    let t = std.f32.abs(cy)
+    let b = std.f32.abs(h - cy)
+    if extent == .ClosestSide || extent == .ClosestCorner {
+        (std.f32.min(l, r), std.f32.min(t, b))
+    } else {
+        (std.f32.max(l, r), std.f32.max(t, b))
+    }
+}
+
+priv fn radial_ink(s: css.Styles, g: css.Gradient, cx: f32, cy: f32, rx: f32, ry: f32) -> Ink needs { sk.Lib } {
+    let marks = place_stops(s, g.stops, rx)
+    let last = marks[marks.len() - 1].color
+    if !(rx > 0.0) || !(ry > 0.0) { return .Flat(last) }
+    let (from, to) = span_of(marks, g.repeating)
+    if !(to > from) { return .Flat(last) }
+    let m: Vec<f32> = [rx, 0.0, 0.0, ry, cx, cy]
+    if from == 0.0 {
+        return .Shader(sk.Shader.radial(0.0, 0.0, to, 0.0, 0.0, 0.0, sk_stops(g, marks, from, to, m)))
+    }
+    if g.repeating {
+        // From the centre out: the pattern starts that far before the first stop.
+        let size = to - from
+        let lead = from - size * std.f32.ceil(from / size)
+        return .Shader(sk.Shader.radial(0.0, 0.0, size, 0.0, 0.0, 0.0, sk_stops(g, rotate_marks(marks, - lead / size), 0.0, 1.0, m)))
+    }
+    // Stops before the centre: cut the line at 0.
+    let cut = cut_marks(marks)
+    .Shader(sk.Shader.radial(0.0, 0.0, to, 0.0, 0.0, 0.0, sk_stops(g, cut, 0.0, to, m)))
+}
+
+/// One period of a repeating gradient, begun `shift` of it in.
+priv fn rotate_marks(marks: Vec<Mark>, shift: f32) -> Vec<Mark> {
+    let first = marks[0].at
+    let size = marks[marks.len() - 1].at - first
+    let out: Vec<Mark> = [Mark { color: color_at(marks, first + size * shift), at: 0.0 }]
+    for m in marks {
+        let t = (m.at - first) / size
+        if t > shift { out.push(Mark { color: m.color, at: t - shift }) }
+    }
+    for m in marks {
+        let t = (m.at - first) / size
+        if t < shift { out.push(Mark { color: m.color, at: t + 1.0 - shift }) }
+    }
+    out.push(Mark { color: out[0].color, at: 1.0 })
+    out
+}
+
+priv fn cut_marks(marks: Vec<Mark>) -> Vec<Mark> {
+    let out: Vec<Mark> = [Mark { color: color_at(marks, 0.0), at: 0.0 }]
+    for m in marks {
+        if m.at > 0.0 { out.push(m) }
+    }
+    out
+}
+
+priv fn color_at(marks: Vec<Mark>, at: f32) -> css.Color {
+    if at <= marks[0].at { return marks[0].color }
+    for i in 1..marks.len() {
+        let a = marks[i - 1]
+        let b = marks[i]
+        if at < b.at { return mix(a.color, b.color, (at - a.at) / (b.at - a.at)) }
+    }
+    marks[marks.len() - 1].color
+}

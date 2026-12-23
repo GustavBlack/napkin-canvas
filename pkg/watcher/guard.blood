@@ -1,0 +1,146 @@
+/// Self-write suppression: the canvas marks what it is about to write, so the notification for
+/// its own save is dropped.
+namespace watcher
+
+/// How long a [[watcher.SelfWriteGuard]] mark stays valid.
+pub const SELF_WRITE_TTL: std.time.Duration = std.time.Duration { ns: 3000000000 }
+
+/// Pending self-write hashes remembered per path (rapid successive saves of one file).
+priv const MAX_MARKS_PER_PATH: u64 = 16
+
+priv struct Mark {
+    priv hash: str,
+    priv at_ns: u64,
+}
+
+priv struct Marks {
+    priv by_path: Map<str, Vec<Mark>>,
+}
+
+/// Remembers content the canvas itself just wrote.
+///
+/// Matching is by exact SHA-256 within the TTL (3 s by default): if someone else writes
+/// different bytes to the same file in that window, the change still goes through. Several marks
+/// per path are kept, so back-to-back saves are all recognised. Handles made with
+/// [[watcher.SelfWriteGuard.share]] see the same marks, from any thread; every handle ends in
+/// [[watcher.SelfWriteGuard.release]].
+pub struct SelfWriteGuard {
+    priv marks: std.sync.Shared<std.sync.Mutex<Marks>>,
+    priv ttl_ns: u64,
+}
+
+/// Guard with the default [[watcher.SELF_WRITE_TTL]].
+pub fn SelfWriteGuard.new() -> SelfWriteGuard {
+    SelfWriteGuard.with_ttl(SELF_WRITE_TTL)
+}
+
+/// Guard with a custom TTL.
+pub fn SelfWriteGuard.with_ttl(ttl: std.time.Duration) -> SelfWriteGuard {
+    SelfWriteGuard {
+        marks: std.sync.Shared.new_mutex(Marks { by_path: Map.new() }),
+        ttl_ns: if ttl.ns > 0 { ttl.ns.to_u64() } else { 0 },
+    }
+}
+
+/// How long a mark stays valid.
+pub fn SelfWriteGuard.ttl(g: SelfWriteGuard) -> std.time.Duration {
+    std.time.Duration { ns: g.ttl_ns.to_i64() }
+}
+
+/// Another handle on the same marks.
+pub fn SelfWriteGuard.share(g: SelfWriteGuard) -> SelfWriteGuard {
+    SelfWriteGuard { marks: g.marks.share(), ttl_ns: g.ttl_ns }
+}
+
+pub fn SelfWriteGuard.release(move g: SelfWriteGuard) {
+    let SelfWriteGuard { marks, ttl_ns: _ } = move g
+    std.sync.Shared.release_mutex(move marks)
+}
+
+/// Records that `content` is about to be (or was just) written to `path` by us.
+pub fn SelfWriteGuard.mark_self_write(g: SelfWriteGuard, path: str, content: [u8]) needs { std.sys.Fs, std.sys.Clock } {
+    g.mark_self_write_hash(path, sha256_hex(content))
+}
+
+/// Like [[watcher.SelfWriteGuard.mark_self_write]] with a precomputed hex SHA-256.
+pub fn SelfWriteGuard.mark_self_write_hash(g: SelfWriteGuard, path: str, sha256: str) needs { std.sys.Fs, std.sys.Clock } {
+    let key: str = guard_key(path)
+    let hash: str = lower_ascii(sha256)
+    let now: u64 = std.sys.Clock.now()
+    let ttl: u64 = g.ttl_ns
+    std.sync.Shared.with_mutex(g.marks, { mut m => add_mark(mut m, key, hash, now, ttl) })
+}
+
+/// Whether `path` currently holding content `current_sha256` is one of our own unexpired writes.
+pub fn SelfWriteGuard.is_self_write(g: SelfWriteGuard, path: str, current_sha256: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let key: str = guard_key(path)
+    let hash: str = lower_ascii(current_sha256)
+    let now: u64 = std.sys.Clock.now()
+    let ttl: u64 = g.ttl_ns
+    std.sync.Shared.with_mutex(g.marks, { mut m => has_mark(mut m, key, hash, now, ttl) })
+}
+
+/// Drops every mark for `path`.
+pub fn SelfWriteGuard.forget(g: SelfWriteGuard, path: str) needs { std.sys.Fs } {
+    let key: str = guard_key(path)
+    std.sync.Shared.with_mutex(g.marks, { mut m =>
+        let _ = m.by_path.remove(key)
+    })
+}
+
+/// Drops all marks.
+pub fn SelfWriteGuard.clear(g: SelfWriteGuard) {
+    std.sync.Shared.with_mutex(g.marks, { mut m => m.by_path = Map.new() })
+}
+
+priv fn prune(mut m: Marks, now: u64, ttl: u64) {
+    let fresh: Map<str, Vec<Mark>> = Map.new()
+    for path in m.by_path.keys_view() {
+        let .Some(entries) = m.by_path.lookup(path.clone()) else { continue }
+        let kept: Vec<Mark> = []
+        for mark in entries {
+            if now.saturating_sub(mark.at_ns) < ttl { kept.push(Mark { hash: mark.hash.clone(), at_ns: mark.at_ns }) }
+        }
+        if !kept.is_empty() { fresh.insert(path.clone(), kept) }
+    }
+    m.by_path = fresh
+}
+
+priv fn add_mark(mut m: Marks, key: str, hash: str, now: u64, ttl: u64) {
+    prune(mut m, now, ttl)
+    let entries: Vec<Mark> = []
+    if m.by_path.lookup(key.clone()) is .Some(previous) {
+        for mark in previous {
+            if mark.hash != hash { entries.push(Mark { hash: mark.hash.clone(), at_ns: mark.at_ns }) }
+        }
+    }
+    entries.push(Mark { hash: hash.clone(), at_ns: now })
+    let surplus: u64 = entries.len().saturating_sub(MAX_MARKS_PER_PATH)
+    let kept: Vec<Mark> = []
+    for i in surplus..entries.len() {
+        kept.push(Mark { hash: entries[i].hash.clone(), at_ns: entries[i].at_ns })
+    }
+    m.by_path.insert(key.clone(), kept)
+}
+
+priv fn has_mark(mut m: Marks, key: str, hash: str, now: u64, ttl: u64) -> bool {
+    prune(mut m, now, ttl)
+    if m.by_path.lookup(key.clone()) is .Some(entries) {
+        for mark in entries {
+            if mark.hash == hash { return true }
+        }
+    }
+    false
+}
+
+/// Canonical key so `/var/...` vs `/private/var/...` or `./x` spellings of one file match, even
+/// before the file exists or after it is gone.
+priv fn guard_key(path: str) -> str needs { std.sys.Fs } {
+    if (try std.sys.Fs.resolve(path)) is .Ok(canonical) { return canonical.clone() }
+    let absolute: str = absolute_normalized(path)
+    let parent: str = parent_path(absolute)
+    let name: str = file_name_of(absolute)
+    if parent.is_empty() || name.is_empty() { return absolute }
+    if (try std.sys.Fs.resolve(parent)) is .Ok(canonical) { return join_path(canonical, name) }
+    absolute
+}

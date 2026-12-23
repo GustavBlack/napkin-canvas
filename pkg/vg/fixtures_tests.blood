@@ -1,0 +1,237 @@
+namespace vg
+
+// Every `fixtures/NAME.svg` against Chrome's `NAME.png` (see `fixtures/refresh.py`). With `VG_OUT`
+// set to a directory it also writes contact sheets there: ours, Chrome's and the difference side by
+// side. `VG_ONLY` limits the run to names that contain it.
+
+const SIDE: i32 = 200
+
+priv fn fixture_dir() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let here = "pkg/vg/fixtures"
+    if std.sys.Fs.exists(here)? { here } else { "fixtures" }
+}
+
+priv fn fixture_names(dir: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let only = std.sys.Env.var("VG_ONLY") ?? ""
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(dir)? {
+        if e.name.ends_with(".svg") && e.name.contains(only) { out.push(e.name[0..e.name.len() - 4].clone()) }
+    }
+    out.sort()
+    out
+}
+
+priv fn render_fixture(d: SvgDoc) -> Vec<u8> needs { sk.Lib } {
+    let s = sk.Surface.raster(SIDE, SIDE, 0.0, 0.0)
+    defer s.free()
+    let c = s.canvas()
+    c.clear(sk.WHITE)
+    let fonts = txt.Fonts.new()
+    let none = Assets {}
+    draw_doc(c, d, 0.0, 0.0, SIDE.to_f32(), SIDE.to_f32(), mut fonts, none, Target {})
+    s.pixels(0, 0, SIDE, SIDE)
+}
+
+@derive(Copy, Show)
+struct Difference {
+    /// Mean absolute difference per channel, 0 to 255.
+    mean: f32
+    /// Percent of pixels where a channel is off by more than 16.
+    far: f32
+}
+
+priv fn difference(a: Vec<u8>, b: Vec<u8>) -> Difference {
+    if a.len() != b.len() || a.is_empty() { return Difference { mean: 255.0, far: 100.0 } }
+    let sum: u64 = 0
+    let far: u64 = 0
+    let n = a.len() / 4
+    for i in 0..n {
+        let most: i32 = 0
+        for k in 0u64..3 {
+            let d = std.num.max(a[i * 4 + k].to_i32() - b[i * 4 + k].to_i32(), b[i * 4 + k].to_i32() - a[i * 4 + k].to_i32())
+            sum += d.to_u64()
+            most = std.num.max(most, d)
+        }
+        if most > 16 { far += 1 }
+    }
+    Difference { mean: sum.to_f32() / (n * 3).to_f32(), far: far.to_f32() * 100.0 / n.to_f32() }
+}
+
+/// What is known to differ, as (name, mean, far) limits. Everything else is held to 0.6 and 0.6 %.
+priv fn limit(name: str) -> Difference {
+    match name {
+        // Chrome's software raster blends magnified pictures in steps of 1/16.
+        "image-pixelated" => Difference { mean: 2.0, far: 1.5 }
+        "image-raster" => Difference { mean: 0.6, far: 0.8 }
+        // Text in a clip is an outline here, so that PDFs keep it; Chrome draws smoothed glyphs into a mask.
+        "text-clip-mask" => Difference { mean: 1.0, far: 2.0 }
+        _ => Difference { mean: 0.6, far: 0.6 }
+    }
+}
+
+struct Shot {
+    name: str
+    ours: Vec<u8>
+    want: Vec<u8>
+    d: Difference
+}
+
+priv fn write_sheet(path: str, shots: Vec<Shot>) needs { sk.Lib, std.sys.Fs } fails { std.sys.IoError } {
+    let cols: i32 = 3
+    let rows = (shots.len().to_i32() + cols - 1) / cols
+    let s = sk.Surface.raster(cols * 620, rows * 222, 0.0, 0.0)
+    defer s.free()
+    let c = s.canvas()
+    c.clear(sk.rgb(0x888888))
+    let font = sk.Font { face: sk.Face.find("Helvetica", 400, 5, 0), size: 14.0 }
+    for i in 0..shots.len() {
+        let x = (i.to_i32() % cols * 620).to_f32()
+        let y = (i.to_i32() / cols * 222).to_f32()
+        let diff: Vec<u8> = Vec.zeroed_u8(shots[i].ours.len())
+        for k in 0..diff.len() {
+            let a = shots[i].ours[k].to_i32()
+            let b = if shots[i].want.len() == diff.len() { shots[i].want[k].to_i32() } else { 0 }
+            let off: i32 = std.num.min(255i32, std.num.max(a - b, b - a) * 4)
+            diff[k] = if k % 4 == 3 { 255 } else { (255 - off).to_u8() }
+        }
+        c.draw_str("${shots[i].name}  ${shots[i].d.mean}  ${shots[i].d.far}%", x + 4.0, y + 15.0, font, sk.Paint.fill(sk.WHITE))
+        put(c, shots[i].ours, x, y + 20.0)
+        put(c, shots[i].want, x + 204.0, y + 20.0)
+        put(c, diff, x + 408.0, y + 20.0)
+    }
+    let img = s.snapshot()
+    defer img.free()
+    if img.png(6, false) is .Some(bytes) { std.sys.Fs.write_atomic(path, bytes)? }
+}
+priv fn sheets(move shots: Vec<Shot>, name: str) needs { sk.Lib, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(out) = std.sys.Env.var("VG_OUT") else { return }
+    let part: Vec<Shot> = []
+    let page: u64 = 0
+    for s in move shots {
+        std.sys.Stdio.eprintln("$name ${s.name}  mean ${s.d.mean} far ${s.d.far}%")
+        part.push(s)
+        if part.len() == 15 {
+            write_sheet("$out/$name-$page.png", part)?
+            part = []
+            page += 1
+        }
+    }
+    if !part.is_empty() { write_sheet("$out/$name-$page.png", part)? }
+}
+priv fn put(c: sk.Canvas, px: Vec<u8>, x: f32, y: f32) needs { sk.Lib } {
+    let i = sk.Image.from_rgba(SIDE, SIDE, false, px)
+    if i.is_none() { return }
+    let r = sk.Rect { x: 0.0, y: 0.0, w: 200.0, h: 200.0 }
+    c.draw_image(i, r, sk.Rect { x, y, ..r }, sk.NEAREST, sk.Paint.alpha(1.0))
+    i.free()
+}
+
+test "cut the reference sheet" {
+    provide { std.sys.Host, sk.Lib } {
+        if std.sys.Env.var("VG_CUT") is .Some(path) {
+            let dir = std.sys.Env.var("VG_CUT_TO") ?? fixture_dir()?
+            let sheet = sk.Image.from_encoded(std.sys.Fs.read(path)?)
+            defer sheet.free()
+            let names: Vec<str> = []
+            for e in std.sys.Fs.list(dir)? {
+                if e.name.ends_with(".svg") { names.push(e.name[0..e.name.len() - 4].clone()) }
+            }
+            names.sort()
+            for i in 0..names.len() {
+                let k = i.to_i32()
+                let px = sheet.pixels(k % 10 * SIDE, k / 10 * SIDE, SIDE, SIDE)
+                let img = sk.Image.from_rgba(SIDE, SIDE, false, px)
+                if img.png(9, true) is .Some(bytes) { std.sys.Fs.write_atomic("$dir/${names[i]}.png", bytes)? }
+                img.free()
+            }
+        }
+        assert true
+    }
+}
+
+test "fixtures look as they do in Chrome" {
+    // The expected values come from macOS and its fonts.
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host, sk.Lib } {
+        let dir = fixture_dir()?
+        let shots: Vec<Shot> = []
+        let bad: Vec<str> = []
+        for name in fixture_names(dir)? {
+            let bytes = std.sys.Fs.read("$dir/$name.svg")?
+            let .Some(doc) = open(bytes, "") else {
+                bad.push("$name does not open")
+                continue
+            }
+            let before = sk.live_pool()
+            let ours = render_fixture(doc)
+            if sk.live_pool() != before { bad.push("$name leaks") }
+            let ref_png = sk.Image.from_encoded(std.sys.Fs.read("$dir/$name.png")?)
+            let want = ref_png.pixels(0, 0, SIDE, SIDE)
+            ref_png.free()
+            let d = difference(ours, want)
+            let most = limit(name)
+            if d.mean > most.mean || d.far > most.far { bad.push("$name mean ${d.mean} far ${d.far}%") }
+            shots.push(Shot { name: name.clone(), ours, want, d })
+        }
+        sheets(shots, "sheet")?
+        for b in bad { std.sys.Stdio.eprintln(b) }
+        assert bad.is_empty()
+    }
+}
+
+/// A 100 by 60 box at 30, 50 with the filter, clip path or mask `id` on it, as a page draws one.
+priv fn render_box(d: SvgDoc, name: str) -> Vec<u8> needs { sk.Lib } {
+    let s = sk.Surface.raster(SIDE, SIDE, 0.0, 0.0)
+    defer s.free()
+    let mark = sk.pool_begin()
+    defer sk.pool_end(mark)
+    let c = s.canvas()
+    c.clear(sk.WHITE)
+    let n = c.save()
+    if name.starts_with("clip") {
+        if clip(d.tree, d.styles, "ID", 30.0, 50.0, 100.0, 60.0) is .Some(p) { c.clip_path(p) }
+    }
+    let layer = sk.Paint.alpha(1.0)
+    if name.starts_with("filter") { layer.filter = filter(d.tree, d.styles, "ID", 30.0, 50.0, 100.0, 60.0, sk.NO_FILTER, Target {}) }
+    c.save_layer(layer)
+    c.draw_rect(30.0, 50.0, 100.0, 60.0, sk.Paint.fill(sk.rgb(0x0066cc)))
+    c.draw_rect(50.0, 60.0, 40.0, 40.0, sk.Paint.fill(sk.rgb(0xffcc00)))
+    if name.starts_with("mask") {
+        // Whether it is a luminance mask is known only once it is drawn, so ask first.
+        let none = Assets {}
+        let fonts = txt.Fonts.new()
+        let quiet = sk.Recorder.new()
+        let luma = mask(quiet.begin(0.0, 0.0, 1.0, 1.0), d.tree, d.styles, "ID", 30.0, 50.0, 100.0, 60.0, mut fonts, none, Target {}) ?? false
+        quiet.finish().free()
+        let p = sk.Paint { blend: sk.DST_IN, ..sk.Paint.alpha(1.0) }
+        if luma { p.color_filter = sk.ColorFilter.luma() }
+        c.save_layer(p)
+        let _ = mask(c, d.tree, d.styles, "ID", 30.0, 50.0, 100.0, 60.0, mut fonts, none, Target {})
+        c.restore()
+    }
+    c.restore_to(n)
+    s.pixels(0, 0, SIDE, SIDE)
+}
+
+test "filters, clips and masks on an HTML box look as they do in Chrome" {
+    provide { std.sys.Host, sk.Lib } {
+        let dir = "${fixture_dir()?}/html"
+        let shots: Vec<Shot> = []
+        let bad: Vec<str> = []
+        for name in fixture_names(dir)? {
+            let .Some(doc) = open(std.sys.Fs.read("$dir/$name.svg")?, "") else { continue }
+            let before = sk.live_pool()
+            let ours = render_box(doc, name)
+            if sk.live_pool() != before { bad.push("$name leaks") }
+            let ref_png = sk.Image.from_encoded(std.sys.Fs.read("$dir/$name.png")?)
+            let want = ref_png.pixels(0, 0, SIDE, SIDE)
+            ref_png.free()
+            let d = difference(ours, want)
+            if d.mean > 0.6 || d.far > 0.6 { bad.push("html $name mean ${d.mean} far ${d.far}%") }
+            shots.push(Shot { name: name.clone(), ours, want, d })
+        }
+        sheets(shots, "html")?
+        for b in bad { std.sys.Stdio.eprintln(b) }
+        assert bad.is_empty()
+    }
+}

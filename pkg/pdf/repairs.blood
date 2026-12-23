@@ -1,0 +1,162 @@
+/// A file being repaired: the objects as they were read, and the ones changed or added since.
+namespace pdf
+
+/// A decoded content stream larger than this is left alone.
+priv const MAX_CONTENT_BYTES: u64 = 67_108_864
+
+/// Where an object and its parts lie in the file.
+@derive(Copy, Eq)
+priv struct SourceObj {
+    id: u64
+    from: u64
+    to: u64
+    /// The dictionary (or other value) of the object, without `<id> 0 obj` and `endobj`.
+    dict_from: u64
+    dict_to: u64
+    has_stream: bool
+    /// The stream's bytes as stored (still compressed, if they are).
+    stream_from: u64
+    stream_to: u64
+}
+
+priv struct Repairs {
+    header_to: u64
+    trailer_from: u64
+    trailer_to: u64
+    /// In file order.
+    objs: Vec<SourceObj>
+    /// Where each object number stands in `objs`, or `NO_OBJECT`.
+    index: Vec<u64>
+    changed: Map<u64, PdfObj>
+    /// Numbers of the new objects in the order they are written, after all others.
+    added: Vec<u64>
+    /// The next unused object number.
+    next_id: u64
+}
+
+priv fn read_for_repair(pdf: [u8]) -> Option<Repairs> {
+    let parts = split_pdf(pdf)?
+    let objs: Vec<SourceObj> = Vec.with_capacity(parts.objects.len())
+    let index: Vec<u64> = Vec.filled(parts.count, NO_OBJECT)
+    for o in parts.objects {
+        let raw = pdf[o.from..o.to]
+        let body = object_body(raw, o.id)?
+        let obj = SourceObj {
+            id: o.id, from: o.from, to: o.to, dict_from: 0, dict_to: 0, has_stream: false, stream_from: 0, stream_to: 0,
+        }
+        match locate_object_stream(raw, body) {
+            .Malformed => return .None,
+            .Stream(s) => {
+                obj.dict_from = o.from + s.dict_from
+                obj.dict_to = o.from + s.dict_to
+                obj.has_stream = true
+                obj.stream_from = o.from + s.from
+                obj.stream_to = o.from + s.to
+            },
+            .Plain => {
+                let (from, to) = plain_body(raw, body)?
+                obj.dict_from = o.from + from
+                obj.dict_to = o.from + to
+            },
+        }
+        index[o.id] = objs.len()
+        objs.push(obj)
+    }
+    .Some(Repairs {
+        header_to: parts.header_to, trailer_from: parts.trailer_from, trailer_to: parts.trailer_to, objs, index,
+        changed: Map.new(), added: [], next_id: parts.count,
+    })
+}
+
+/// Object `id` as it was read.
+@inline
+priv fn source_obj(r: Repairs, id: u64) -> Option<SourceObj> {
+    if id >= r.index.len() || r.index[id] == NO_OBJECT { .None } else { .Some(r.objs[r.index[id]]) }
+}
+
+@inline
+priv fn dict_of(src: [u8], o: SourceObj) -> [u8] from { src } { src[o.dict_from..o.dict_to] }
+
+/// Object `id` as it stands now.
+priv fn current_obj(r: Repairs, id: u64) -> Option<PdfObj> {
+    if r.changed.get_view(id) is .Some(o) { return .Some(o.to_owned()) }
+    let o = source_obj(r, id)?
+    let stream = if o.has_stream { Piece.At { from: o.stream_from, to: o.stream_to } } else { Piece.Absent }
+    .Some(PdfObj { id, body: .At { from: o.dict_from, to: o.dict_to }, stream })
+}
+
+priv fn put_obj(mut r: Repairs, move o: PdfObj) {
+    if source_obj(r, o.id).is_none() && !r.changed.contains(o.id) { r.added.push(o.id) }
+    r.changed.insert(o.id, o)
+}
+
+priv fn new_obj_id(mut r: Repairs) -> u64 {
+    r.next_id += 1
+    r.next_id - 1
+}
+
+/// Forgets every change: half a rewrite is worse than none.
+priv fn undo_changes(mut r: Repairs) {
+    r.changed.clear()
+    r.added.clear()
+    r.next_id = r.index.len()
+}
+
+/// The decoded stream of an object, when it is stored plain or deflated.
+priv fn decoded(dict: [u8], stream: [u8]) -> Option<Vec<u8>> {
+    if value_of(dict, b"/DecodeParms").is_some() { return .None }
+    let .Some(filter) = value_of(dict, b"/Filter") else { return .Some(stream.to_vec()) }
+    if filter.eq(b"/FlateDecode") { inflate_zlib(stream, MAX_CONTENT_BYTES) } else { .None }
+}
+
+/// The object `id` with `dict` and a stream holding `content`, deflated when `dict` says so.
+priv fn with_content(id: u64, dict: [u8], content: [u8]) -> Option<PdfObj> {
+    let payload = if value_of(dict, b"/Filter").is_some() { deflate_zlib_fast(content) } else { content.to_vec() }
+    let length = entry(dict, 0, b"/Length")?
+    let body = apply_edits(dict, [text_edit(length.start, length.end, "${payload.len()}")])
+    .Some(PdfObj { id, body: .Own(body), stream: .Own(payload) })
+}
+
+priv fn push_obj(src: [u8], o: PdfObj, mut out: std.bytes.Bytes) {
+    out.push_u64(o.id)
+    out.push_str(" 0 obj\n")
+    out.push_bytes(piece_bytes(src, o.body))
+    out.push_byte('\n')
+    if !(o.stream is .Absent) {
+        out.push_str("stream\n")
+        out.push_bytes(piece_bytes(src, o.stream))
+        out.push_str("\nendstream\n")
+    }
+    out.push_str("endobj\n")
+}
+
+/// The file with every change in it, or `.None` when nothing changed.
+priv fn write_repairs(r: Repairs, src: [u8]) -> Option<Vec<u8>> {
+    if r.changed.is_empty() { return .None }
+    let out = std.bytes.Bytes.with_capacity(src.len() + src.len() / 16 + 4096)
+    out.push_bytes(src[..r.header_to])
+    let offsets: Vec<u64> = Vec.filled(r.next_id, NO_OBJECT)
+    for o in r.objs {
+        offsets[o.id] = out.len()
+        if r.changed.get_view(o.id) is .Some(new) { push_obj(src, new, mut out) } else { out.push_bytes(src[o.from..o.to]) }
+    }
+    for id in r.added {
+        offsets[id] = out.len()
+        if r.changed.get_view(id) is .Some(new) { push_obj(src, new, mut out) }
+    }
+    // The table grew when objects were added: `/Size` has to say so.
+    let trailer = src[r.trailer_from..r.trailer_to]
+    let size = entry(trailer, find(trailer, b"<<", 0)?, b"/Size")?
+    finish_pdf(mut out, offsets, apply_edits(trailer, [text_edit(size.start, size.end, "${r.next_id}")]))
+    .Some(out.into_vec())
+}
+
+/// Where `needle`, which must not be empty, first stands at or after `from`.
+priv fn find(b: [u8], needle: [u8], from: u64) -> Option<u64> {
+    let i = b.find_byte(from, b.len(), needle[0])
+    while i < b.len() {
+        if at(b, i, needle) { return .Some(i) }
+        i = b.find_byte(i + 1, b.len(), needle[0])
+    }
+    .None
+}

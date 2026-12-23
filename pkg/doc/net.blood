@@ -1,0 +1,198 @@
+/// Local resources only: `file:` and `data:` URLs. Anything else fails at once, so rendering
+/// never waits on a network.
+namespace doc
+
+/// A sub-resource request that could not be satisfied locally.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct NetFailure {
+    /// The requested URL (data URIs are truncated to keep logs readable).
+    pub url: str
+    pub reason: str
+}
+
+/// Reads what a document links to and remembers what it read and what was missing.
+pub struct FileNet {
+    /// Canonical paths, once each, in the order they were first read.
+    pub loaded_files: Vec<str> = []
+    pub failures: Vec<NetFailure> = []
+    /// Files that were asked for and could not be read: the document would look different with them.
+    pub missing_files: Vec<str> = []
+}
+
+pub fn FileNet.load(mut n: FileNet, url: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let colon = url.find(":") ?? 0
+    let scheme: str = std.text.ascii_lower_str(url[0..colon].clone())
+    match scheme {
+        "file" => n.load_file(url)
+        "data" => match decode_data_url(url) {
+            .Ok(d) => .Some(d.1)
+            .Err(why) => {
+                n.fail_with(url, why)
+                .None
+            }
+        }
+        "http" | "https" => {
+            n.fail_with(url, "external network access is disabled for local artboards: $url")
+            .None
+        }
+        "" => .None
+        _ => {
+            n.fail_with(url, "unsupported URL scheme `$scheme`: $url")
+            .None
+        }
+    }
+}
+
+fn FileNet.fail_with(mut n: FileNet, url: str, move reason: str) {
+    n.failures.push(NetFailure { url: short_url(url), reason })
+}
+
+fn FileNet.load_file(mut n: FileNet, url: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let .Some(path) = path_of_url(url) else {
+        n.fail_with(url, "not a local file path: $url")
+        return .None
+    }
+    let bytes: Vec<u8> = std.sys.Fs.read(path) catch {
+        e => {
+            let is_dir = try { (std.sys.Fs.stat(path)?).kind is .Dir } catch { _ => false }
+            let reason: str = ""
+            if is_dir {
+                reason.push("$path is a directory")
+            } else {
+                reason.push("failed to read $path: ")
+                src.push_io_error(mut reason, e)
+            }
+            n.fail_with(url, move reason)
+            n.missing_files.push(path)
+            return .None
+        }
+    }
+    let real: str = std.sys.Fs.resolve(path) catch { _ => path.clone() }
+    if !n.loaded_files.contains(real) { n.loaded_files.push(real) }
+    .Some(bytes)
+}
+
+priv fn short_url(url: str) -> str {
+    if url.len() <= 96 { return url.clone() }
+    let end: u64 = 96
+    while !url.is_char_boundary(end) { end -= 1 }
+    "${url[0..end]}…"
+}
+
+/// `file://` URL of an absolute path.
+pub fn url_of_path(path: str) -> str {
+    let out = "file://"
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        let plain = b > ' ' && b < 127 && b != '"' && b != '#' && b != '<' && b != '>' && b != '?' && b != '`'
+            && b != '{' && b != '}' && b != '%' && b != '\\'
+        if plain { out.push_byte(b) } else {
+            out.push_byte('%')
+            out.push_byte("0123456789ABCDEF".byte((b >> 4).to_u64()))
+            out.push_byte("0123456789ABCDEF".byte((b & 15).to_u64()))
+        }
+    }
+    out
+}
+
+/// The path of a `file:` URL, percent-decoded and without its query and fragment.
+pub fn path_of_url(url: str) -> Option<str> {
+    let u = std.url.parse(url) catch { _ => return .None }
+    if u.scheme != "file" || (u.host != "" && u.host != "localhost") { return .None }
+    try { .Some(percent_decode(u.path).into_str()?) } catch { _ => .None }
+}
+
+/// The URL `raw` names seen from `base`; `.None` when it has no meaning on its own.
+pub fn resolve_url(base: str, raw: str) -> Option<str> {
+    let r = raw.trim()
+    if r.len() >= 5 && r[0..5].eq_ignore_ascii_case("data:") { return .Some(r.clone()) }
+    if base == "" { return try { .Some((std.url.parse(r)?).text) } catch { _ => .None } }
+    try { .Some((std.url.resolve(base, r)?).text) } catch { _ => .None }
+}
+
+priv const NO_SEMI: u64 = 0xffffffffffffffff
+
+/// Splits `data:[<mediatype>][;base64],<data>` into its media type and bytes. As browsers do, the
+/// fragment is dropped and base64 may lack padding, hold spaces or use the URL-safe alphabet.
+pub fn decode_data_url(url: str) -> Result<(str, Vec<u8>), str> {
+    let end = url.find("#") ?? url.len()
+    let rest = url[5..end]
+    let comma = rest.find(",") catch { _ => return .Err("malformed data: URL (missing ',')") }
+    let meta = rest[0..comma].trim()
+    let is_base64 = false
+    let mime_end = meta.len()
+    let semi = meta.rfind(";") ?? NO_SEMI
+    if semi != NO_SEMI {
+        if meta[semi + 1..meta.len()].trim().eq_ignore_ascii_case("base64") {
+            is_base64 = true
+            mime_end = semi
+        }
+    }
+    let mime = meta[0..mime_end].trim()
+    let raw = percent_decode(rest[comma + 1..rest.len()])
+    let kind: str = if mime == "" || mime.starts_with(";") { "text/plain$mime" } else { mime.clone() }
+    if !is_base64 { return .Ok((kind, raw)) }
+    match base64_decode(raw) {
+        .Some(bytes) => .Ok((kind, bytes))
+        .None => .Err("invalid base64 in data: URL")
+    }
+}
+
+priv fn hex(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+priv fn percent_decode(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '%' && i + 2 < b.len() {
+            if hex(b[i + 1]) is .Some(hi) && hex(b[i + 2]) is .Some(lo) {
+                out.push((hi << 4) | lo)
+                i += 3
+                continue
+            }
+        }
+        out.push(b[i])
+        i += 1
+    }
+    out
+}
+
+priv fn base64_value(b: u8) -> Option<u32> {
+    if b >= 'A' && b <= 'Z' { return .Some((b - 'A').to_u32()) }
+    if b >= 'a' && b <= 'z' { return .Some((b - 'a').to_u32() + 26) }
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u32() + 52) }
+    if b == '+' || b == '-' { return .Some(62) }
+    if b == '/' || b == '_' { return .Some(63) }
+    .None
+}
+
+priv fn base64_decode(input: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity(input.len() * 3 / 4)
+    let acc: u32 = 0
+    let bits: u32 = 0
+    let seen_padding = false
+    for b in input {
+        if b == ' ' || (b >= 9 && b <= 13 && b != 11) { continue }
+        if b == '=' {
+            seen_padding = true
+            continue
+        }
+        if seen_padding { return .None }
+        let .Some(v) = base64_value(b) else { return .None }
+        acc = (acc << 6) | v
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            out.push(((acc >> bits) & 255).to_u8())
+            acc = acc & ((1u32 << bits) - 1)
+        }
+    }
+    if bits >= 6 { return .None }
+    .Some(out)
+}

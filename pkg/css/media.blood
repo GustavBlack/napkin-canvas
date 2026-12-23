@@ -1,0 +1,386 @@
+namespace css
+
+// Media queries and `@supports`, answered while parsing: the page they are asked of is known.
+
+@derive(Copy, Eq)
+priv enum Tri { Yes, No, Unknown }
+
+priv fn tri(b: bool) -> Tri {
+    if b { .Yes } else { .No }
+}
+priv fn tri_not(t: Tri) -> Tri {
+    match t {
+        .Yes => .No
+        .No => .Yes
+        .Unknown => .Unknown
+    }
+}
+priv fn tri_and(a: Tri, b: Tri) -> Tri {
+    if a == .No || b == .No { .No } else if a == .Unknown || b == .Unknown { .Unknown } else { .Yes }
+}
+priv fn tri_or(a: Tri, b: Tri) -> Tri {
+    if a == .Yes || b == .Yes { .Yes } else if a == .Unknown || b == .Unknown { .Unknown } else { .No }
+}
+
+/// The window as a media query list; an empty one is true.
+priv fn media_list(mut d: Db) -> bool {
+    if done(d) {
+        return true
+    }
+    let any = false
+    loop {
+        let end = d.at
+        while end < d.end && d.toks[end.to_u64()].kind != .Comma {
+            end += d.toks[end.to_u64()].skip + 1
+        }
+        let old = d.end
+        d.end = std.num.min(end, old)
+        if !done(d) && media_query(mut d) {
+            any = true
+        }
+        d.at = d.end
+        d.end = old
+        if !eat_comma(mut d) {
+            break any
+        }
+    }
+}
+
+priv fn media_query(mut d: Db) -> bool {
+    let first = d.at
+    let t = peek(d)
+    if t.kind == .Ident && !(t.word == .Not && peek_at(d, 1).kind != .Ident) {
+        let negate = eat_kw(mut d, .Not)
+        if !negate {
+            let _ = eat_kw(mut d, .Only)
+        }
+        let kind = peek(d)
+        if kind.kind != .Ident || (kind.word is .And | .Or | .Not | .Only | .Layer) {
+            return false
+        }
+        d.at += 1
+        let holds = tri(match kind.word {
+            .All => true
+            .Print => d.env.print
+            .Screen => !d.env.print
+            _ => false
+        })
+        while eat_kw(mut d, .And) {
+            let c = if eat_kw(mut d, .Not) { tri_not(condition_part(mut d, false)) } else { condition_part(mut d, false) }
+            holds = tri_and(holds, c)
+        }
+        if !done(d) {
+            return false
+        }
+        return (if negate { tri_not(holds) } else { holds }) == .Yes
+    }
+    d.at = first
+    let r = condition(mut d, false)
+    done(d) && r == .Yes
+}
+
+/// `not X`, `X and Y`, `X or Y` over parenthesised parts, for media queries and `@supports`.
+priv fn condition(mut d: Db, supports: bool) -> Tri {
+    if eat_kw(mut d, .Not) {
+        return tri_not(condition_part(mut d, supports))
+    }
+    let r = condition_part(mut d, supports)
+    let op = kw_here(d)
+    if op is .And | .Or {
+        while eat_kw(mut d, op) {
+            let b = condition_part(mut d, supports)
+            r = if op == .And { tri_and(r, b) } else { tri_or(r, b) }
+        }
+    }
+    r
+}
+
+priv fn condition_part(mut d: Db, supports: bool) -> Tri {
+    let t = peek(d)
+    if t.kind == .Function {
+        let r = if supports { supports_fn(mut d) } else { Tri.Unknown }
+        return r
+    }
+    if t.kind != .Open || t.ch != '(' {
+        d.at = d.end
+        return .Unknown
+    }
+    let w = enter(mut d)
+    let next = peek(d)
+    let nested = (next.kind == .Open && next.ch == '(') || (next.kind == .Ident && next.word == .Not) || (supports && next.kind == .Function)
+    let r = if nested {
+        let c = condition(mut d, supports)
+        if done(d) { c } else { Tri.Unknown }
+    } else if supports {
+        tri(supports_declaration(mut d))
+    } else {
+        media_feature(mut d) catch { Bad {} => Tri.Unknown }
+    }
+    leave(mut d, w)
+    r
+}
+
+priv fn supports_declaration(mut d: Db) -> bool {
+    let n = peek(d)
+    if n.kind != .Ident || peek_at(d, 1).kind != .Colon {
+        return false
+    }
+    if is_custom_name(tok_text(d, n)) {
+        return true
+    }
+    if prop_of(tok_text(d, n)) == P_IGNORED {
+        return d.at + 2 < d.end
+    }
+    let kept = d.decls.len()
+    let ok = (try declaration(mut d)) is .Ok(_)
+    d.decls.truncate(kept)
+    ok
+}
+priv fn supports_fn(mut d: Db) -> Tri {
+    let f = fn_here(d)
+    let w = enter(mut d)
+    let r: Tri = match f {
+        .Selector => tri((try selector_list(mut d, .Plain, NONE, false, 0)) is .Ok(_) && done(d))
+        .FontTech => tri(kw_here(d) is .Variations)
+        .FontFormat => tri(kw_here(d) is .Woff | .Woff2 | .Truetype | .Opentype | .Collection)
+        _ => .Unknown
+    }
+    leave(mut d, w)
+    r
+}
+
+@derive(Copy)
+priv struct Fact {
+    v: f32
+    kind: CT
+}
+
+/// A length, number, ratio or resolution as one number.
+priv fn media_value(mut d: Db) -> Fact fails { Bad } {
+    let t = peek(d)
+    if t.kind == .Dimension {
+        d.at += 1
+        if unit_scale(d, t.word) is .Some(k) {
+            return Fact { v: t.num * k, kind: .Len }
+        }
+        if resolution_of(t) is .Some(r) {
+            return Fact { v: r, kind: .Res }
+        }
+        return Fact { v: t.num * initial_unit(d, t.word)?, kind: .Len }
+    }
+    if t.kind == .Ident && t.word == .Infinite {
+        d.at += 1
+        return Fact { v: std.f32.INFINITY, kind: .Res }
+    }
+    let v: Fact = Fact { v: t.num, kind: .Num }
+    if t.kind == .Number {
+        d.at += 1
+    } else if t.kind == .Function && is_math(t.word) {
+        let ops: Vec<XOp> = []
+        let ty = math_fn(mut d, mut ops, 0)?
+        for op in mut ops {
+            if op is .Dim { v: n, u } {
+                op = .Px(n * initial_unit(d, u)?)
+            }
+        }
+        v = Fact { v: finite(eval_plain(ops)), kind: ty }
+    } else {
+        fail Bad {}
+    }
+    if v.kind == .Num && eat_delim(mut d, '/') {
+        let b = number(mut d)?
+        if b is .Num(n) {
+            v.v = v.v / n
+        }
+    }
+    v
+}
+/// Font-relative units in a media query are those of the initial font, in a container query those
+/// of the container.
+priv fn initial_unit(d: Db, u: W) -> f32 fails { Bad } {
+    if d.asked is .Some(a) {
+        match u {
+            .Em | .Ic => { return a.em }
+            .Rem | .Ric => { return a.rem }
+            .Ex | .Ch => { return a.em / 2.0 }
+            _ => {}
+        }
+    }
+    match u {
+        .Em | .Rem | .Ic | .Ric => 16.0
+        .Ex | .Rex | .Ch | .Rch => 8.0
+        .Cap | .Rcap => 11.2
+        .Lh | .Rlh => 19.2
+        .Cqw | .Cqi => d.env.width / 100.0
+        .Cqh | .Cqb => d.env.height / 100.0
+        _ => fail Bad {}
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Rel { Lt, Le, Eq, Ge, Gt }
+
+priv fn relation(mut d: Db) -> Rel fails { Bad } {
+    if eat_delim(mut d, '<') {
+        return if is_delim(peek(d), '=') && eat_delim(mut d, '=') { .Le } else { .Lt }
+    }
+    if eat_delim(mut d, '>') {
+        return if is_delim(peek(d), '=') && eat_delim(mut d, '=') { .Ge } else { .Gt }
+    }
+    if eat_delim(mut d, '=') {
+        return .Eq
+    }
+    fail Bad {}
+}
+priv fn compare(a: f32, r: Rel, b: f32) -> bool {
+    match r {
+        .Lt => a < b
+        .Le => a <= b
+        .Eq => a == b
+        .Ge => a >= b
+        .Gt => a > b
+    }
+}
+
+/// The page's own value of a feature that is a quantity.
+priv fn media_fact(d: Db, f: W) -> Option<Fact> {
+    if d.asked is .Some(a) {
+        return match f {
+            .Width | .InlineSize => .Some(Fact { v: a.w, kind: .Len })
+            .Height | .BlockSize => .Some(Fact { v: a.h, kind: .Len })
+            .AspectRatio => .Some(Fact { v: a.w / a.h, kind: .Num })
+            _ => .None
+        }
+    }
+    let e = d.env
+    match f {
+        .Width | .DeviceWidth => .Some(Fact { v: e.width, kind: .Len })
+        .Height | .DeviceHeight => .Some(Fact { v: e.height, kind: .Len })
+        .AspectRatio | .DeviceAspectRatio => .Some(Fact { v: e.width / e.height, kind: .Num })
+        .Resolution => .Some(Fact { v: e.scale, kind: .Res })
+        .WebkitDevicePixelRatio => .Some(Fact { v: e.scale, kind: .Num })
+        .Color => .Some(Fact { v: 8.0, kind: .Num })
+        .ColorIndex | .Monochrome => .Some(Fact { v: 0.0, kind: .Num })
+        _ => .None
+    }
+}
+/// `min-width` as `width` and `>=`.
+priv fn bounded(f: W) -> Option<(W, Rel)> {
+    match f {
+        .MinInlineSize => .Some((.InlineSize, .Ge))
+        .MaxInlineSize => .Some((.InlineSize, .Le))
+        .MinBlockSize => .Some((.BlockSize, .Ge))
+        .MaxBlockSize => .Some((.BlockSize, .Le))
+        .MinWidth => .Some((.Width, .Ge))
+        .MaxWidth => .Some((.Width, .Le))
+        .MinHeight => .Some((.Height, .Ge))
+        .MaxHeight => .Some((.Height, .Le))
+        .MinDeviceWidth => .Some((.Width, .Ge))
+        .MaxDeviceWidth => .Some((.Width, .Le))
+        .MinDeviceHeight => .Some((.Height, .Ge))
+        .MaxDeviceHeight => .Some((.Height, .Le))
+        .MinAspectRatio => .Some((.AspectRatio, .Ge))
+        .MaxAspectRatio => .Some((.AspectRatio, .Le))
+        .MinResolution => .Some((.Resolution, .Ge))
+        .MaxResolution => .Some((.Resolution, .Le))
+        .WebkitMinDevicePixelRatio => .Some((.WebkitDevicePixelRatio, .Ge))
+        .WebkitMaxDevicePixelRatio => .Some((.WebkitDevicePixelRatio, .Le))
+        .MinColor => .Some((.Color, .Ge))
+        .MaxColor => .Some((.Color, .Le))
+        .MinColorIndex => .Some((.ColorIndex, .Ge))
+        .MaxColorIndex => .Some((.ColorIndex, .Le))
+        .MinMonochrome => .Some((.Monochrome, .Ge))
+        .MaxMonochrome => .Some((.Monochrome, .Le))
+        _ => .None
+    }
+}
+
+priv fn same_kind(a: Fact, b: Fact) fails { Bad } {
+    if a.kind != b.kind && !(b.kind == .Num && b.v == 0.0) {
+        fail Bad {}
+    }
+}
+
+/// The inside of `( ... )`.
+priv fn media_feature(mut d: Db) -> Tri fails { Bad } {
+    let t = peek(d)
+    if t.kind != .Ident {
+        // `400px <= width < 900px`
+        let a = media_value(mut d)?
+        let r1 = relation(mut d)?
+        let .Some(own) = media_fact(d, take_kw(mut d)) else { return .Unknown }
+        same_kind(own, a)?
+        let ok = compare(a.v, r1, own.v)
+        if !done(d) {
+            let r2 = relation(mut d)?
+            let b = media_value(mut d)?
+            same_kind(own, b)?
+            let up = (r1 is .Lt | .Le) && (r2 is .Lt | .Le)
+            let down = (r1 is .Gt | .Ge) && (r2 is .Gt | .Ge)
+            if !up && !down {
+                fail Bad {}
+            }
+            ok = ok && compare(own.v, r2, b.v)
+        }
+        need_end(d)?
+        return tri(ok)
+    }
+    d.at += 1
+    let f = t.word
+    if done(d) {
+        if media_fact(d, f) is .Some(v) {
+            return tri(v.v != 0.0)
+        }
+        return match f {
+            .Hover | .Pointer | .AnyHover | .AnyPointer | .Orientation | .PrefersColorScheme | .ColorGamut | .Update | .DisplayMode | .DynamicRange | .OverflowBlock | .OverflowInline => .Yes
+            .Grid | .PrefersReducedMotion | .PrefersReducedTransparency | .PrefersContrast | .PrefersReducedData | .ForcedColors | .InvertedColors | .Scripting => .No
+            _ => .Unknown
+        }
+    }
+    if eat_kind(mut d, .Colon) {
+        if bounded(f) is .Some(b) {
+            let .Some(own) = media_fact(d, b.0) else { return .Unknown }
+            let v = media_value(mut d)?
+            same_kind(own, v)?
+            need_end(d)?
+            return tri(compare(own.v, b.1, v.v))
+        }
+        if media_fact(d, f) is .Some(own) {
+            let v = media_value(mut d)?
+            same_kind(own, v)?
+            need_end(d)?
+            return tri((own.v - v.v).abs() < 0.0001)
+        }
+        let v = take_kw(mut d)
+        if f == .Grid {
+            return .No
+        }
+        need_end(d)?
+        if d.asked is .Some(a) {
+            return if f == .Orientation { tri((v == .Landscape) == (a.w > a.h)) } else { .Unknown }
+        }
+        return match f {
+            .Orientation => tri((v == .Landscape) == (d.env.width > d.env.height))
+            .PrefersColorScheme => tri((v == .Dark) == d.env.dark)
+            .Hover | .AnyHover => tri(v == .Hover)
+            .Pointer | .AnyPointer => tri(v == .Fine)
+            .PrefersReducedMotion | .PrefersReducedTransparency | .PrefersContrast | .PrefersReducedData => tri(v == .NoPreference)
+            .ForcedColors | .InvertedColors => tri(v == .None)
+            .ColorGamut => tri(v == .Srgb)
+            .DynamicRange | .VideoDynamicRange => tri(v == .Standard)
+            .Scripting => tri(v == .None)
+            .Update => tri(if d.env.print { v == .None } else { v == .Fast })
+            .DisplayMode => tri(v == .Browser)
+            .OverflowBlock => tri(v == (if d.env.print { .Paged } else { .Scroll }))
+            .OverflowInline => tri(v == .Scroll)
+            .Scan => .No
+            _ => .Unknown
+        }
+    }
+    let .Some(own) = media_fact(d, f) else { return .Unknown }
+    let r = relation(mut d)?
+    let v = media_value(mut d)?
+    same_kind(own, v)?
+    need_end(d)?
+    tri(compare(own.v, r, v.v))
+}

@@ -1,0 +1,1238 @@
+/// The infinite-canvas scene painter.
+///
+/// `draw_canvas_scene` paints one whole frame onto any `sk.Canvas` (the GPU surface, a raster
+/// surface for tests and screenshots, a PDF page) from a borrowed `SceneState`. It never touches
+/// disk, layout or the network: artboards arrive already recorded as pictures (plus optional
+/// cached raster images for zoomed-out blits).
+///
+/// Layers, bottom to top: background and adaptive dot grid, areas, filled backdrop shapes, wires,
+/// artboards (shadow, frame, picture, agent glow, title headers), image cards, notes and ideas,
+/// shapes, ink, then the overlays (selection, edit-mode boxes, inline text editor, agent cursors)
+/// and finally the screen-space toolbar and panels.
+namespace render
+
+/// World-space spacing of the finest regular dot-grid level at 100% zoom.
+pub const GRID_STEP: f64 = 24.0
+/// Gap between a card edge and the wires and arrows that touch it.
+pub const WIRE_GAP: f64 = 6.0
+
+/// The board tool the person has armed; the floating toolbar highlights it.
+@derive(Copy, Eq)
+pub enum ActiveTool {
+    Select
+    Hand
+    Area
+    Note
+    Idea
+    Text
+    Connect
+    Pen
+    Marker
+    Eraser
+    Shape
+}
+
+/// Every tool, in toolbar order.
+pub const ActiveTool.ALL: [ActiveTool; 11] = [
+    .Select,
+    .Hand,
+    .Area,
+    .Note,
+    .Idea,
+    .Text,
+    .Connect,
+    .Pen,
+    .Marker,
+    .Eraser,
+    .Shape,
+]
+
+pub fn ActiveTool.default() -> ActiveTool { .Select }
+
+/// Human-readable name (tooltips, accessibility).
+pub fn ActiveTool.label(t: ActiveTool) -> str {
+    match t {
+        .Select => "Select",
+        .Hand => "Hand",
+        .Area => "Area",
+        .Note => "Note",
+        .Idea => "Idea",
+        .Text => "Text",
+        .Connect => "Connect",
+        .Pen => "Pen",
+        .Marker => "Marker",
+        .Eraser => "Eraser",
+        .Shape => "Shape",
+    }
+}
+
+/// Single-key shortcut shown on the toolbar button.
+pub fn ActiveTool.shortcut(t: ActiveTool) -> u32 {
+    match t {
+        .Select => 'V',
+        .Hand => 'H',
+        .Area => 'A',
+        .Note => 'N',
+        .Idea => 'I',
+        .Text => 'T',
+        .Connect => 'C',
+        .Pen => 'P',
+        .Marker => 'M',
+        .Eraser => 'E',
+        .Shape => 'S',
+    }
+}
+
+/// The tool bound to a (case-insensitive) shortcut key.
+pub fn ActiveTool.from_shortcut(key: u32) -> Option<ActiveTool> {
+    let upper: u32 = if key >= 'a' && key <= 'z' { key - 32 } else { key }
+    for tool in ActiveTool.ALL {
+        if tool.shortcut() == upper { return .Some(tool) }
+    }
+    .None
+}
+
+/// Hit-target id of this tool's toolbar button (`tool:select`, `tool:pen`, ..).
+pub fn ActiveTool.hit_id(t: ActiveTool) -> str {
+    match t {
+        .Select => "tool:select",
+        .Hand => "tool:hand",
+        .Area => "tool:area",
+        .Note => "tool:note",
+        .Idea => "tool:idea",
+        .Text => "tool:text",
+        .Connect => "tool:connect",
+        .Pen => "tool:pen",
+        .Marker => "tool:marker",
+        .Eraser => "tool:eraser",
+        .Shape => "tool:shape",
+    }
+}
+
+/// The tool whose toolbar button has hit-target id `id`.
+pub fn ActiveTool.from_hit_id(id: str) -> Option<ActiveTool> {
+    for tool in ActiveTool.ALL {
+        if tool.hit_id() == id { return .Some(tool) }
+    }
+    .None
+}
+
+/// What the menu under the board's name shows: where the open board is saved, and the other
+/// boards this machine has opened.
+pub struct BoardsMenu {
+    /// The open board's folder, written the way a person would (`~/Documents/deck`).
+    pub folder: str
+    /// Where agents reach this window (`http://127.0.0.1:4318`).
+    pub server: str
+    /// The other boards, the most recently opened first.
+    pub others: Vec<BoardsMenuRow>
+    /// How many more boards there are than `others` lists.
+    pub more: u64
+}
+
+/// One of the other boards in a `BoardsMenu`.
+pub struct BoardsMenuRow {
+    pub name: str
+    pub folder: str
+    /// `58 artboards · opened 2 hours ago`.
+    pub detail: str
+}
+
+/// Everything one frame needs, borrowed from the app. Building it is free.
+pub struct SceneState {
+    pub board: view model.Board
+    pub camera: model.Camera
+    /// Logical (CSS px) window size; apply any device-pixel ratio to the canvas beforehand.
+    pub viewport: (f32, f32)
+    pub theme: Theme
+    pub tool: ActiveTool = .Select
+    pub selected_cards: [str]
+    pub hovered_card: Option<view str> = .None
+    /// The artboard open in Artboard Edit mode, if any.
+    pub active_artboard_id: Option<view str> = .None
+    pub hovered_element: Option<view model.ElementHit> = .None
+    pub selected_element: Option<view model.ElementHit> = .None
+    pub inline_editor: Option<view src.InlineTextEditor> = .None
+    /// The note or sticky being typed into, drawn with its caret and selection.
+    pub note_edit: Option<NoteEdit> = .None
+    /// World-space drag-selection box.
+    pub marquee: Option<model.Rect> = .None
+    /// A connection being dragged: source card id and the world point under the pointer.
+    pub draft_wire: Option<(view str, model.Point)> = .None
+    /// The freehand stroke being drawn, in world coordinates.
+    pub draft_ink: Option<[model.Point]> = .None
+    /// The shape being dragged out: its figure and the world points the drag began and is at.
+    pub draft_shape: Option<(model.Figure, model.Point, model.Point)> = .None
+    /// The colour the active drawing tool draws with, and the figure the Shape tool makes; shown
+    /// in the tool options and used for the strokes and shapes in progress.
+    pub ink_color: model.InkColor = .Ink
+    pub shape_figure: model.Figure = .Rect
+    pub agents: [model.AgentPresence]
+    pub claims: [model.Claim]
+    pub broadcasts: [model.AgentMessage]
+    /// Recorded artboards keyed by card id, at the artboard's CSS viewport size
+    /// (`card.viewport_or_default()`).
+    pub artboard_pictures: view Map<str, sk.Picture>
+    /// Cached raster snapshots of artboards keyed by card id, blitted instead of the picture
+    /// whenever they are at least as sharp as the artboard appears on screen.
+    pub artboard_images: view Map<str, sk.Image>
+    /// Sharper images of the on-screen part of artboards zoomed in past their largest texture,
+    /// drawn over the blit. `.Some` (even when empty) says the caller paints sharp images in the
+    /// background, so an artboard that has any image is never replayed as vectors on this thread;
+    /// with `.None` a settled camera replays the ones drawn larger than their image.
+    pub artboard_details: Option<view Map<str, ArtboardDetail>> = .None
+    /// Decoded images for image cards keyed by card id.
+    pub card_images: view Map<str, sk.Image>
+    pub project_name: view str
+    pub fps: f32 = 0.0
+    pub status_toast: Option<view str> = .None
+    /// True while the person is panning, zooming or flinging the camera. Prefers blitting cached
+    /// textures and skips huge off-screen card blurs; once the camera settles the picture is drawn
+    /// at full sharpness.
+    pub fast_camera: bool = false
+    /// True while the PDF export popover below the `PDF` button is open.
+    pub pdf_menu_open: bool = false
+    /// When `pdf_menu_open` and some artboards are selected (or one is being edited), exports only
+    /// those instead of the entire deck.
+    pub pdf_selected_only: bool = false
+    /// The board menu under the project pill, while it is open.
+    pub boards_menu: Option<view BoardsMenu> = .None
+}
+
+/// The card open in Artboard Edit mode.
+pub fn SceneState.active_artboard(s: SceneState) -> Option<view model.Card> from { s } {
+    let .Some(id) = s.active_artboard_id else { return .None }
+    s.board.card(id)
+}
+
+/// Whether `id` is among the selected cards.
+pub fn SceneState.is_selected(s: SceneState, id: str) -> bool {
+    for one in s.selected_cards {
+        if one == id { return true }
+    }
+    false
+}
+
+/// Number of artboards on the board.
+pub fn SceneState.artboard_count(s: SceneState) -> u64 {
+    let n: u64 = 0
+    for card in s.board.cards {
+        if card.kind is .Artboard { n += 1 }
+    }
+    n
+}
+
+/// The camera actually used for drawing: zoom clamped to `MIN_ZOOM..=MAX_ZOOM` and non-finite
+/// offsets replaced by 0.
+pub fn SceneState.effective_camera(s: SceneState) -> model.Camera { sanitize_camera(s.camera) }
+
+/// The claim on `target_id`, if an agent holds one.
+pub fn SceneState.claim_on(s: SceneState, target_id: str) -> Option<view model.Claim> from { s } {
+    for i in 0..s.claims.len() {
+        if s.claims[i].target_id == target_id { return .Some(s.claims[i]) }
+    }
+    .None
+}
+
+/// Badge colour of an agent: its live presence colour, else its colour from the palette.
+pub fn SceneState.agent_color_of(s: SceneState, name: str) -> sk.Color {
+    for agent in s.agents {
+        if !model.same(agent.name, name) { continue }
+        if try_parse_hex_color(agent.color) is .Some(color) { return color }
+        break
+    }
+    try_parse_hex_color(model.agent_color(name)) ?? s.theme.accent
+}
+
+priv fn is_at(at: Option<view str>, id: str) -> bool { at is .Some(one) && one == id }
+priv fn is_owned(at: Option<str>, id: str) -> bool { at is .Some(one) && one == id }
+
+/// Paints a whole frame: background, dot grid, every visible card in z-order, world overlays and
+/// the toolbar and panels. Returns the hit targets for this exact frame (toolbar buttons, zoom,
+/// PDF, theme toggle, minimap, avatars, inspector actions) so the app can hit-test clicks.
+pub fn draw_canvas_scene(c: sk.Canvas, state: SceneState, mut ui: Ui) -> Vec<HudHitTarget> needs { sk.Lib } {
+    let mark: u64 = sk.pool_begin()
+    defer sk.pool_end(mark)
+    let cam: model.Camera = state.effective_camera()
+    let z: f32 = cam.z.to_f32()
+    c.save()
+    c.clear(state.theme.canvas_bg)
+    draw_dot_grid(c, mut ui, state.theme, cam, state.viewport)
+    c.save()
+    c.translate(cam.x.to_f32(), cam.y.to_f32())
+    c.scale(z, z)
+    let f: SceneFrame = SceneFrame {
+        c,
+        s: state,
+        theme: state.theme,
+        cam,
+        z,
+        px: 1.0 / z,
+        view_rect: visible_world_rect(cam, state.viewport),
+        dark: state.theme.is_dark(),
+        device: c.matrix(),
+    }
+    draw_world(f, mut ui)
+    draw_world_overlays(c, state, mut ui)
+    c.restore()
+    let targets: Vec<HudHitTarget> = draw_hud(c, state, mut ui)
+    c.restore()
+    targets
+}
+
+/// The world rectangle currently on screen.
+pub fn visible_world_rect(camera: model.Camera, viewport: (f32, f32)) -> model.Rect {
+    let cam: model.Camera = sanitize_camera(camera)
+    model.Rect.new(
+        (0.0 - cam.x) / cam.z,
+        (0.0 - cam.y) / cam.z,
+        std.f32.max(viewport.0, 0.0).to_f64() / cam.z,
+        std.f32.max(viewport.1, 0.0).to_f64() / cam.z,
+    )
+}
+
+/// World point to screen point.
+pub fn world_to_screen(camera: model.Camera, p: model.Point) -> model.Point {
+    let cam: model.Camera = sanitize_camera(camera)
+    model.Point.new(p.x * cam.z + cam.x, p.y * cam.z + cam.y)
+}
+
+/// World rectangle to screen rectangle.
+pub fn world_to_screen_rect(camera: model.Camera, r: model.Rect) -> model.Rect {
+    let cam: model.Camera = sanitize_camera(camera)
+    model.Rect.new(r.x * cam.z + cam.x, r.y * cam.z + cam.y, r.w * cam.z, r.h * cam.z)
+}
+
+/// Short lowercase word for an agent's activity (`editing`, `waiting`, ..).
+pub fn status_label(status: model.AgentStatus) -> str {
+    match status {
+        .Idle => "idle",
+        .Inspecting => "inspecting",
+        .Editing => "editing",
+        .Rendering => "rendering",
+        .WaitingForTag => "waiting",
+    }
+}
+
+/// The name shown over an artboard: its title, else its HTML file stem, else `Untitled`.
+pub fn artboard_title(card: model.Card) -> str {
+    if card.title is .Some(title) && !is_blank(title) { return trimmed_view(title).to_owned() }
+    if card.html_path is .Some(path) && !file_name(path).is_empty() { return file_stem(path).to_owned() }
+    if card.html_path is .None && card.image is .Some(path) && !file_name(path).is_empty() {
+        return file_stem(path).to_owned()
+    }
+    "Untitled"
+}
+
+priv struct SceneFrame {
+    c: sk.Canvas
+    s: view SceneState
+    theme: Theme
+    cam: model.Camera
+    z: f32
+    /// One screen pixel in world units.
+    px: f32
+    view_rect: model.Rect
+    dark: bool
+    /// World to device px, any outer HiDPI scale included.
+    device: [f32; 6]
+}
+
+priv fn draw_world(f: SceneFrame, mut ui: Ui) needs { sk.Lib } {
+    let c: sk.Canvas = f.c
+    let cards: [model.Card] = f.s.board.cards
+    let visible: Vec<u64> = []
+    let artboards: u64 = 0
+    for i in 0..cards.len() {
+        if !card_on_screen(f, cards[i]) { continue }
+        visible.push(i)
+        if cards[i].kind is .Artboard { artboards += 1 }
+    }
+    for i in visible {
+        if cards[i].kind is .Area { draw_area(f, mut ui, cards[i]) }
+    }
+    for i in visible {
+        if cards[i].kind is .Shape && is_filled(cards[i]) { draw_shape(f, mut ui, cards[i]) }
+    }
+    draw_edges(f)
+    if artboards > 0 {
+        for i in visible {
+            if cards[i].kind is .Artboard { draw_artboard(f, mut ui, cards[i]) }
+        }
+        enter_screen(c, f.cam)
+        for i in visible {
+            if cards[i].kind is .Artboard { draw_artboard_header(f, mut ui, cards[i]) }
+        }
+        c.restore()
+    }
+    for i in visible {
+        if cards[i].kind is .Image { draw_image_card(f, mut ui, cards[i]) }
+    }
+    for i in visible {
+        if cards[i].kind.is_tagged() { draw_note(f, mut ui, cards[i]) }
+    }
+    for i in visible {
+        if cards[i].kind is .Shape && !is_filled(cards[i]) { draw_shape(f, mut ui, cards[i]) }
+    }
+    for i in visible {
+        if cards[i].kind is .Text { draw_text_card(f, mut ui, cards[i]) }
+    }
+    for i in visible {
+        if cards[i].kind is .Ink { draw_ink_card(f, cards[i]) }
+    }
+    draw_draft_shape(f, mut ui)
+    draw_draft_ink(f)
+}
+
+priv fn is_filled(card: model.Card) -> bool { card.fill is .Some(on) && on }
+
+/// Is the card (with room for its header, tab, caption and shadow) anywhere on screen?
+priv fn card_on_screen(f: SceneFrame, card: model.Card) -> bool {
+    if !(card.x.is_finite() && card.y.is_finite() && card.w.is_finite() && card.h.is_finite()) { return false }
+    let pad: f64 = 48.0 / f.cam.z
+    let lift: f64 = if card.kind is .Area { model.AREA_TAB * std.f64.max(0.8 / f.cam.z, 1.0) } else { 0.0 }
+    let grown: model.Rect = model.Rect.new(
+        card.x - pad,
+        card.y - pad - lift,
+        std.f64.max(card.w, 0.0) + pad * 2.0,
+        std.f64.max(card.h, 0.0) + pad * 2.0 + lift + 24.0,
+    )
+    model.intersects(grown, f.view_rect)
+}
+
+/// Whether text of `size` world units would be at least `min_px` tall on screen.
+priv fn legible(f: SceneFrame, size: f32, min_px: f32) -> bool { size * f.z >= min_px }
+
+/// A soft drop shadow under a rounded rect: `blur_px` is the blur sigma in device px and `dy_px`
+/// the downward offset in screen px, so the shadow looks the same at every zoom.
+priv fn soft_shadow(f: SceneFrame, mut ui: Ui, r: SkRect, radius: f32, blur_px: f32, dy_px: f32, alpha: f32) needs { sk.Lib } {
+    let a: f32 = if f.dark { std.f32.min(alpha * 2.4, 0.6) } else { alpha }
+    draw_shadow(f.c, mut ui, f.device, r.down(dy_px * f.px), radius, blur_px, black(a))
+}
+
+// ---- areas
+
+priv fn draw_area(f: SceneFrame, mut ui: Ui, card: model.Card) needs { sk.Lib } {
+    let c: sk.Canvas = f.c
+    let theme: Theme = f.theme
+    let r: SkRect = SkRect.of(card.rect())
+    let px: f32 = f.px
+    put_rrect(c, r, 14.0, sk.Paint.fill(theme.area_bg))
+    put_rrect(c, r, 14.0, dashed(sk.Paint.stroke(theme.area_border, 1.25 * px), 6.0 * px, 5.0 * px))
+
+    // Folder tab above the top left corner with the area's name. It lives in the `model.AREA_TAB` strip
+    // at 100% and grows when zoomed out, so the name stays about 11 px.
+    let name: view str = "Area"
+    if card.title is .Some(title) && !is_blank(title) { name = trimmed_view(title) }
+    let k: f32 = std.f32.clamp(0.8 / f.z, 1.0, 6.0)
+    let font: sk.Font = ui_font(ui, 14.0 * k, .Bold)
+    let pad: f32 = 14.0 * k
+    let max_w: f32 = std.f32.max(r.width() - pad * 2.0, 0.0)
+    let label: str = ellipsize(mut ui, font, name, max_w)
+    if r.width() <= 0.0 { return }
+    let tab_w: f32 = std.f32.clamp(text_width(mut ui, font, label) + pad * 2.0, std.f32.min(56.0 * k, r.width()), r.width())
+    let tab_h: f32 = 30.0 * k
+    let tab: SkRect = SkRect.xywh(r.l, r.t - tab_h, tab_w, tab_h + 1.0)
+    let rad: f32 = 9.0 * k
+    let shape: [f32; 12] = [tab.l, tab.t, tab.width(), tab.height(), rad, rad, rad, rad, 0.0, 0.0, 0.0, 0.0]
+    c.draw_rrect(shape, sk.Paint.fill(theme.area_border.fade(0.22)))
+    c.draw_rrect(shape, sk.Paint.fill(theme.area_bg.fade(0.9)))
+    if legible(f, 14.0 * k, 4.5) && !label.is_empty() { put_text(c, ui, font, label, tab.l + pad, tab.cy(), theme.text) }
+}
+
+// ---- wires
+
+/// An edge and where it goes, to sort the wires that leave one card.
+@derive(Copy)
+priv struct FanWire {
+    from: u64
+    to: u64
+    y: f64
+    edge: u64
+    lane: f64
+    lanes: u64
+}
+
+priv const NOWHERE: u64 = 0xffff_ffff_ffff
+
+priv fn draw_edges(f: SceneFrame) needs { sk.Lib } {
+    let board: view model.Board = f.s.board
+    if board.edges.len() > 0 { draw_wires(f) }
+    if f.s.draft_wire is .Some(draft) && board.card(draft.0) is .Some(from) {
+        let accent: sk.Color = f.theme.accent
+        if model.arrow_to_point(from.rect(), draft.1, WIRE_GAP) is .Some(path) {
+            draw_wire_path(f, path, accent, 2.0 * f.px, true)
+        }
+        let at: Pt = Pt.of(draft.1)
+        f.c.draw_circle(at.x, at.y, 4.0 * f.px, sk.Paint.fill(accent.fade(0.9)))
+    }
+}
+
+priv fn draw_wires(f: SceneFrame) needs { sk.Lib } {
+    let cards: [model.Card] = f.s.board.cards
+    let edges: [model.Edge] = f.s.board.edges
+    let by_id: Map<str, u64> = Map.with_capacity(cards.len())
+    for i in 0..cards.len() { by_id.insert(cards[i].id.clone(), i) }
+    let wires: Vec<FanWire> = []
+    for i in 0..edges.len() {
+        let from: u64 = by_id.lookup(edges[i].from) ?? NOWHERE
+        let to: u64 = by_id.lookup(edges[i].to) ?? NOWHERE
+        if from == NOWHERE { continue }
+        let y: f64 = if to == NOWHERE { 0.0 } else { cards[to].y + cards[to].h / 2.0 }
+        wires.push(FanWire { from, to, y, edge: i, lane: 0.0, lanes: 1 })
+    }
+    // Wires leaving one card, from the highest target down.
+    wires.sort_by { a, b => fan_order(a, b) }
+    let at: u64 = 0
+    while at < wires.len() {
+        let end: u64 = at
+        while end < wires.len() && wires[end].from == wires[at].from { end += 1 }
+        let n: u64 = end - at
+        for k in 0..n {
+            wires[at + k].lane = k.to_f64() - (n.to_f64() - 1.0) / 2.0
+            wires[at + k].lanes = n
+        }
+        at = end
+    }
+    wires.sort_by { a, b => if a.edge < b.edge { .Less } else if a.edge > b.edge { .Greater } else { .Equal } }
+
+    for w in wires {
+        if w.to == NOWHERE { continue }
+        let a: model.Rect = cards[w.from].rect()
+        let b: model.Rect = cards[w.to].rect()
+        if !model.intersects(union_rect(a, b), f.view_rect) { continue }
+        let hot: bool = is_hot(f, edges[w.edge].from) || is_hot(f, edges[w.edge].to)
+        let color: sk.Color = if hot { f.theme.selection } else { f.theme.wire }
+        let width: f32 = (if hot { 2.0f32 } else { 1.5f32 }) * f.px
+        if model.wire(a, b, w.lane, w.lanes, WIRE_GAP) is .Some(path) {
+            draw_wire_path(f, path, color, width, false)
+        } else if model.arrow(a, b, WIRE_GAP) is .Some(path) {
+            draw_wire_path(f, path, color, width, false)
+        }
+    }
+}
+
+priv fn is_hot(f: SceneFrame, id: str) -> bool { is_at(f.s.hovered_card, id) || f.s.is_selected(id) }
+
+priv fn fan_order(a: FanWire, b: FanWire) -> Ordering {
+    if a.from != b.from { return if a.from < b.from { .Less } else { .Greater } }
+    if a.y < b.y { return .Less }
+    if a.y > b.y { return .Greater }
+    if a.edge < b.edge { .Less } else if a.edge > b.edge { .Greater } else { .Equal }
+}
+
+priv fn draw_wire_path(f: SceneFrame, path: model.WirePath, color: sk.Color, width: f32, dash: bool) needs { sk.Lib } {
+    let head_paint: sk.Paint = round_stroke(color, width)
+    let line_paint: sk.Paint = if dash { dashed(head_paint, 6.0 * f.px, 4.0 * f.px) } else { head_paint }
+    let line: sk.Path = sk.Path.new()
+    let from: Pt = Pt.of(path.start)
+    line.move_to(from.x, from.y)
+    for segment in path.segments {
+        match segment {
+            .LineTo(to) => line.line_to(to.x.to_f32(), to.y.to_f32()),
+            .QuadTo { ctrl, to } => line.quad_to(ctrl.x.to_f32(), ctrl.y.to_f32(), to.x.to_f32(), to.y.to_f32()),
+        }
+    }
+    f.c.draw_path(line, line_paint)
+    let a: Pt = Pt.of(path.arrow_head[0])
+    let b: Pt = Pt.of(path.arrow_head[1])
+    let d: Pt = Pt.of(path.arrow_head[2])
+    f.c.draw_path(poly([a.x, a.y, b.x, b.y, d.x, d.y], false), head_paint)
+}
+
+// ---- artboards
+
+priv fn draw_artboard(f: SceneFrame, mut ui: Ui, card: model.Card) needs { sk.Lib } {
+    let c: sk.Canvas = f.c
+    let r: SkRect = SkRect.of(card.rect())
+    if r.is_empty() { return }
+    let px: f32 = f.px
+    let radius: f32 = fit_radius(r, 2.0 * px)
+    let screen_w: f32 = card.w.to_f32() * f.z
+    if screen_w > 20.0 {
+        let skip_big_blur: bool = f.s.fast_camera && screen_w > f.s.viewport.0 * 1.05
+        if !skip_big_blur { soft_shadow(f, mut ui, r, radius, 12.0, 4.0, 0.10) }
+        soft_shadow(f, mut ui, r, radius, 1.5, 0.5, 0.10)
+    }
+    put_rrect(c, r, radius, sk.Paint.fill(PURE_WHITE))
+    draw_artboard_content(f, mut ui, card, r, radius)
+    put_rrect(c, r, radius, sk.Paint.stroke(f.theme.border.fade(0.7), px))
+
+    // Glow ring while an agent is working on this artboard.
+    for agent in f.s.agents {
+        if agent.status is .Idle || !is_owned(agent.card_id, card.id) { continue }
+        let color: sk.Color = f.s.agent_color_of(agent.name)
+        let ring: SkRect = r.outset(2.0 * px, 2.0 * px)
+        put_rrect(c, ring, radius + 2.0 * px, sk.Paint { blur: 5.0 * px, ..sk.Paint.stroke(color.fade(0.55), 6.0 * px) })
+        put_rrect(c, ring, radius + 2.0 * px, sk.Paint.stroke(color, 2.0 * px))
+        break
+    }
+}
+
+/// Fills the artboard's rounded rectangle with its content.
+///
+/// The blit is drawn as the rounded rectangle itself, textured, not as an image under a rounded
+/// clip. A clip compiles a different GPU program for every combination of corners in view, so
+/// zooming until a card's edges came on screen stalled each time a new combination appeared.
+priv fn draw_artboard_content(f: SceneFrame, mut ui: Ui, card: model.Card, r: SkRect, radius: f32) needs { sk.Lib } {
+    let c: sk.Canvas = f.c
+    let picture: sk.Picture = f.s.artboard_pictures.lookup(card.id) ?? sk.NO_PICTURE
+    let image: sk.Image = f.s.artboard_images.lookup(card.id) ?? sk.NO_IMAGE
+    if !image.is_none() {
+        let blit: bool = picture.is_none()
+        if !blit {
+            let inline_here: bool = f.s.inline_editor is .Some(e) && e.artboard_id == card.id
+            let painted_elsewhere: bool = f.s.fast_camera || f.s.artboard_details is .Some(_)
+            // How many device pixels wide the artboard is right now (any HiDPI scale included).
+            let device_w: f32 = card.w.to_f32() * f.device[0].abs()
+            blit = painted_elsewhere && !inline_here || image.width().to_f32() >= device_w * SHARP_ENOUGH
+        }
+        if blit {
+            put_rrect(c, r, radius, image_paint(image, r, sk.TILE_CLAMP, sk.MIPMAP))
+            if f.s.artboard_details is .Some(details) && details.get_view(card.id) is .Some(detail) {
+                // The detail covers `source` of the artboard, in its CSS px. Outside that it is
+                // transparent, so the texture under it shows.
+                let (vw, vh) = page_size(card)
+                let sx: f32 = r.width() / vw
+                let sy: f32 = r.height() / vh
+                let from: sk.Rect = detail.source
+                let dst: SkRect = SkRect.xywh(r.l + from.x * sx, r.t + from.y * sy, from.w * sx, from.h * sy)
+                put_rrect(c, r, radius, image_paint(detail.image, dst, sk.TILE_DECAL, sk.LINEAR))
+            }
+            return
+        }
+    }
+    // Live vector content can draw outside the page, so it is clipped to it.
+    c.save()
+    clip_round(c, r, radius)
+    if picture.is_none() {
+        draw_unrendered(f, mut ui, card, r)
+    } else {
+        let (vw, vh) = page_size(card)
+        let sx: f32 = card.w.to_f32() / vw
+        let sy: f32 = card.h.to_f32() / vh
+        c.concat([sx, 0.0, 0.0, sy, card.x.to_f32(), card.y.to_f32()])
+        c.draw_picture(picture)
+    }
+    c.restore()
+}
+
+/// The CSS viewport an artboard is laid out in.
+priv fn page_size(card: model.Card) -> (f32, f32) {
+    let size: [u32; 2] = card.viewport_or_default()
+    (std.num.max(size[0], 1).to_f32(), std.num.max(size[1], 1).to_f32())
+}
+
+/// Not rendered yet: a neutral page with the file's name.
+priv fn draw_unrendered(f: SceneFrame, mut ui: Ui, card: model.Card, r: SkRect) needs { sk.Lib } {
+    let c: sk.Canvas = f.c
+    put_rect(c, r, sk.Paint.fill(f.theme.surface))
+    let size: f32 = std.f32.clamp(r.height() * 0.04, 8.0, 64.0)
+    if !legible(f, size, 5.0) { return }
+    let font: sk.Font = ui_font(ui, size, .Medium)
+    let title: str = ellipsize(mut ui, font, artboard_title(card), r.width() * 0.8)
+    let w: f32 = text_width(mut ui, font, title)
+    c.draw_str(title, r.cx() - w / 2.0, r.cy(), font, sk.Paint.fill(f.theme.text_muted))
+    let small: sk.Font = ui_font(ui, size * 0.6, .Regular)
+    let hint: str = "Rendering…"
+    let hw: f32 = text_width(mut ui, small, hint)
+    c.draw_str(hint, r.cx() - hw / 2.0, r.cy() + size * 1.2, small, sk.Paint.fill(f.theme.text_muted.fade(0.7)))
+}
+
+/// The name row above an artboard: title, code pill, live agent dots and claim lock. Drawn in
+/// screen space so it stays 11.5 px at every zoom.
+priv fn draw_artboard_header(f: SceneFrame, mut ui: Ui, card: model.Card) needs { sk.Lib } {
+    let c: sk.Canvas = f.c
+    let sr: SkRect = SkRect.of(world_to_screen_rect(f.cam, card.rect()))
+    if sr.width() < 56.0 || sr.b < -24.0 || sr.t > f.s.viewport.1 + 24.0 { return }
+    let theme: Theme = f.theme
+    let font: sk.Font = ui_font(ui, 11.5, .Medium)
+    let mono: sk.Font = mono_font(ui, 10.0)
+    let row: SkRect = SkRect.xywh(sr.l, sr.t - 24.0, sr.width(), 20.0)
+    let cy: f32 = row.cy()
+    let title_color: sk.Color = if is_at(f.s.active_artboard_id, card.id) || f.s.is_selected(card.id) {
+        theme.selection
+    } else if is_at(f.s.hovered_card, card.id) {
+        theme.text
+    } else {
+        theme.text_muted
+    }
+
+    // Right side: claim lock chip, then the agents working on it.
+    let right: f32 = row.r
+    if f.s.claim_on(card.id) is .Some(claim) {
+        let color: sk.Color = f.s.agent_color_of(claim.agent)
+        let label_font: sk.Font = ui_font(ui, 10.5, .Medium)
+        let label: str = ellipsize(mut ui, label_font, claim.agent, 96.0)
+        let w: f32 = text_width(mut ui, label_font, label) + 28.0
+        if right - w > row.l + 40.0 {
+            let chip: SkRect = SkRect.xywh(right - w, cy - 9.0, w, 18.0)
+            draw_pill(c, chip, color.fade(0.14), .Some(color.fade(0.55)))
+            draw_lock_icon(c, chip.l + 10.0, cy, color)
+            put_text(c, ui, label_font, label, chip.l + 18.0, cy, color)
+            right = chip.l - 6.0
+        }
+    }
+    let shown: u64 = 0
+    for agent in f.s.agents {
+        if agent.status is .Idle || !is_owned(agent.card_id, card.id) { continue }
+        if shown == 4 || right - 18.0 < row.l + 40.0 { break }
+        shown += 1
+        draw_avatar(c, mut ui, right - 8.0, cy, 8.0, f.s.agent_color_of(agent.name), initials(agent.name), theme)
+        right -= 20.0
+    }
+
+    // Left side: title, then a subtle code pill.
+    let code: view str = ""
+    if card.code is .Some(said) { code = said }
+    let code_w: f32 = if code.is_empty() { 0.0 } else { text_width(mut ui, mono, code) + 10.0 }
+    let avail: f32 = std.f32.max(right - row.l - code_w - 8.0, 0.0)
+    let title: str = ellipsize(mut ui, font, artboard_title(card), avail)
+    let tw: f32 = text_width(mut ui, font, title)
+    put_text(c, ui, font, title, row.l, cy, title_color)
+    if !code.is_empty() && row.l + tw + 6.0 + code_w <= right {
+        let pill: SkRect = SkRect.xywh(row.l + tw + 6.0, cy - 8.0, code_w, 16.0)
+        draw_pill(c, pill, theme.text_muted.fade(0.12), .None)
+        put_text(c, ui, mono, code, pill.l + 5.0, cy, theme.text_muted)
+    }
+}
+
+// ---- image cards
+
+priv fn draw_image_card(f: SceneFrame, mut ui: Ui, card: model.Card) needs { sk.Lib } {
+    let c: sk.Canvas = f.c
+    let theme: Theme = f.theme
+    let r: SkRect = SkRect.of(card.rect())
+    if r.is_empty() { return }
+    let radius: f32 = fit_radius(r, 8.0)
+    if card.w.to_f32() * f.z > 20.0 { soft_shadow(f, mut ui, r, radius, 10.0, 3.0, 0.09) }
+    put_rrect(c, r, radius, sk.Paint.fill(theme.surface))
+    c.save()
+    clip_round(c, r, radius)
+    if f.s.card_images.get_view(card.id) is .Some(img) {
+        let iw: f32 = img.width().to_f32()
+        let ih: f32 = img.height().to_f32()
+        if iw > 0.0 && ih > 0.0 {
+            // Cover-fit: crop the image to the card's aspect ratio.
+            let card_aspect: f32 = r.width() / std.f32.max(r.height(), 0.001)
+            let from: sk.Rect = if iw / ih > card_aspect {
+                let sw: f32 = ih * card_aspect
+                sk.Rect { x: (iw - sw) / 2.0, y: 0.0, w: sw, h: ih }
+            } else {
+                let sh: f32 = iw / card_aspect
+                sk.Rect { x: 0.0, y: (ih - sh) / 2.0, w: iw, h: sh }
+            }
+            c.draw_image(img, from, r.sk(), sk.MIPMAP, sk.Paint { aa: 0, ..sk.Paint.fill(sk.BLACK) })
+        }
+    } else {
+        draw_image_placeholder(f, r)
+    }
+    c.restore()
+    put_rrect(c, r, radius, sk.Paint.stroke(theme.border.fade(0.8), f.px))
+
+    if card.code is .Some(code) && !code.is_empty() && legible(f, 11.0, 5.0) {
+        let mono: sk.Font = mono_font(ui, 11.0)
+        let w: f32 = text_width(mut ui, mono, code) + 12.0
+        let pill: SkRect = SkRect.xywh(r.l + 8.0, r.t + 8.0, w, 18.0)
+        draw_pill(c, pill, black(0.55), .None)
+        put_text(c, ui, mono, code, pill.l + 6.0, pill.cy(), PURE_WHITE)
+    }
+    if legible(f, 13.0, 5.0) {
+        let font: sk.Font = ui_font(ui, 13.0, .Medium)
+        let caption: str = ellipsize(mut ui, font, artboard_title(card), r.width())
+        c.draw_str(caption, r.l, r.b + 18.0, font, sk.Paint.fill(theme.text_muted))
+    }
+}
+
+/// A tiny mountain and sun in the middle.
+priv fn draw_image_placeholder(f: SceneFrame, r: SkRect) needs { sk.Lib } {
+    let muted: sk.Color = f.theme.text_muted
+    put_rect(f.c, r, sk.Paint.fill(muted.fade(0.08)))
+    let s: f32 = std.f32.max(std.f32.min(r.width(), r.height()) * 0.25, 1.0)
+    let cx: f32 = r.cx()
+    let cy: f32 = r.cy()
+    let hills: sk.Path = poly(
+        [
+            cx - s,
+            cy + s * 0.6,
+            cx - s * 0.3,
+            cy - s * 0.2,
+            cx + s * 0.15,
+            cy + s * 0.3,
+            cx + s * 0.45,
+            cy,
+            cx + s,
+            cy + s * 0.6,
+        ],
+        true,
+    )
+    f.c.draw_path(hills, sk.Paint.fill(muted.fade(0.35)))
+    f.c.draw_circle(cx + s * 0.45, cy - s * 0.45, s * 0.18, sk.Paint.fill(muted.fade(0.35)))
+}
+
+// ---- notes and ideas
+
+priv fn draw_note(f: SceneFrame, mut ui: Ui, card: model.Card) needs { sk.Lib } {
+    let c: sk.Canvas = f.c
+    let theme: Theme = f.theme
+    let r: SkRect = SkRect.of(card.rect())
+    if r.is_empty() { return }
+    let idea: bool = card.kind is .Idea
+    let bg: sk.Color = if idea { theme.idea_bg } else { theme.note_bg }
+    let border: sk.Color = if idea { theme.idea_border } else { theme.note_border }
+    let radius: f32 = fit_radius(r, if idea { 4.0 } else { 10.0 })
+    if card.w.to_f32() * f.z > 24.0 { soft_shadow(f, mut ui, r, radius, 8.0, 2.0, if idea { 0.10 } else { 0.07 }) }
+    put_rrect(c, r, radius, sk.Paint.fill(bg))
+    put_rrect(c, r, radius, sk.Paint.stroke(border, f.px))
+    if idea {
+        // Folded corner.
+        let k: f32 = std.f32.clamp(std.f32.min(r.width(), r.height()) * 0.12, 6.0, 22.0)
+        c.draw_path(poly([r.r - k, r.b, r.r, r.b - k, r.r - k, r.b - k], true), sk.Paint.fill(border.fade(0.55)))
+    }
+    if legible(f, NOTE_TEXT_SIZE, 4.0) {
+        draw_note_text(f, mut ui, card, r, idea)
+    } else {
+        draw_note_bars(f, r)
+    }
+    if card.pin is .Some(_) {
+        c.draw_circle(r.r - 12.0, r.t + 12.0, 6.0, sk.Paint.fill(theme.accent.fade(0.22)))
+        c.draw_circle(r.r - 12.0, r.t + 12.0, 4.0, sk.Paint.fill(theme.accent))
+        c.draw_circle(r.r - 12.0, r.t + 12.0, 1.5, sk.Paint.fill(PURE_WHITE))
+    }
+}
+
+/// Grey bars instead of glyphs too small to read.
+priv fn draw_note_bars(f: SceneFrame, r: SkRect) needs { sk.Lib } {
+    let widths: [f32; 6] = [0.6, 0.8, 0.9, 0.7, 0.85, 0.95]
+    let inner_w: f32 = std.f32.max(r.width() - NOTE_PAD * 2.0, 1.0)
+    let bar: sk.Paint = sk.Paint.fill(f.theme.text_muted.fade(0.22))
+    let y: f32 = r.t + NOTE_PAD
+    for k in 0..6u64 {
+        if y + 10.0 >= r.b - NOTE_PAD { return }
+        put_rrect(f.c, SkRect.xywh(r.l + NOTE_PAD, y, inner_w * widths[k], 9.0), 3.0, bar)
+        y += if k == 0 { 22.0 } else { 18.0 }
+    }
+}
+
+priv fn draw_note_text(f: SceneFrame, mut ui: Ui, card: model.Card, r: SkRect, idea: bool) needs { sk.Lib } {
+    let c: sk.Canvas = f.c
+    let theme: Theme = f.theme
+    let pad: f32 = NOTE_PAD
+    let inner_w: f32 = std.f32.max(r.width() - pad * 2.0, 1.0)
+    c.save()
+    clip_to(c, r)
+    let y: f32 = r.t + pad
+    if card.title is .Some(title) && !is_blank(title) {
+        let font: sk.Font = ui_font(ui, NOTE_TITLE_SIZE, .Bold)
+        y = draw_rich_text(f, mut ui, card, title, font, r.l + pad, y, inner_w, r.b, theme.text) + NOTE_TITLE_GAP
+    }
+    let color: sk.Color = if idea { theme.text } else { theme.text.fade(0.86) }
+    if f.s.note_edit is .Some(edit) && edit.card_id == card.id {
+        draw_note_edit(f, mut ui, card, edit, color)
+    } else if card.text is .Some(text) && !is_blank(text) {
+        let font: sk.Font = ui_font(ui, NOTE_TEXT_SIZE, .Regular)
+        draw_rich_text(f, mut ui, card, text, font, r.l + pad, y, inner_w, r.b - pad * 0.5, color)
+    }
+    c.restore()
+
+    // Footer: who last touched it, and its code.
+    if r.height() <= 70.0 || !legible(f, 11.0, 6.0) { return }
+    let base: f32 = r.b - 9.0
+    let muted: sk.Paint = sk.Paint.fill(theme.text_muted)
+    if card.updated_by is .Some(by) && !by.is_empty() {
+        let small: sk.Font = ui_font(ui, 11.0, .Medium)
+        c.draw_circle(r.l + pad + 3.0, base - 4.0, 3.0, sk.Paint.fill(f.s.agent_color_of(by)))
+        c.draw_str(ellipsize(mut ui, small, by, inner_w * 0.6), r.l + pad + 10.0, base, small, muted)
+    }
+    if card.code is .Some(code) && !code.is_empty() {
+        let mono: sk.Font = mono_font(ui, 10.5)
+        c.draw_str(code, r.r - pad - text_width(mut ui, mono, code), base, mono, muted)
+    }
+}
+
+/// Bare text on the board, in the card's colour.
+priv fn draw_text_card(f: SceneFrame, mut ui: Ui, card: model.Card) needs { sk.Lib } {
+    let color: sk.Color = ink_color(card.color, f.theme)
+    if f.s.note_edit is .Some(edit) && edit.card_id == card.id {
+        draw_note_edit(f, mut ui, card, edit, color)
+        return
+    }
+    let .Some(text) = card.text else { return }
+    if text.is_empty() { return }
+    let l: NoteTextLayout = NoteTextLayout.new(mut ui, card, text)
+    if !legible(f, l.font.size, 3.0) {
+        // Too small to read: a bar where each line is.
+        let bar: sk.Paint = sk.Paint.fill(color.fade(0.3))
+        for i in 0..l.lines.len() {
+            let (start, end) = l.lines[i]
+            let top: f32 = l.top + (i.to_f32() + 0.3) * l.line_h
+            let w: f32 = note_x_at(l, mut ui, i, end) - note_x_at(l, mut ui, i, start)
+            put_rect(f.c, SkRect.xywh(l.left, top, w, l.line_h * 0.4), bar)
+        }
+        return
+    }
+    let box: LineBox = line_box(ui, l.font)
+    let paint: sk.Paint = sk.Paint.fill(color)
+    for i in 0..l.lines.len() {
+        let (start, end) = l.lines[i]
+        let line: view str = text[start..end]
+        f.c.draw_str(line, l.left, row_baseline(box, l.top + i.to_f32() * l.line_h, l.line_h), l.font, paint)
+    }
+}
+
+/// Baseline of a line of text centred in the row of height `line_h` that starts at `top`.
+priv fn row_baseline(m: LineBox, top: f32, line_h: f32) -> f32 { top - m.ascent + (line_h - (m.descent - m.ascent)) / 2.0 }
+
+/// The body of the note being typed into: plain wrapped lines, the selection behind them, the
+/// input method's composition underlined, and the caret.
+priv fn draw_note_edit(f: SceneFrame, mut ui: Ui, card: model.Card, edit: NoteEdit, color: sk.Color) needs { sk.Lib } {
+    let c: sk.Canvas = f.c
+    let l: NoteTextLayout = NoteTextLayout.new(mut ui, card, edit.text)
+    let accent: sk.Color = f.theme.accent
+    let m: LineBox = line_box(ui, l.font)
+    if edit.selection is .Some(range) {
+        let paint: sk.Paint = sk.Paint.fill(accent.fade(0.28))
+        for i in 0..l.lines.len() {
+            if note_span(l, mut ui, i, range) is .Some(at) {
+                // An empty selected line still shows a sliver, so a selected line break is seen.
+                let top: f32 = l.top + i.to_f32() * l.line_h
+                let bottom: f32 = l.top + (i + 1).to_f32() * l.line_h
+                put_rect(c, SkRect { l: at.x, t: top, r: std.f32.max(at.y, at.x + 4.0), b: bottom }, paint)
+            }
+        }
+    }
+    let paint: sk.Paint = sk.Paint.fill(color)
+    for i in 0..l.lines.len() {
+        let (start, end) = l.lines[i]
+        let line: view str = edit.text[start..end]
+        c.draw_str(line, l.left, row_baseline(m, l.top + i.to_f32() * l.line_h, l.line_h), l.font, paint)
+    }
+    if edit.composing is .Some(range) {
+        for i in 0..l.lines.len() {
+            if note_span(l, mut ui, i, range) is .Some(at) {
+                let y: f32 = row_baseline(m, l.top + i.to_f32() * l.line_h, l.line_h) + m.descent * 0.5
+                c.draw_line(at.x, y, at.y, y, sk.Paint.stroke(color, 1.0))
+            }
+        }
+    }
+    if caret_visible(ui) {
+        let (x, top, height) = l.caret_box(mut ui, std.num.min(edit.caret, edit.text.len()))
+        let w: f32 = std.f32.max(1.5 * f.px, 1.5)
+        put_rect(c, SkRect.xywh(x - w / 2.0, top + height * 0.08, w, height * 0.84), sk.Paint.fill(accent))
+    }
+}
+
+/// The part of `range` on line `i`, as x from (`x`) and x to (`y`).
+priv fn note_span(l: NoteTextLayout, mut ui: Ui, i: u64, range: (u64, u64)) -> Option<Pt> needs { sk.Lib } {
+    let from: u64 = std.num.min(range.0, range.1)
+    let to: u64 = std.num.max(range.0, range.1)
+    let (start, end) = l.lines[i]
+    if from >= std.num.max(end, start + 1) || to <= start { return .None }
+    let x0: f32 = note_x_at(l, mut ui, i, std.num.max(from, start))
+    let x1: f32 = note_x_at(l, mut ui, i, std.num.min(to, end))
+    .Some(Pt { x: x0, y: x1 })
+}
+
+/// Wrapped text with `@Name` tags drawn as coloured pills; the y below the last line.
+priv fn draw_rich_text(
+    f: SceneFrame,
+    mut ui: Ui,
+    card: model.Card,
+    text: view str,
+    font: sk.Font,
+    x: f32,
+    top: f32,
+    max_w: f32,
+    bottom: f32,
+    color: sk.Color,
+) -> f32 needs { sk.Lib } {
+    let c: sk.Canvas = f.c
+    let m: LineBox = line_box(ui, font)
+    let line_h: f32 = font.size * NOTE_LINE
+    let laid: RichText = layout_rich(mut ui, text, font, max_w)
+    let paint: sk.Paint = sk.Paint.fill(color)
+    let y: f32 = top
+    let next: u64 = 0
+    for line in 0..laid.lines {
+        if y > bottom { return y }
+        let base: f32 = row_baseline(m, y, line_h)
+        while next < laid.runs.len() && laid.runs[next].line == line {
+            let run: RichRun = laid.runs[next]
+            next += 1
+            let piece: view str = text[run.from..run.to]
+            if !run.tag {
+                c.draw_str(piece, x + run.x, base, font, paint)
+                continue
+            }
+            let name: view str = text[run.from + 1..run.to]
+            let answered: bool = model.is_answered(card, name)
+            let own: sk.Color = tag_color(f, card, name)
+            let pill: SkRect = SkRect.xywh(x + run.x - 3.0, base + m.ascent - 1.5, run.width + 6.0, m.descent - m.ascent + 3.0)
+            put_rrect(c, pill, 4.0, sk.Paint.fill(own.fade(if answered { 0.07 } else { 0.16 })))
+            let ink: sk.Color = if answered { f.theme.text_muted } else { own }
+            c.draw_str(piece, x + run.x, base, font, sk.Paint.fill(ink))
+            if answered {
+                let mid: f32 = base + m.ascent * 0.35
+                c.draw_line(x + run.x, mid, x + run.x + run.width, mid, sk.Paint.stroke(ink.fade(0.7), 1.0))
+            }
+        }
+        y += line_h
+    }
+    y
+}
+
+priv fn tag_color(f: SceneFrame, card: model.Card, name: str) -> sk.Color {
+    if !model.same(name, model.ANYONE) { return f.s.agent_color_of(name) }
+    if card.picked is .Some(agent) { f.s.agent_color_of(agent) } else { f.theme.accent }
+}
+
+// ---- shapes
+
+priv fn draw_shape(f: SceneFrame, mut ui: Ui, card: model.Card) needs { sk.Lib } {
+    let c: sk.Canvas = f.c
+    let r: SkRect = SkRect.of(card.rect())
+    let color: sk.Color = ink_color(card.color, f.theme)
+    let width: f32 = std.f32.max(2.0, 1.25 * f.px)
+    let figure: model.Figure = card.figure ?? .Rect
+    if figure is .Line | .Arrow {
+        let (a, b) = line_endpoints(card)
+        let p: sk.Paint = round_stroke(color, width)
+        c.draw_line(a.x, a.y, b.x, b.y, p)
+        if figure is .Arrow {
+            let turn: f32 = std.f32.atan2(b.y - a.y, b.x - a.x)
+            let len: f32 = std.f32.max(width * 5.0, 12.0)
+            let up: Pt = wing(b, turn + 0.45, len)
+            let down: Pt = wing(b, turn - 0.45, len)
+            c.draw_path(poly([up.x, up.y, b.x, b.y, down.x, down.y], false), p)
+        }
+    } else {
+        let path: sk.Path = shape_path(figure, r.inset(width / 2.0, width / 2.0))
+        if is_filled(card) { c.draw_path(path, sk.Paint.fill(color.fade(0.16))) }
+        c.draw_path(path, sk.Paint { join: sk.JOIN_ROUND, ..sk.Paint.stroke(color, width) })
+    }
+    if !legible(f, 14.0, 4.5) { return }
+    if card.text is .Some(text) {
+        draw_shape_label(f, mut ui, r, trimmed_view(text))
+    } else if card.title is .Some(title) {
+        draw_shape_label(f, mut ui, r, trimmed_view(title))
+    }
+}
+
+/// One end of an arrow head whose tip is `tip`.
+priv fn wing(tip: Pt, turn: f32, len: f32) -> Pt { Pt { x: tip.x - len * turn.cos(), y: tip.y - len * turn.sin() } }
+
+priv fn draw_shape_label(f: SceneFrame, mut ui: Ui, r: SkRect, label: view str) needs { sk.Lib } {
+    if label.is_empty() { return }
+    let font: sk.Font = ui_font(ui, 14.0, .Medium)
+    let lines: Vec<(u64, u64)> = wrap_plain(mut ui, label, font, std.f32.max(r.width() - 16.0, 24.0))
+    let line_h: f32 = 14.0 * 1.3
+    let m: LineBox = line_box(ui, font)
+    let y: f32 = r.cy() - line_h * lines.len().to_f32() / 2.0
+    for i in 0..std.num.min(lines.len(), 8) {
+        let whole: view str = label[lines[i].0..lines[i].1]
+        let line: view str = trimmed_end(whole)
+        let w: f32 = text_width(mut ui, font, line)
+        f.c.draw_str(line, r.cx() - w / 2.0, row_baseline(m, y, line_h), font, sk.Paint.fill(f.theme.text))
+        y += line_h
+    }
+}
+
+/// The shape being dragged out, drawn as it will land.
+priv fn draw_draft_shape(f: SceneFrame, mut ui: Ui) needs { sk.Lib } {
+    let .Some(draft) = f.s.draft_shape else { return }
+    let (figure, start, end) = draft
+    let x: f64 = std.f64.min(start.x, end.x)
+    let y: f64 = std.f64.min(start.y, end.y)
+    let points: Option<Vec<f64>> = if figure is .Line | .Arrow {
+        .Some([start.x - x, start.y - y, end.x - x, end.y - y])
+    } else {
+        .None
+    }
+    let card: model.Card = model.Card {
+        id: "",
+        kind: .Shape,
+        x,
+        y,
+        w: (start.x - end.x).abs(),
+        h: (start.y - end.y).abs(),
+        figure: .Some(figure),
+        color: .Some(f.s.ink_color),
+        points,
+    }
+    draw_shape(f, mut ui, card)
+}
+
+// ---- ink
+
+priv fn draw_ink_card(f: SceneFrame, card: model.Card) needs { sk.Lib } {
+    let .Some(points) = card.points else { return }
+    let ox: f32 = card.x.to_f32()
+    let oy: f32 = card.y.to_f32()
+    let pts: Vec<Pt> = Vec.with_capacity(points.len() / 2)
+    for i in 0..points.len() / 2 { pts.push(Pt { x: ox + points[i * 2].to_f32(), y: oy + points[i * 2 + 1].to_f32() }) }
+    stroke_ink(f.c, pts, card.ink ?? .Pen, ink_color(card.color, f.theme))
+}
+
+priv fn draw_draft_ink(f: SceneFrame) needs { sk.Lib } {
+    let .Some(points) = f.s.draft_ink else { return }
+    let pts: Vec<Pt> = Vec.with_capacity(points.len())
+    for p in points { pts.push(Pt.of(p)) }
+    let style: model.InkStyle = if f.s.tool is .Marker { .Marker } else { .Pen }
+    stroke_ink(f.c, pts, style, ink_color(.Some(f.s.ink_color), f.theme))
+}
+
+priv fn stroke_ink(c: sk.Canvas, pts: [Pt], style: model.InkStyle, color: sk.Color) needs { sk.Lib } {
+    if pts.len() == 0 { return }
+    let marker: bool = style is .Marker
+    let width: f32 = if marker { 14.0 } else { 2.5 }
+    let ink: sk.Color = if marker { color.fade(0.38) } else { color }
+    if pts.len() == 1 {
+        c.draw_circle(pts[0].x, pts[0].y, width / 2.0, sk.Paint.fill(ink))
+        return
+    }
+    c.draw_path(smooth_path(pts), round_stroke(ink, width))
+}
+
+// ---- dot grid
+
+/// Two blended grid levels in screen space: a coarse level always visible and a fine level (4
+/// times denser) that fades in as its spacing grows from 12 to 30 screen px. The step changes by
+/// powers of four, so dots never pop while zooming.
+priv fn draw_dot_grid(c: sk.Canvas, mut ui: Ui, theme: Theme, cam: model.Camera, viewport: (f32, f32)) needs { sk.Lib } {
+    if !(viewport.0 > 0.0 && viewport.1 > 0.0) { return }
+    let step: f64 = GRID_STEP
+    while step * cam.z < 12.0 { step *= 4.0 }
+    while step * cam.z >= 48.0 && step > 1.0 { step /= 4.0 }
+    let fine: f32 = std.f32.smoothstep(12.0, 30.0, (step * cam.z).to_f32())
+    draw_dot_level(c, mut ui, cam, viewport, step * 4.0, false, 1.6, theme.grid_dot)
+    if fine > 0.01 { draw_dot_level(c, mut ui, cam, viewport, step, true, 1.2, theme.grid_dot.fade(fine * 0.85)) }
+}
+
+/// One level of dots; `fine` leaves out those the coarse level has.
+priv fn draw_dot_level(
+    c: sk.Canvas,
+    mut ui: Ui,
+    cam: model.Camera,
+    viewport: (f32, f32),
+    step: f64,
+    fine: bool,
+    diameter: f32,
+    color: sk.Color,
+) needs { sk.Lib } {
+    let z: f64 = cam.z
+    let left: f64 = (0.0 - cam.x) / z
+    let top: f64 = (0.0 - cam.y) / z
+    let i0: f64 = (left / step).floor()
+    let i1: f64 = ((left + viewport.0.to_f64() / z) / step).ceil()
+    let j0: f64 = (top / step).floor()
+    let j1: f64 = ((top + viewport.1.to_f64() / z) / step).ceil()
+    let across: f64 = i1 - i0 + 1.0
+    let down: f64 = j1 - j0 + 1.0
+    if !(across > 0.0 && down > 0.0 && across * down <= 250_000.0) { return }
+    ui.dots.clear()
+    ui.dots.reserve((across * down).to_u64() * 2)
+    for row in 0..down.to_u64() {
+        let j: f64 = j0 + row.to_f64()
+        let y: f32 = (j * step * z + cam.y).to_f32()
+        let shared: bool = fine && is_fourth(j)
+        for col in 0..across.to_u64() {
+            let i: f64 = i0 + col.to_f64()
+            if shared && is_fourth(i) { continue }
+            ui.dots.push((i * step * z + cam.x).to_f32())
+            ui.dots.push(y)
+        }
+    }
+    c.draw_points(ui.dots, sk.Paint { cap: sk.CAP_ROUND, ..sk.Paint.stroke(color, diameter) })
+}
+
+priv fn is_fourth(i: f64) -> bool { (i / 4.0).floor() * 4.0 == i }
+
+// ---- geometry
+
+priv fn sanitize_camera(c: model.Camera) -> model.Camera {
+    model.Camera {
+        x: if c.x.is_finite() { c.x } else { 0.0 },
+        y: if c.y.is_finite() { c.y } else { 0.0 },
+        z: model.clamp_zoom(c.z),
+    }
+}
+
+/// Maps the canvas back to screen (logical px) space, undoing the camera `draw_canvas_scene`
+/// applied (any outer HiDPI scale is kept). End it with `restore`.
+priv fn enter_screen(c: sk.Canvas, cam: model.Camera) needs { sk.Lib } {
+    c.save()
+    let z: f32 = cam.z.to_f32()
+    c.scale(1.0 / z, 1.0 / z)
+    c.translate(0.0 - cam.x.to_f32(), 0.0 - cam.y.to_f32())
+}
+
+priv fn union_rect(a: model.Rect, b: model.Rect) -> model.Rect {
+    let x: f64 = std.f64.min(a.x, b.x)
+    let y: f64 = std.f64.min(a.y, b.y)
+    model.Rect.new(x, y, std.f64.max(a.right(), b.right()) - x, std.f64.max(a.bottom(), b.bottom()) - y)
+}
+
+/// The corner radius Skia gives a rectangle asked for corners of `radius`: at most half a side.
+priv fn fit_radius(r: SkRect, radius: f32) -> f32 { std.f32.min(radius, std.f32.min(r.width(), r.height()) / 2.0) }
+
+/// Smooth freehand path through `pts` (two or more): quadratic curves between midpoints.
+priv fn smooth_path(pts: [Pt]) -> sk.Path needs { sk.Lib } {
+    let path: sk.Path = sk.Path.new()
+    path.move_to(pts[0].x, pts[0].y)
+    for i in 1..pts.len() - 1 {
+        let p: Pt = pts[i]
+        let q: Pt = pts[i + 1]
+        path.quad_to(p.x, p.y, (p.x + q.x) / 2.0, (p.y + q.y) / 2.0)
+    }
+    let last: Pt = pts[pts.len() - 1]
+    path.line_to(last.x, last.y)
+    path
+}
+
+priv fn line_endpoints(card: model.Card) -> (Pt, Pt) {
+    let x: f32 = card.x.to_f32()
+    let y: f32 = card.y.to_f32()
+    if card.points is .Some(p) && p.len() >= 4 {
+        let n: u64 = p.len() - p.len() % 2
+        return (
+            Pt { x: x + p[0].to_f32(), y: y + p[1].to_f32() },
+            Pt { x: x + p[n - 2].to_f32(), y: y + p[n - 1].to_f32() },
+        )
+    }
+    (Pt { x, y }, Pt { x: x + card.w.to_f32(), y: y + card.h.to_f32() })
+}
+
+priv fn shape_path(figure: model.Figure, r: SkRect) -> sk.Path needs { sk.Lib } {
+    let cx: f32 = r.cx()
+    let cy: f32 = r.cy()
+    match figure {
+        .Ellipse => {
+            let p: sk.Path = sk.Path.new()
+            p.add_oval(r.l, r.t, r.width(), r.height())
+            p
+        }
+        .Triangle => poly([cx, r.t, r.r, r.b, r.l, r.b], true),
+        .Diamond => poly([cx, r.t, r.r, cy, cx, r.b, r.l, cy], true),
+        .Star => {
+            let rx: f32 = r.width() / 2.0
+            let ry: f32 = r.height() / 2.0
+            let xy: Vec<f32> = []
+            for k in 0..10u64 {
+                let turn: f32 = 0.0 - std.f32.PI / 2.0 + k.to_f32() * std.f32.PI / 5.0
+                let reach: f32 = if k % 2 == 0 { 1.0 } else { 0.42 }
+                xy.push(cx + turn.cos() * rx * reach)
+                xy.push(cy + turn.sin() * ry * reach + ry * 0.06)
+            }
+            poly(xy, true)
+        }
+        .Rect | .Line | .Arrow => {
+            let radius: f32 = std.f32.min(std.f32.min(r.width(), r.height()) * 0.08, 10.0)
+            let p: sk.Path = sk.Path.new()
+            p.add_rrect(sk.rrect(r.l, r.t, r.width(), r.height(), radius), false)
+            p
+        }
+    }
+}
+
+/// Colour of a model ink on this theme (`Ink` follows the theme).
+priv fn ink_color(color: Option<model.InkColor>, theme: Theme) -> sk.Color { ink_skia_color(color ?? .Ink, theme.is_dark()) }

@@ -1,0 +1,754 @@
+/// Box generation: the document's elements and generated content into the arena.
+namespace layout
+
+@derive(Copy, Eq)
+priv enum SrcKind { Text, Elem, Gen }
+
+/// Something that can generate boxes, with `display: contents` already flattened away.
+@derive(Copy)
+priv struct Src {
+    kind: SrcKind
+    node: u32
+    /// The element's own style; for text, the style it is set in.
+    style: u32
+    pseudo: css.Pseudo = .None
+    /// Which item of `content` a `Gen` is.
+    item: u32 = 0
+}
+
+@derive(Copy)
+priv struct OpenSpan {
+    src: Src
+    /// `NONE` between the parts of an inline box split by a block.
+    id: u32
+    /// Its first part.
+    head: u32
+}
+
+/// The inline content of a block container while it is collected.
+priv struct Flow {
+    block: u64
+    /// The container has only inline content and holds the lines itself.
+    whole: bool
+    lines: u32 = NONE
+    pieces: Vec<txt.Piece> = []
+    solid: bool = false
+    open: Vec<OpenSpan> = []
+}
+
+priv struct Doc {
+    natural: Vec<Natural>
+    /// Last ordinal given out per list, and the step.
+    counters: Map<u32, i32> = Map.new()
+}
+
+priv fn blank(text: str, how: css.Collapse) -> bool {
+    if how is .Preserve | .BreakSpaces {
+        return text.is_empty()
+    }
+    let b: [u8] = text
+    for c in b {
+        if c == '\n' && how is .PreserveBreaks {
+            return false
+        }
+        if c != ' ' && c != '\n' && c != '\t' && c != '\r' && c != 12 {
+            return false
+        }
+    }
+    true
+}
+
+/// What `node` (or its pseudo-element) contains, in order.
+priv fn sources(t: dom.Tree, s: css.Styles, src: Src) -> Vec<Src> {
+    let out: Vec<Src> = []
+    add_sources(t, s, src, mut out)
+    out
+}
+
+priv fn add_sources(t: dom.Tree, s: css.Styles, src: Src, mut out: Vec<Src>) {
+    if src.pseudo != .None {
+        match s.all[src.style.to_u64()].content {
+            .Some(items) => {
+                for i in 0..items.len() {
+                    out.push(Src { kind: .Gen, item: i.to_u32(), ..src })
+                }
+            }
+            .None => {}
+        }
+        return
+    }
+    let entry = s.entry(src.node)
+    if entry.before != NONE {
+        add_elem(t, s, Src { kind: .Elem, node: src.node, style: entry.before, pseudo: .Before }, mut out)
+    }
+    let c = t.nodes[src.node.to_u64()].first_child
+    let closed = t.nodes[src.node.to_u64()].tag == "details" && !(t.attr(src.node, "open") is .Some(_))
+    while c != NONE {
+        match t.nodes[c.to_u64()].kind {
+            .Text => if !closed { out.push(Src { kind: .Text, node: c, style: src.style }) }
+            .Element => {
+                let style = s.entry(c).style
+                if style != NONE && (!closed || t.nodes[c.to_u64()].tag == "summary") {
+                    add_elem(t, s, Src { kind: .Elem, node: c, style }, mut out)
+                    if closed {
+                        break
+                    }
+                }
+            }
+            _ => {}
+        }
+        c = t.nodes[c.to_u64()].next
+    }
+    if entry.after != NONE {
+        add_elem(t, s, Src { kind: .Elem, node: src.node, style: entry.after, pseudo: .After }, mut out)
+    }
+}
+
+priv fn add_elem(t: dom.Tree, s: css.Styles, src: Src, mut out: Vec<Src>) {
+    match s.all[src.style.to_u64()].outside {
+        .None => {}
+        .Contents => if !is_replaced(t, src) { add_sources(t, s, src, mut out) }
+        _ => out.push(src)
+    }
+}
+
+priv fn is_replaced(t: dom.Tree, src: Src) -> bool {
+    if src.pseudo != .None || src.kind != .Elem {
+        return false
+    }
+    let n = src.node.to_u64()
+    if t.nodes[n].ns == .Svg {
+        return t.nodes[n].tag == "svg"
+    }
+    match t.nodes[n].tag {
+        "img" | "video" | "canvas" | "iframe" | "embed" | "audio" | "object" => true
+        "input" | "textarea" | "select" | "progress" | "meter" => true
+        _ => false
+    }
+}
+
+priv fn in_flow(st: css.Style) -> bool { !(st.position is .Absolute | .Fixed) && st.float is .None }
+
+priv fn table_part(o: css.Outside) -> bool {
+    match o {
+        .TableRowGroup | .TableHeaderGroup | .TableFooterGroup | .TableRow | .TableCell | .TableColumn | .TableColumnGroup | .TableCaption => true
+        _ => false
+    }
+}
+
+@inline
+priv fn is_span(t: dom.Tree, s: css.Styles, src: Src) -> bool {
+    s.all[src.style.to_u64()].outside is .Inline && s.all[src.style.to_u64()].inside is .Flow && !is_replaced(t, src)
+}
+
+/// Whether the content has a block in flow, looking through inline boxes.
+priv fn has_block(t: dom.Tree, s: css.Styles, items: Vec<Src>) -> bool {
+    for it in items {
+        if it.kind != .Elem || !in_flow(s.all[it.style.to_u64()]) {
+            continue
+        }
+        if !(s.all[it.style.to_u64()].outside is .Inline) {
+            return true
+        }
+        if !(s.all[it.style.to_u64()].clear is .None) && t.is_element(it.node, "br") {
+            return true
+        }
+        if is_span(t, s, it) && has_elements(t, s, it) && has_block(t, s, sources(t, s, it)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_elements(t: dom.Tree, s: css.Styles, src: Src) -> bool {
+    if src.pseudo != .None {
+        return false
+    }
+    let entry = s.entry(src.node)
+    if entry.before != NONE || entry.after != NONE {
+        return true
+    }
+    let c = t.nodes[src.node.to_u64()].first_child
+    while c != NONE {
+        if t.nodes[c.to_u64()].kind == .Element {
+            return true
+        }
+        c = t.nodes[c.to_u64()].next
+    }
+    false
+}
+
+priv fn has_inline(s: css.Styles, items: Vec<Src>, t: dom.Tree) -> bool {
+    for it in items {
+        match it.kind {
+            .Gen => return true
+            .Text => if !blank(t.nodes[it.node.to_u64()].text, s.all[it.style.to_u64()].text.collapse) { return true }
+            .Elem => if in_flow(s.all[it.style.to_u64()]) { return true }
+        }
+    }
+    false
+}
+
+priv fn style_of(s: css.Styles, idx: u32) -> Ls {
+    let i = idx.to_u64()
+    Ls {
+        position: s.all[i].position,
+        inset: s.all[i].inset,
+        float: s.all[i].float,
+        clear: s.all[i].clear,
+        border_box: s.all[i].border_box,
+        width: s.all[i].width,
+        height: s.all[i].height,
+        min_w: s.all[i].min_width,
+        min_h: s.all[i].min_height,
+        max_w: s.all[i].max_width,
+        max_h: s.all[i].max_height,
+        aspect: s.all[i].aspect ?? std.f32.NAN,
+        aspect_auto: s.all[i].aspect_auto,
+        margin: s.all[i].margin,
+        padding: s.all[i].padding,
+        over_x: s.all[i].overflow_x,
+        over_y: s.all[i].overflow_y,
+        rtl: s.all[i].text.rtl,
+        valign: s.all[i].valign,
+        dir: s.all[i].flex_dir,
+        wrap: s.all[i].flex_wrap,
+        grow: s.all[i].grow,
+        shrink: s.all[i].shrink,
+        basis: s.all[i].basis,
+        basis_content: s.all[i].basis_content,
+        order: s.all[i].order,
+        align_items: s.all[i].align_items,
+        align_self: s.all[i].align_self,
+        align_content: s.all[i].align_content,
+        justify_items: s.all[i].justify_items,
+        justify_self: s.all[i].justify_self,
+        justify_content: s.all[i].justify_content,
+        row_gap: s.all[i].row_gap,
+        column_gap: s.all[i].column_gap,
+    }
+}
+
+priv fn kind_of(d: Disp) -> Kind {
+    match d {
+        .Block | .Group | .Column => .Block
+        .Lines => .Lines
+        .Flex => .Flex
+        .Grid => .Grid
+        .Table => .Table
+        .Row => .TableRow
+        .Cell => .TableCell
+        .Replaced => .Replaced
+        .Inline => .Inline
+        .Marker => .Marker
+    }
+}
+
+priv fn zero_rect() -> Rect { Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+
+/// Adds a box at the end of `parent`'s children.
+priv fn add_box(mut e: Eng, s: css.Styles, src: Src, disp: Disp, level: Level, parent: u32) -> u64 {
+    let id = e.boxes.len()
+    let i = src.style.to_u64()
+    let st = style_of(s, src.style)
+    e.boxes.push(Box {
+        node: src.node,
+        pseudo: src.pseudo,
+        style: src.style,
+        kind: kind_of(disp),
+        parent,
+        border: zero_rect(),
+        border_w: [s.all[i].border[0].width, s.all[i].border[1].width, s.all[i].border[2].width, s.all[i].border[3].width],
+        baseline: std.f32.NAN,
+    })
+    let positioned = !(st.position is .Static)
+    let effects = !s.all[i].filters.is_empty() || !s.all[i].backdrop.is_empty() || !s.all[i].transforms.is_empty() && disp != .Inline
+    e.nd.push(Nd {
+        disp,
+        level,
+        origin: parent,
+        root: level is .Float | .Abs | .Atom || scrolls(st.over_x) || scrolls(st.over_y) || s.all[i].inside is .FlowRoot || disp is .Cell | .Flex | .Grid | .Table,
+        holds_abs: positioned || effects,
+        holds_fixed: effects,
+        pct_h: is_pct(st.height) || is_pct(st.min_h) || is_pct(st.max_h),
+        memos: [Memo {}, Memo {}, Memo {}, Memo {}, Memo {}, Memo {}],
+    })
+    e.st.push(st)
+    if parent != NONE {
+        e.boxes[parent.to_u64()].children.push(id.to_u32())
+    }
+    if src.node != NONE && src.pseudo == .None && e.of_node[src.node.to_u64()] == NONE {
+        e.of_node[src.node.to_u64()] = id.to_u32()
+    }
+    if level is .Abs {
+        let fixed = st.position is .Fixed
+        let up = parent
+        while up != NONE {
+            let n = up.to_u64()
+            if if fixed { e.nd[n].holds_fixed } else { e.nd[n].holds_abs } {
+                break
+            }
+            up = e.boxes[n].parent
+        }
+        e.boxes[id].container = up
+    }
+    id
+}
+
+/// An anonymous box: the parent's text style, nothing else.
+priv fn add_anonymous(mut e: Eng, parent: u64, disp: Disp, level: Level) -> u64 {
+    let id = e.boxes.len()
+    let style = e.boxes[parent].style
+    let rtl = e.st[parent].rtl
+    e.boxes.push(Box {
+        node: NONE,
+        style,
+        anonymous: true,
+        kind: kind_of(disp),
+        parent: parent.to_u32(),
+        border: zero_rect(),
+        baseline: std.f32.NAN,
+    })
+    e.nd.push(Nd {
+        disp,
+        level,
+        origin: parent.to_u32(),
+        root: level is .Atom || disp is .Cell | .Table,
+        memos: [Memo {}, Memo {}, Memo {}, Memo {}, Memo {}, Memo {}],
+    })
+    e.st.push(Ls { rtl })
+    e.boxes[parent].children.push(id.to_u32())
+    id
+}
+
+priv fn level_of(st: css.Style) -> Level {
+    if st.position is .Absolute | .Fixed {
+        .Abs
+    } else if !(st.float is .None) {
+        .Float
+    } else if st.outside is .Inline {
+        .Atom
+    } else {
+        .Flow
+    }
+}
+
+/// Makes the box of a block-level, atomic, floated or positioned element and everything in it.
+priv fn build_box(mut e: Eng, mut doc: Doc, t: dom.Tree, s: css.Styles, mut fonts: txt.Fonts, src: Src, level: Level, parent: u32) -> u64 needs { sk.Lib } {
+    if is_replaced(t, src) {
+        return build_replaced(mut e, mut doc, t, s, mut fonts, src, level, parent)
+    }
+    let i = src.style.to_u64()
+    let disp: Disp = match s.all[i].outside {
+        .TableRowGroup | .TableHeaderGroup | .TableFooterGroup => .Group
+        .TableRow => .Row
+        .TableCell => .Cell
+        .TableColumn | .TableColumnGroup => .Column
+        _ => match s.all[i].inside {
+            .Flex => .Flex
+            .Grid => .Grid
+            .Table => .Table
+            _ => .Block
+        }
+    }
+    let id = add_box(mut e, s, src, disp, level, parent)
+    let tag = if src.pseudo == .None && src.node != NONE { t.nodes[src.node.to_u64()].tag.clone() } else { "" }
+    if tag == "button" {
+        e.nd[id].middle = true
+        e.nd[id].root = true
+    }
+    if tag == "fieldset" {
+        e.nd[id].root = true
+    }
+    if s.all[i].outside is .TableCaption {
+        e.nd[id].root = true
+    }
+    fill(mut e, mut doc, t, s, mut fonts, src, id)
+    if tag == "fieldset" && e.nd[id].disp == .Block {
+        for i in 0..kids(e, id) {
+            let c = kid(e, id, i)
+            if e.nd[c].level == .Flow && !e.boxes[c].anonymous && e.boxes[c].pseudo == .None && t.is_element(e.boxes[c].node, "legend") {
+                e.nd[id].legend = c.to_u32()
+                e.nd[c].root = true
+                break
+            }
+        }
+    }
+    id
+}
+
+priv fn fill(mut e: Eng, mut doc: Doc, t: dom.Tree, s: css.Styles, mut fonts: txt.Fonts, src: Src, id: u64) needs { sk.Lib } {
+    let items = sources(t, s, src)
+    match e.nd[id].disp {
+        .Flex | .Grid => fill_items(mut e, mut doc, t, s, mut fonts, items, id)
+        .Table => fill_table(mut e, mut doc, t, s, mut fonts, items, id)
+        .Group => fill_group(mut e, mut doc, t, s, mut fonts, items, id)
+        .Row => fill_row(mut e, mut doc, t, s, mut fonts, items, id)
+        .Block | .Cell => fill_flow(mut e, mut doc, t, s, mut fonts, src, items, id)
+        _ => {}
+    }
+}
+
+/// Block container content: all lines, all blocks, or blocks with anonymous lines between.
+priv fn fill_flow(mut e: Eng, mut doc: Doc, t: dom.Tree, s: css.Styles, mut fonts: txt.Fonts, src: Src, items: Vec<Src>, id: u64) needs { sk.Lib } {
+    let list_item = !e.boxes[id].anonymous && s.all[src.style.to_u64()].outside is .ListItem
+    let inside: str = if list_item { list_marker(mut e, mut doc, t, s, mut fonts, src, id) } else { "" }
+    let inline = has_inline(s, items, t) || !inside.is_empty()
+    let whole = inline && e.nd[id].disp == .Block && !e.nd[id].middle && !has_block(t, s, items)
+    let f = Flow { block: id, whole }
+    if whole {
+        e.nd[id].disp = .Lines
+        e.boxes[id].kind = .Lines
+        f.lines = id.to_u32()
+    }
+    if !inside.is_empty() {
+        start_run(mut e, s, mut f)
+        f.pieces.push(.Text { style: marker_style(s, src), id: NONE, text: inside })
+        f.solid = true
+    }
+    flow_items(mut e, mut doc, t, s, mut fonts, items, mut f)
+    if list_item && e.nd[id].marker != NONE && !inline && kids(e, id) == 1 {
+        start_run(mut e, s, mut f)
+        f.pieces.push(.Text { style: src.style, id: NONE, text: "\u{200b}" })
+        f.solid = true
+    }
+    end_run(mut e, s, mut fonts, mut f)
+}
+
+priv fn flow_items(mut e: Eng, mut doc: Doc, t: dom.Tree, s: css.Styles, mut fonts: txt.Fonts, items: Vec<Src>, mut f: Flow) needs { sk.Lib } {
+    let i: u64 = 0
+    while i < items.len() {
+        let it = items[i]
+        i += 1
+        if it.kind == .Text {
+            flow_text(mut e, s, mut f, it, t.nodes[it.node.to_u64()].text)
+            continue
+        }
+        if it.kind == .Gen {
+            flow_generated(mut e, mut doc, t, s, mut f, it)
+            continue
+        }
+        let n = it.style.to_u64()
+        if in_flow(s.all[n]) && table_part(s.all[n].outside) {
+            let part: Vec<Src> = [it]
+            while i < items.len() {
+                let next = items[i]
+                let more = match next.kind {
+                    .Text => blank(t.nodes[next.node.to_u64()].text, .Collapse)
+                    .Gen => false
+                    .Elem => in_flow(s.all[next.style.to_u64()]) && table_part(s.all[next.style.to_u64()].outside)
+                }
+                if !more {
+                    break
+                }
+                part.push(next)
+                i += 1
+            }
+            end_run(mut e, s, mut fonts, mut f)
+            let table = add_anonymous(mut e, f.block, .Table, .Flow)
+            fill_table(mut e, mut doc, t, s, mut fonts, part, table)
+            continue
+        }
+        flow_element(mut e, mut doc, t, s, mut fonts, it, mut f)
+    }
+}
+
+priv fn flow_element(mut e: Eng, mut doc: Doc, t: dom.Tree, s: css.Styles, mut fonts: txt.Fonts, it: Src, mut f: Flow) needs { sk.Lib } {
+    let n = it.style.to_u64()
+    let level = level_of(s.all[n])
+    let tag: view str = if it.pseudo == .None { t.nodes[it.node.to_u64()].tag } else { "" }
+    match level {
+        .Abs | .Float => {
+            let parent = holder(f)
+            let id = build_box(mut e, mut doc, t, s, mut fonts, it, level, parent.to_u32())
+            if f.lines != NONE {
+                e.nd[id].origin = f.lines
+                f.pieces.push(.Float { id: id.to_u32() })
+            }
+            e.nd[id].inline_static = it.pseudo != .None || inline_tag(tag) || is_replaced(t, it)
+        }
+        .Flow => {
+            end_run(mut e, s, mut fonts, mut f)
+            let id = build_box(mut e, mut doc, t, s, mut fonts, it, .Flow, f.block.to_u32())
+            e.nd[id].in_span = !f.open.is_empty()
+            for o in f.open {
+                e.split.push((o.head, id.to_u32()))
+            }
+        }
+        _ => {
+            if tag == "br" {
+                start_run(mut e, s, mut f)
+                f.pieces.push(.Break { style: it.style, id: it.node })
+                f.solid = true
+                let id = add_box(mut e, s, it, .Inline, .Span, holder(f).to_u32())
+                e.nd[id].origin = f.lines
+                let clear = s.all[n].clear
+                if !(clear is .None) && !f.whole {
+                    end_run(mut e, s, mut fonts, mut f)
+                    let gap = add_anonymous(mut e, f.block, .Block, .Flow)
+                    e.st[gap].clear = clear
+                }
+                return
+            }
+            if tag == "wbr" {
+                start_run(mut e, s, mut f)
+                f.pieces.push(.Text { style: it.style, id: NONE, text: "\u{200b}" })
+                return
+            }
+            if !is_span(t, s, it) {
+                start_run(mut e, s, mut f)
+                let id = build_box(mut e, mut doc, t, s, mut fonts, it, .Atom, holder(f).to_u32())
+                e.nd[id].origin = f.lines
+                f.pieces.push(.Atom { style: it.style, id: id.to_u32(), w: 0.0, h: 0.0, baseline: 0.0 })
+                f.solid = true
+                return
+            }
+            start_run(mut e, s, mut f)
+            open_span(mut e, s, mut f, it, NONE)
+            flow_items(mut e, mut doc, t, s, mut fonts, sources(t, s, it), mut f)
+            let end = span_edge(s, it.style, if s.all[n].text.rtl { 3 } else { 1 })
+            if f.open[f.open.len() - 1].id == NONE && end != 0.0 {
+                start_run(mut e, s, mut f)
+            }
+            let last = f.open[f.open.len() - 1]
+            f.open.truncate(f.open.len() - 1)
+            if last.id != NONE {
+                f.pieces.push(.Close { id: last.id, edge: end })
+                f.solid = f.solid || end != 0.0
+            }
+        }
+    }
+}
+
+/// Elements that are inline without author styles: their static position is on the line.
+priv fn inline_tag(tag: str) -> bool {
+    match tag {
+        "a" | "abbr" | "b" | "bdi" | "bdo" | "cite" | "code" | "data" | "del" | "dfn" | "em" | "font" | "i" | "ins" => true
+        "kbd" | "label" | "mark" | "q" | "s" | "samp" | "small" | "span" | "strong" | "sub" | "sup" | "time" | "u" | "var" | "button" => true
+        _ => false
+    }
+}
+
+/// Margin, border and padding on one side of an inline box.
+priv fn span_edge(s: css.Styles, style: u32, side: u64) -> f32 {
+    let i = style.to_u64()
+    px0(s, s.all[i].margin[side], 0.0) + s.all[i].border[side].width + max(0.0, px0(s, s.all[i].padding[side], 0.0))
+}
+
+/// The box that inline content goes into: the innermost inline box, the lines, or the block.
+priv fn holder(f: Flow) -> u64 {
+    if f.lines == NONE {
+        return f.block
+    }
+    if !f.open.is_empty() && f.open[f.open.len() - 1].id != NONE {
+        return f.open[f.open.len() - 1].id.to_u64()
+    }
+    f.lines.to_u64()
+}
+
+priv fn open_span(mut e: Eng, s: css.Styles, mut f: Flow, src: Src, head: u32) {
+    let id = add_box(mut e, s, src, .Inline, .Span, holder(f).to_u32())
+    e.nd[id].origin = f.lines
+    let edge: f32 = if head == NONE { span_edge(s, src.style, if s.all[src.style.to_u64()].text.rtl { 1 } else { 3 }) } else { 0.0 }
+    f.pieces.push(.Open { style: src.style, id: id.to_u32(), edge })
+    f.solid = f.solid || edge != 0.0
+    if head != NONE {
+        e.split.push((head, id.to_u32()))
+    }
+    f.open.push(OpenSpan { src, id: id.to_u32(), head: if head == NONE { id.to_u32() } else { head } })
+}
+
+/// Makes sure there are lines to add to, reopening the inline boxes a block interrupted.
+priv fn start_run(mut e: Eng, s: css.Styles, mut f: Flow) {
+    if f.lines == NONE {
+        let id = add_anonymous(mut e, f.block, .Lines, .Flow)
+        f.lines = id.to_u32()
+    }
+    let n = f.open.len()
+    if n == 0 || f.open[n - 1].id != NONE {
+        return
+    }
+    let split = std.mem.take(mut f.open)
+    for i in 0..split.len() {
+        if split[i].id == NONE {
+            open_span(mut e, s, mut f, split[i].src, split[i].head)
+        } else {
+            f.open.push(split[i])
+        }
+    }
+}
+
+priv fn end_run(mut e: Eng, s: css.Styles, mut fonts: txt.Fonts, mut f: Flow) needs { sk.Lib } {
+    if f.lines == NONE {
+        return
+    }
+    let n = f.open.len()
+    for i in 0..n {
+        let at = n - 1 - i
+        if f.open[at].id != NONE {
+            f.pieces.push(.Close { id: f.open[at].id, edge: 0.0 })
+            f.open[at].id = NONE
+        }
+    }
+    let id = f.lines.to_u64()
+    e.nd[id].empty = !f.solid
+    let pieces = std.mem.take(mut f.pieces)
+    if !pieces.is_empty() {
+        let held = Held { owner: id.to_u32() }
+        let mark = Mark.Start
+        let from: u32 = NONE
+        for p in pieces {
+            match p {
+                .Text { id: k, text, .. } => if !blank(text, .Collapse) {
+                    mark = .Text
+                    from = k
+                }
+                .Break { .. } => mark = .Break
+                .Close { id: k, .. } => {
+                    mark = .Close
+                    from = k
+                }
+                .Float { id: k } => {
+                    held.marks.push((k, mark, from))
+                    if e.nd[k.to_u64()].level == .Float {
+                        held.floats.push(k)
+                        e.nd[id].floats = true
+                    } else {
+                        held.abs.push(k)
+                    }
+                }
+                .Atom { id: k, .. } => {
+                    held.atoms.push(k)
+                    mark = .Atom
+                    from = k
+                }
+                .Open { id: k, .. } => {
+                    held.spans.push(k)
+                    mark = .Open
+                    from = k
+                }
+            }
+        }
+        e.nd[id].prep = e.prep.len().to_u32()
+        e.prep.push(txt.prepare(mut fonts, s, e.boxes[id].style, move pieces))
+        e.held.push(held)
+    }
+    f.solid = false
+    f.lines = NONE
+    f.whole = false
+}
+
+priv fn flow_text(mut e: Eng, s: css.Styles, mut f: Flow, it: Src, text: str) {
+    let how = s.all[it.style.to_u64()].text.collapse
+    let empty = blank(text, how)
+    if empty && (f.lines == NONE || text.is_empty()) {
+        return
+    }
+    start_run(mut e, s, mut f)
+    for o in f.open {
+        if s.all[o.src.style.to_u64()].position is .Relative {
+            e.moved.push((f.lines, it.node, o.id))
+        }
+    }
+    f.pieces.push(.Text { style: it.style, id: it.node, text: text.clone() })
+    f.solid = f.solid || !empty
+}
+
+priv fn flow_generated(mut e: Eng, mut doc: Doc, t: dom.Tree, s: css.Styles, mut f: Flow, it: Src) {
+    let .Some(items) = s.all[it.style.to_u64()].content else { return }
+    match items[it.item.to_u64()] {
+        .Text(text) => {
+            if text.is_empty() {
+                return
+            }
+            flow_text(mut e, s, mut f, it, text)
+        }
+        .Image(_) => {
+            start_run(mut e, s, mut f)
+            let id = add_anonymous(mut e, holder(f), .Replaced, .Atom)
+            e.boxes[id].node = it.node
+            e.boxes[id].pseudo = it.pseudo
+            e.nd[id].replaced = true
+            e.nd[id].origin = f.lines
+            for k in doc.natural {
+                if k.node == it.node {
+                    e.nd[id].nat_w = k.w
+                    e.nd[id].nat_h = k.h
+                    e.nd[id].ratio = k.ratio
+                }
+            }
+            f.pieces.push(.Atom { style: it.style, id: id.to_u32(), w: 0.0, h: 0.0, baseline: 0.0 })
+            f.solid = true
+        }
+    }
+}
+
+/// Flex and grid items: every element, and runs of text in anonymous blocks.
+priv fn fill_items(mut e: Eng, mut doc: Doc, t: dom.Tree, s: css.Styles, mut fonts: txt.Fonts, items: Vec<Src>, id: u64) needs { sk.Lib } {
+    let k: u64 = 0
+    while k < items.len() {
+        let it = items[k]
+        k += 1
+        match it.kind {
+            .Text | .Gen => {
+                let from = k - 1
+                while k < items.len() && items[k].kind != .Elem {
+                    k += 1
+                }
+                let solid = false
+                for j in from..k {
+                    solid = solid || items[j].kind == .Gen || !blank(t.nodes[items[j].node.to_u64()].text, .Collapse)
+                }
+                if !solid {
+                    continue
+                }
+                let f = Flow { block: id, whole: false }
+                for j in from..k {
+                    if items[j].kind == .Text {
+                        flow_text(mut e, s, mut f, items[j], t.nodes[items[j].node.to_u64()].text)
+                    } else {
+                        flow_generated(mut e, mut doc, t, s, mut f, items[j])
+                    }
+                }
+                if f.lines != NONE {
+                    e.nd[f.lines.to_u64()].root = true
+                }
+                end_run(mut e, s, mut fonts, mut f)
+            }
+            .Elem => {
+                let level: Level = if s.all[it.style.to_u64()].position is .Absolute | .Fixed { .Abs } else { .Flow }
+                let i = it.style.to_u64()
+                if level == .Flow && table_part(s.all[i].outside) {
+                    let table = add_anonymous(mut e, id, .Table, .Flow)
+                    fill_table(mut e, mut doc, t, s, mut fonts, [it], table)
+                    continue
+                }
+                let b = build_box(mut e, mut doc, t, s, mut fonts, it, level, id.to_u32())
+                e.nd[b].root = true
+            }
+        }
+    }
+}
+
+/// Marks what a box's layout depends on from below.
+priv fn summarize(mut e: Eng) {
+    let n = e.boxes.len()
+    for i in 0..n {
+        let id = n - 1 - i
+        let parent = e.boxes[id].parent
+        if parent == NONE {
+            continue
+        }
+        let p = parent.to_u64()
+        let floats = e.nd[id].level == .Float || e.nd[id].floats && !e.nd[id].root
+        if floats && !(e.nd[id].level == .Abs) {
+            e.nd[p].floats = true
+        }
+        if e.boxes[id].anonymous && e.nd[id].pct_h || e.nd[p].disp is .Group | .Row && e.nd[id].pct_h {
+            e.nd[p].pct_h = true
+        }
+        if e.boxes[p].anonymous && e.nd[id].pct_h {
+            e.nd[p].pct_h = true
+        }
+    }
+}

@@ -1,0 +1,186 @@
+namespace mcp
+
+priv fn message_for(status: u16, reason: str, body: str) -> str {
+    error_message(status, .Some(reason.clone()), std.bytes.of_str(body).view_of())
+}
+
+test "client_endpoint_and_errors" {
+    let client = CanvasClient.new("http://127.0.0.1:4318/")
+    assert client.base_url() == "http://127.0.0.1:4318"
+    assert client.endpoint("artboard.shot", "my deck&x") == "http://127.0.0.1:4318/api/artboard.shot?project=my%20deck%26x"
+    assert CanvasClient.new("").base_url() == DEFAULT_CANVAS_URL
+
+    assert message_for(409, "Conflict", r#"{"error":"1A is claimed by Codex"}"#) == "1A is claimed by Codex"
+    assert message_for(409, "Conflict", r#"{"error":{"message":"bad selector"}}"#) == "bad selector"
+    assert message_for(409, "Conflict", r#"{"message":"nope"}"#) == "nope"
+    assert message_for(409, "Conflict", "plain failure\n") == "plain failure"
+    assert message_for(409, "Conflict", "") == "HTTP 409 Conflict"
+    assert message_for(409, "Conflict", "<html>oops</html>") == "HTTP 409 Conflict"
+
+    // Generic 401 errors get a NAPKIN_TOKEN hint; specific server errors pass through.
+    for body in ["", r#"{"error":"Unauthorized"}"#] {
+        let text = message_for(401, "Unauthorized", body)
+        assert text.contains("NAPKIN_TOKEN")
+    }
+    assert message_for(401, "Unauthorized", "").contains("HTTP 401 Unauthorized")
+    assert message_for(401, "Unauthorized", r#"{"error":"token expired at 12:00"}"#) == "token expired at 12:00"
+}
+
+test "client_token_auth_debug_redaction_and_loopback" {
+    for url in [
+        "http://localhost", "http://localhost:4318", "https://LOCALHOST:4318/api", "http://localhost./api",
+        "http://127.0.0.1:4318", "http://127.42.0.1:9000/api", "https://[::1]:4318", "http://[::1]/api",
+    ] {
+        assert is_loopback_url(url)
+    }
+    for url in [
+        "https://canvas.example.com", "https://canvas.example.com:8443/api", "http://localhost.example.com:4318",
+        "http://127.0.0.1.example.com:4318", "http://10.0.0.5:4318", "http://[::2]:4318", "ftp://localhost:4318", "",
+    ] {
+        assert !is_loopback_url(url)
+    }
+
+    let secret = "cv_super_secret_token_98765"
+    let shown = "${CanvasClient.with_token("https://canvas.example.com", .Some("  $secret  "))}"
+    assert !shown.contains(secret)
+    assert shown.contains("[redacted]")
+
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ports: std.sync.Channel<u16> = std.sync.Channel.new(0)
+        defer ports.close_drain({ move _ => () })
+        let requests: std.sync.Channel<Captured> = std.sync.Channel.new(0)
+        defer requests.close_drain({ move _ => () })
+        scope {
+            let mock: std.tasks.Task<(), std.tasks.NoError> = fork { mock_canvas(ports, requests, 200, r#"{"projects":[]}"#, 0, 3) }
+            let url = mock_url(ports)
+            try {
+                let authed = CanvasClient.with_token(url, .Some(" $secret\n"))
+                let _ = authed.call("projects.list", "default", .Some("Fable"), j("{}"))?
+                let request = next_request(requests)
+                assert header_of(request, "authorization") == "Bearer $secret"
+                assert header_of(request, "x-canvas-agent") == "Fable"
+
+                let blank = CanvasClient.with_token(url, .Some("   "))
+                let _ = blank.call("projects.list", "default", .None, j("{}"))?
+                assert header_of(next_request(requests), "authorization") == ""
+            } catch {
+                e => std.test.fail_msg(e.message())
+            }
+
+            let mcp = McpServer.with_token(url, .Some("Fable"), .Some(secret.clone()))
+            let response = mcp.handle(call_json(1, "projects_list", "{}")) ?? .Null
+            assert at(response, "result.isError").as_bool() == .Some(false)
+            let request = next_request(requests)
+            assert request.request_line == "POST /api/projects.list?project=default HTTP/1.1"
+            assert header_of(request, "authorization") == "Bearer $secret"
+            std.tasks.Task.join_ok<()>(move mock)
+        }
+    }
+}
+
+test "server_errors_become_tool_errors" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ports: std.sync.Channel<u16> = std.sync.Channel.new(0)
+        defer ports.close_drain({ move _ => () })
+        let requests: std.sync.Channel<Captured> = std.sync.Channel.new(0)
+        defer requests.close_drain({ move _ => () })
+        scope {
+            let mock: std.tasks.Task<(), std.tasks.NoError> = fork {
+                mock_canvas(ports, requests, 409, r#"{"error":"1A is claimed by Codex until 12:04"}"#, 0, 2)
+            }
+            let url = mock_url(ports)
+            let mcp = McpServer.new(url, .Some("Fable"))
+            let response = mcp.handle(call_json(1, "agent_claim", r#"{"targetId":"1A"}"#)) ?? .Null
+            assert at(response, "result.isError").as_bool() == .Some(true)
+            assert result_text(response) == "1A is claimed by Codex until 12:04"
+
+            let found = ""
+            try {
+                let _ = CanvasClient.new(url).call("agent.claim", "default", .None, j("{}"))?
+            } catch {
+                McpError.Api { status, message } => found = "$status $message"
+                e => found = e.message()
+            }
+            assert found == "409 1A is claimed by Codex until 12:04"
+            std.tasks.Task.join_ok<()>(move mock)
+        }
+    }
+}
+
+test "unreachable_server_is_a_clear_tool_error" {
+    provide { std.sys.Host } {
+        let port: u16 = 0
+        try {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            port = std.sys.Net.local_port(listener) ?? 0
+            std.sys.Net.close_quiet(move listener)
+        } catch {
+            std.sys.IoError { .. } => std.test.fail_msg("no port")
+        }
+        assert port != 0
+        let url = "http://127.0.0.1:$port"
+        let mcp = McpServer.new(url, .None)
+        let response = mcp.handle(call_json(1, "board_get", "{}")) ?? .Null
+        assert at(response, "result.isError").as_bool() == .Some(true)
+        let text = result_text(response)
+        assert text.starts_with("cannot reach the canvas server at $url (Connection refused (os error ")
+    }
+}
+
+priv fn parsed(wire: str, eof: bool) -> str {
+    let parser = Parser {}
+    try {
+        match mcp.Parser.advance(mut parser, std.bytes.of_str(wire).view_of(), eof)? {
+            .Some(reply) => "${reply.status} ${std.text.from_utf8_lossy(reply.body.view_of())}"
+            .None => "more"
+        }
+    } catch {
+        e => e.message()
+    }
+}
+
+test "responses are read by length, by chunks or to the end" {
+    assert parsed("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi", false) == "200 hi"
+    assert parsed("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nhi", false) == "more"
+    assert parsed("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 201 Created\r\ncontent-length: 0\r\n\r\n", false) == "201 "
+    assert parsed("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n3;x=1\r\nabc\r\nA\r\ndefghijklm\r\n0\r\n\r\n", false) == "200 abcdefghijklm"
+    assert parsed("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n3\r\nab", false) == "more"
+    assert parsed("HTTP/1.1 200 OK\r\n\r\nall of it", false) == "more"
+    assert parsed("HTTP/1.1 200 OK\r\n\r\nall of it", true) == "200 all of it"
+    assert parsed("nonsense\r\n\r\n", true) == "HTTP error: invalid HTTP version parsed"
+}
+
+priv fn target_of(url: str) -> str {
+    try {
+        let t = parse_target(url)?
+        "${t.host} ${t.port} ${t.host_header} ${t.path} ${t.authorization}"
+    } catch {
+        e => e.message()
+    }
+}
+
+test "web addresses are read as the URL standard reads them" {
+    assert target_of("http://127.0.0.1:4318/api/x?project=p") == "127.0.0.1 4318 127.0.0.1:4318 /api/x?project=p "
+    assert target_of("HTTP://me:pw@host#frag") == "host 80 host / Basic bWU6cHc="
+    assert target_of("http://[::1]:9/a") == "::1 9 [::1]:9 /a "
+    assert target_of("http:/api/x") == "api 80 api /x "
+    assert target_of("127.0.0.1:4318") == "HTTP error: relative URL without a base"
+    assert target_of("localhost:4318") == "HTTP error: URL scheme is not allowed"
+    assert target_of("http://h:99999") == "HTTP error: invalid port number"
+}
+
+test "the curl config carries the token and escapes what curl would read" {
+    let request = Request {
+        url: "https://example.com/api/x",
+        base_url: "https://example.com",
+        op: "x",
+        headers: [("authorization", "Bearer a\"b\\c")],
+        body: "{\"k\":\"line\\nnext\"}",
+        seconds: 120,
+        connect_seconds: 10,
+    }
+    let config = std.text.from_utf8_lossy(curl_config(request, request.body).view_of())
+    assert config.contains(r#"header = "authorization: Bearer a\"b\\c""#)
+    assert config.contains(r#"data-binary = "{\"k\":\"line\\nnext\"}""#)
+    assert !config.contains("noproxy")
+}

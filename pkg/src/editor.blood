@@ -1,0 +1,687 @@
+/// Stateful inline text editing for one HTML text run.
+///
+/// [[src.InlineTextEditor]] holds the decoded text of an element's primary text run while the
+/// user types on the canvas. It handles caret movement, selection, word jumps, clipboard
+/// helpers and IME preedit, and only ever places the caret on grapheme-cluster boundaries, so
+/// Cyrillic (including decomposed `и` + U+0306), combining marks, emoji ZWJ sequences, skin
+/// tones and flags are never split. Committing goes through [[src.patch_text]], which rewrites
+/// only the changed bytes of the source file.
+namespace src;
+
+priv const MAX_INLINE_UNDO: u64 = 64
+
+priv struct EditSnap {
+    buffer: str
+    cursor: u64
+    anchor: Option<u64>
+}
+
+@derive(Copy, std.Eq)
+priv enum EditKind {
+    Insert
+    Backspace
+    Delete
+    Other
+}
+
+/// Live editing state for the text of one element in one artboard file.
+pub struct InlineTextEditor {
+    pub artboard_id: str
+    pub file_path: str
+    pub selector: str
+    /// Raw source span being edited (updated by `mark_committed`).
+    pub text_span: model.ByteSpan
+    /// Decoded text as it was when editing started (or at the last commit).
+    pub original_text: str
+    /// Committed (non-IME) text being edited.
+    pub buffer: str
+    /// Caret byte offset into `buffer` (always a grapheme boundary).
+    pub cursor: u64
+    /// Selection anchor byte offset; the selection is `anchor..cursor` (either order).
+    pub anchor: Option<u64> = .None
+    /// Uncommitted IME composition shown at the caret.
+    pub preedit: Option<str> = .None
+    /// Element box in artboard CSS px (for caret / overlay placement).
+    pub rect: model.Rect
+    /// The typeface the element's text is set in (`sk.Face.key`, 0 for unknown), so the editor can
+    /// show it in one the system does not know by name. Not part of equality.
+    pub face: u64 = 0
+    priv undo_stack: Vec<EditSnap> = []
+    priv redo_stack: Vec<EditSnap> = []
+    priv last_edit_kind: Option<EditKind> = .None
+}
+
+impl std.Eq for InlineTextEditor {
+    fn eq(a: Self, b: Self) -> bool {
+        a.artboard_id == b.artboard_id
+            && a.file_path == b.file_path
+            && a.selector == b.selector
+            && a.text_span == b.text_span
+            && a.original_text == b.original_text
+            && a.buffer == b.buffer
+            && a.cursor == b.cursor
+            && a.anchor == b.anchor
+            && a.preedit == b.preedit
+            && a.rect == b.rect
+    }
+}
+
+/// Starts editing `original_text` with the caret at the end.
+pub fn InlineTextEditor.new(
+    artboard_id: str,
+    file_path: str,
+    selector: str,
+    text_span: model.ByteSpan,
+    original_text: str,
+    rect: model.Rect,
+) -> InlineTextEditor {
+    InlineTextEditor {
+        artboard_id: artboard_id.clone(),
+        file_path: file_path.clone(),
+        selector: selector.clone(),
+        text_span,
+        cursor: original_text.len(),
+        buffer: original_text.clone(),
+        original_text: original_text.clone(),
+        rect,
+    }
+}
+
+/// An editor for text that does not live in an artboard's source, such as a note on the board:
+/// the same buffer, caret, selection, undo and input-method handling, with the source fields
+/// left empty. `owner` names what is edited and is kept in `artboard_id`.
+pub fn InlineTextEditor.plain(owner: str, text: str) -> InlineTextEditor {
+    InlineTextEditor.new(owner, "", "", model.ByteSpan.new(0, 0), text, model.Rect.new(0.0, 0.0, 0.0, 0.0))
+}
+
+/// Starts editing a source-mapped element; `.None` unless it has editable text.
+pub fn InlineTextEditor.from_element(
+    artboard_id: str,
+    file_path: str,
+    elem: SourceElement,
+    rect: model.Rect,
+) -> Option<InlineTextEditor> {
+    if !elem.editable_text { return .None }
+    let .Some(span) = elem.text_span else { return .None }
+    let .Some(text) = elem.text_preview else { return .None }
+    .Some(InlineTextEditor.new(artboard_id, file_path, elem.selector, span, text, rect))
+}
+
+// Invariants
+
+priv fn clamp_to(s: str, offset: u64) -> u64 {
+    floor_boundary(s, if offset < s.len() { offset } else { s.len() })
+}
+
+/// Re-establishes `cursor`/`anchor` validity in case the public fields were set directly.
+priv fn normalize_offsets(mut e: InlineTextEditor) {
+    e.cursor = clamp_to(e.buffer, e.cursor)
+    if e.anchor is .Some(a) { e.anchor = .Some(clamp_to(e.buffer, a)) }
+}
+
+priv fn move_to(mut e: InlineTextEditor, pos: u64, extend: bool) {
+    if extend {
+        if e.anchor.is_none() { e.anchor = .Some(e.cursor) }
+    } else {
+        e.anchor = .None
+    }
+    e.cursor = clamp_to(e.buffer, pos)
+    e.last_edit_kind = .None
+}
+
+priv fn record_undo(mut e: InlineTextEditor, kind: EditKind, force_boundary: bool) {
+    let same_run: bool = !force_boundary
+        && e.last_edit_kind == .Some(kind)
+        && kind != .Other
+        && e.undo_stack.len() > 0
+    if !same_run {
+        let differs: bool = e.undo_stack.len() == 0 || e.undo_stack[e.undo_stack.len() - 1].buffer != e.buffer
+        if differs {
+            e.undo_stack.push(EditSnap { buffer: e.buffer.clone(), cursor: e.cursor, anchor: e.anchor })
+            if e.undo_stack.len() > MAX_INLINE_UNDO {
+                let _ = try e.undo_stack.remove(0)
+            }
+        }
+    }
+    e.redo_stack.clear()
+    e.last_edit_kind = .Some(kind)
+}
+
+/// `buffer` with the bytes in `start..end` replaced by `text`.
+priv fn spliced(buffer: str, start: u64, end: u64, text: str) -> str {
+    let out: str = buffer[..start].clone()
+    out.push(text)
+    out.push(buffer[end..])
+    out
+}
+
+priv fn delete_selection_raw(mut e: InlineTextEditor) -> bool {
+    let .Some(range) = e.selected_range() else {
+        e.anchor = .None
+        return false
+    }
+    e.buffer = spliced(e.buffer, range.0, range.1, "")
+    e.cursor = range.0
+    e.anchor = .None
+    true
+}
+
+// Editing
+
+/// Inserts typed or pasted text at the caret, replacing any selection and discarding any
+/// preedit. CR/CRLF become `\n`; other control characters (except tab) are dropped.
+pub fn InlineTextEditor.insert_text(mut e: InlineTextEditor, s: str) {
+    normalize_offsets(mut e)
+    e.preedit = .None
+    let text: str = sanitize_input(s)
+    let has_sel: bool = e.selected_range().is_some()
+    if text.is_empty() && !has_sel {
+        e.anchor = .None
+        return
+    }
+    let count: u64 = 0
+    let has_ws: bool = false
+    for c in text.chars() {
+        count += 1
+        if std.text.is_whitespace(c) { has_ws = true }
+    }
+    let multi_or_ws: bool = count > 1 || has_ws
+    let kind: EditKind = if has_sel || multi_or_ws { .Other } else { .Insert }
+    record_undo(mut e, kind, multi_or_ws || has_sel)
+    let _ = delete_selection_raw(mut e)
+    e.buffer = spliced(e.buffer, e.cursor, e.cursor, text)
+    e.cursor += text.len()
+    e.anchor = .None
+}
+
+/// Updates the IME composition. A non-empty preedit replaces the selection.
+pub fn InlineTextEditor.set_preedit(mut e: InlineTextEditor, s: Option<str>) {
+    normalize_offsets(mut e)
+    if s is .Some(p) && !p.is_empty() {
+        if e.selected_range().is_some() {
+            record_undo(mut e, .Other, true)
+            let _ = delete_selection_raw(mut e)
+        }
+        e.preedit = .Some(p.clone())
+    } else {
+        e.preedit = .None
+    }
+}
+
+/// Inserts the pending IME composition into the buffer.
+pub fn InlineTextEditor.commit_preedit(mut e: InlineTextEditor) {
+    let pending: Option<str> = std.mem.replace(mut e.preedit, .None)
+    if pending is .Some(p) { e.insert_text(p) }
+}
+
+/// Deletes the selection, or the grapheme cluster before the caret.
+pub fn InlineTextEditor.backspace(mut e: InlineTextEditor) {
+    normalize_offsets(mut e)
+    if e.delete_selection() { return }
+    if e.cursor == 0 { return }
+    let start: u64 = prev_grapheme_boundary(e.buffer, e.cursor)
+    let removed_ws: bool = has_whitespace(e.buffer, start, e.cursor)
+    record_undo(mut e, .Backspace, removed_ws)
+    e.buffer = spliced(e.buffer, start, e.cursor, "")
+    e.cursor = start
+}
+
+/// Deletes the selection, or the grapheme cluster after the caret.
+pub fn InlineTextEditor.delete_forward(mut e: InlineTextEditor) {
+    normalize_offsets(mut e)
+    if e.delete_selection() { return }
+    if e.cursor >= e.buffer.len() { return }
+    let end: u64 = next_grapheme_boundary(e.buffer, e.cursor)
+    let removed_ws: bool = has_whitespace(e.buffer, e.cursor, end)
+    record_undo(mut e, .Delete, removed_ws)
+    e.buffer = spliced(e.buffer, e.cursor, end, "")
+}
+
+priv fn has_whitespace(s: str, from: u64, to: u64) -> bool {
+    let at: u64 = from
+    while at < to {
+        let d = s.decode_char(at)
+        if std.text.is_whitespace(d.c) { return true }
+        at += d.len
+    }
+    false
+}
+
+/// Deletes the selected text; returns whether anything was selected.
+pub fn InlineTextEditor.delete_selection(mut e: InlineTextEditor) -> bool {
+    normalize_offsets(mut e)
+    if e.selected_range().is_none() {
+        e.anchor = .None
+        return false
+    }
+    record_undo(mut e, .Other, true)
+    delete_selection_raw(mut e)
+}
+
+/// Removes and returns the selected text (clipboard cut).
+pub fn InlineTextEditor.cut(mut e: InlineTextEditor) -> Option<str> {
+    let .Some(text) = e.selected_text() else { return .None }
+    let _ = e.delete_selection()
+    .Some(text.clone())
+}
+
+/// Undoes the last inline text edit step (grouped by word/action). Returns whether anything
+/// changed.
+pub fn InlineTextEditor.undo(mut e: InlineTextEditor) -> bool {
+    e.preedit = .None
+    let .Some(prev) = e.undo_stack.try_pop() else { return false }
+    e.redo_stack.push(EditSnap { buffer: e.buffer.clone(), cursor: e.cursor, anchor: e.anchor })
+    restore(mut e, prev)
+    true
+}
+
+/// Redoes the last undone inline text edit step. Returns whether anything changed.
+pub fn InlineTextEditor.redo(mut e: InlineTextEditor) -> bool {
+    e.preedit = .None
+    let .Some(next) = e.redo_stack.try_pop() else { return false }
+    e.undo_stack.push(EditSnap { buffer: e.buffer.clone(), cursor: e.cursor, anchor: e.anchor })
+    restore(mut e, next)
+    true
+}
+
+priv fn restore(mut e: InlineTextEditor, snap: EditSnap) {
+    e.buffer = snap.buffer.clone()
+    e.cursor = snap.cursor
+    e.anchor = snap.anchor
+    e.last_edit_kind = .None
+    normalize_offsets(mut e)
+}
+
+/// Discards every edit and restores `original_text`.
+pub fn InlineTextEditor.revert(mut e: InlineTextEditor) {
+    e.buffer = e.original_text.clone()
+    e.cursor = e.buffer.len()
+    e.anchor = .None
+    e.preedit = .None
+    e.undo_stack.clear()
+    e.redo_stack.clear()
+    e.last_edit_kind = .None
+}
+
+// Caret movement
+
+/// One grapheme left; without `extend`, a selection collapses to its start.
+pub fn InlineTextEditor.move_left(mut e: InlineTextEditor, extend: bool) {
+    normalize_offsets(mut e)
+    if !extend && e.selected_range() is .Some(range) {
+        move_to(mut e, range.0, false)
+        return
+    }
+    let pos: u64 = prev_grapheme_boundary(e.buffer, e.cursor)
+    move_to(mut e, pos, extend)
+}
+
+/// One grapheme right; without `extend`, a selection collapses to its end.
+pub fn InlineTextEditor.move_right(mut e: InlineTextEditor, extend: bool) {
+    normalize_offsets(mut e)
+    if !extend && e.selected_range() is .Some(range) {
+        move_to(mut e, range.1, false)
+        return
+    }
+    let pos: u64 = next_grapheme_boundary(e.buffer, e.cursor)
+    move_to(mut e, pos, extend)
+}
+
+/// To the start of the current or previous word (Option+Left).
+pub fn InlineTextEditor.move_word_left(mut e: InlineTextEditor, extend: bool) {
+    normalize_offsets(mut e)
+    let base: u64 = e.cursor
+    if !extend && e.selected_range() is .Some(range) { base = range.0 }
+    let pos: u64 = word_start_before(e.buffer, base)
+    move_to(mut e, pos, extend)
+}
+
+/// To the end of the current or next word (Option+Right).
+pub fn InlineTextEditor.move_word_right(mut e: InlineTextEditor, extend: bool) {
+    normalize_offsets(mut e)
+    let base: u64 = e.cursor
+    if !extend && e.selected_range() is .Some(range) { base = range.1 }
+    let pos: u64 = word_end_after(e.buffer, base)
+    move_to(mut e, pos, extend)
+}
+
+/// To the start of the current line (the buffer start for single-line text).
+pub fn InlineTextEditor.move_home(mut e: InlineTextEditor, extend: bool) {
+    normalize_offsets(mut e)
+    let pos: u64 = e.cursor
+    while pos > 0 && e.buffer.byte(pos - 1) != '\n' { pos -= 1 }
+    move_to(mut e, pos, extend)
+}
+
+/// To the end of the current line (the buffer end for single-line text).
+pub fn InlineTextEditor.move_end(mut e: InlineTextEditor, extend: bool) {
+    normalize_offsets(mut e)
+    let pos: u64 = e.cursor
+    while pos < e.buffer.len() && e.buffer.byte(pos) != '\n' { pos += 1 }
+    move_to(mut e, pos, extend)
+}
+
+/// Places the caret at `offset` (e.g. from a hit test), snapped to a grapheme boundary.
+pub fn InlineTextEditor.set_cursor(mut e: InlineTextEditor, offset: u64, extend: bool) {
+    normalize_offsets(mut e)
+    let pos: u64 = snap_to_grapheme(e.buffer, offset)
+    move_to(mut e, pos, extend)
+}
+
+/// Selects everything.
+pub fn InlineTextEditor.select_all(mut e: InlineTextEditor) {
+    e.anchor = .Some(0)
+    e.cursor = e.buffer.len()
+}
+
+/// Selects the word (or single non-word cluster) at `offset` (double-click).
+pub fn InlineTextEditor.select_word_at(mut e: InlineTextEditor, offset: u64) {
+    normalize_offsets(mut e)
+    let len: u64 = e.buffer.len()
+    let at: u64 = snap_to_grapheme(e.buffer, offset)
+    let start: u64 = at
+    let end: u64 = next_grapheme_boundary(e.buffer, at)
+    if at == len {
+        if at == 0 { return }
+        start = prev_grapheme_boundary(e.buffer, at)
+        end = at
+    }
+    if is_word_cluster(e.buffer, start, end) {
+        while start > 0 {
+            let p: u64 = prev_grapheme_boundary(e.buffer, start)
+            if !is_word_cluster(e.buffer, p, start) { break }
+            start = p
+        }
+        while end < len {
+            let n: u64 = next_grapheme_boundary(e.buffer, end)
+            if !is_word_cluster(e.buffer, end, n) { break }
+            end = n
+        }
+    }
+    e.anchor = .Some(start)
+    e.cursor = end
+}
+
+// Queries
+
+/// Selected byte range `(start, end)` in `buffer`, `.None` when empty.
+pub fn InlineTextEditor.selected_range(e: InlineTextEditor) -> Option<(u64, u64)> {
+    let .Some(raw_anchor) = e.anchor else { return .None }
+    let anchor: u64 = clamp_to(e.buffer, raw_anchor)
+    let cursor: u64 = clamp_to(e.buffer, e.cursor)
+    if anchor == cursor { return .None }
+    .Some(if anchor < cursor { (anchor, cursor) } else { (cursor, anchor) })
+}
+
+/// Selected text (clipboard copy).
+pub fn InlineTextEditor.selected_text(e: InlineTextEditor) -> Option<str> {
+    let .Some(range) = e.selected_range() else { return .None }
+    .Some(e.buffer[range.0..range.1].clone())
+}
+
+priv fn pending_preedit(e: InlineTextEditor) -> str {
+    e.preedit.clone() ?? ""
+}
+
+/// Text to render: `buffer` with the IME preedit spliced in at the caret.
+pub fn InlineTextEditor.display_text(e: InlineTextEditor) -> str {
+    let p: str = pending_preedit(e)
+    if p.is_empty() { return e.buffer.clone() }
+    let at: u64 = clamp_to(e.buffer, e.cursor)
+    spliced(e.buffer, at, at, p)
+}
+
+/// Caret byte offset in `display_text` (after any preedit).
+pub fn InlineTextEditor.display_cursor(e: InlineTextEditor) -> u64 {
+    clamp_to(e.buffer, e.cursor) + pending_preedit(e).len()
+}
+
+/// Byte range of the preedit in `display_text`, for underlining.
+pub fn InlineTextEditor.preedit_range(e: InlineTextEditor) -> Option<(u64, u64)> {
+    let p: str = pending_preedit(e)
+    if p.is_empty() { return .None }
+    let at: u64 = clamp_to(e.buffer, e.cursor)
+    .Some((at, at + p.len()))
+}
+
+/// True when the committed buffer differs from `original_text`.
+pub fn InlineTextEditor.is_dirty(e: InlineTextEditor) -> bool {
+    e.buffer != e.original_text
+}
+
+// Write-back
+
+/// `html` with the live display text (preedit included) spliced into `text_span`, for
+/// re-rendering the artboard while typing. The file is not touched.
+pub fn InlineTextEditor.preview_html(e: InlineTextEditor, html: str) -> str fails { PatchError } {
+    let shown: str = e.display_text()
+    let result: PatchResult = patch_text(html, e.text_span, shown)?
+    result.html.clone()
+}
+
+/// Patches `buffer` into `html`.
+///
+/// Fails with `StaleElement` when the text at `text_span` no longer matches `original_text`
+/// (the file changed underneath the editor). Uncommitted preedit is not included; call
+/// `commit_preedit` first.
+pub fn InlineTextEditor.commit(e: InlineTextEditor, html: str) -> PatchResult fails { PatchError } {
+    let span: model.ByteSpan = e.text_span
+    check_span(html, span)?
+    let raw: str = html[span.start..span.end].clone()
+    let plain: str = normalize_text(raw, false)
+    let on_disk: str = collapse_ws(plain)
+    if on_disk != collapse_ws(e.original_text) {
+        let selector: view str = e.selector
+        let start: u64 = span.start
+        let end: u64 = span.end
+        let why: str = "$selector: text at $start..$end is now "
+        push_quoted(mut why, on_disk)
+        why.push(", expected ")
+        push_quoted(mut why, e.original_text)
+        fail PatchError.StaleElement(move why)
+    }
+    if !e.is_dirty() { return PatchResult.unchanged(html, span) }
+    patch_text(html, span, e.buffer)?
+}
+
+/// Re-bases the editor after a successful commit so editing can continue.
+pub fn InlineTextEditor.mark_committed(mut e: InlineTextEditor, new_span: model.ByteSpan) {
+    e.text_span = new_span
+    e.original_text = e.buffer.clone()
+}
+
+/// Reads `file_path`, commits, writes atomically when changed, and re-bases the editor.
+/// Returns the patch and the file's SHA-256 revision afterwards.
+pub fn InlineTextEditor.commit_to_file(mut e: InlineTextEditor) -> (PatchResult, str) needs { std.sys.Fs } fails { PatchError } {
+    let html: str = read_utf8(e.file_path)?
+    let result: PatchResult = e.commit(html)?
+    let revision: str = if result.changed {
+        write_atomic(e.file_path, result.html)?
+    } else {
+        sha256_hex(html)
+    }
+    e.mark_committed(result.new_span)
+    (result, revision)
+}
+
+priv fn read_utf8(path: str) -> str needs { std.sys.Fs } fails { PatchError } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { path: at, kind } => fail PatchError.Io(std.sys.IoError { path: at.clone(), kind }),
+        std.Malformed { .. } => fail PatchError.Io(std.sys.IoError { path: path.clone(), kind: .Other { code: NOT_UTF8 } }),
+    }
+}
+
+// Input sanitizing
+
+priv fn is_control(c: u32) -> bool { c < 32 || (c >= 127 && c <= 159) }
+
+priv fn sanitize_input(s: str) -> str {
+    let dirty: bool = false
+    for c in s.chars() {
+        if is_control(c) && c != '\n' && c != '\t' { dirty = true }
+    }
+    if !dirty { return s.clone() }
+    let out: str = ""
+    let after_cr: bool = false
+    for c in s.chars() {
+        let skip_lf: bool = after_cr && c == '\n'
+        after_cr = c == '\r'
+        if skip_lf { continue }
+        if c == '\r' {
+            out.push("\n")
+        } else if !is_control(c) || c == '\n' || c == '\t' {
+            out.push_char(c)
+        }
+    }
+    out
+}
+
+// Grapheme clusters (simplified UAX #29, no tables needed)
+
+priv const ZWJ: u32 = 0x200D
+
+priv fn floor_boundary(s: str, i: u64) -> u64 {
+    if i >= s.len() { return s.len() }
+    let at: u64 = i
+    while !s.is_char_boundary(at) { at -= 1 }
+    at
+}
+
+/// Characters that attach to the preceding cluster (Grapheme_Extend + SpacingMark subset).
+priv fn is_extend(c: u32) -> bool {
+    (c >= 0x0300 && c <= 0x036F) // combining diacritics (Latin, Cyrillic й/ё decomposed)
+        || (c >= 0x0483 && c <= 0x0489) // Cyrillic combining marks
+        || (c >= 0x0591 && c <= 0x05BD) || c == 0x05BF || (c >= 0x05C1 && c <= 0x05C2)
+        || (c >= 0x05C4 && c <= 0x05C5) || c == 0x05C7
+        || (c >= 0x0610 && c <= 0x061A) || (c >= 0x064B && c <= 0x065F) || c == 0x0670
+        || (c >= 0x06D6 && c <= 0x06DC) || (c >= 0x06DF && c <= 0x06E4)
+        || (c >= 0x06E7 && c <= 0x06E8) || (c >= 0x06EA && c <= 0x06ED)
+        || (c >= 0x0900 && c <= 0x0903) || (c >= 0x093A && c <= 0x094F) || (c >= 0x0951 && c <= 0x0957)
+        || (c >= 0x0962 && c <= 0x0963)
+        || (c >= 0x0981 && c <= 0x0983) || c == 0x09BC || (c >= 0x09BE && c <= 0x09CD) || c == 0x09D7
+        || (c >= 0x09E2 && c <= 0x09E3)
+        || c == 0x0E31 || (c >= 0x0E34 && c <= 0x0E3A) || (c >= 0x0E47 && c <= 0x0E4E)
+        || c == 0x0EB1 || (c >= 0x0EB4 && c <= 0x0EBC) || (c >= 0x0EC8 && c <= 0x0ECE)
+        || (c >= 0x1AB0 && c <= 0x1AFF) || (c >= 0x1DC0 && c <= 0x1DFF)
+        || c == 0x200C // ZWNJ
+        || (c >= 0x20D0 && c <= 0x20FF) // combining marks for symbols, incl. keycap U+20E3
+        || (c >= 0x302A && c <= 0x302F) || (c >= 0x3099 && c <= 0x309A)
+        || (c >= 0xFE00 && c <= 0xFE0F) // variation selectors
+        || (c >= 0xFE20 && c <= 0xFE2F)
+        || (c >= 0x1F3FB && c <= 0x1F3FF) // emoji skin-tone modifiers
+        || (c >= 0xE0020 && c <= 0xE007F) // emoji tag sequences
+        || (c >= 0xE0100 && c <= 0xE01EF)
+}
+
+priv fn is_regional_indicator(c: u32) -> bool { c >= 0x1F1E6 && c <= 0x1F1FF }
+
+/// Approximation of Extended_Pictographic (enough for ZWJ emoji sequences).
+priv fn is_pictographic(c: u32) -> bool {
+    c == 0x00A9 || c == 0x00AE || c == 0x203C || c == 0x2049 || c == 0x2122 || c == 0x2139
+        || (c >= 0x2194 && c <= 0x21AA)
+        || (c >= 0x231A && c <= 0x23FF) || c == 0x24C2 || (c >= 0x25AA && c <= 0x25FE)
+        || (c >= 0x2600 && c <= 0x27BF) || (c >= 0x2934 && c <= 0x2935)
+        || (c >= 0x2B05 && c <= 0x2B55) || c == 0x3030 || c == 0x303D || c == 0x3297 || c == 0x3299
+        || (c >= 0x1F000 && c <= 0x1FAFF) || (c >= 0x1FC00 && c <= 0x1FFFD)
+}
+
+/// Byte offset of the grapheme boundary after the cluster starting at (or containing) `i`.
+pub fn next_grapheme_boundary(s: str, i: u64) -> u64 {
+    let start: u64 = floor_boundary(s, i)
+    let len: u64 = s.len()
+    if start >= len { return len }
+    let first = s.decode_char(start)
+    let end: u64 = start + first.len
+    if first.c == '\r' {
+        return if end < len && s.byte(end) == '\n' { end + 1 } else { end }
+    }
+    if is_control(first.c) { return end }
+    let prev: u32 = first.c
+    let awaiting_ri_pair: bool = is_regional_indicator(prev)
+    while end < len {
+        let d = s.decode_char(end)
+        let c: u32 = d.c
+        // GB9 (Extend/ZWJ), GB11 (ZWJ x pictographic), GB12/13 (regional indicator pairs).
+        let joins: bool = false
+        if is_extend(c) || c == ZWJ || (prev == ZWJ && is_pictographic(c)) {
+            joins = true
+        } else if awaiting_ri_pair && is_regional_indicator(prev) && is_regional_indicator(c) {
+            awaiting_ri_pair = false
+            joins = true
+        }
+        if !joins { break }
+        end += d.len
+        prev = c
+    }
+    end
+}
+
+/// Byte offset of the last grapheme boundary strictly before `i` (0 at the start).
+pub fn prev_grapheme_boundary(s: str, i: u64) -> u64 {
+    let at: u64 = floor_boundary(s, i)
+    if at == 0 { return 0 }
+    // Any ASCII character other than the LF of a CRLF starts a cluster, so the forward scan can
+    // begin at the nearest such byte instead of the string start.
+    let start: u64 = 0
+    let k: u64 = at
+    while k > 0 {
+        k -= 1
+        if s.byte(k) < 0x80 && !(s.byte(k) == '\n' && k > 0 && s.byte(k - 1) == '\r') {
+            start = k
+            break
+        }
+    }
+    let boundary: u64 = start
+    loop {
+        let next: u64 = next_grapheme_boundary(s, boundary)
+        if next >= at || next == boundary { return boundary }
+        boundary = next
+    }
+}
+
+/// Largest grapheme boundary `<= offset`.
+pub fn snap_to_grapheme(s: str, offset: u64) -> u64 {
+    let at: u64 = floor_boundary(s, offset)
+    if at == 0 || at == s.len() { return at }
+    let before: u64 = prev_grapheme_boundary(s, at)
+    if next_grapheme_boundary(s, before) == at { at } else { before }
+}
+
+/// Whether the cluster `s[from..to]` starts with a letter, a digit or `_`.
+priv fn is_word_cluster(s: str, from: u64, to: u64) -> bool {
+    if from >= to { return false }
+    let c = s.decode_char(from).c
+    std.text.is_alphanumeric(c) || c == '_'
+}
+
+priv fn word_start_before(s: str, from: u64) -> u64 {
+    let pos: u64 = from
+    while pos > 0 {
+        let p: u64 = prev_grapheme_boundary(s, pos)
+        if is_word_cluster(s, p, pos) { break }
+        pos = p
+    }
+    while pos > 0 {
+        let p: u64 = prev_grapheme_boundary(s, pos)
+        if !is_word_cluster(s, p, pos) { break }
+        pos = p
+    }
+    pos
+}
+
+priv fn word_end_after(s: str, from: u64) -> u64 {
+    let pos: u64 = from
+    while pos < s.len() {
+        let n: u64 = next_grapheme_boundary(s, pos)
+        if is_word_cluster(s, pos, n) { break }
+        pos = n
+    }
+    while pos < s.len() {
+        let n: u64 = next_grapheme_boundary(s, pos)
+        if !is_word_cluster(s, pos, n) { break }
+        pos = n
+    }
+    pos
+}

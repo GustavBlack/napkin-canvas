@@ -17,7 +17,8 @@ This branch (`blood-rewrite`) replaces the Rust workspace in `crates/` with Bloo
 | `vg` | `usvg`: SVG painting | `dom`, `css`, `sk`, `txt` |
 | `paint` | `blitz-paint`: boxes to a Skia canvas | `layout`, `vg`, ... |
 | `doc` | `canvas-html`: `document`, `hit_test`, `diagnostics`, `net`, `fonts` | engine, `src`, `model` |
-| `render` | `canvas-render` | `doc`, `sk`, `model` |
+| `pdf` | `canvas-render`: `pdf_optimize`, `pdf_compat` | `sk` (JPEG and image work only) |
+| `render` | the rest of `canvas-render` | `doc`, `sk`, `model`, `pdf` |
 | `watcher` | `canvas-watch` | `model` |
 | `server` | `canvas-server` | `model`, `doc`, `render`, `watcher` |
 | `mcp` | `canvas-mcp` | `model` |
@@ -76,6 +77,20 @@ report and do the closest thing that works.
 - Other packages arrive on branches `bw/NAME`. When you need one that has commits, `git merge bw/NAME`
   into your branch: packages do not overlap, so it is clean.
 
+## Above the engine
+
+- `doc.Engine` holds what outlives a document (fonts, decoded images, glyph runs). There is one per
+  thread; `render.ArtboardCache` owns one as `engine`. A document is loaded with it, and is given back
+  with `d.free()`; pictures and images are counted, and whoever is said to own one frees it.
+- Views (`view T`) take the place of Rust's borrowed struct fields; a struct that holds views is
+  passed down the stack and never stored.
+- `web` is the HTTP and SSE layer; `server` implements its `Handler`. `watcher` hands out channels.
+  `mac` is the window: events come from `mac.next_event`. Read the `///` docs of what you call.
+- `priv fn Type.method` is visible only in its own file; `priv fn free_function` in the whole package.
+  Leave `priv` off a method that a sibling file calls.
+- Never name a source file `*_test.blood`, `*_tests.blood`, `*_spec.blood` or `tests.blood` unless it
+  holds tests: `blood check` reads it, `blood build` leaves it out.
+
 ## Blood in practice
 
 - `export PATH="$HOME/.blood/bin:$PATH"`. Read `$BLOOD_SRC/skills/blood/SKILL.md`, then
@@ -87,5 +102,13 @@ report and do the closest thing that works.
   with `u32` indices and a `NONE` sentinel, not `Box` graphs.
 - The language is one day old. When the compiler itself misbehaves, reduce it, work around it, and
   put the reduction in your report.
+- `std.sys.Fs.write` makes new files `0600`. For anything a person or another program reads use
+  `std.sys.Fs.write_durable(path, bytes, .Stable)` or `write_atomic`: `0644`, like Rust.
 - Known: `blood test` caches native static libraries (upstream issue 1263). After rebuilding one in
   `pkg/sk/lib`, run tests with `BLOOD_DEV_JIT=0`.
+
+## Reference tests
+
+`tools/wpt.py` runs the reference tests of Web Platform Tests: `blood build --release pkg/reftest -o target/release/reftest`,
+then `python3 -I tools/wpt.py run DIR css/css-flexbox`. The whole of `css`, `svg` and `html/rendering` takes about a minute.
+`show` writes both pictures of one test. Only tests that current Chrome passes and that need no script are counted.

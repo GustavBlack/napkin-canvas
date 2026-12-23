@@ -1,0 +1,254 @@
+/// Clip paths, as geometry, and masks.
+namespace vg
+
+priv fn clip_node(x: Cx, id: str) -> u32 {
+    let at = find(x, id)
+    if at != dom.NONE && is_svg(x, at) && tag_of(x, at) == "clipPath" { at } else { dom.NONE }
+}
+priv fn mask_node(x: Cx, id: str) -> u32 {
+    let at = find(x, id)
+    if at != dom.NONE && is_svg(x, at) && tag_of(x, at) == "mask" { at } else { dom.NONE }
+}
+
+/// `clip-path` of an element: `.None` when it does not clip.
+priv fn clip_of(x: Cx, st: css.SvgStyle, box_style: css.Style, box: Option<sk.Rect>, e: Env, mut f: txt.Fonts) -> Option<sk.Path> needs { sk.Lib } {
+    let area = box ?? sk.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    if !st.clip_path.is_empty() {
+        let at = clip_node(x, st.clip_path)
+        if at == dom.NONE { return .None }
+        return .Some(clip_shape(x, at, area, e, mut f))
+    }
+    match box_style.clip_path {
+        .None => .None
+        .Url(u) => {
+            let id: view str = if u.starts_with("#") { u[1..] } else { u }
+            let at = clip_node(x, id)
+            if at == dom.NONE { return .None }
+            .Some(clip_shape(x, at, area, e, mut f))
+        }
+        _ => .Some(basic_shape(x, box_style.clip_path, area))
+    }
+}
+
+/// The region a `<clipPath>` leaves, for an element whose bounding box is `box`.
+priv fn clip_shape(x: Cx, id: u32, box: sk.Rect, e: Env, mut f: txt.Fonts) -> sk.Path needs { sk.Lib } {
+    let empty = sk.Path.new()
+    if e.depth >= MAX_DEPTH { return empty }
+    let env = env_at(x, id, e)
+    let out: Option<sk.Path> = .None
+    let k = first_child(x, id)
+    while k != dom.NONE {
+        if clip_child(x, k, svg_style_of(x, id), env, mut f) is .Some(p) {
+            out = match out {
+                .None => .Some(p)
+                .Some(q) => {
+                    if q.union(p) is .Some(both) {
+                        .Some(both)
+                    } else {
+                        q.add(p, [])
+                        .Some(q)
+                    }
+                }
+            }
+        }
+        k = next_of(x, k)
+    }
+    let .Some(all) = out else { return empty }
+    let m: [f32; 6] = sk.IDENTITY
+    if word(x, id, "clipPathUnits") == "objectBoundingBox" { m = box_map(box) }
+    let st = style_of(x, id)
+    if !st.transforms.is_empty() { m = mul(transform_ops(x, st.transforms, env.vw, env.vh), m) }
+    let shape = if is_identity(m) { all } else { all.transformed(m) }
+    let own = svg_style_of(x, id)
+    if clip_of(x, own, st, .Some(box), env, mut f) is .Some(q) { return shape.intersect(q) ?? empty }
+    shape
+}
+
+/// What one child adds to a clip, in the clip's space.
+priv fn clip_child(x: Cx, id: u32, up: css.SvgStyle, e: Env, mut f: txt.Fonts) -> Option<sk.Path> needs { sk.Lib } {
+    if !is_svg(x, id) { return .None }
+    let tag = tag_of(x, id)
+    let box_style = style_of(x, id)
+    if box_style.outside is .None { return .None }
+    let env = e
+    let st = if e.used { inherit(x, id, up, mut env) } else { svg_style_of(x, id).to_owned() }
+    let p = match tag {
+        "use" => {
+            let at = used_node(x, id, env)
+            if at == dom.NONE || !(is_shape(tag_of(x, at)) || tag_of(x, at) == "text") { return .None }
+            let .Some(q) = clip_child(x, at, st, use_env(x, id, at, env), mut f) else { return .None }
+            let dx = geometry(x, id, "x", .X, e) ?? 0.0
+            let dy = geometry(x, id, "y", .Y, e) ?? 0.0
+            if dx == 0.0 && dy == 0.0 { q } else { q.transformed(move_by(dx, dy)) }
+        }
+        "text" => {
+            if is_hidden(x, id, env) { return .None }
+            text_path(x, id, st, env, mut f)
+        }
+        _ if is_shape(tag) => {
+            if is_hidden(x, id, env) { return .None }
+            let g = geo_of(x, id, env)
+            if g is .None { return .None }
+            let q = geo_path(g)
+            q.even_odd(st.clip_even_odd)
+            q
+        }
+        _ => { return .None }
+    }
+    if !st.clip_path.is_empty() || !(box_style.clip_path is .None) {
+        let area = bounds(x, id, env, mut f)
+        if clip_of(x, st, box_style, area, env, mut f) is .Some(q) { p = p.intersect(q) ?? sk.Path.new() }
+    }
+    if box_style.transforms.is_empty() { return .Some(p) }
+    let m = transform_of(x, id, box_style, env, mut f)
+    .Some(p.transformed(m))
+}
+
+/// CSS shapes on an SVG element, against its bounding box.
+priv fn basic_shape(x: Cx, s: css.Shape, r: sk.Rect) -> sk.Path needs { sk.Lib } {
+    let p = sk.Path.new()
+    match s {
+        .None | .Url(_) => p.add_rect(r.x, r.y, r.w, r.h)
+        .Inset { sides, radii } => {
+            let t = x.s.px(sides[0], r.h) ?? 0.0
+            let right = x.s.px(sides[1], r.w) ?? 0.0
+            let b = x.s.px(sides[2], r.h) ?? 0.0
+            let l = x.s.px(sides[3], r.w) ?? 0.0
+            let w = std.f32.max(0.0, r.w - l - right)
+            let h = std.f32.max(0.0, r.h - t - b)
+            let q: [f32; 12] = [r.x + l, r.y + t, w, h, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            for i in 0u64..4 {
+                q[4 + i * 2] = x.s.px(radii[i].x, r.w) ?? 0.0
+                q[5 + i * 2] = x.s.px(radii[i].y, r.h) ?? 0.0
+            }
+            p.add_rrect(q, false)
+        }
+        .Circle { radius: want, extent, at } => {
+            let cx = x.s.px(at.x, r.w) ?? (r.w / 2.0)
+            let cy = x.s.px(at.y, r.h) ?? (r.h / 2.0)
+            let diag = std.f32.sqrt((r.w * r.w + r.h * r.h) / 2.0)
+            let k = match want {
+                .Some(l) => x.s.px(l, diag) ?? 0.0
+                .None => {
+                    let dx = side(extent, cx, r.w)
+                    let dy = side(extent, cy, r.h)
+                    if extent is .FarthestSide { std.f32.max(dx, dy) } else { std.f32.min(dx, dy) }
+                }
+            }
+            p.add_oval(r.x + cx - k, r.y + cy - k, 2.0 * k, 2.0 * k)
+        }
+        .Ellipse { radii, extent, at } => {
+            let cx = x.s.px(at.x, r.w) ?? (r.w / 2.0)
+            let cy = x.s.px(at.y, r.h) ?? (r.h / 2.0)
+            let a = side(extent, cx, r.w)
+            let b = side(extent, cy, r.h)
+            if radii is .Some(q) {
+                a = x.s.px(q.x, r.w) ?? a
+                b = x.s.px(q.y, r.h) ?? b
+            }
+            p.add_oval(r.x + cx - a, r.y + cy - b, 2.0 * a, 2.0 * b)
+        }
+        .Polygon { even_odd, points } => {
+            for i in 0..points.len() {
+                let a = r.x + (x.s.px(points[i].x, r.w) ?? 0.0)
+                let b = r.y + (x.s.px(points[i].y, r.h) ?? 0.0)
+                if i == 0 { p.move_to(a, b) } else { p.line_to(a, b) }
+            }
+            p.close()
+            p.even_odd(even_odd)
+        }
+        .Path { even_odd, d } => {
+            let none: Vec<Seg> = []
+            path_data(d, p, false, mut none)
+            p.even_odd(even_odd)
+            return p.transformed(move_by(r.x, r.y))
+        }
+    }
+    p
+}
+priv fn side(e: css.Extent, at: f32, size: f32) -> f32 {
+    let a = std.f32.abs(at)
+    let b = std.f32.abs(size - at)
+    if e is .FarthestSide | .FarthestCorner { std.f32.max(a, b) } else { std.f32.min(a, b) }
+}
+
+// ---- masks
+
+priv fn mask_is_alpha(x: Cx, id: u32) -> bool {
+    svg_style_of(x, id).mask_alpha
+}
+
+/// Everything the mask paints is white, so its alpha says all there is to say. In a PDF that keeps
+/// it a vector.
+priv fn is_white(x: Cx, id: u32, depth: u32) -> bool {
+    if depth >= MAX_DEPTH { return false }
+    let k = first_child(x, id)
+    while k != dom.NONE {
+        let tag = if is_svg(x, k) { tag_of(x, k).to_owned() } else { "" }
+        if tag == "image" || tag == "use" || tag == "svg" { return false }
+        if draws(tag) || tag == "tspan" || tag == "textPath" {
+            let st = svg_style_of(x, k)
+            if !white(st.fill) || !white(st.stroke) || !st.mask.is_empty() || !style_of(x, k).filters.is_empty() { return false }
+            if !st.marker_start.is_empty() || !st.marker_mid.is_empty() || !st.marker_end.is_empty() { return false }
+            // A group's own fill is only what its children inherit.
+            if !is_white(x, k, depth + 1) { return false }
+        }
+        k = next_of(x, k)
+    }
+    true
+}
+priv fn white(p: css.SvgPaint) -> bool {
+    match p {
+        .None => true
+        .Color(c) => c.r >= 1.0 && c.g >= 1.0 && c.b >= 1.0
+        _ => false
+    }
+}
+
+priv fn by_alpha(x: Cx, id: u32) -> bool { mask_is_alpha(x, id) || is_white(x, id, 0) }
+
+/// Keeps of the open layer what the mask shows.
+priv fn apply_mask(c: sk.Canvas, x: Cx, id: u32, box: Option<sk.Rect>, e: Env, mut f: txt.Fonts) needs { sk.Lib } {
+    let p = sk.Paint { blend: sk.DST_IN, ..sk.Paint.alpha(1.0) }
+    let alpha = by_alpha(x, id)
+    if !alpha { p.color_filter = mask_luma(x, id) }
+    c.save_layer(p)
+    mask_content(c, x, id, box, e, mut f)
+    c.restore()
+}
+
+priv fn mask_luma(x: Cx, id: u32) -> sk.ColorFilter needs { sk.Lib } {
+    let luma = sk.ColorFilter.luma()
+    if svg_style_of(x, id).linear_colors { luma.after(sk.ColorFilter.srgb_to_linear()) } else { luma }
+}
+
+priv fn mask_content(c: sk.Canvas, x: Cx, id: u32, box: Option<sk.Rect>, e: Env, mut f: txt.Fonts) needs { sk.Lib } {
+    if e.depth >= MAX_DEPTH { return }
+    let area = box ?? sk.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let env = env_at(x, id, e)
+    let r = extent(x, id, word(x, id, "maskUnits") != "userSpaceOnUse", area, env)
+    if !(r.w > 0.0) || !(r.h > 0.0) { return }
+    let n = c.save()
+    defer c.restore_to(n)
+    let st = svg_style_of(x, id)
+    if clip_of(x, st, style_of(x, id), .Some(area), env, mut f) is .Some(p) { c.clip_path(p) }
+    c.clip_rect(r.x, r.y, r.w, r.h)
+    if word(x, id, "maskContentUnits") == "objectBoundingBox" {
+        let m = box_map(area)
+        c.concat(m)
+        env.m = mul(env.m, m)
+    }
+    children(c, x, id, st, env, mut f)
+}
+
+/// `x`, `y`, `width` and `height` of a mask or filter: a tenth larger than the box all round when
+/// they are not given.
+priv fn extent(x: Cx, id: u32, in_box: bool, box: sk.Rect, e: Env) -> sk.Rect {
+    let tenth = Length { v: - 0.1, unit: .Pct }
+    let more = Length { v: 1.2, unit: .Pct }
+    let a = server_length(x, id, length(word(x, id, "x")) ?? tenth, .X, in_box, e)
+    let b = server_length(x, id, length(word(x, id, "y")) ?? tenth, .Y, in_box, e)
+    let w = server_length(x, id, length(word(x, id, "width")) ?? more, .X, in_box, e)
+    let h = server_length(x, id, length(word(x, id, "height")) ?? more, .Y, in_box, e)
+    if in_box { sk.Rect { x: box.x + a * box.w, y: box.y + b * box.h, w: w * box.w, h: h * box.h } } else { sk.Rect { x: a, y: b, w, h } }
+}

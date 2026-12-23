@@ -1,0 +1,254 @@
+/// The address of one server operation, cleaned up as the URL standard does.
+namespace napkin
+
+pub struct ApiUrl {
+    scheme: str
+    /// Whether `//` follows the scheme.
+    slashes: bool = true
+    /// `user:password`, or empty.
+    user: str
+    host: str
+    /// 0 for the scheme's own.
+    port: u16
+    path: str
+    query: str
+}
+
+fn ApiUrl.shown(u: ApiUrl) -> str {
+    if u.scheme != "http" && u.scheme != "https" && !u.slashes { return "${u.scheme}:${u.path}${u.query}" }
+    let user = if u.user.is_empty() { "" } else { "${u.user}@" }
+    "${u.scheme}://$user${u.authority()}${u.path}${u.query}"
+}
+
+/// Host and port as the `Host` header has them.
+fn ApiUrl.authority(u: ApiUrl) -> str { if u.port == 0 { u.host.clone() } else { "${u.host}:${u.port}" } }
+
+fn api_url(base: str, op: str, project: str) -> ApiUrl fails { Failure } {
+    let shown = trimmed(base)
+    while shown.ends_with("/") { shown = shown[0..shown.len() - 1].clone() }
+    match read_url("$shown/api/$op") {
+        .Ok(url) => {
+            let out = url.clone()
+            out.query = "${if url.query.is_empty() { "?" } else { "${url.query}&" }}project=${form_encoded(project)}"
+            out
+        }
+        .Err(why) => fail failure("`$shown` is not a valid server URL: $why")
+    }
+}
+
+fn form_encoded(text: str) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if is_alphanumeric(b) || b == '*' || b == '-' || b == '.' || b == '_' {
+            out.push(text[i..i + 1])
+        } else if b == ' ' {
+            out.push("+")
+        } else {
+            push_percent(mut out, b)
+        }
+    }
+    out
+}
+
+fn is_alphanumeric(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+fn push_percent(mut out: str, b: u8) {
+    let digits = "0123456789ABCDEF"
+    let high = (b >> 4).to_u64()
+    let low = (b & 15).to_u64()
+    out.push("%")
+    out.push(digits[high..high + 1])
+    out.push(digits[low..low + 1])
+}
+
+/// A web address, or why it is none.
+fn read_url(raw: str) -> Result<ApiUrl, str> {
+    // Tabs and line breaks do not count.
+    let text = raw.replace("\t", "").replace("\n", "").replace("\r", "")
+    let colon: u64 = 0
+    while colon < text.len() && (is_alphanumeric(text.byte(colon)) || text[colon..].starts_with("+") || text[colon..].starts_with("-") || text[colon..].starts_with(".")) { colon += 1 }
+    if colon == 0 || colon >= text.len() || text.byte(colon) != ':' || text.byte(0) <= '9' {
+        return .Err("relative URL without a base")
+    }
+    let scheme = std.text.ascii_lower_str(text[0..colon].clone())
+    let rest = text[colon + 1..].clone()
+    let web = scheme == "http" || scheme == "https"
+    if web {
+        let from: u64 = 0
+        while from < rest.len() && (rest.byte(from) == '/' || rest.byte(from) == '\\') { from += 1 }
+        rest = rest[from..].clone()
+    } else if rest.starts_with("//") {
+        rest = rest[2..].clone()
+    } else {
+        return .Ok(ApiUrl { scheme, slashes: false, user: "", host: "", port: 0, path: move rest, query: "" })
+    }
+    let end: u64 = 0
+    while end < rest.len() {
+        let b = rest.byte(end)
+        if b == '/' || b == '?' || b == '#' || (web && b == '\\') { break }
+        end += 1
+    }
+    let authority = rest[0..end].clone()
+    let tail = rest[end..].clone()
+    let user = ""
+    let at = authority.len()
+    while at > 0 && authority.byte(at - 1) != '@' { at -= 1 }
+    if at > 0 {
+        user = authority[0..at - 1].clone()
+        authority = authority[at..].clone()
+    }
+    let port_at = authority.len()
+    while port_at > 0 && authority.byte(port_at - 1) >= '0' && authority.byte(port_at - 1) <= '9' { port_at -= 1 }
+    let port: u64 = 0
+    let host = authority.clone()
+    if port_at > 0 && authority.byte(port_at - 1) == ':' {
+        host = authority[0..port_at - 1].clone()
+        if port_at < authority.len() {
+            port = (try std.num.parse_u64(authority[port_at..].clone())).ok() ?? 65536
+            if port > 65535 { return .Err("invalid port number") }
+        }
+    } else if !authority.starts_with("[") && authority.contains(":") {
+        return .Err("invalid port number")
+    }
+    if host.is_empty() && web { return .Err("empty host") }
+    if host.starts_with("[") {
+        if !host.ends_with("]") { return .Err("invalid IPv6 address") }
+        if (try std.sys.SocketAddr.parse_ip(host[1..host.len() - 1].clone(), 0)).ok() is .None { return .Err("invalid IPv6 address") }
+    } else {
+        host = std.text.lower(percent_decoded(host))
+        for i in 0..host.len() {
+            let b = host.byte(i)
+            if b <= ' ' || b == '<' || b == '>' || b == '[' || b == ']' || b == '^' || b == '|' || b == '%' || b == 0x7f || b == '\\' {
+                return .Err("invalid international domain name")
+            }
+        }
+        if web && ends_in_number(host) {
+            host = ipv4_text(host) ?? return .Err("invalid IPv4 address")
+        }
+    }
+    if (scheme == "http" && port == 80) || (scheme == "https" && port == 443) { port = 0 }
+    let hash = (try tail.find("#")).ok() ?? tail.len()
+    tail = tail[0..hash].clone()
+    let question = (try tail.find("?")).ok() ?? tail.len()
+    .Ok(ApiUrl {
+        scheme,
+        user: move user,
+        host: move host,
+        port: port.to_u16(),
+        path: clean_path(tail[0..question].clone()),
+        query: encoded(tail[question..].clone(), "\"#<>'"),
+    })
+}
+
+fn percent_decoded(text: str) -> str {
+    if !text.contains("%") { return text.clone() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '%' && i + 3 <= text.len() {
+            if parse_radix(text[i + 1..i + 3].clone(), 16) is .Some(b) {
+                out.push_byte(b.to_u8())
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn host_labels(host: str) -> Vec<str> {
+    let labels = host.split(".")
+    if labels.len() > 1 && labels[labels.len() - 1].is_empty() { labels.slice(0, labels.len() - 1) } else { labels }
+}
+
+/// Whether the last label of a host is a number, which makes the host an IPv4 address.
+fn ends_in_number(host: str) -> bool {
+    let labels = host_labels(host)
+    let last = labels[labels.len() - 1].clone()
+    if last.is_empty() { return false }
+    if parse_radix(last, 10) is .Some(_) { return true }
+    last.starts_with("0x") && ipv4_part(last) is .Some(_)
+}
+
+/// `127.1`, `0x7f.1` and the like as four numbers.
+fn ipv4_text(host: str) -> Option<str> {
+    let labels = host_labels(host)
+    if labels.len() > 4 { return .None }
+    let whole: u64 = 0
+    for i in 0..labels.len() {
+        let n = ipv4_part(labels[i])?
+        if i + 1 < labels.len() {
+            if n > 255 { return .None }
+            whole += n << (8 * (3 - i))
+        } else {
+            if n >= 1u64 << (8 * (4 - i)) { return .None }
+            whole += n
+        }
+    }
+    .Some("${whole >> 24}.${(whole >> 16) & 255}.${(whole >> 8) & 255}.${whole & 255}")
+}
+
+fn ipv4_part(text: str) -> Option<u64> {
+    if text.is_empty() { return .None }
+    if text.starts_with("0x") { return if text.len() == 2 { .Some(0) } else { parse_radix(text[2..].clone(), 16) } }
+    if text.len() > 1 && text.starts_with("0") { return parse_radix(text[1..].clone(), 8) }
+    parse_radix(text, 10)
+}
+
+fn parse_radix(text: str, radix: u64) -> Option<u64> {
+    if text.is_empty() { return .None }
+    let n: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let digit: u8 = if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else if b >= 'A' && b <= 'F' { b - 'A' + 10 } else { 99 }
+        if digit.to_u64() >= radix { return .None }
+        // Anything past 32 bits is refused by the callers.
+        n = std.num.min(n * radix + digit.to_u64(), 1u64 << 40)
+    }
+    .Some(n)
+}
+
+/// `path` with `.` and `..` followed and what may not stand in it escaped.
+fn clean_path(path: str) -> str {
+    let out: Vec<str> = []
+    let parts = path.replace("\\", "/").split("/")
+    for i in 1..parts.len() {
+        let last = i + 1 == parts.len()
+        if parts[i] == ".." {
+            let _ = try out.pop()
+            if last { out.push("") }
+        } else if parts[i] == "." {
+            if last { out.push("") }
+        } else {
+            out.push(encoded(parts[i], "\"#<>?`{}^"))
+        }
+    }
+    "/${std.text.join(out, "/")}"
+}
+
+fn encoded(text: str, special: str) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b <= ' ' || b >= 0x7f || special.contains(std.text.from_utf8_lossy([b])) {
+            push_percent(mut out, b)
+        } else {
+            out.push(text[i..i + 1])
+        }
+    }
+    out
+}
+
+/// Whether the host is this machine. Such calls never go through a proxy.
+fn ApiUrl.is_loopback(u: ApiUrl) -> bool {
+    let host = u.host.clone()
+    if host == "localhost" || host.ends_with(".localhost") { return true }
+    if host.starts_with("[") {
+        let address = (try std.sys.SocketAddr.parse_ip(host[1..host.len() - 1].clone(), 0)).ok() ?? return false
+        return address.text() == "[::1]:0"
+    }
+    host.starts_with("127.") && ipv4_text(host) is .Some(_)
+}

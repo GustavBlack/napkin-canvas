@@ -1624,13 +1624,22 @@ impl CanvasApp {
         let mut input = CardAddInput::new(CardKind::Note).with_text("@agent ");
         input.pin = Some(pin.clone());
         input.after = Some(pin.artboard_id.clone());
+        // By the element when there is room on some side of its artboard; otherwise in the
+        // column right of it, as any card that follows another.
+        if let Some(host) = self.board.card(&pin.artboard_id) {
+            let part = canvas_render::element_world_rect(host, pin.rect);
+            let size = canvas_model::DEFAULT_CARD_SIZE;
+            if let Some(at) = canvas_model::near_part(&self.board, host, part, size) {
+                (input.x, input.y) = (Some(at.x), Some(at.y));
+            }
+        }
         match self.board.add_card(input, None) {
             Ok(note) => {
                 self.history.push(before);
                 self.record_undo_origin(UndoOrigin::Board);
                 self.save_board();
                 // The note is ready to be typed into, and in view: zoomed in on an element,
-                // the free place beside its artboard is usually off screen. Agents are not
+                // even the place next to its artboard is usually off screen. Agents are not
                 // handed the note until it says something (`canvas_model::mentions`).
                 let (vw, vh) = self.viewport();
                 let camera = self.interaction.camera;

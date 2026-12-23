@@ -4,6 +4,10 @@
 
 Your agents write slides, landing pages, screens and brand boards as plain HTML files. Napkin Canvas lays every one of them out on one board, repaints each the moment its file is saved, and gives you the tools to steer the work: point at an element and tag an agent, fix a word or nudge a box yourself, scribble a note next to a slide.
 
+![An agent puts six artboards on the board; the person pins a note to a headline, the agent rewrites it; the person types over another headline and exports a PDF](docs/demo.gif)
+
+<sub>A real session: Claude Opus 5.6 putting the set in [`examples/tideline`](examples/tideline) on the board, then answering a note pinned to a headline. The first scene plays about six times faster than it happened, the rest about 1.3 times.</sub>
+
 ## Who it is for
 
 You already run a coding agent (Claude Code, Codex, Cursor, T3 Code) and you design with your eye, not your hands. You know what looks right when you see it. You do not want to draw it, and you do not want to open a browser tab per file to judge it.
@@ -75,6 +79,7 @@ export PATH="$PWD/target/release:$PATH"        # or: cargo install --path crates
 
 # Open the example deck on the canvas (it embeds the agent server at http://127.0.0.1:4318).
 napkin open examples/demo-deck
+napkin open examples/tideline                  # a mixed set: brand board, landing page, phone screens, slide, social card
 
 # Headless: screenshot one slide, or crop to one element at 2x.
 napkin shot examples/demo-deck/01-cover.html -o /tmp/cover.png
@@ -106,6 +111,13 @@ revision 5f0ca581f713 -> 925ecf4ac472
 ```
 
 (The commands above edit the example deck in place; run them on a copy, or use `git checkout examples/` afterwards.)
+
+### The examples
+
+- [`examples/demo-deck`](examples/demo-deck): four 1920×1080 slides about Napkin Canvas itself, sharing one `tokens.css`.
+- [`examples/tideline`](examples/tideline): a set for a made-up tide forecast app, in four sizes: brand board, landing page, two phone screens, pitch cover and social card. An agent (Claude Opus 5.6) designed it on the board, from a one-paragraph brief, with no JavaScript and no images: the tide curves, maps and icons are inline SVG.
+
+![The Tideline set on the board, with the agent's cursor on the social card](docs/tideline-board.png)
 
 ### Writing artboards
 

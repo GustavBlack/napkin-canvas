@@ -109,6 +109,34 @@ pub fn beside(board: &Board, source: &Card, size: (f64, f64)) -> Point {
     placement(board, Rect::new(at.x, at.y, size.0, size.1))
 }
 
+/// Where a card of `size` about one `part` of `host` goes (a note pinned to an element of an
+/// artboard): the free place nearest that part among those right of, under and left of `host`,
+/// level with the part, or else above it. `None` when all four are taken.
+pub fn near_part(board: &Board, host: &Card, part: Rect, size: (f64, f64)) -> Option<Point> {
+    const GAP: f64 = 40.0;
+    // Above a card is its title, which the gap has to clear as well.
+    const TITLE: f64 = 24.0;
+    let (w, h) = size;
+    let x = part.x.clamp(host.x, (host.x + host.w - w).max(host.x));
+    let y = part.y.clamp(host.y, (host.y + host.h - h).max(host.y));
+    let about = part.center();
+    let away = |at: &Point| {
+        let (dx, dy) = (at.x + w / 2.0 - about.x, at.y + h / 2.0 - about.y);
+        dx * dx + dy * dy
+    };
+    let free = |at: &Point| first_hit(board, at.x, at.y, w, h).is_none();
+    [
+        Point::new(host.x + host.w + GAP, y),
+        Point::new(x, host.y + host.h + GAP),
+        Point::new(host.x - GAP - w, y),
+    ]
+    .into_iter()
+    .filter(free)
+    .min_by(|a, b| away(a).total_cmp(&away(b)))
+    // Over the card only when nothing else is free: a note reads after what it is about.
+    .or_else(|| Some(Point::new(x, host.y - GAP - TITLE - h)).filter(free))
+}
+
 /// [`beside`], but when the column under `source`'s followers is blocked by a card further
 /// down, first shifts everything from that card down so the new one fits right under the last
 /// follower. Returns `None` when `source_id` is not on the board.

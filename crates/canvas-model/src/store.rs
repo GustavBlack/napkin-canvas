@@ -14,8 +14,9 @@ use std::sync::{Mutex, MutexGuard};
 use crate::geometry::areas;
 use crate::mentions;
 use crate::placement::{
-    DEFAULT_CARD_SIZE, ORIGIN, artboard_frame, artboard_grid_positions, artboard_row_position,
-    auto_placement, make_room_beside, next_sheet_number, placement, sheet_code,
+    DEFAULT_CARD_SIZE, LINKED_GAP, ORIGIN, artboard_frame, artboard_grid_positions,
+    artboard_row_position, auto_placement, make_room_beside, near_part, next_sheet_number,
+    placement, sheet_code,
 };
 use crate::types::{
     ArtboardEntry, Board, Card, CardAddInput, CardKind, CardUpdate, DrawInput, DrawItem,
@@ -1111,12 +1112,19 @@ impl Store {
     ) -> Result<Card, ModelError> {
         self.transact(project, |board| {
             let note = mentions::mark_answered(board, card_id_or_code, agent)?;
-            board.add_card(
-                CardAddInput::new(CardKind::Note)
-                    .with_text(text)
-                    .after(note.id),
-                Some(agent),
-            )
+            let mut reply = CardAddInput::new(CardKind::Note)
+                .with_text(text)
+                .after(note.id.clone());
+            // Right of the note is where an answer goes. When that is taken (a note pinned
+            // under an artboard in a row of them), the nearest free side of the note, not
+            // the first clear place far down that column.
+            let level = Rect::new(note.x + note.w + LINKED_GAP, note.y, note.w, note.h);
+            if placement(board, level) != Point::new(level.x, level.y)
+                && let Some(at) = near_part(board, &note, note.rect(), (note.w, note.h))
+            {
+                (reply.x, reply.y) = (Some(at.x), Some(at.y));
+            }
+            board.add_card(reply, Some(agent))
         })
     }
 }

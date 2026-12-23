@@ -20,8 +20,8 @@ pub use mentions::{
     ANYONE, claim_open_mentions, extract_mentions, mark_answered, only_tags, tag_names,
 };
 pub use placement::{
-    artboard_frame, artboard_grid_positions, artboard_row_position, auto_placement, beside,
-    make_room_beside, next_sheet_number, placement, sheet_code,
+    DEFAULT_CARD_SIZE, artboard_frame, artboard_grid_positions, artboard_row_position,
+    auto_placement, beside, make_room_beside, near_part, next_sheet_number, placement, sheet_code,
 };
 pub use presence::{
     AGENT_PALETTE, DEFAULT_CLAIM_TTL_MS, MESSAGE_CAPACITY, PresenceHub, agent_color, now_ms,
@@ -526,6 +526,44 @@ mod tests {
                     busy.cards[0].rect()
                 ));
             }
+        }
+
+        /// A note pinned to an element lands by that element, not a board away.
+        #[test]
+        fn a_pinned_note_goes_to_the_free_side_nearest_its_element() {
+            let size = (260.0, 170.0);
+            let host = card(CardKind::Artboard, 584.0, 40.0, 480.0, 300.0);
+            let left = card(CardKind::Artboard, 40.0, 40.0, 480.0, 270.0);
+            let right = card(CardKind::Artboard, 1128.0, 40.0, 250.0, 540.0);
+            let headline = Rect::new(600.0, 70.0, 200.0, 60.0);
+
+            // Alone on the board: the headline is at the left edge, so the note goes left.
+            let mut board = Board {
+                cards: vec![host.clone()],
+                ..Board::default()
+            };
+            assert_eq!(
+                near_part(&board, &host, headline, size),
+                Some(Point::new(584.0 - 40.0 - 260.0, 70.0))
+            );
+            // In a row of artboards both sides are taken: under it, below the headline.
+            board.cards.extend([left, right]);
+            assert_eq!(
+                near_part(&board, &host, headline, size),
+                Some(Point::new(600.0, 380.0))
+            );
+            // Something at the right edge of the artboard keeps the note inside its width.
+            let badge = Rect::new(1040.0, 300.0, 20.0, 20.0);
+            assert_eq!(
+                near_part(&board, &host, badge, size),
+                Some(Point::new(1064.0 - 260.0, 380.0))
+            );
+            // Boxed in on every side: nowhere near, and the caller falls back.
+            board.cards.extend([
+                card(CardKind::Note, 584.0, 380.0, 480.0, 170.0),
+                card(CardKind::Note, 584.0, -200.0, 480.0, 170.0),
+            ]);
+            assert_eq!(near_part(&board, &host, headline, size), None);
         }
 
         /// An agent writes its files one at a time, and they are of every size.
@@ -1480,6 +1518,39 @@ mod tests {
                 )
                 .unwrap();
             assert!(!store.get("deck").unwrap().is_artboard_excluded("B.html"));
+        }
+
+        #[test]
+        fn a_reply_stays_by_its_note_when_the_place_right_of_it_is_taken() {
+            let root = TempRoot::new();
+            let store = root.store();
+            let at = |x: f64, y: f64, w: f64, h: f64| CardAddInput {
+                x: Some(x),
+                y: Some(y),
+                w: Some(w),
+                h: Some(h),
+                exact: true,
+                ..CardAddInput::new(CardKind::Note)
+            };
+            // A note under one artboard of a row, with the next row of them below it.
+            for blocker in [
+                at(1128.0, 40.0, 250.0, 540.0),
+                at(584.0, 644.0, 432.0, 540.0),
+            ] {
+                store.add_card("deck", blocker, None).unwrap();
+            }
+            let asked = CardAddInput {
+                text: Some("@agent say this in three words".into()),
+                ..at(607.0, 380.0, 260.0, 170.0)
+            };
+            let note = store.add_card("deck", asked, None).unwrap();
+            store.claim_mentions("deck", "opus").unwrap();
+            let reply = store
+                .reply_mention("deck", &note.id, "Three words now", "opus")
+                .unwrap();
+            assert_eq!((reply.x, reply.y), (607.0 - 40.0 - 260.0, 380.0));
+            let board = store.get("deck").unwrap();
+            assert!(board.edges.iter().any(|e| e.to == reply.id));
         }
 
         #[test]

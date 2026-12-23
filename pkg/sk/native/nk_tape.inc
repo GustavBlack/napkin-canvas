@@ -520,7 +520,8 @@ private:
             else turned = true;
             SkPoint o = {x + it.offset().x(), y + it.offset().y()};
             Ink ink;
-            if (turned || this->getTotalMatrix().hasPerspective() || p.getMaskFilter() || p.getPathEffect() || p.getStyle() == SkPaint::kStrokeAndFill_Style) {
+            if (turned || this->getTotalMatrix().hasPerspective() || p.getMaskFilter() ||
+                (p.getPathEffect() && !as_PEB(p.getPathEffect())->asADash())) {
                 if (!turned) {
                     // As shapes: a blur or a picture frame has no use for letters.
                     SkPathBuilder all;

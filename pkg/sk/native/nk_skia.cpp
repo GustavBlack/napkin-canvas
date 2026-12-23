@@ -6,6 +6,7 @@
 // Typefaces are interned for the life of the process.
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -23,7 +24,13 @@
 #else
 #include <unistd.h>
 #endif
+#if defined(__APPLE__)
+#include <malloc/malloc.h>
+#elif defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include "include/codec/SkCodec.h"
+#include "include/codec/SkPixmapUtils.h"
 #include "include/core/SkAnnotation.h"
 #include "include/core/SkBitmap.h"
 #include "include/core/SkBlurTypes.h"
@@ -40,6 +47,7 @@
 #include "include/core/SkGraphics.h"
 #include "include/core/SkImage.h"
 #include "include/core/SkImageFilter.h"
+#include "include/core/SkImageGenerator.h"
 #include "include/core/SkMaskFilter.h"
 #include "include/core/SkPath.h"
 #include "include/core/SkPathBuilder.h"
@@ -548,6 +556,52 @@ NK SkImage* nk_image_rgba(int32_t w, int32_t h, int32_t premul, const uint8_t* p
 // Keeps the encoded bytes, so a JPEG goes into a PDF as it is.
 NK SkImage* nk_image_encoded(const uint8_t* p, size_t n) {
     return SkImages::DeferredFromEncodedData(take(p, n)).release();
+}
+// Bytes of unpacked pictures that are kept, and as many as may be when one page needs more than that.
+constexpr size_t UNPACKED = 256 << 20, UNPACKED_MOST = 512 << 20;
+// A picture in the file it came in, unpacked when it is drawn: only a few stay unpacked at a time.
+class FileImage final : public SkImageGenerator {
+public:
+    static sk_sp<SkImage> make(sk_sp<const SkData> d, SkEncodedOrigin way) {
+        static std::once_flag once;
+        std::call_once(once, [] { SkGraphics::SetResourceCacheTotalByteLimit(UNPACKED); });
+        auto codec = SkCodec::MakeFromData(d);
+        if (!codec) return nullptr;
+        // Colours are taken as sRGB whatever profile the file has.
+        SkImageInfo info = codec->getInfo().makeColorType(kN32_SkColorType).makeColorSpace(SkColorSpace::MakeSRGB());
+        if (info.alphaType() == kUnpremul_SkAlphaType) info = info.makeAlphaType(kPremul_SkAlphaType);
+        if (SkEncodedOriginSwapsWidthHeight(way)) info = SkPixmapUtils::SwapWidthHeight(info);
+        return SkImages::DeferredFromGenerator(std::unique_ptr<SkImageGenerator>(new FileImage(info, std::move(d), std::move(codec), way)));
+    }
+
+private:
+    sk_sp<const SkData> data;
+    std::unique_ptr<SkCodec> codec;
+    SkEncodedOrigin way;
+    std::chrono::steady_clock::time_point last{};
+
+    FileImage(const SkImageInfo& i, sk_sp<const SkData> d, std::unique_ptr<SkCodec> c, SkEncodedOrigin way)
+        : SkImageGenerator(i), data(std::move(d)), codec(std::move(c)), way(way) {}
+    sk_sp<const SkData> onRefEncodedData() override { return way == kTopLeft_SkEncodedOrigin ? data : nullptr; }
+    bool onGetPixels(const SkImageInfo& want, void* px, size_t row, const Options&) override {
+        // Skia calls this for one thread at a time. Again so soon: the page has more than there is room for.
+        auto now = std::chrono::steady_clock::now();
+        if (last.time_since_epoch().count() && now - last < std::chrono::seconds(2)) SkGraphics::SetResourceCacheTotalByteLimit(UNPACKED_MOST);
+        last = now;
+        SkPixmap out(want.makeColorSpace(nullptr), px, row);
+        auto unpack = [&](const SkPixmap& to) {
+            auto r = codec->getPixels(to);
+            return r == SkCodec::kSuccess || r == SkCodec::kIncompleteInput || r == SkCodec::kErrorInInput;
+        };
+        if (way == kTopLeft_SkEncodedOrigin) return unpack(out);
+        SkBitmap flat;
+        SkImageInfo info = SkEncodedOriginSwapsWidthHeight(way) ? SkPixmapUtils::SwapWidthHeight(out.info()) : out.info();
+        return flat.tryAllocPixels(info) && unpack(flat.pixmap()) && SkPixmapUtils::Orient(out, flat.pixmap(), way);
+    }
+};
+// `way`: 1 to 8 as EXIF counts them. Null when it is no JPEG or PNG.
+NK SkImage* nk_image_file(const uint8_t* p, size_t n, int32_t way) {
+    return FileImage::make(take(p, n), static_cast<SkEncodedOrigin>(way >= 1 && way <= 8 ? way : 1)).release();
 }
 NK void nk_image_retain(SkImage* i) { SkSafeRef(i); }
 NK void nk_image_free(SkImage* i) { SkSafeUnref(i); }
@@ -1240,6 +1294,17 @@ NK void* nk_gpu_upload(void*, void*, int32_t) { return nullptr; }
 
 NK uint64_t nk_live_pool() { return pool().paths.size() + pool().flats.size(); }
 NK void nk_purge() { SkGraphics::PurgeAllCaches(); }
+NK uint64_t nk_unpacked() { return SkGraphics::GetResourceCacheTotalBytesUsed(); }
+NK void nk_purge_pixels() {
+    SkGraphics::PurgeResourceCache();
+    SkGraphics::SetResourceCacheTotalByteLimit(UNPACKED);
+    // Large blocks that were freed stay with the process until it is asked for them.
+#if defined(__APPLE__)
+    malloc_zone_pressure_relief(nullptr, 0);
+#elif defined(__GLIBC__)
+    malloc_trim(0);
+#endif
+}
 // Bytes of memory in this computer; 0 when it does not say.
 NK uint64_t nk_memory_size() {
 #ifdef __APPLE__

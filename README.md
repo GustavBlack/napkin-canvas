@@ -213,6 +213,7 @@ Every way to export a PDF uses the same exporter: `napkin pdf --compression MODE
 - **Fonts are embedded as subsets.** Only the glyphs the deck uses go into the file.
 - **Links work:** `http(s)`, `mailto` and `tel`.
 - **Files are small.** The four slides of `examples/demo-deck` take 122 KB. Nothing is written twice: a photo or a logo on every page is in the file once.
+- **JPEG photos are not touched.** `original` and `lossless` put the file itself into the PDF, at its full size and quality. Photos turned by their EXIF data and CMYK ones are the exception: those are encoded again.
 - **Large decks work.** `original` goes to disk page by page, and files past 2 GB are valid.
 
 | Mode | What it does |
@@ -604,7 +605,7 @@ Measured on an Apple M2 Pro (32 GB, macOS 26.5.1), release build (one `35 MB` bi
 
 Two things to know before quoting these. Chromium's pan/zoom figure is the time between animation frames, which does not show tiles that are still blurry mid-zoom; Napkin Canvas is timed with a full GPU flush on every frame; sharper textures are painted on worker threads, and the frame that receives one pays for its upload. And the memory rows come from a later run than the timing rows: each slide costs Napkin Canvas about 1.3 MB against Chromium's 2.3 MB, because sharp pixels are kept for what is on screen and every other slide keeps a quarter-size thumbnail.
 
-Photographs are the exception. A decoded image is held at full resolution for as long as a slide uses it, once per process however many slides share it, so a deck of 4K photos costs what its unique photos decode to: 23 such slides hold about 1.7 GB in the app.
+Photographs cost more. A photo stays the file it is and is unpacked when it is drawn; 256 MB of unpacked photos are kept, 512 MB while one page needs more. In the app, a deck of 23 slides with a different 4K photo on each takes about 530 MB when it opens and 850 MB after zooming in and panning across it. The part beyond the unpacked photos is mostly the sharp textures of what was looked at.
 
 Run benchmarks only on release builds: the numbers of a development build are not representative.
 

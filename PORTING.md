@@ -106,3 +106,9 @@ report and do the closest thing that works.
   `std.sys.Fs.write_durable(path, bytes, .Stable)` or `write_atomic`: `0644`, like Rust.
 - Known: `blood test` caches native static libraries (upstream issue 1263). After rebuilding one in
   `pkg/sk/lib`, run tests with `BLOOD_DEV_JIT=0`.
+
+## Reference tests
+
+`tools/wpt.py` runs the reference tests of Web Platform Tests: `blood build --release pkg/reftest -o target/release/reftest`,
+then `python3 -I tools/wpt.py run DIR css/css-flexbox`. The whole of `css`, `svg` and `html/rendering` takes about a minute.
+`show` writes both pictures of one test. Only tests that current Chrome passes and that need no script are counted.

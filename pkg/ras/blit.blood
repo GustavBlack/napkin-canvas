@@ -28,6 +28,8 @@ const B_COPY: u8 = 4
 /// Not drawn but gathered into a clip: rows of coverage, or rectangles.
 const B_CLIP: u8 = 5
 const B_BAND: u8 = 6
+/// Through the raster pipeline.
+const B_PIPE: u8 = 7
 
 const K_NONE: u8 = 0
 const K_RECT: u8 = 1
@@ -51,8 +53,9 @@ priv struct Blitter {
     maker: ClipMaker
     /// Coverage of one row, multiplied by the clip's.
     line: Vec<u8>
+    pipe: Pipe
 }
-priv fn new_blitter() -> Blitter { Blitter { rc: box_clip(NO_IRECT), maker: new_maker(), line: [] } }
+priv fn new_blitter() -> Blitter { Blitter { rc: box_clip(NO_IRECT), maker: new_maker(), line: [], pipe: new_pipe() } }
 /// Cuts what follows to the clip, whose box is `c`.
 priv fn cut_to(mut b: Blitter, c: IRect) {
     b.clip = if is_region(b) { K_RGN } else { K_RECT }
@@ -461,16 +464,39 @@ priv fn gather(mut b: Blitter, x: i32, y: i32, w: i32, h: i32, a: u32) {
 
 // Writing
 
+@inline(always)
+priv fn gathers(b: Blitter) -> bool { b.kind == B_CLIP || b.kind == B_BAND }
+priv fn pipe_rect(mut b: Blitter, mut d: Bitmap, x: i32, y: i32, w: i32, h: i32) {
+    for i in 0..h {
+        let at = row_at(d, x, y + i)
+        let row = d.px.slice_mut(at, at + w.to_u64())
+        if b.pipe.plain { fill_px(mut row, b.pipe.plain_px) } else { pipe_row(mut b.pipe, mut row, x, y + i, 1.0, []) }
+    }
+}
+priv fn pipe_cover(mut b: Blitter, mut d: Bitmap, x: i32, y: i32, w: i32, a: u32) {
+    if a == 0 { return }
+    if a == 255 { return pipe_rect(mut b, mut d, x, y, w, 1) }
+    let at = row_at(d, x, y)
+    pipe_row(mut b.pipe, mut d.px.slice_mut(at, at + w.to_u64()), x, y, a.to_f32() * (1.0 / 255.0), [])
+}
+/// Coverage per pixel, also where it is full: that is another way through the pipeline.
+priv fn pipe_mask(mut b: Blitter, mut d: Bitmap, x: i32, y: i32, cov: [u8]) {
+    let at = row_at(d, x, y)
+    pipe_row(mut b.pipe, mut d.px.slice_mut(at, at + cov.len()), x, y, 1.0, cov)
+}
+
 priv fn raw_h(mut b: Blitter, mut d: Bitmap, x: i32, y: i32, w: i32) {
     if b.kind == B_NONE { return }
-    if b.kind >= B_CLIP { return gather(mut b, x, y, w, 1, 255) }
+    if gathers(b) { return gather(mut b, x, y, w, 1, 255) }
+    if b.kind == B_PIPE { return pipe_rect(mut b, mut d, x, y, w, 1) }
     let at = row_at(d, x, y)
     if b.kind == B_COPY { return fill_px(mut d.px.slice_mut(at, at + w.to_u64()), b.pm) }
     color_row(mut d.px.slice_mut(at, at + w.to_u64()), b.pm)
 }
 priv fn raw_rect(mut b: Blitter, mut d: Bitmap, x: i32, y: i32, w: i32, h: i32) {
     if b.kind == B_NONE { return }
-    if b.kind >= B_CLIP { return gather(mut b, x, y, w, h, 255) }
+    if gathers(b) { return gather(mut b, x, y, w, h, 255) }
+    if b.kind == B_PIPE { return pipe_rect(mut b, mut d, x, y, w, h) }
     for i in 0..h {
         let at = row_at(d, x, y + i)
         if b.kind == B_COPY { fill_px(mut d.px.slice_mut(at, at + w.to_u64()), b.pm) } else { color_row(mut d.px.slice_mut(at, at + w.to_u64()), b.pm) }
@@ -486,7 +512,7 @@ priv fn raw_runs(mut b: Blitter, mut d: Bitmap, x: i32, y: i32, aa: [u8], runs: 
         let n = runs[at].to_u64()
         if n == 0 { return }
         let a = aa[at].to_u32()
-        if b.kind >= B_CLIP { gather(mut b, x + (at - from).to_i32(), y, n.to_i32(), 1, a) } else if a != 0 { cover_px(b.kind, c, mut d.px.slice_mut(px, px + n), a) }
+        if gathers(b) { gather(mut b, x + (at - from).to_i32(), y, n.to_i32(), 1, a) } else if b.kind == B_PIPE { pipe_cover(mut b, mut d, x + (at - from).to_i32(), y, n.to_i32(), a) } else if a != 0 { cover_px(b.kind, c, mut d.px.slice_mut(px, px + n), a) }
         at += n
         px += n
     }
@@ -509,14 +535,19 @@ priv fn cover_px(kind: u8, c: u32, mut row: [u32], a: u32) {
     if row.len() == 1 { if s >> 24 != 0 { row[0] = s + scale_px(row[0], 256 - (s >> 24)) } } else { color_row(mut row, s) }
 }
 priv fn raw_cover(mut b: Blitter, mut d: Bitmap, x: i32, y: i32, w: i32, a: u32) {
-    if b.kind >= B_CLIP { return gather(mut b, x, y, w, 1, a) }
+    if gathers(b) { return gather(mut b, x, y, w, 1, a) }
     if b.kind == B_NONE || a == 0 { return }
+    if b.kind == B_PIPE { return pipe_cover(mut b, mut d, x, y, w, a) }
     let at = row_at(d, x, y)
     cover_px(b.kind, b.pm, mut d.px.slice_mut(at, at + w.to_u64()), a)
 }
 @overflow(wrap)
 priv fn raw_v(mut b: Blitter, mut d: Bitmap, x: i32, y: i32, h: i32, a: u32) {
-    if b.kind >= B_CLIP { return gather(mut b, x, y, 1, h, a) }
+    if gathers(b) { return gather(mut b, x, y, 1, h, a) }
+    if b.kind == B_PIPE {
+        for i in 0..h { pipe_mask(mut b, mut d, x, y + i, [a.to_u8()]) }
+        return
+    }
     if a == 0 || b.kind == B_NONE { return }
     if b.kind == B_COPY {
         for i in 0..h {
@@ -537,16 +568,21 @@ priv fn raw_v(mut b: Blitter, mut d: Bitmap, x: i32, y: i32, h: i32, a: u32) {
 @overflow(wrap)
 priv fn raw_two(mut b: Blitter, mut d: Bitmap, x: i32, y: i32, a0: u32, a1: u32) {
     if b.kind == B_NONE { return }
-    if b.kind >= B_CLIP {
+    if gathers(b) {
         gather(mut b, x, y, 1, 1, a0)
         return gather(mut b, x + 1, y, 1, 1, a1)
     }
+    if b.kind == B_PIPE { return pipe_mask(mut b, mut d, x, y, [a0.to_u8(), a1.to_u8()]) }
     let at = row_at(d, x, y)
     d.px[at] = two_px(b, d.px[at], a0)
     d.px[at + 1] = two_px(b, d.px[at + 1], a1)
 }
 priv fn raw_two_down(mut b: Blitter, mut d: Bitmap, x: i32, y: i32, a0: u32, a1: u32) {
     if b.kind == B_NONE { return }
+    if b.kind == B_PIPE {
+        pipe_mask(mut b, mut d, x, y, [a0.to_u8()])
+        return pipe_mask(mut b, mut d, x, y + 1, [a1.to_u8()])
+    }
     let at = row_at(d, x, y)
     d.px[at] = two_px(b, d.px[at], a0)
     let low = row_at(d, x, y + 1)
@@ -566,6 +602,10 @@ priv fn raw_mask(mut b: Blitter, mut d: Bitmap, m: [u8], mb: IRect, stride: i32,
     for y in clip.t..clip.b {
         let from = ((y - mb.t).to_i64() * stride.to_i64() + (clip.l - mb.l).to_i64()).to_u64()
         let cov = m[from..(from + w)]
+        if b.kind == B_PIPE {
+            pipe_mask(mut b, mut d, clip.l, y, cov)
+            continue
+        }
         let at = row_at(d, clip.l, y)
         let row = d.px.slice_mut(at, at + w)
         if b.kind == B_BLACK {

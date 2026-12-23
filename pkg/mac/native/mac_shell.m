@@ -824,17 +824,32 @@ typedef NS_ENUM(int, BmacIme) {
 @interface BmacAppDelegate : NSObject <NSApplicationDelegate>
 @end
 
+// Once, however often it is asked for: the app finishes its last save and then leaves on its own.
+static void bmac_push_quit(void) {
+    for (BmacQueued *q in g_queue) {
+        if (q->ev.kind == BMAC_EV_QUIT) return;
+    }
+    bmac_push(BMAC_EV_QUIT);
+}
+
 @implementation BmacAppDelegate
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
     (void)sender;
     if (!g_window) return NSTerminateNow;
-    // Cancelled so that the app can finish its last save and then leave on its own.
     // NSTerminateLater would hold the run loop inside this call until answered.
-    for (BmacQueued *q in g_queue) {
-        if (q->ev.kind == BMAC_EV_QUIT) return NSTerminateCancel;
-    }
-    bmac_push(BMAC_EV_QUIT);
+    bmac_push_quit();
     return NSTerminateCancel;
+}
+// Logging out and Quit in the Dock ask with this event. AppKit's own handler would answer that the
+// person cancelled, which stops the logout.
+- (void)quitAsked:(NSAppleEventDescriptor *)event reply:(NSAppleEventDescriptor *)reply {
+    (void)event;
+    (void)reply;
+    if (g_window) {
+        bmac_push_quit();
+    } else {
+        [NSApp terminate:nil];
+    }
 }
 - (void)application:(NSApplication *)app openURLs:(NSArray<NSURL *> *)urls {
     (void)app;
@@ -908,6 +923,44 @@ static void bmac_start_app(NSString *name, uint32_t flags) {
     g_wake_source = CFRunLoopSourceCreate(NULL, 0, &context);
     CFRunLoopAddSource(g_main_loop, g_wake_source, kCFRunLoopCommonModes);
     [NSApp finishLaunching];
+    [NSAppleEventManager.sharedAppleEventManager setEventHandler:g_app_delegate
+                                                     andSelector:@selector(quitAsked:reply:)
+                                                   forEventClass:kCoreEventClass
+                                                      andEventID:kAEQuitApplication];
+}
+
+static const int bmac_ends[] = {SIGTERM, SIGINT, SIGHUP};
+static dispatch_source_t g_end_sources[3];
+
+static void bmac_no_op(int sig) { (void)sig; }
+
+// Asked to end by a signal, the app quits as it does for Cmd+Q. A second signal ends it at once.
+static void bmac_watch_ends(void) {
+    for (int i = 0; i < 3; i++) {
+        int sig = bmac_ends[i];
+        struct sigaction was;
+        // Started with `nohup`, say.
+        if (sigaction(sig, NULL, &was) != 0 || was.sa_handler == SIG_IGN) continue;
+        // Not ignored: a program started from here would go on ignoring it.
+        signal(sig, bmac_no_op);
+        dispatch_source_t source =
+            dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, (uintptr_t)sig, 0, dispatch_get_main_queue());
+        dispatch_source_set_event_handler(source, ^{
+            signal(sig, SIG_DFL);
+            bmac_push_quit();
+        });
+        dispatch_resume(source);
+        g_end_sources[i] = source;
+    }
+}
+
+static void bmac_unwatch_ends(void) {
+    for (int i = 0; i < 3; i++) {
+        if (!g_end_sources[i]) continue;
+        dispatch_source_cancel(g_end_sources[i]);
+        g_end_sources[i] = nil;
+        signal(bmac_ends[i], SIG_DFL);
+    }
 }
 
 uint32_t bmac_open(const uint8_t *app, size_t app_len, const uint8_t *title, size_t title_len,
@@ -987,6 +1040,7 @@ uint32_t bmac_open(const uint8_t *app, size_t app_len, const uint8_t *title, siz
             [window orderFrontRegardless];
         }
         bmac_request_redraw();
+        bmac_watch_ends();
     }
     return BMAC_OK;
 }
@@ -995,6 +1049,7 @@ static void bmac_pump_pending(void);
 
 void bmac_close(void) {
     if (!g_window || ![NSThread isMainThread]) return;
+    bmac_unwatch_ends();
     @autoreleasepool {
         bmac_link_run(NO);
         if (@available(macOS 14.0, *)) {

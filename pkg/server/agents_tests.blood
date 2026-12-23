@@ -1,0 +1,128 @@
+/// Several agents at once: presence, claims, messages and tags.
+namespace server
+
+test "claims, broadcasts and cursors of several agents" {
+    provide { sk.Lib, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } { with_deck(.Agents) }
+}
+
+fn play_agents(h: Harness) needs { PlayServices } fails { Trouble } {
+    let cover = h.card("1A", "id")?
+    let joined = h.ok("agent.join", "Fable", "{'note':'Polishing the cover','status':'editing'}")?
+    assert joined.at("agent.name") == "Fable"
+    assert joined.at("agent.status") == "editing"
+    assert joined.at("agent.note") == "Polishing the cover"
+    assert joined.at("agent.color").starts_with("#")
+    assert h.ok("agent.join", "Codex", "{}")?.count("agents") == 1 // sees Fable
+
+    claim_cover(h, cover)?
+
+    // events.wait wakes the instant another agent broadcasts.
+    let (out, took) = h.asking("events.wait", "Codex", "{'types':['broadcast'],'seconds':20}", .Call { op: "agent.broadcast", agent: "Fable", body: "{'text':'1A done, taking 1B','cardId':'1B'}" })?
+    assert took < 3000
+    assert out.at("timedOut") == "false"
+    assert out.at("events.0.type") == "broadcast"
+    assert out.at("events.0.message.agent") == "Fable"
+    assert out.at("events.0.message.text") == "1A done, taking 1B"
+    // Nothing new after `next`: times out with the same cursor.
+    let quiet = h.ok("events.wait", "", "{'since':${out.at("next")},'types':['broadcast'],'seconds':1}")?
+    assert quiet.at("timedOut") == "true"
+    assert quiet.num("next") >= out.num("next")
+    assert h.status("events.wait", "{'types':['gossip']}")? == 400
+
+    // agent.cursor on an element puts the cursor over that element on the card.
+    let moved = h.ok("agent.cursor", "Codex", "{'cardId':'1A','selector':'h1','status':'inspecting','note':'Checking title'}")?
+    assert moved.at("agent.cardId") == cover
+    assert moved.at("agent.elementSelector") == "h1"
+    assert moved.at("agent.status") == "inspecting"
+    let board = h.board()?
+    let at = "cards.${board.find("cards", "code", "1A") ?? 0}"
+    let cursor_y = moved.num("agent.cursor.y")
+    assert cursor_y > board.num("$at.y")
+    assert cursor_y < board.num("$at.y") + board.num("$at.h") * 0.1
+    let world = h.ok("agent.cursor", "Codex", "{'x':10,'y':20}")?
+    assert world.num("agent.cursor.x") == 10.0 && world.num("agent.cursor.y") == 20.0
+}
+
+priv fn claim_cover(h: Harness, cover: str) needs { PlayServices } fails { Trouble } {
+    let claim = h.ok("agent.claim", "Fable", "{'targetId':'1A','note':'hero','ttlSeconds':60}")?
+    assert claim.at("claim.targetId") == cover
+    assert claim.at("claim.agent") == "Fable"
+    let held = h.call("agent.claim", "Codex", "{'targetId':'$cover'}")?
+    assert held.status == 409
+    assert held.at("holder.agent") == "Fable"
+    assert held.at("holder.note") == "hero"
+    assert held.at("error").contains("claimed by Fable")
+    // The holder renews; other targets (even plain files) are free.
+    h.ok("agent.claim", "Fable", "{'targetId':'1A'}")?
+    assert h.ok("agent.claim", "Codex", "{'targetId':'tokens.css'}")?.at("claim.targetId") == "tokens.css"
+    assert h.ok("agents.list", "", "{}")?.count("claims") == 2
+
+    // Patching a card someone else holds works (claims are advisory) but warns.
+    assert h.ok("artboard.patch", "Codex", "{'cardId':'1A','selector':'p','text':'Hi'}")?.at("warning").contains("claimed by Fable")
+
+    assert h.ok("agent.release", "Fable", "{'targetId':'1A'}")?.at("released") == "1"
+    h.ok("agent.claim", "Codex", "{'targetId':'1A'}")?
+    let released = h.ok("agent.release", "Codex", "{}")?
+    assert released.at("released") == "2"
+    assert released.at("claims") == "[]"
+}
+
+test "mention.wait hands each tag to one agent" {
+    provide { sk.Lib, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } { with_deck(.Mentions) }
+}
+
+fn play_mentions(h: Harness) needs { PlayServices } fails { Trouble } {
+    h.ok("agent.join", "Fable", "{}")?
+    h.ok("agent.join", "Codex", "{}")?
+    // While waiting, the agent shows as waiting for a tag. Then the person tags any agent.
+    let (out, took): (Said, u64) = scope {
+        let waiter = fork { ask_beside(h, "mention.wait", "Fable", "{'seconds':20}") }
+        let shown: Result<bool, Trouble> = try eventually(3000, { => try h.waits_for_tag("Fable") })
+        let from_ns = std.sys.Clock.now()
+        let tagged: Result<Said, Trouble> = try h.ok("card.add", "", "{'kind':'note','text':'@agent please tighten 1A','after':'1A'}")
+        let answer = std.tasks.Task.join_ok(move waiter)
+        assert shown is .Ok(yes) && yes
+        assert tagged is .Ok(_)
+        match move answer {
+            .Ok(said) => (said, (std.sys.Clock.now() - from_ns) / 1_000_000)
+            .Err(why) => fail why
+        }
+    }
+    assert took < 3000
+    let board = h.board()?
+    let note = board.at("cards.${board.find("cards", "text", "@agent please tighten 1A") ?? 99}.id")
+    assert out.at("timedOut") == "false"
+    assert out.at("mentions.0.cardId") == note
+    assert out.at("mentions.0.agent") == "agent"
+    assert out.at("mentions.0.pickedBy") == "Fable"
+    assert out.at("mentions.0.about.0.code") == "1A"
+
+    // Fable holds it: Codex's wait times out, Codex's list stays empty.
+    let other = h.ok("mention.wait", "Codex", "{'seconds':1}")?
+    assert other.at("timedOut") == "true"
+    assert other.at("mentions") == "[]"
+    assert h.ok("mentions", "Codex", "{}")?.at("mentions") == "[]"
+    assert h.call("mention.done", "Codex", "{'cardId':'$note'}")?.status == 400
+
+    // Fable answers; the tag is done for good.
+    let reply = h.ok("mention.reply", "Fable", "{'cardId':'$note','text':'Tightened the hero copy'}")?
+    assert reply.at("kind") == "note"
+    assert reply.at("text") == "Tightened the hero copy"
+    assert h.ok("mentions", "Fable", "{}")?.at("mentions") == "[]"
+    assert h.ok("mentions", "Fable", "{'all':true}")?.at("mentions.0.done") == "true"
+
+    // A named tag goes only to that agent, and an open one returns at once.
+    let named = h.ok("card.add", "", "{'kind':'idea','text':'@Codex try a darker cover'}")?.at("id")
+    let from_ns = std.sys.Clock.now()
+    let codex = h.ok("mention.wait", "Codex", "{'seconds':10}")?
+    assert std.sys.Clock.now() - from_ns < 2_000_000_000
+    assert codex.at("mentions.0.cardId") == named
+    assert h.ok("mention.wait", "Fable", "{'seconds':0}")?.at("timedOut") == "true"
+    assert h.ok("mention.done", "Codex", "{'cardId':'$named'}")?.at("answered") == "[\"Codex\"]"
+    assert h.status("mention.wait", "{'seconds':1}")? == 400 // needs an agent
+}
+
+fn Harness.waits_for_tag(h: Harness, agent: str) -> bool needs { std.sys.Net } fails { Trouble } {
+    let agents = h.ok("agents.list", "", "{}")?
+    if agents.find("agents", "name", agent) is .Some(i) { agents.at("agents.$i.status") == "waiting_for_tag" } else { false }
+}

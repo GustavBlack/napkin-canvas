@@ -159,3 +159,105 @@ fn size_of_png(png: [u8]) -> (u32, u32) fails { Trouble } {
 }
 
 priv fn be32(b: [u8], at: u64) -> u32 { (b[at].to_u32() << 24) | (b[at + 1].to_u32() << 16) | (b[at + 2].to_u32() << 8) | b[at + 3].to_u32() }
+
+/// Something done while a request waits.
+enum Deed {
+    Call { op: str, agent: str, body: str }
+    Write { path: str, text: str }
+}
+
+/// Asks for `op` in a fork and does `deed` 150 ms later; gives the reply and the milliseconds from
+/// the deed to it.
+fn Harness.asking(h: Harness, op: str, agent: str, body: str, deed: Deed) -> (Said, u64)
+needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Trouble } {
+    scope {
+        let asked = fork { ask_beside(h, op, agent, body) }
+        pause(150)
+        let from_ns = std.sys.Clock.now()
+        let did: Result<(), Trouble> = try h.perform(deed)
+        let answer = std.tasks.Task.join_ok(move asked)
+        let took = (std.sys.Clock.now() - from_ns) / 1_000_000
+        if did is .Err(why) { fail why }
+        match move answer {
+            .Ok(said) => (said, took)
+            .Err(why) => fail why
+        }
+    }
+}
+
+priv fn Harness.perform(h: Harness, deed: Deed) needs { std.sys.Fs, std.sys.Net } fails { Trouble } {
+    match deed {
+        .Call { op, agent, body } => { let _ = h.ok(op, agent, body)? }
+        .Write { path, text } => write_file(path, text)?
+    }
+}
+
+priv fn ask_beside(h: Harness, op: str, agent: str, body: str) -> Result<Said, Trouble> needs { std.sys.Net } { try h.ok(op, agent, body) }
+
+fn pause(ms: u64) needs { std.tasks.Tasks } { std.tasks.sleep(std.time.millis(ms.to_i64())) ?? () }
+
+/// Whether `ready` comes true within `ms`, looking every 50.
+fn eventually(ms: u64, ready: || -> Result<bool, Trouble>) -> bool needs { std.sys.Clock, std.tasks.Tasks } fails { Trouble } {
+    let deadline = std.sys.Clock.now() + ms * 1_000_000
+    loop {
+        match ready() {
+            .Ok(yes) => if yes { return true }
+            .Err(why) => fail why
+        }
+        if std.sys.Clock.now() >= deadline { return false }
+        pause(50)
+    }
+}
+
+/// Opens an event stream; closed with `std.sys.Net.close_quiet`. Read it through an [[server.Ear]].
+fn Harness.stream(h: Harness, project: str, fields: str) -> std.os.Fd from {} needs { std.sys.Net } fails { Trouble } {
+    let request = "GET /api/events?project=$project HTTP/1.1\r\nHost: 127.0.0.1:${h.port}\r\nAccept: text/event-stream\r\n$fields\r\n"
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(h.port), .None) catch { why => fail Trouble { what: "$why" } }
+    std.sys.Net.send(fd, std.bytes.of_str(request)) ?? ()
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    fd
+}
+
+/// What has been heard on one stream.
+struct Ear {
+    got: std.bytes.Bytes
+    /// How much of it has been looked through.
+    seen: u64
+    closed: bool
+}
+
+fn Ear.new() -> Ear { Ear { got: std.bytes.Bytes.new(), seen: 0, closed: false } }
+
+/// Takes in what has arrived, or waits a little.
+priv fn Ear.read(mut e: Ear, fd: std.os.Fd) needs { std.sys.Net, std.tasks.Tasks } {
+    match (try std.sys.Net.recv_upto(fd, mut e.got, 65_536)) {
+        .Ok(n) => if n == 0 { e.closed = true }
+        .Err(why) => if why.kind is .WouldBlock { pause(5) } else { e.closed = true }
+    }
+}
+
+/// Reads until `needle` shows up in what came since the last one found.
+fn Ear.hears(mut e: Ear, fd: std.os.Fd, needle: str, ms: u64) -> bool needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let deadline = std.sys.Clock.now() + ms * 1_000_000
+    loop {
+        let text = std.text.from_utf8_lossy(e.got.view_range(e.seen, e.got.len()))
+        if index_of(text, needle) is .Some(at) {
+            e.seen += at + needle.len()
+            return true
+        }
+        if e.closed || std.sys.Clock.now() >= deadline { return false }
+        e.read(fd)
+    }
+}
+
+/// [[server.Ear.hears]] within five seconds, or a failure.
+fn Ear.must_hear(mut e: Ear, fd: std.os.Fd, needle: str) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Trouble } {
+    if !e.hears(fd, needle, 5000) { fail Trouble { what: "never heard $needle" } }
+}
+
+/// Whether the server closes the stream within `ms`.
+fn Ear.ends(mut e: Ear, fd: std.os.Fd, ms: u64) -> bool needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let deadline = std.sys.Clock.now() + ms * 1_000_000
+    while !e.closed && std.sys.Clock.now() < deadline { e.read(fd) }
+    e.closed
+}

@@ -1,0 +1,378 @@
+/// The last pass: absolute rects, relative and sticky shifts, positioned boxes, scroll extents.
+namespace layout
+
+priv fn finish(mut e: Eng, s: css.Styles, t: dom.Tree) {
+    set_margin(mut e, s, 0, e.vw)
+    set_padding(mut e, s, 0, e.vw)
+    e.nd[0].root = true
+    if e.nd[0].level == .Flow {
+        let w = flow_w(mut e, s, 0, e.vw - margins_x(e, 0), e.vw, e.vh)
+        layout(mut e, s, 0, Space { w: e.vw, h: e.vh, fw: w })
+        place_x(mut e, s, 0, w, 0.0, e.vw, e.st[0].rtl)
+        e.boxes[0].border.y = e.boxes[0].margin_w[0]
+    }
+    for id in 0..e.boxes.len() {
+        if e.nd[id].level == .Abs {
+            place_abs(mut e, s, id)
+            continue
+        }
+        let up = e.nd[id].origin
+        if up != NONE {
+            e.boxes[id].border.x += e.boxes[up.to_u64()].border.x
+            e.boxes[id].border.y += e.boxes[up.to_u64()].border.y
+        }
+        let parent = e.boxes[id].parent
+        if parent != NONE && e.nd[parent.to_u64()].disp == .Inline {
+            e.nd[id].shift_x = e.nd[parent.to_u64()].shift_x
+            e.nd[id].shift_y = e.nd[parent.to_u64()].shift_y
+            e.boxes[id].border.x += e.nd[id].shift_x
+            e.boxes[id].border.y += e.nd[id].shift_y
+        }
+        if e.st[id].position is .Relative {
+            let (dx, dy) = relative_shift(e, s, id)
+            e.boxes[id].border.x += dx
+            e.boxes[id].border.y += dy
+            if e.nd[id].disp == .Inline {
+                e.nd[id].shift_x += dx
+                e.nd[id].shift_y += dy
+                e.nd[id].static_x = dx
+                e.nd[id].static_y = dy
+            }
+        } else if e.st[id].position is .Sticky && e.nd[id].disp != .Inline {
+            let (dx, dy) = sticky_shift(e, s, id)
+            e.boxes[id].border.x += dx
+            e.boxes[id].border.y += dy
+        }
+    }
+    move_text(mut e)
+    join_split(mut e)
+}
+
+/// The content box a box in flow is relative to.
+priv fn flow_container(e: Eng, id: u64) -> (Rect, bool) {
+    let up = e.nd[id].origin
+    if up == NONE {
+        return (Rect { x: 0.0, y: 0.0, w: e.vw, h: e.vh }, true)
+    }
+    let p = up.to_u64()
+    if e.boxes[p].anonymous && e.nd[p].disp == .Lines {
+        let (r, d) = flow_container(e, p)
+        return (r, d)
+    }
+    (e.boxes[p].content_box(), e.nd[p].definite_h)
+}
+
+priv fn relative_shift(e: Eng, s: css.Styles, id: u64) -> (f32, f32) {
+    let (cb, definite) = flow_container(e, id)
+    let hb = if definite { cb.h } else { std.f32.NAN }
+    let rtl = e.nd[id].origin != NONE && e.st[e.nd[id].origin.to_u64()].rtl
+    let l = px(s, e.st[id].inset[3], cb.w)
+    let r = 0.0 - px(s, e.st[id].inset[1], cb.w)
+    let u = px(s, e.st[id].inset[0], hb)
+    let b = 0.0 - px(s, e.st[id].inset[2], hb)
+    (or(if rtl { or(r, l) } else { or(l, r) }, 0.0), or(or(u, b), 0.0))
+}
+
+/// Offset at scroll 0 from the nearest scrolling box, kept inside the containing block.
+priv fn sticky_shift(e: Eng, s: css.Styles, id: u64) -> (f32, f32) {
+    let port = Rect { x: 0.0, y: 0.0, w: e.vw, h: e.vh }
+    let up = e.boxes[id].parent
+    while up != NONE && up != 0 {
+        let p = up.to_u64()
+        if scrolls(e.st[p].over_x) || scrolls(e.st[p].over_y) {
+            port = e.boxes[p].padding_box()
+            break
+        }
+        up = e.boxes[p].parent
+    }
+    let (cb, _) = flow_container(e, id)
+    let r = e.boxes[id].border
+    let m = e.boxes[id].margin_w
+    let x = stick(r.x, r.w, port.x, port.w, px(s, e.st[id].inset[3], port.w), px(s, e.st[id].inset[1], port.w), cb.x + m[3], cb.x + cb.w - m[1])
+    let y = stick(r.y, r.h, port.y, port.h, px(s, e.st[id].inset[0], port.h), px(s, e.st[id].inset[2], port.h), cb.y + m[0], cb.y + cb.h - m[2])
+    (x, y)
+}
+
+priv fn stick(at: f32, size: f32, port: f32, extent: f32, before: f32, after: f32, lo: f32, hi: f32) -> f32 {
+    let v = at
+    if !after.is_nan() {
+        v = min(v, max(port + extent - after - size, min(lo, at)))
+    }
+    if !before.is_nan() {
+        v = max(v, min(port + before, max(hi - size, at)))
+    }
+    v - at
+}
+
+/// Sizes and places an absolute or fixed box and lays out what is in it.
+priv fn place_abs(mut e: Eng, s: css.Styles, id: u64) {
+    let k = e.boxes[id].container
+    let cb = if k == NONE { Rect { x: 0.0, y: 0.0, w: e.vw, h: e.vh } } else { e.boxes[k.to_u64()].padding_box() }
+    let origin = e.nd[id].origin
+    let sx = e.nd[id].static_x
+    let sy = e.nd[id].static_y
+    if origin != NONE {
+        sx += e.boxes[origin.to_u64()].border.x
+        sy += e.boxes[origin.to_u64()].border.y
+    }
+    let parent = e.boxes[id].parent
+    if parent != NONE && e.nd[parent.to_u64()].disp == .Inline {
+        sx += e.nd[parent.to_u64()].shift_x
+        sy += e.nd[parent.to_u64()].shift_y
+    }
+    if k != NONE && e.nd[k.to_u64()].disp == .Grid {
+        cb = grid_area_of(e, s, k.to_u64(), id, cb)
+    }
+    let ax = e.nd[id].static_ax
+    let ay = e.nd[id].static_ay
+    set_padding(mut e, s, id, cb.w)
+    set_margin(mut e, s, id, cb.w)
+    let l = px(s, e.st[id].inset[3], cb.w)
+    let r = px(s, e.st[id].inset[1], cb.w)
+    let u = px(s, e.st[id].inset[0], cb.h)
+    let b = px(s, e.st[id].inset[2], cb.h)
+    let mx = margins_x(e, id)
+    let my = margins_y(e, id)
+    let js = e.st[id].justify_self
+    let ls = e.st[id].align_self
+    let both_x = !l.is_nan() && !r.is_nan()
+    let both_y = !u.is_nan() && !b.is_nan()
+    let fills_x = both_x && js is .Auto | .Normal | .Stretch && !e.nd[id].replaced && e.nd[id].disp != .Table
+    let fills_y = both_y && ls is .Auto | .Normal | .Stretch && !e.nd[id].replaced && e.nd[id].disp != .Table
+
+    let w = std.f32.NAN
+    let h = std.f32.NAN
+    if e.nd[id].replaced {
+        let size = replaced_size(mut e, s, id, Space { w: cb.w, h: cb.h })
+        w = size.0
+        h = size.1
+    } else {
+        let room = cb.w - or(l, 0.0) - or(r, 0.0) - mx
+        if l.is_nan() && r.is_nan() {
+            room = if ax < 0 { cb.x + cb.w - sx - mx } else if ax > 0 { sx - cb.x - mx } else { 2.0 * min(sx - cb.x, cb.x + cb.w - sx) - mx }
+        }
+        room = max(0.0, room)
+        h = height_len(e, s, id, e.st[id].height, cb.h)
+        let ratio = !e.st[id].aspect.is_nan()
+        let auto_w = is_auto(e.st[id].width)
+        if h.is_nan() && fills_y && !(ratio && (!auto_w || fills_x)) {
+            h = outer_fill(cb.h - u - b - my, pads_y(e, id))
+        }
+        if !h.is_nan() {
+            h = clamp_h(e, s, id, h, cb.h)
+        }
+        if auto_w && fills_x {
+            w = clamp_w(mut e, s, id, outer_fill(room, pads_x(e, id)), cb.w, room, cb.h)
+        } else if auto_w && ratio && !h.is_nan() {
+            w = clamp_w(mut e, s, id, ratio_w(e, id, h), cb.w, room, cb.h)
+        } else {
+            w = fit_w(mut e, s, id, room, cb.w, cb.h)
+        }
+    }
+    let o = layout(mut e, s, id, Space { w: cb.w, h: cb.h, fw: w, fh: h })
+    let hh = o.h + e.nd[id].cap_top + e.nd[id].cap_bottom
+    let (x, ml, mr) = inset_place(cb.x, cb.w, l, r, o.w, e.boxes[id].margin_w[3], e.boxes[id].margin_w[1], is_auto(e.st[id].margin[3]), is_auto(e.st[id].margin[1]), js, containing_rtl(e, k), sx, ax)
+    let (y, mt, mb) = inset_place(cb.y, cb.h, u, b, hh, e.boxes[id].margin_w[0], e.boxes[id].margin_w[2], is_auto(e.st[id].margin[0]), is_auto(e.st[id].margin[2]), ls, false, sy, ay)
+    e.boxes[id].margin_w = [mt, mr, mb, ml]
+    e.boxes[id].border.x = x
+    e.boxes[id].border.y = y + e.nd[id].cap_top
+}
+
+priv fn containing_rtl(e: Eng, k: u32) -> bool { if k == NONE { e.st[0].rtl } else { e.st[k.to_u64()].rtl } }
+
+priv fn outer_fill(room: f32, pads: f32) -> f32 { max(room, pads) }
+
+/// Border edge along one axis, and the two margins after `auto` is resolved.
+priv fn inset_place(from: f32, extent: f32, a: f32, b: f32, size: f32, before: f32, after: f32, auto_before: bool, auto_after: bool, how: css.Align, rtl: bool, static_at: f32, static_way: i32) -> (f32, f32, f32) {
+    if a.is_nan() && b.is_nan() {
+        let x = if static_way < 0 { static_at + before } else if static_way > 0 { static_at - after - size } else { static_at - (size + before + after) / 2.0 + before }
+        return (x, before, after)
+    }
+    if b.is_nan() {
+        return (from + a + before, before, after)
+    }
+    if a.is_nan() {
+        return (from + extent - b - after - size, before, after)
+    }
+    let free = extent - a - b - size - before - after
+    if auto_before && auto_after {
+        let half = if free < 0.0 { 0.0 } else { free / 2.0 }
+        let lead = if free < 0.0 && rtl { free } else { half }
+        return (from + a + lead, lead, free - lead)
+    }
+    if auto_before {
+        return (from + a + free, free, after)
+    }
+    if auto_after {
+        return (from + a + before, before, free)
+    }
+    let shift = match how {
+        .Center => free / 2.0
+        .End | .FlexEnd | .Right | .LastBaseline => free
+        .Start | .FlexStart | .Left | .Baseline => 0.0
+        _ => if rtl { free } else { 0.0 }
+    }
+    (from + a + before + shift, before, after)
+}
+
+/// Runs and fragments of relatively positioned inline boxes follow them.
+priv fn move_text(mut e: Eng) {
+    for i in 0..e.moved.len() {
+        let (lines, piece, span) = e.moved[i]
+        let at = e.boxes[lines.to_u64()].text
+        if at == NONE {
+            continue
+        }
+        let dx = e.nd[span.to_u64()].static_x
+        let dy = e.nd[span.to_u64()].static_y
+        for r in mut e.text[at.to_u64()].runs {
+            if r.id == piece {
+                r.x += dx
+                r.y += dy
+            }
+        }
+    }
+    if e.moved.is_empty() {
+        return
+    }
+    for id in 0..e.boxes.len() {
+        if e.nd[id].disp != .Inline || e.nd[id].shift_x == 0.0 && e.nd[id].shift_y == 0.0 {
+            continue
+        }
+        let at = e.boxes[e.nd[id].origin.to_u64()].text
+        if at == NONE {
+            continue
+        }
+        let dx = e.nd[id].shift_x
+        let dy = e.nd[id].shift_y
+        for f in mut e.text[at.to_u64()].fragments {
+            if f.id == id.to_u32() {
+                f.x += dx
+                f.y += dy
+            }
+        }
+    }
+}
+
+/// The first box of an inline split by blocks covers the other parts and the blocks.
+priv fn join_split(mut e: Eng) {
+    for i in 0..e.split.len() {
+        let (span, part) = e.split[i]
+        let a = e.boxes[span.to_u64()].border
+        let b = e.boxes[part.to_u64()].border
+        if b.w <= 0.0 && b.h <= 0.0 {
+            continue
+        }
+        e.boxes[span.to_u64()].border = if a.w <= 0.0 { b } else { join(a, b) }
+    }
+}
+
+priv fn transformed(s: css.Styles, style: u64, box: Rect, r: Rect) -> Rect {
+    if s.all[style].transforms.is_empty() {
+        return r
+    }
+    let o = s.all[style].transform_origin
+    let ox = box.x + px0(s, o.x, box.w)
+    let oy = box.y + px0(s, o.y, box.h)
+    let m: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    for op in s.all[style].transforms {
+        let k: [f32; 6] = match op {
+            .Matrix { a, b, c, d, e: x, f: y } => [a, b, c, d, x, y]
+            .Translate(p) => [1.0, 0.0, 0.0, 1.0, px0(s, p.x, box.w), px0(s, p.y, box.h)]
+            .Scale { x, y } => [x, 0.0, 0.0, y, 0.0, 0.0]
+            .Rotate(deg) => {
+                let (sin, cos) = std.f32.sin_cos(deg * std.f32.PI / 180.0)
+                [cos, sin, 0.0 - sin, cos, 0.0, 0.0]
+            }
+            .Skew { x, y } => [1.0, std.f32.tan(y * std.f32.PI / 180.0), std.f32.tan(x * std.f32.PI / 180.0), 1.0, 0.0, 0.0]
+            .Matrix3d(i) => {
+                let q = s.matrices[i.to_u64()]
+                [q[0], q[1], q[4], q[5], q[12], q[13]]
+            }
+        }
+        m = [
+            m[0] * k[0] + m[2] * k[1],
+            m[1] * k[0] + m[3] * k[1],
+            m[0] * k[2] + m[2] * k[3],
+            m[1] * k[2] + m[3] * k[3],
+            m[0] * k[4] + m[2] * k[5] + m[4],
+            m[1] * k[4] + m[3] * k[5] + m[5],
+        ]
+    }
+    let x0 = std.f32.INFINITY
+    let y0 = std.f32.INFINITY
+    let x1 = std.f32.NEG_INFINITY
+    let y1 = std.f32.NEG_INFINITY
+    for i in 0..4 {
+        let px_ = r.x - ox + if i % 2 == 1 { r.w } else { 0.0 }
+        let py_ = r.y - oy + if i > 1 { r.h } else { 0.0 }
+        let x = m[0] * px_ + m[2] * py_ + m[4] + ox
+        let y = m[1] * px_ + m[3] * py_ + m[5] + oy
+        x0 = min(x0, x)
+        x1 = max(x1, x)
+        y0 = min(y0, y)
+        y1 = max(y1, y)
+    }
+    Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+/// Scroll extents bottom up. Returns those of the document.
+priv fn extents(mut e: Eng, s: css.Styles) -> (f32, f32) {
+    let n = e.boxes.len()
+    let over: Vec<Rect> = Vec.with_capacity(n)
+    let flow_end: Vec<f32> = Vec.with_capacity(n)
+    for id in 0..n {
+        over.push(e.boxes[id].border)
+        flow_end.push(std.f32.NEG_INFINITY)
+    }
+    let page = Rect { x: 0.0, y: 0.0, w: e.vw, h: e.vh }
+    for k in 0..n {
+        let id = n - 1 - k
+        let pad = e.boxes[id].padding_box()
+        if e.boxes[id].text != NONE && e.nd[id].disp == .Lines {
+            let c = e.boxes[id].content_box()
+            let at = e.boxes[id].text.to_u64()
+            for l in e.text[at].lines {
+                let r = Rect { x: c.x + l.x, y: c.y + l.y, w: l.w, h: l.h }
+                if l.w > 0.0 {
+                    over[id] = join(over[id], r)
+                    flow_end[id] = max(flow_end[id], r.x + r.w)
+                }
+            }
+        }
+        let scroller = scrolls(e.st[id].over_x) || scrolls(e.st[id].over_y)
+        let right = over[id].x + over[id].w
+        let bottom = over[id].y + over[id].h
+        if scroller && e.nd[id].disp != .Inline {
+            right = max(right, flow_end[id] + e.boxes[id].padding_w[1])
+        }
+        e.boxes[id].scroll_w = max(pad.w, right - pad.x)
+        e.boxes[id].scroll_h = max(pad.h, bottom - pad.y)
+        if over[id].x + over[id].w <= e.boxes[id].border.x + e.boxes[id].border.w {
+            e.boxes[id].scroll_w = pad.w
+        }
+        if over[id].y + over[id].h <= e.boxes[id].border.y + e.boxes[id].border.h {
+            e.boxes[id].scroll_h = pad.h
+        }
+        let out = if id != 0 && (scroller || e.st[id].over_x is .Clip && e.st[id].over_y is .Clip) { e.boxes[id].border } else { over[id] }
+        if e.nd[id].disp != .Inline && !e.boxes[id].anonymous {
+            out = transformed(s, e.boxes[id].style.to_u64(), e.boxes[id].border, out)
+        }
+        let up = if e.nd[id].level == .Abs { e.boxes[id].container } else { e.boxes[id].parent }
+        if e.nd[id].disp == .Marker {
+            continue
+        }
+        if up == NONE {
+            if !(e.st[id].position is .Fixed) {
+                page = join(page, out)
+            }
+        } else if out.w > 0.0 || out.h > 0.0 {
+            let p = up.to_u64()
+            over[p] = join(over[p], out)
+            if e.nd[id].level != .Abs {
+                flow_end[p] = max(flow_end[p], e.boxes[id].border.x + e.boxes[id].border.w + e.boxes[id].margin_w[1])
+            }
+        }
+    }
+    (max(e.vw, page.x + page.w), max(e.vh, page.y + page.h))
+}

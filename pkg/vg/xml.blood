@@ -1,0 +1,316 @@
+/// XML into a `dom.Tree`: enough of it for `.svg` files. Mistakes are forgiven, as far as the text
+/// can still be read.
+namespace vg
+
+struct Binding {
+    prefix: str
+    uri: str
+    /// The element it was declared on.
+    depth: u64
+}
+struct Entity {
+    name: str
+    value: str
+}
+
+const SVG_NS: str = "http://www.w3.org/2000/svg"
+const XLINK_NS: str = "http://www.w3.org/1999/xlink"
+const HTML_NS: str = "http://www.w3.org/1999/xhtml"
+
+priv fn name_end(b: [u8], from: u64) -> u64 {
+    let at = from
+    while at < b.len() && !is_ws(b[at]) && b[at] != '>' && b[at] != '/' && b[at] != '=' && b[at] != '<' { at += 1 }
+    at
+}
+priv fn find_at(s: str, what: str, from: u64) -> u64 { s.find_from(what, from) ?? s.len() }
+
+/// Text with its references replaced. Entities of the document may hold more of them.
+priv fn unescape(raw: str, entities: Vec<Entity>, depth: u32) -> str {
+    if !raw.contains("&") { return raw.clone() }
+    let b: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let at: u64 = 0
+    while at < b.len() {
+        if b[at] != '&' {
+            out.push_byte(b[at])
+            at += 1
+            continue
+        }
+        let end = at + 1
+        while end < b.len() && b[end] != ';' && b[end] != '&' && end - at < 64 { end += 1 }
+        if end >= b.len() || b[end] != ';' {
+            out.push_byte(b[at])
+            at += 1
+            continue
+        }
+        let name: view str = raw[at + 1..end]
+        let known = true
+        match name {
+            "amp" => out.push_byte('&')
+            "lt" => out.push_byte('<')
+            "gt" => out.push_byte('>')
+            "quot" => out.push_byte('"')
+            "apos" => out.push_byte('\'')
+            "nbsp" => out.push_str("\u{a0}")
+            _ => {
+                if name.starts_with("#") {
+                    known = push_reference(name, mut out)
+                } else {
+                    known = false
+                    for e in entities {
+                        if e.name == name && depth < 8 {
+                            out.push_str(unescape(e.value, entities, depth + 1))
+                            known = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        if !known { out.push_str(raw[at..end + 1]) }
+        at = end + 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn push_reference(name: str, mut out: std.bytes.Bytes) -> bool {
+    let b: [u8] = name
+    let v: u32 = 0
+    if b.len() > 2 && (b[1] == 'x' || b[1] == 'X') {
+        for i in 2..b.len() {
+            let .Some(d) = hex_digit(b[i]) else { return false }
+            if v > 0x10ffff { return false }
+            v = v * 16 + d.to_u32()
+        }
+    } else {
+        if b.len() < 2 { return false }
+        for i in 1..b.len() {
+            if !is_digit(b[i]) || v > 0x10ffff { return false }
+            v = v * 10 + (b[i] - '0').to_u32()
+        }
+    }
+    if v == 0 || v > 0x10ffff || (v >= 0xd800 && v < 0xe000) { return false }
+    push_char(mut out, v)
+    true
+}
+priv fn push_char(mut out: std.bytes.Bytes, v: u32) {
+    if v < 0x80 {
+        out.push_byte(v.to_u8())
+    } else if v < 0x800 {
+        out.push_byte((0xc0 | (v >> 6)).to_u8())
+        out.push_byte((0x80 | (v & 63)).to_u8())
+    } else if v < 0x10000 {
+        out.push_byte((0xe0 | (v >> 12)).to_u8())
+        out.push_byte((0x80 | ((v >> 6) & 63)).to_u8())
+        out.push_byte((0x80 | (v & 63)).to_u8())
+    } else {
+        out.push_byte((0xf0 | (v >> 18)).to_u8())
+        out.push_byte((0x80 | ((v >> 12) & 63)).to_u8())
+        out.push_byte((0x80 | ((v >> 6) & 63)).to_u8())
+        out.push_byte((0x80 | (v & 63)).to_u8())
+    }
+}
+
+/// `<!ENTITY name "value">` declarations of a document type.
+priv fn read_entities(text: str, mut out: Vec<Entity>) {
+    let b: [u8] = text
+    let at = find_at(text, "<!ENTITY", 0)
+    while at < b.len() {
+        let from = skip_ws(b, at + 8)
+        let to = name_end(b, from)
+        let q = skip_ws(b, to)
+        if to > from && q < b.len() && (b[q] == '"' || b[q] == '\'') {
+            let end = q + 1
+            while end < b.len() && b[end] != b[q] { end += 1 }
+            out.push(Entity { name: text[from..to].clone(), value: text[q + 1..end].clone() })
+            at = end
+        }
+        at = find_at(text, "<!ENTITY", at + 1)
+    }
+}
+
+/// Past the end of a document type, whose internal part may hold `>`.
+priv fn doctype_end(b: [u8], from: u64) -> u64 {
+    let at = from
+    let inside = false
+    while at < b.len() {
+        if b[at] == '[' { inside = true }
+        if b[at] == ']' { inside = false }
+        if b[at] == '>' && !inside { return at + 1 }
+        at += 1
+    }
+    at
+}
+
+priv fn uri_of(names: Vec<Binding>, prefix: str) -> Option<view str> from names {
+    let i = names.len()
+    while i > 0 {
+        i -= 1
+        if names[i].prefix == prefix { return .Some(names[i].uri) }
+    }
+    .None
+}
+
+priv fn add_text(mut t: dom.Tree, parent: u32, move text: str, start: u64, end: u64) {
+    if text.is_empty() || parent == 0 { return }
+    let last = t.nodes[parent.to_u64()].last_child
+    if last != dom.NONE && t.nodes[last.to_u64()].kind == .Text {
+        t.nodes[last.to_u64()].text.push(text)
+        t.nodes[last.to_u64()].end = end
+        return
+    }
+    let n = dom.Node.new(.Text)
+    n.text = text
+    n.start = start
+    n.end = end
+    let id = t.add(move n)
+    t.append_child(parent, id)
+}
+
+priv fn parse_xml(src: str) -> dom.Tree {
+    let t = dom.Tree.new()
+    let b: [u8] = src
+    let entities: Vec<Entity> = []
+    let names: Vec<Binding> = []
+    let open_tags: Vec<u32> = [0]
+    let raw_tags: Vec<str> = [""]
+    let at: u64 = if b.len() >= 3 && b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf { 3 } else { 0 }
+    while at < b.len() {
+        let depth = open_tags.len()
+        let parent = open_tags[depth - 1]
+        if b[at] != '<' {
+            let end = find_at(src, "<", at)
+            add_text(mut t, parent, unescape(src[at..end].clone(), entities, 0), at, end)
+            at = end
+            continue
+        }
+        let rest: view str = src[at..]
+        if rest.starts_with("<!--") {
+            at = std.num.min(find_at(src, "-->", at + 4) + 3, b.len())
+            continue
+        }
+        if rest.starts_with("<![CDATA[") {
+            let end = find_at(src, "]]>", at + 9)
+            let inner: str = src[at + 9..end].clone()
+            add_text(mut t, parent, move inner, at, end)
+            at = std.num.min(end + 3, b.len())
+            continue
+        }
+        if rest.starts_with("<?") {
+            at = std.num.min(find_at(src, "?>", at + 2) + 2, b.len())
+            continue
+        }
+        if rest.starts_with("<!") {
+            let end = doctype_end(b, at)
+            read_entities(src[at..end], mut entities)
+            at = end
+            continue
+        }
+        if rest.starts_with("</") {
+            let end = name_end(b, at + 2)
+            let name: view str = src[at + 2..end]
+            let close = std.num.min(find_at(src, ">", end) + 1, b.len())
+            let i = depth
+            while i > 1 {
+                i -= 1
+                if raw_tags[i] == name {
+                    for j in i..depth { t.nodes[open_tags[j].to_u64()].end = close }
+                    open_tags.truncate(i)
+                    raw_tags.truncate(i)
+                    names.retain { n => n.depth < i }
+                    break
+                }
+            }
+            at = close
+            continue
+        }
+        // A start tag.
+        let start = at
+        let end = name_end(b, at + 1)
+        if end == at + 1 {
+            add_text(mut t, parent, "<", at, at + 1)
+            at += 1
+            continue
+        }
+        let full: str = src[at + 1..end].clone()
+        let n = dom.Node.new(.Element)
+        let raw: Vec<dom.Attr> = []
+        at = end
+        let empty = false
+        while at < b.len() {
+            at = skip_ws(b, at)
+            if at >= b.len() { break }
+            if b[at] == '>' {
+                at += 1
+                break
+            }
+            if b[at] == '/' {
+                at += 1
+                if at < b.len() && b[at] == '>' {
+                    empty = true
+                    at += 1
+                    break
+                }
+                continue
+            }
+            let stop = name_end(b, at)
+            if stop == at {
+                at += 1
+                continue
+            }
+            let name: str = src[at..stop].clone()
+            at = skip_ws(b, stop)
+            let value: str = ""
+            if at < b.len() && b[at] == '=' {
+                at = skip_ws(b, at + 1)
+                if at < b.len() && (b[at] == '"' || b[at] == '\'') {
+                    let q = at + 1
+                    while q < b.len() && b[q] != b[at] { q += 1 }
+                    value = unescape(src[at + 1..q].clone(), entities, 0)
+                    at = std.num.min(q + 1, b.len())
+                } else {
+                    let q = at
+                    while q < b.len() && !is_ws(b[q]) && b[q] != '>' { q += 1 }
+                    value = unescape(src[at..q].clone(), entities, 0)
+                    at = q
+                }
+            }
+            if name == "xmlns" {
+                names.push(Binding { prefix: "", uri: value.clone(), depth })
+            } else if name.starts_with("xmlns:") {
+                names.push(Binding { prefix: name[6..].clone(), uri: value.clone(), depth })
+            }
+            raw.push(dom.Attr { name, value })
+        }
+        let colon = full.find(":") ?? full.len()
+        let prefix: str = if colon < full.len() { full[0..colon].clone() } else { "" }
+        let local: str = if colon < full.len() { full[colon + 1..].clone() } else { full.clone() }
+        // A file without any namespace is taken to be SVG.
+        let uri: str = match uri_of(names, prefix) {
+            .Some(u) => u.to_owned()
+            .None => if prefix.is_empty() { SVG_NS } else { prefix.clone() }
+        }
+        n.ns = if uri == SVG_NS { .Svg } else { .Html }
+        n.tag = if uri == SVG_NS || uri == HTML_NS { local } else { full.clone() }
+        for a in raw {
+            let k = a.name.find(":") ?? a.name.len()
+            let own: str = if k < a.name.len() && uri_of(names, a.name[0..k]) is .Some(u) && u == XLINK_NS { "xlink:${a.name[k + 1..]}" } else { a.name.clone() }
+            n.attrs.push(dom.Attr { name: own, value: a.value.clone() })
+        }
+        n.start = start
+        n.open_end = at
+        n.end = at
+        let id = t.add(move n)
+        t.append_child(parent, id)
+        if empty {
+            names.retain { m => m.depth < depth }
+        } else {
+            open_tags.push(id)
+            raw_tags.push(full)
+        }
+    }
+    for id in open_tags {
+        if id != 0 { t.nodes[id.to_u64()].end = b.len() }
+    }
+    t
+}

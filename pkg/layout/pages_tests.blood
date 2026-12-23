@@ -1,0 +1,239 @@
+/// Every element of the fixture pages against the boxes Chrome gave it (`fixtures/record.py`).
+/// `LAYOUT_PAGE=name` checks one page and prints each difference.
+namespace layout
+
+const PAGES: str = "pkg/layout/fixtures"
+
+priv struct Loaded {
+    tree: dom.Tree
+    styles: css.Styles
+    natural: Vec<Natural>
+}
+
+priv fn read_url(url: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(url.replace("file:///", ""))? } catch { _ => "" }
+}
+
+/// Sheets, imports, fonts and natural sizes, as `doc` does it for the app.
+priv fn load_page(path: str, mut fonts: txt.Fonts, w: f32, h: f32) -> Loaded needs { std.sys.Fs, sk.Lib } {
+    let html = read_url(path)
+    let tree = dom.parse(html)
+    let base = "file:///$path"
+    let input = css.Input { env: css.Env { width: w, height: h }, base: base.clone() }
+    for id in 0..tree.nodes.len() {
+        let n = id.to_u32()
+        if tree.is_element(n, "style") {
+            input.sheets.push(css.Sheet { text: tree.text_content(n), base: base.clone() })
+        } else if tree.is_element(n, "link") && (tree.attr(n, "rel") ?? "") == "stylesheet" {
+            let url = beside(path, attr_text(tree, n, "href"))
+            input.sheets.push(css.Sheet { text: read_url(url), base: "file:///$url" })
+        }
+    }
+    let k: u64 = 0
+    let waiting: Vec<str> = []
+    while k < input.sheets.len() {
+        for u in css.imports(input.sheets[k]) {
+            waiting.push(u.clone())
+        }
+        k += 1
+    }
+    k = 0
+    while k < waiting.len() {
+        let url = waiting[k].clone()
+        k += 1
+        if input.imports.contains(url) {
+            continue
+        }
+        let text = read_url(url)
+        for u in css.imports(css.Sheet { text: text.clone(), base: url.clone() }) {
+            waiting.push(u.clone())
+        }
+        input.imports.insert(url, text)
+    }
+    let styles = css.compute(tree, input)
+    fonts.clear_web()
+    for f in styles.fonts {
+        for source in f.sources {
+            if source is .Url { url, .. } {
+                let bytes = try { std.sys.Fs.read(url.replace("file:///", ""))? } catch { _ => [] }
+                let face = sk.Face.from_bytes(bytes, 0)
+                if !face.is_none() {
+                    fonts.add_web(face, f.clone())
+                    break
+                }
+            }
+        }
+    }
+    if !styles.wants.is_empty() {
+        for want in styles.wants {
+            input.units.push(fonts.units(want))
+        }
+        styles = css.compute(tree, input)
+    }
+    let natural: Vec<Natural> = []
+    for id in 0..tree.nodes.len() {
+        let n = id.to_u32()
+        if tree.is_element(n, "svg") {
+            natural.push(svg_size(tree, n, n))
+        } else if tree.is_element(n, "img") && !(tree.attr(n, "src") ?? "").is_empty() {
+            let inner = dom.parse(read_url(beside(path, attr_text(tree, n, "src"))))
+            let at = inner.next_preorder(0, 0)
+            while at != dom.NONE && !inner.is_element(at, "svg") {
+                at = inner.next_preorder(at, 0)
+            }
+            if at != dom.NONE {
+                natural.push(svg_size(inner, at, n))
+            }
+        }
+    }
+    Loaded { tree, styles, natural }
+}
+
+priv fn attr_text(t: dom.Tree, id: u32, name: str) -> str { (t.attr(id, name) ?? "").to_owned() }
+
+priv fn beside(path: str, href: str) -> str { std.path.normalize(std.path.join(std.path.parent(path) ?? "", href)) }
+
+priv fn svg_size(t: dom.Tree, svg: u32, node: u32) -> Natural {
+    let out = Natural { node, w: std.f32.NAN, h: std.f32.NAN, ratio: std.f32.NAN }
+    let w: view str = t.attr(svg, "width") ?? ""
+    let h: view str = t.attr(svg, "height") ?? ""
+    if !w.ends_with("%") {
+        out.w = attr_px(t, svg, "width")
+    }
+    if !h.ends_with("%") {
+        out.h = attr_px(t, svg, "height")
+    }
+    let view_box = (t.attr(svg, "viewBox") ?? "").to_owned()
+    view_box = view_box.replace(",", " ")
+    let parts = view_box.split(" ")
+    if parts.len() == 4 {
+        let vw = (std.num.parse_f64(parts[2]) ?? 0.0).to_f32()
+        let vh = (std.num.parse_f64(parts[3]) ?? 0.0).to_f32()
+        if vw > 0.0 && vh > 0.0 {
+            out.ratio = vw / vh
+        }
+    } else if !out.w.is_nan() && !out.h.is_nan() {
+        out.ratio = out.w / out.h
+    }
+    out
+}
+
+/// The element at a path of child indices, as `record.py` writes them.
+priv fn at_path(t: dom.Tree, path: str) -> u32 {
+    let id = t.root()
+    let parts = path.split("/")
+    for i in 1..parts.len() {
+        let want = std.num.parse_u64(parts[i]) ?? 0
+        let c = t.nodes[id.to_u64()].first_child
+        let k: u64 = 0
+        while c != dom.NONE {
+            if t.nodes[c.to_u64()].kind == .Element {
+                if k == want {
+                    break
+                }
+                k += 1
+            }
+            c = t.nodes[c.to_u64()].next
+        }
+        if c == dom.NONE {
+            return dom.NONE
+        }
+        id = c
+    }
+    id
+}
+
+priv fn num(text: str) -> f32 { (std.num.parse_f64(text) ?? 0.0).to_f32() }
+
+priv struct Tally {
+    checked: u32 = 0
+    off: u32 = 0
+    scroll_off: u32 = 0
+    worst: f32 = 0.0
+}
+
+priv fn check_page(path: str, name: str, mut fonts: txt.Fonts, talk: bool) -> Tally needs { std.sys.Fs, std.sys.Stdio, sk.Lib } {
+    let lines = read_url("$PAGES/boxes/$name.txt").lines()
+    let size = lines[0].split(" ")
+    let page = load_page(path, mut fonts, num(size[0]), num(size[1]))
+    let out = compute(page.tree, page.styles, mut fonts, page.natural, num(size[0]), num(size[1]))
+    let r = Tally {}
+    for i in 1..lines.len() {
+        let f = lines[i].split(" ")
+        if f.len() < 8 {
+            continue
+        }
+        let want = Rect { x: num(f[1]), y: num(f[2]), w: num(f[3]), h: num(f[4]) }
+        if f[7] == "br" || f[7] == "option" || want.w == 0.0 && want.h == 0.0 {
+            continue
+        }
+        let node = at_path(page.tree, f[0])
+        let b = if node == dom.NONE { NONE } else { out.of_node[node.to_u64()] }
+        r.checked += 1
+        if b == NONE {
+            r.off += 1
+            if talk {
+                std.sys.Stdio.eprintln("  ${f[0]} ${f[7]}: no box")
+            }
+            continue
+        }
+        let box = out.boxes[b.to_u64()].border
+        let d = std.f32.max(std.f32.max((box.x - want.x).abs(), (box.y - want.y).abs()), std.f32.max((box.w - want.w).abs(), (box.h - want.h).abs()))
+        r.worst = std.f32.max(r.worst, d)
+        if d > 0.5 {
+            r.off += 1
+            if talk {
+                std.sys.Stdio.eprintln("  ${f[0]} ${f[7]}: ${box.x} ${box.y} ${box.w} ${box.h}, Chrome ${want.x} ${want.y} ${want.w} ${want.h}")
+            }
+        }
+        let sw = out.boxes[b.to_u64()].scroll_w
+        let sh = out.boxes[b.to_u64()].scroll_h
+        if d <= 0.5 && i > 2 && out.boxes[b.to_u64()].kind != .Inline && ((sw - num(f[5])).abs() > 1.0 || (sh - num(f[6])).abs() > 1.0) {
+            r.scroll_off += 1
+            if talk {
+                std.sys.Stdio.eprintln("  ${f[0]} ${f[7]}: scroll $sw $sh, Chrome ${f[5]} ${f[6]}")
+            }
+        }
+    }
+    r
+}
+
+priv fn page_list() -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    for dir in ["$PAGES/pages", "examples/demo-deck", "examples/tideline"] {
+        let names: Vec<str> = []
+        for f in (try { std.sys.Fs.list(dir)? } catch { _ => [] }) {
+            if f.name.ends_with(".html") {
+                names.push(f.name.clone())
+            }
+        }
+        names.sort()
+        for n in names {
+            let stem = n.replace(".html", "")
+            let set = dir.replace("examples/", "")
+            out.push(("$dir/$n", if set == dir { stem } else { "$set-$stem" }))
+        }
+    }
+    out
+}
+
+test "every element is where Chrome puts it" {
+    provide { std.sys.Host, sk.Lib } {
+        let only = std.sys.Env.var("LAYOUT_PAGE") ?? ""
+        let fonts = txt.Fonts.new()
+        let off: u32 = 0
+        let checked: u32 = 0
+        for (path, name) in page_list() {
+            if !only.is_empty() && only != name {
+                continue
+            }
+            let r = check_page(path, name, mut fonts, !only.is_empty())
+            checked += r.checked
+            off += r.off
+            std.sys.Stdio.eprintln("$name: ${r.checked} boxes, ${r.off} off, ${r.scroll_off} scroll, worst ${r.worst}")
+        }
+        std.sys.Stdio.eprintln("total $checked boxes, $off off")
+        assert checked > 0
+        assert off == 0
+    }
+}

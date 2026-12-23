@@ -11,11 +11,11 @@ A native canvas for HTML artboards, written in [Blood](https://blood-lang.org). 
 
 ## What is ours and what is not
 
-Written in Blood, in `pkg/`: the HTML parser, CSS, text layout, page layout, SVG, painting, PDF post-processing, the board, the server, MCP, the app and the command line.
+Written in Blood, in `pkg/`: the HTML parser, CSS, text layout, page layout, SVG, painting, writing PDF, the board, the server, MCP, the app and the command line.
 
 Two things are used through a thin C interface:
 
-- **Skia and HarfBuzz** (`pkg/sk`): rasterizing on the CPU and on Metal, reading fonts, shaping runs of text, encoding JPEG and WebP, writing PDF. The wrapper is one C++ file, `pkg/sk/native/nk_skia.cpp`, over prebuilt static libraries that `pkg/sk/native/build.sh` downloads and checks.
+- **Skia and HarfBuzz** (`pkg/sk`): rasterizing on the CPU and on Metal, reading fonts, shaping runs of text, encoding JPEG and WebP. The wrapper is one C++ file, `pkg/sk/native/nk_skia.cpp`, over prebuilt static libraries that `pkg/sk/native/build.sh` downloads and checks.
 - **AppKit and Metal** (`pkg/mac`): the window, input events, input methods, menus, dialogs and the clipboard, in one Objective-C file.
 
 HTTPS requests that the program itself makes (Google Fonts, a remote server) go through the system's `curl`.
@@ -36,7 +36,11 @@ From the bottom up. A package may use only those above it in this table.
 | `vg` | SVG: shapes, paths, gradients, patterns, masks, clips, filters, text, `<use>`, images |
 | `paint` | Draws a layout on a Skia canvas: stacking order, backgrounds, borders, shadows, filters, blending, transforms |
 | `doc` | One loaded artboard: files and `data:` URLs (never the network), fonts, the engine run, inspect, hit testing, and the overflow report |
-| `pdf` | Makes the PDF that Skia writes valid, small and the same in every viewer |
+| `gfx` | What drawings are made of, as plain values: shapes, paths, colours, paints, shaders, filters. No foreign code |
+| `ot` | Font files: faces, metrics, outlines, variable fonts, shaping. No foreign code |
+| `ras` | Turns `gfx` drawings into pixels, on the way to replacing Skia. Not used by the program yet, except for blurs in PDFs |
+| `pdfw` | Writes PDF: pages, paths, gradients, masks, images and font subsets, straight from memory to the file. Uses `gfx`, `ot` and `ras`, no foreign code |
+| `pdf` | Makes a PDF smaller (`lossless`, `share`). It also repairs the ones Skia writes, which only `NAPKIN_PDF=skia` asks for |
 | `render` | The picture and texture caches, PNG and PDF export, and all of the interface: the board, tool bars, panels and the home screen |
 | `watcher` | Finds artboards in a folder and reports changes, and tells the program's own writes from outside ones |
 | `web` | HTTP and SSE: connections, limits, streams |

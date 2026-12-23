@@ -1,0 +1,264 @@
+/// The small tables every layout table is made of: coverage, classes, variation stores.
+namespace ot
+
+/// A cheap test that can rule a glyph out of a set but never wrongly.
+@derive(Copy)
+struct Digest { a: u64, b: u64, c: u64 }
+priv const EMPTY_DIGEST: Digest = Digest { a: 0, b: 0, c: 0 }
+priv const FULL_DIGEST: Digest = Digest { a: 0xffff_ffff_ffff_ffff, b: 0xffff_ffff_ffff_ffff, c: 0xffff_ffff_ffff_ffff }
+
+@inline(always)
+@overflow(wrap)
+priv fn bit(g: u32) -> u64 { 1u64 << (g & 63) }
+@inline(always)
+@overflow(wrap)
+fn Digest.has(d: Digest, g: u32) -> bool { (d.a & bit(g >> 4)) != 0 && (d.b & bit(g)) != 0 && (d.c & bit(g >> 6)) != 0 }
+@inline(always)
+@overflow(wrap)
+fn Digest.meets(d: Digest, o: Digest) -> bool { (d.a & o.a) != 0 && (d.b & o.b) != 0 && (d.c & o.c) != 0 }
+@inline(always)
+@overflow(wrap)
+fn Digest.add(mut d: Digest, g: u32) {
+    d.a |= bit(g >> 4)
+    d.b |= bit(g)
+    d.c |= bit(g >> 6)
+}
+@overflow(wrap)
+priv fn span(a: u32, b: u32) -> u64 {
+    if b - a >= 63 { return 0xffff_ffff_ffff_ffff }
+    let ma = bit(a)
+    let mb = bit(b)
+    mb + (mb - ma) - (if mb < ma { 1 } else { 0 })
+}
+fn Digest.add_range(mut d: Digest, a: u32, b: u32) {
+    if b < a { return }
+    d.a |= span(a >> 4, b >> 4)
+    d.b |= span(a, b)
+    d.c |= span(a >> 6, b >> 6)
+}
+fn Digest.join(mut d: Digest, o: Digest) {
+    d.a |= o.a
+    d.b |= o.b
+    d.c |= o.c
+}
+
+/// The index of a glyph in the coverage table at `at`, or `NONE`.
+@overflow(wrap)
+priv fn covered(d: [u8], at: u64, g: u32) -> u32 {
+    let format = r16(d, at)
+    let n = r16l(d, at + 2)
+    if format == 1 {
+        let lo: u64 = 0
+        let hi = n
+        while lo < hi {
+            let mid = (lo + hi - 1) >> 1
+            let v = r16(d, at + 4 + mid * 2)
+            if g < v { hi = mid } else if g > v { lo = mid + 1 } else { return mid.to_u32() }
+        }
+        return NONE
+    }
+    if format == 2 {
+        let lo: u64 = 0
+        let hi = n
+        while lo < hi {
+            let mid = (lo + hi - 1) >> 1
+            let r = at + 4 + mid * 6
+            let from = r16(d, r)
+            if g < from { hi = mid } else if g > r16(d, r + 2) { lo = mid + 1 } else {
+                return r16(d, r + 4) + (g - from)
+            }
+        }
+    }
+    NONE
+}
+@overflow(wrap)
+priv fn coverage_digest(d: [u8], at: u64, mut out: Digest) {
+    let format = r16(d, at)
+    let n = r16l(d, at + 2)
+    if format == 1 {
+        for i in 0..std.num.min(n, d.len() / 2) { out.add(r16(d, at + 4 + i * 2)) }
+    } else if format == 2 {
+        for i in 0..std.num.min(n, d.len() / 6) {
+            let r = at + 4 + i * 6
+            out.add_range(r16(d, r), r16(d, r + 2))
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn class_of(d: [u8], at: u64, g: u32) -> u32 {
+    let format = r16(d, at)
+    if format == 1 {
+        let i = g - r16(d, at + 2)
+        return if i < r16(d, at + 4) { r16(d, at + 6 + i.to_u64() * 2) } else { 0 }
+    }
+    if format == 2 {
+        let lo: u64 = 0
+        let hi = r16l(d, at + 2)
+        while lo < hi {
+            let mid = (lo + hi - 1) >> 1
+            let r = at + 4 + mid * 6
+            if g < r16(d, r) { hi = mid } else if g > r16(d, r + 2) { lo = mid + 1 } else { return r16(d, r + 4) }
+        }
+    }
+    0
+}
+/// The class of every glyph, for tables small enough to spread out.
+@overflow(wrap)
+priv fn spread_classes(d: [u8], at: u64, mut out: Vec<u16>) {
+    let format = r16(d, at)
+    let total = out.len()
+    if format == 1 {
+        let from = r16l(d, at + 2)
+        for i in 0..r16l(d, at + 4) {
+            if from + i < total { out[from + i] = r16(d, at + 6 + i * 2).to_u16() }
+        }
+    } else if format == 2 {
+        let n = r16l(d, at + 2)
+        let next: u64 = 0
+        let sorted = true
+        for i in 0..n {
+            let r = at + 4 + i * 6
+            if r16l(d, r) < next || r16(d, r + 2) < r16(d, r) { sorted = false; break }
+            next = r16l(d, r + 2) + 1
+        }
+        if !sorted {
+            for g in 0..total { out[g] = class_of(d, at, g.to_u32()).to_u16() }
+            return
+        }
+        for i in 0..n {
+            let r = at + 4 + i * 6
+            let g = r16l(d, r)
+            let to = std.num.min(r16l(d, r + 2) + 1, total)
+            let c = r16(d, r + 4).to_u16()
+            while g < to { out[g] = c; g += 1 }
+        }
+    }
+}
+
+// ---- variation stores
+
+@overflow(wrap)
+priv fn f2dot14(v: i32) -> f32 { v.to_f32() / 16384.0 }
+
+/// How much one axis of a region counts at `coord`.
+@overflow(wrap)
+priv fn axis_scalar(start: i32, peak: i32, end: i32, coord: i32) -> f32 {
+    if peak == 0 || coord == peak { return 1.0 }
+    if coord == 0 { return 0.0 }
+    if start > peak || peak > end { return 1.0 }
+    if start < 0 && end > 0 { return 1.0 }
+    if coord <= start || end <= coord { return 0.0 }
+    if coord < peak { (coord - start).to_f32() / (peak - start).to_f32() } else { (end - coord).to_f32() / (end - peak).to_f32() }
+}
+
+/// The scalar of every region of the item variation store at `at`.
+@overflow(wrap)
+priv fn region_scalars(d: [u8], at: u64, coords: [i32]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    if at >= d.len() || r16(d, at) != 1 { return out }
+    let list = o32(d, at, at + 2)
+    let axes = r16l(d, list)
+    let n = r16l(d, list + 2)
+    if list >= d.len() || 4 + axes * n * 6 > d.len() - list { return out }
+    for r in 0..n {
+        let v: f32 = 1.0
+        for a in 0..axes {
+            let p = list + 4 + (r * axes + a) * 6
+            let c = if a < coords.len() { coords[a] } else { 0 }
+            let f = axis_scalar(i16_at(d, p), i16_at(d, p + 2), i16_at(d, p + 4), c)
+            if f == 0.0 { v = 0.0; break }
+            v *= f
+        }
+        out.push(v)
+    }
+    out
+}
+
+/// The delta `idx` (outer and inner index) of the store at `at`.
+@overflow(wrap)
+priv fn store_delta(d: [u8], at: u64, scalars: [f32], idx: u32) -> f32 {
+    let outer = (idx >> 16).to_u64()
+    let inner = (idx & 0xffff).to_u64()
+    if at >= d.len() || outer >= r16l(d, at + 6) { return 0.0 }
+    let data = o32(d, at, at + 8 + outer * 4)
+    let items = r16l(d, data)
+    if inner >= items { return 0.0 }
+    let word = r16l(d, data + 2)
+    let n = r16l(d, data + 4)
+    let long = (word & 0x8000) != 0
+    let wide = std.num.min(word & 0x7fff, n)
+    let row_size = ((word & 0x7fff) + n) * (if long { 2 } else { 1 })
+    let p = data + 6 + n * 2 + inner * row_size
+    if p + row_size > d.len() { return 0.0 }
+    let sum: f32 = 0.0
+    for i in 0..n {
+        let r = r16l(d, data + 6 + i * 2)
+        let k = if r < scalars.len() { scalars[r] } else { 0.0 }
+        let v = if i < wide {
+            if long { let v = i32_at(d, p); p += 4; v } else { let v = i16_at(d, p); p += 2; v }
+        } else if long { let v = i16_at(d, p); p += 2; v } else { let v = i8_at(d, p); p += 1; v }
+        if k != 0.0 { sum += k * v.to_f32() }
+    }
+    sum
+}
+
+/// The variation index the delta-set index map at `at` gives `v`; the map may be missing.
+@overflow(wrap)
+priv fn map_index(d: [u8], at: u64, v: u32) -> u32 {
+    if at >= d.len() { return v }
+    let format = r8(d, at)
+    let entry = r8(d, at + 1)
+    let n = if format == 0 { r16(d, at + 2) } else if format == 1 { r32(d, at + 2) } else { 0 }
+    if n == 0 { return v }
+    let width = ((entry >> 4) & 3) + 1
+    let bits = (entry & 15) + 1
+    let p = at + (if format == 0 { 4 } else { 6 }) + std.num.min(v, n - 1).to_u64() * width.to_u64()
+    let u: u32 = 0
+    for i in 0..width { u = (u << 8) + r8(d, p + i.to_u64()) }
+    ((u >> bits) << 16) | (u & ((1u32 << bits) - 1))
+}
+
+/// Whether the condition at `at` holds; conditions nest.
+@overflow(wrap)
+priv fn condition(d: [u8], at: u64, coords: [i32], store: [u8], store_at: u64, scalars: [f32], depth: u32, mut fuel: u32) -> bool {
+    if depth == 0 || fuel == 0 { return false }
+    fuel -= 1
+    let format = r16(d, at)
+    if format == 1 {
+        let a = r16l(d, at + 2)
+        let c = if a < coords.len() { coords[a] } else { 0 }
+        return i16_at(d, at + 4) <= c && c <= i16_at(d, at + 6)
+    }
+    if format == 2 { return i16_at(d, at + 2).to_f32() + store_delta(store, store_at, scalars, r32(d, at + 4)) > 0.0 }
+    if format == 3 || format == 4 {
+        for i in 0..r8(d, at + 2).to_u64() {
+            let one = condition(d, o24(d, at, at + 3 + i * 3), coords, store, store_at, scalars, depth - 1, mut fuel)
+            if one != (format == 3) { return one }
+        }
+        return format == 3
+    }
+    if format == 5 { return !condition(d, o24(d, at, at + 2), coords, store, store_at, scalars, depth - 1, mut fuel) }
+    false
+}
+
+/// The first feature variation record that holds, or `NONE`.
+@overflow(wrap)
+priv fn find_variations(d: [u8], at: u64, coords: [i32], store: [u8], store_at: u64, scalars: [f32]) -> u32 {
+    if at >= d.len() { return NONE }
+    let n = std.num.min(r32l(d, at + 4), d.len() / 8)
+    let fuel: u32 = 100000
+    for i in 0..n {
+        let set = o32(d, at, at + 8 + i * 8)
+        let all = true
+        for k in 0..r16l(d, set) {
+            if !condition(d, o32(d, set, set + 2 + k * 4), coords, store, store_at, scalars, 8, mut fuel) { all = false; break }
+        }
+        if all { return i.to_u32() }
+    }
+    NONE
+}
+
+/// The whole number nearest to `v`, halves going up, which is what HarfBuzz means by rounding.
+@inline(always)
+fn whole(v: f32) -> f32 { (v + 0.5).floor() }

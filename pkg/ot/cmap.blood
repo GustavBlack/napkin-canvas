@@ -1,0 +1,196 @@
+/// From characters to glyphs.
+namespace ot
+
+priv const MAP_PLAIN: u32 = 0
+priv const MAP_SYMBOL: u32 = 1
+priv const MAP_SIMP_ARABIC: u32 = 2
+priv const MAP_TRAD_ARABIC: u32 = 3
+priv const MAP_MAC_ROMAN: u32 = 4
+priv const MAP_ASCII: u32 = 5
+
+/// The subtable in use and the one with variation sequences.
+@derive(Copy)
+struct Cmap { at: u64, format: u32, how: u32, variants: u64 }
+priv const NO_CMAP: Cmap = Cmap { at: NIL, format: 0, how: 0, variants: NIL }
+
+@overflow(wrap)
+priv fn find_subtable(d: [u8], platform: u32, encoding: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = r16l(d, 2)
+    while lo < hi {
+        let mid = (lo + hi - 1) >> 1
+        let e = 4 + mid * 8
+        let p = r16(d, e)
+        let c = r16(d, e + 2)
+        if platform < p || (platform == p && encoding != 0xffff && encoding < c) { hi = mid } else if platform > p || (encoding != 0xffff && encoding > c) { lo = mid + 1 } else {
+            return o32(d, 0, e + 4)
+        }
+    }
+    NIL
+}
+
+priv fn find_cmap(d: [u8], os2: [u8]) -> Cmap {
+    let m = NO_CMAP
+    let v = find_subtable(d, 0, 5)
+    if r16(d, v) == 14 { m.variants = v }
+    let at = find_subtable(d, 3, 0)
+    if at < d.len() {
+        m.at = at
+        m.format = r16(d, at)
+        let page = if r16(os2, 0) == 0 { r16(os2, 62) & 0xff00 } else { 0 }
+        m.how = if page == 0 { MAP_SYMBOL } else if page == 0xb200 { MAP_SIMP_ARABIC } else if page == 0xb300 { MAP_TRAD_ARABIC } else { MAP_PLAIN }
+        return m
+    }
+    for k in 0..WANTED.len() / 2 {
+        at = find_subtable(d, WANTED[k * 2], WANTED[k * 2 + 1])
+        if at < d.len() {
+            m.at = at
+            m.format = r16(d, at)
+            if WANTED[k * 2] == 1 { m.how = if WANTED[k * 2 + 1] == 0 { MAP_MAC_ROMAN } else { MAP_ASCII } }
+            return m
+        }
+    }
+    m
+}
+/// Platform and encoding, best first; 0xffff is any encoding.
+priv const WANTED: [u32; 20] = [3, 10, 0, 6, 0, 4, 3, 1, 0, 3, 0, 2, 0, 1, 0, 0, 1, 0, 1, 0xffff]
+
+@overflow(wrap)
+priv fn format_glyph(d: [u8], at: u64, format: u32, u: u32) -> u32 {
+    let c = u.to_u64()
+    match format {
+        4 => {
+            let n = r16l(d, at + 6) / 2
+            let ends = at + 14
+            let starts = ends + n * 2 + 2
+            let lo: u64 = 0
+            let hi = n
+            while lo < hi {
+                let mid = (lo + hi - 1) >> 1
+                if u > r16(d, ends + mid * 2) { lo = mid + 1; continue }
+                let from = r16(d, starts + mid * 2)
+                if u < from { hi = mid; continue }
+                let delta = r16(d, starts + n * 2 + mid * 2)
+                let p = starts + n * 4 + mid * 2
+                let off = r16l(d, p)
+                if off == 0 { return (u + delta) & 0xffff }
+                let g = r16(d, p + (off & ~1) + (u - from).to_u64() * 2)
+                return if g == 0 { 0 } else { (g + delta) & 0xffff }
+            }
+            0
+        },
+        12 | 13 => {
+            let lo: u64 = 0
+            let hi = r32l(d, at + 12)
+            while lo < hi {
+                let mid = (lo + hi - 1) >> 1
+                let e = at + 16 + mid * 12
+                if e >= d.len() { hi = mid; continue }
+                let from = r32(d, e)
+                if u < from { hi = mid } else if u > r32(d, e + 4) { lo = mid + 1 } else {
+                    return r32(d, e + 8) + (if format == 12 { u - from } else { 0 })
+                }
+            }
+            0
+        },
+        0 => if u < 256 { r8(d, at + 6 + c) } else { 0 },
+        6 => {
+            let i = c - r16l(d, at + 6)
+            if i < r16l(d, at + 8) { r16(d, at + 10 + i * 2) } else { 0 }
+        },
+        10 => {
+            let i = c - r32l(d, at + 12)
+            if i < r32l(d, at + 16) { r16(d, at + 20 + i * 2) } else { 0 }
+        },
+        2 => {
+            // HarfBuzz leaves this one out; it serves double-byte encodings, where CoreText reads it.
+            let high = r16l(d, at + 6 + (c >> 8 & 255) * 2) / 8
+            if c > 0xffff || (c < 256 && r16l(d, at + 6 + c * 2) != 0) || (c >= 256 && high == 0) { return 0 }
+            let s = at + 518 + high * 8
+            let i = (c & 255) - r16l(d, s)
+            if i >= r16l(d, s + 2) { return 0 }
+            let g = r16(d, s + 6 + r16l(d, s + 6) + i * 2)
+            if g == 0 { 0 } else { (g + r16(d, s + 4)) & 0xffff }
+        },
+        _ => 0,
+    }
+}
+
+priv fn find_pair(t: [u16], u: u32) -> u32 {
+    let lo: u64 = 0
+    let hi = t.len() / 2
+    while lo < hi {
+        let mid = (lo + hi) >> 1
+        let k = t[mid * 2].to_u32()
+        if u < k { hi = mid } else if u > k { lo = mid + 1 } else { return t[mid * 2 + 1].to_u32() }
+    }
+    0
+}
+
+/// The glyph of a character, 0 for none.
+@overflow(wrap)
+priv fn cmap_glyph(d: [u8], m: Cmap, u: u32) -> u32 {
+    if m.how == MAP_PLAIN { return format_glyph(d, m.at, m.format, u) }
+    if m.how == MAP_ASCII || m.how == MAP_MAC_ROMAN {
+        let g = if u < 128 { format_glyph(d, m.at, m.format, u) } else { 0 }
+        if g != 0 || m.how == MAP_ASCII || u < 128 { return g }
+        for i in 0..MAC_ROMAN.len() / 2 {
+            if MAC_ROMAN[i * 2].to_u32() == u { return format_glyph(d, m.at, m.format, MAC_ROMAN[i * 2 + 1].to_u32()) }
+        }
+        return 0
+    }
+    let g = format_glyph(d, m.at, m.format, u)
+    if g != 0 { return g }
+    let c = if m.how == MAP_SYMBOL { if u <= 255 { 0xf000 + u } else { 0 } } else if m.how == MAP_SIMP_ARABIC { find_pair(ARABIC_SIMP, u) } else { find_pair(ARABIC_TRAD, u) }
+    if c == 0 { 0 } else { format_glyph(d, m.at, m.format, c) }
+}
+
+priv const VARIANT_NONE: u32 = 0xffff_ffff
+/// The glyph a variation sequence asks for, 0 to use the character's usual one, or `VARIANT_NONE`.
+@overflow(wrap)
+priv fn cmap_variant(d: [u8], m: Cmap, u: u32, selector: u32) -> u32 {
+    let at = m.variants
+    let lo: u64 = 0
+    let hi = r32l(d, at + 6)
+    let e = NIL
+    while lo < hi {
+        let mid = (lo + hi - 1) >> 1
+        let p = at + 10 + mid * 11
+        if p >= d.len() { hi = mid; continue }
+        let v = r24(d, p)
+        if selector < v { hi = mid } else if selector > v { lo = mid + 1 } else { e = p; break }
+    }
+    if e == NIL { return VARIANT_NONE }
+    let usual = o32(d, at, e + 3)
+    lo = 0
+    hi = r32l(d, usual)
+    while lo < hi {
+        let mid = (lo + hi - 1) >> 1
+        let p = usual + 4 + mid * 4
+        if p >= d.len() { hi = mid; continue }
+        let from = r24(d, p)
+        if u < from { hi = mid } else if u > from + r8(d, p + 3) { lo = mid + 1 } else { return 0 }
+    }
+    let other = o32(d, at, e + 7)
+    lo = 0
+    hi = r32l(d, other)
+    while lo < hi {
+        let mid = (lo + hi - 1) >> 1
+        let p = other + 4 + mid * 5
+        if p >= d.len() { hi = mid; continue }
+        let v = r24(d, p)
+        if u < v { hi = mid } else if u > v { lo = mid + 1 } else {
+            let g = r16(d, p + 3)
+            return if g == 0 { VARIANT_NONE } else { g }
+        }
+    }
+    VARIANT_NONE
+}
+
+/// The glyph of a character, 0 when the font has none.
+pub fn Face.glyph(f: Face, c: u32) -> u32 { cmap_glyph(f.t(T_CMAP), f.cmap, c) }
+/// The glyph of a character with a variation selector after it, 0 when the font does not know the pair.
+pub fn Face.variant_glyph(f: Face, c: u32, selector: u32) -> u32 {
+    let g = cmap_variant(f.t(T_CMAP), f.cmap, c, selector)
+    if g == VARIANT_NONE { 0 } else if g == 0 { f.glyph(c) } else { g }
+}

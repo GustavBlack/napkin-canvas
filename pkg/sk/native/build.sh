@@ -26,8 +26,9 @@ get "https://github.com/rust-skia/skia-binaries/releases/download/$tag/$name" "$
 if [ ! -s "$cache/skia-$skia_tag/include/core/SkCanvas.h" ]; then
   rm -rf "$cache/skia-$skia_tag"
   git clone -q --depth 1 --filter=blob:none --sparse --branch "$skia_tag" https://github.com/rust-skia/skia "$cache/skia-$skia_tag"
-  git -C "$cache/skia-$skia_tag" sparse-checkout set include modules/skunicode/include modules/skcms src/base src/core
+  git -C "$cache/skia-$skia_tag" sparse-checkout set include modules/skunicode/include modules/skcms src/base src/core src/shaders
 fi
+[ -d "$cache/skia-$skia_tag/src/shaders" ] || git -C "$cache/skia-$skia_tag" sparse-checkout add src/shaders
 if [ ! -s "$cache/harfbuzz-$hb/hb.h" ]; then
   get "https://github.com/harfbuzz/harfbuzz/releases/download/$hb/harfbuzz-$hb.tar.xz" "$cache/harfbuzz-$hb.tar.xz"
   mkdir -p "$cache/harfbuzz-$hb"

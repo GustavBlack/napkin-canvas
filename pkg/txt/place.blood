@@ -58,6 +58,9 @@ priv struct Desk {
     open: Vec<u32> = []
     gaps: Vec<u8> = []
     gap_from: u32 = 0
+    /// `text-emphasis`, for the line just placed and the one before it.
+    spare: Spare = Spare {}
+    last: Spare = Spare {}
 }
 
 /// Above and below the baseline once `line-height` is spread around a font's height.
@@ -83,6 +86,7 @@ priv fn push_node(mut d: Desk, p: Prepared, s: css.Styles, box: u32, parent: u32
     }
     let l = p.looks[look.to_u64()]
     let m = leaded(l.ascent, l.descent, l.line)
+    if l.mark_at != 0.0 { m = (std.f32.max(m.0, l.mark_up), std.f32.max(m.1, l.mark_down)) }
     d.nodes.push(Node { box, parent, look, style, text_up: l.ascent, text_down: l.descent, up: m.0, down: m.1, hold, first })
     (d.nodes.len() - 1).to_u32()
 }
@@ -96,6 +100,7 @@ priv fn align_shift(p: Prepared, s: css.Styles, style: u32, parent: Node, up: f3
         .Super => 0.0 - floor64(size / 3.0 + 1.0)
         .TextTop => up - parent.text_up
         .TextBottom => parent.text_down - down
+        .BaselineMiddle => floor64((up - down) / 2.0)
         .Middle => floor64((up - down) / 2.0) - floor64(p.looks[parent.look.to_u64()].x_height / 2.0 + 0.0078125)
         .Len(l) => {
             let own: f32 = 0.0
@@ -320,7 +325,14 @@ priv fn place_line(p: Prepared, s: css.Styles, mut d: Desk, mut out: Paragraph, 
         up = m.0
         down = m.1
     }
-    let baseline = slot.y + up
+    let top = slot.y
+    if !p.dots.is_empty() {
+        let r = spare_room(d, p, up, down)
+        // Marks may stand in the room between the lines.
+        if !out.lines.is_empty() { top -= std.f32.min(r.over, d.last.below) + std.f32.min(d.last.under, r.above) }
+        d.spare = r
+    }
+    let baseline = top + up
     order_leaves(mut d, f.rtl)
 
     // Edges go where a box first and last shows.
@@ -367,8 +379,8 @@ priv fn place_line(p: Prepared, s: css.Styles, mut d: Desk, mut out: Paragraph, 
             out.fragments[i].h = 0.0
         }
     }
-    out.lines.push(Line { x: left, y: slot.y, w, h: up + down, baseline, runs: first_run, run_count: out.runs.len().to_u32() - first_run })
-    up + down
+    out.lines.push(Line { x: left, y: top, w, h: up + down, baseline, runs: first_run, run_count: out.runs.len().to_u32() - first_run })
+    top + up + down - slot.y
 }
 
 /// Byte from which the line has nothing but spaces that hang or vanish.
@@ -594,7 +606,7 @@ priv fn walk(p: Prepared, s: css.Styles, mut d: Desk, mut out: Paragraph, line: 
             let o = path[path.len() - 1 - open.len()]
             let node = d.nodes[o.to_u64()]
             let b = p.boxes[node.box.to_u64()]
-            let edge = node.from == v.to_u32() && (if b.rtl { node.last } else { node.first })
+            let edge = node.from == v.to_u32() && (if b.rtl { node.last } else { node.first }) && !(if b.rtl { b.cut_end } else { b.cut_start })
             let x = pen
             if edge {
                 x += margin(s, node.style, 3, f.width)
@@ -669,7 +681,7 @@ priv fn close_fragment(p: Prepared, s: css.Styles, d: Desk, mut out: Paragraph, 
     let node = d.nodes[o.0.to_u64()]
     let b = p.boxes[node.box.to_u64()]
     let done = v == NONE || node.to < v
-    let edge = done && (if b.rtl { node.first } else { node.last })
+    let edge = done && (if b.rtl { node.first } else { node.last }) && !(if b.rtl { b.cut_start } else { b.cut_end })
     let to = pen
     let at = pen
     if edge {
@@ -694,6 +706,7 @@ priv fn emit_extra(p: Prepared, mut out: Paragraph, e: Extra, leaf: Leaf, line: 
         out.xy.push(x + g.dx)
         out.xy.push(g.dy)
         out.clusters.push(0)
+        out.bytes.push(css.NONE)
         x += g.ax
     }
     let it = p.items[leaf.item.to_u64()]
@@ -734,6 +747,8 @@ priv fn emit_text(p: Prepared, mut out: Paragraph, leaf: Leaf, line: u32, pen: f
     let it = p.items[leaf.item.to_u64()]
     let u = p.used[it.inst.to_u64()]
     let rtl = it.level & 1 == 1
+    let text = out.text.len().to_u32()
+    out.text.push(p.text[leaf.a.to_u64()..leaf.b.to_u64()])
     let g0 = p.glyph_at[leaf.a.to_u64()].to_u64()
     let g1 = p.glyph_at[leaf.b.to_u64()].to_u64()
     let first = out.ids.len().to_u32()
@@ -791,7 +806,7 @@ priv fn emit_text(p: Prepared, mut out: Paragraph, leaf: Leaf, line: u32, pen: f
             if g == g0 { gl.ax += leaf.lead }
             // The gap after a character is on its left.
             if stretch && gap_at(d, gl.byte) & GAP_AFTER != 0 && (g + 1 == g1 || p.glyphs[g + 1].byte != gl.byte) { x += spread }
-            put_glyph(p, mut out, gl, x)
+            put_glyph(p, mut out, gl, x, leaf.a)
             x += gl.ax.to_f64()
             if stretch && gap_at(d, gl.byte) & GAP_BEFORE != 0 && (g == g0 || p.glyphs[g - 1].byte != gl.byte) { x += spread }
         }
@@ -803,7 +818,7 @@ priv fn emit_text(p: Prepared, mut out: Paragraph, leaf: Leaf, line: u32, pen: f
                 gl.ax += leaf.lead
             }
             if stretch && gap_at(d, gl.byte) & GAP_BEFORE != 0 && (g == g0 || p.glyphs[g - 1].byte != gl.byte) { x += spread }
-            put_glyph(p, mut out, gl, x)
+            put_glyph(p, mut out, gl, x, leaf.a)
             x += gl.ax.to_f64()
             if stretch && gap_at(d, gl.byte) & GAP_AFTER != 0 && (g + 1 == g1 || p.glyphs[g + 1].byte != gl.byte) { x += spread }
         }
@@ -829,13 +844,17 @@ priv fn emit_text(p: Prepared, mut out: Paragraph, leaf: Leaf, line: u32, pen: f
         end: src_end,
         stops,
         stop_count: out.stops.len().to_u32() - stops,
+        text,
+        text_end: out.text.len().to_u32(),
     })
+    if p.looks[it.look.to_u64()].mark_at != 0.0 && !leaf.hang { emit_marks(p, mut out, leaf, w) }
     pen + w
 }
 @inline
-priv fn put_glyph(p: Prepared, mut out: Paragraph, g: Glyph, x: f64) {
+priv fn put_glyph(p: Prepared, mut out: Paragraph, g: Glyph, x: f64, from: u32) {
     out.ids.push(g.id)
     out.xy.push(x.to_f32() + g.dx)
     out.xy.push(g.dy)
     out.clusters.push(source_of(p, g.byte))
+    out.bytes.push(if g.byte >= from { g.byte - from } else { css.NONE })
 }

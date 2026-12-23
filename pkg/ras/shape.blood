@@ -1,0 +1,508 @@
+/// Rectangles, lines and points the way Skia draws them, without making paths of them: SkScan_Antihair,
+/// SkScan_Hairline and SkDraw. Coordinates are pixels here; the clip is the blitter's.
+namespace ras
+
+@inline(always)
+priv fn fixed16(x: f32) -> i32 { (x * 65536.0).to_i32() }
+@inline(always)
+priv fn fixed8(x: f32) -> i32 { (x * 256.0).to_i32() }
+/// 16.16 to 24.8
+@inline(always)
+@overflow(wrap)
+priv fn fix_dot8(x: i32) -> i32 { (x + 128) >> 8 }
+@inline(always)
+priv fn low8(x: i32) -> u32 { (x & 255).to_u32() }
+priv fn fits_fixed(r: Rect) -> bool { fabs(r.l) <= 32767.0 && fabs(r.t) <= 32767.0 && fabs(r.r) <= 32767.0 && fabs(r.b) <= 32767.0 }
+
+/// One row of a rectangle, `l` to `r` in 24.8.
+priv fn dot8_row(mut b: Blitter, mut d: Bitmap, l: i32, y: i32, r: i32, a: u32) {
+    if l >> 8 == (r - 1) >> 8 { return blit_v(mut b, mut d, l >> 8, y, 1, a * (r - l).to_u32() >> 8) }
+    let x = l >> 8
+    if l & 255 != 0 {
+        blit_v(mut b, mut d, x, y, 1, a * (256 - low8(l)) >> 8)
+        x += 1
+    }
+    let e = r >> 8
+    if e > x { blit_cover(mut b, mut d, x, y, e - x, a) }
+    if r & 255 != 0 { blit_v(mut b, mut d, e, y, 1, a * low8(r) >> 8) }
+}
+priv fn dot8_rect(mut b: Blitter, mut d: Bitmap, l: i32, t: i32, r: i32, e: i32, inner: bool) {
+    if l >= r || t >= e { return }
+    let y = t >> 8
+    if y == (e - 1) >> 8 { return dot8_row(mut b, mut d, l, y, r, (e - t - 1).to_u32()) }
+    if t & 255 != 0 {
+        dot8_row(mut b, mut d, l, y, r, 256 - low8(t))
+        y += 1
+    }
+    let bot = e >> 8
+    let h = bot - y
+    if h > 0 {
+        let x = l >> 8
+        if x == (r - 1) >> 8 { blit_v(mut b, mut d, x, y, h, (r - l - 1).to_u32()) } else {
+            if l & 255 != 0 {
+                blit_v(mut b, mut d, x, y, h, 256 - low8(l))
+                x += 1
+            }
+            let z = r >> 8
+            if z > x && inner { blit_rect(mut b, mut d, x, y, z - x, h) }
+            if r & 255 != 0 { blit_v(mut b, mut d, z, y, h, low8(r)) }
+        }
+    }
+    if e & 255 != 0 { dot8_row(mut b, mut d, l, bot, r, low8(e)) }
+}
+priv fn fixed_rect(mut b: Blitter, mut d: Bitmap, r: IRect) { dot8_rect(mut b, mut d, fix_dot8(r.l), fix_dot8(r.t), fix_dot8(r.r), fix_dot8(r.b), true) }
+
+/// SkScan::AntiFillRect
+priv fn soft_rect(mut b: Blitter, mut d: Bitmap, r: Rect) {
+    let n = b.rc.rects.len()
+    if n == 0 {
+        if b.rc.box.to_rect().intersect(r) is .Some(q) { fixed_rect(mut b, mut d, to_fixed(q)) }
+        return
+    }
+    for i in 0..n { if b.rc.rects[i].to_rect().intersect(r) is .Some(q) { fixed_rect(mut b, mut d, to_fixed(q)) } }
+}
+priv fn to_fixed(r: Rect) -> IRect { IRect { l: fixed16(r.l), t: fixed16(r.t), r: fixed16(r.r), b: fixed16(r.b) } }
+/// SkScan::AntiFillXRect, of a rectangle in 16.16 that lies in the clip's box.
+priv fn soft_xrect(mut b: Blitter, mut d: Bitmap, r: IRect) {
+    let n = b.rc.rects.len()
+    if n == 0 {
+        b.twice = b.soft && !aa_solid(b.rc, r.l >> 16, r.t >> 16, (r.r + 65535) >> 16, (r.b + 65535) >> 16, b.row)
+        fixed_rect(mut b, mut d, r)
+        b.twice = false
+        return
+    }
+    for i in 0..n {
+        let k = b.rc.rects[i]
+        if (IRect { l: k.l << 16, t: k.t << 16, r: k.r << 16, b: k.b << 16 }).intersect(r) is .Some(q) { fixed_rect(mut b, mut d, q) }
+    }
+}
+/// SkScan::FillIRect
+priv fn hard_irect(mut b: Blitter, mut d: Bitmap, r: IRect) {
+    let .Some(q) = r.intersect(b.rc.box) else { return }
+    if is_region(b) { cut_to(mut b, q) }
+    blit_rect(mut b, mut d, q.l, q.t, q.r - q.l, q.b - q.t)
+    b.clip = K_NONE
+}
+priv fn hard_rect(mut b: Blitter, mut d: Bitmap, r: Rect) { if !r.is_empty() { hard_irect(mut b, mut d, r.round()) } }
+
+@inline(always)
+priv fn both_out(a: u32, z: u32) -> u32 { a + z - mul255(a, z) }
+priv fn inner_row(mut b: Blitter, mut d: Bitmap, l: i32, y: i32, r: i32, a: u32) {
+    if l >> 8 == (r - 1) >> 8 {
+        let w = r - l
+        return blit_v(mut b, mut d, l >> 8, y, 1, both_out(a, (w - (w >> 8)).to_u32()))
+    }
+    let x = l >> 8
+    if l & 255 != 0 {
+        blit_v(mut b, mut d, x, y, 1, both_out(a, low8(l)))
+        x += 1
+    }
+    let e = r >> 8
+    if e > x { blit_cover(mut b, mut d, x, y, e - x, a) }
+    if r & 255 != 0 { blit_v(mut b, mut d, e, y, 1, both_out(a, 255 - low8(r))) }
+}
+/// The part of the pixels around the hole that the frame covers.
+priv fn inner_rect(mut b: Blitter, mut d: Bitmap, l: i32, t: i32, r: i32, e: i32) {
+    let y = t >> 8
+    if y == (e - 1) >> 8 {
+        let a = 256 - (e - t)
+        if a != 0 { inner_row(mut b, mut d, l, y, r, a.to_u32()) }
+        return
+    }
+    if t & 255 != 0 {
+        inner_row(mut b, mut d, l, y, r, low8(t))
+        y += 1
+    }
+    let bot = e >> 8
+    if bot > y {
+        if l & 255 != 0 { blit_v(mut b, mut d, l >> 8, y, bot - y, low8(l)) }
+        if r & 255 != 0 { blit_v(mut b, mut d, r >> 8, y, bot - y, 255 - low8(r)) }
+    }
+    if e & 255 != 0 { inner_row(mut b, mut d, l, bot, r, 255 - low8(e)) }
+}
+priv fn thin_stroke(mut a: i32, mut z: i32) {
+    if a >> 8 == z >> 8 {
+        z -= a & 255
+        a = a & -256
+    }
+}
+priv fn solid_part(mut b: Blitter, mut d: Bitmap, l: i32, t: i32, r: i32, e: i32) { if l < r && t < e { blit_rect(mut b, mut d, l, t, r - l, e - t) } }
+/// A frame `w` wide and high: SkScan::AntiFrameRect.
+priv fn soft_frame(mut b: Blitter, mut d: Bitmap, r: Rect, w: Point) {
+    let rx = w.x / 2.0
+    let ry = w.y / 2.0
+    if r.r - r.l == 0.0 { ry = 0.0 }
+    if r.b - r.t == 0.0 { rx = 0.0 }
+    let l = fixed8(r.l - rx)
+    let t = fixed8(r.t - ry)
+    let rr = fixed8(r.r + rx)
+    let e = fixed8(r.b + ry)
+    let out = IRect { l: l >> 8, t: t >> 8, r: (rr + 255) >> 8, b: (e + 255) >> 8 }
+    let area = b.rc.box
+    if !area.meets(out) { return }
+    if is_region(b) || !area.contains(out) { cut_to(mut b, area) }
+    rx = w.x - rx
+    ry = w.y - ry
+    let il = fixed8(r.l + rx)
+    let it = fixed8(r.t + ry)
+    let ir = fixed8(r.r - rx)
+    let ie = fixed8(r.b - ry)
+    if w.x < 1.0 || w.y < 1.0 {
+        thin_stroke(mut l, mut il)
+        thin_stroke(mut t, mut it)
+        thin_stroke(mut ir, mut rr)
+        thin_stroke(mut ie, mut e)
+    }
+    dot8_rect(mut b, mut d, l, t, rr, e, false)
+    let ol = (l + 255) >> 8
+    let ot = (t + 255) >> 8
+    let or = rr >> 8
+    let oe = e >> 8
+    if il >= ir || it >= ie { solid_part(mut b, mut d, ol, ot, or, oe) } else {
+        let nl = il >> 8
+        let nt = it >> 8
+        let nr = (ir + 255) >> 8
+        let ne = (ie + 255) >> 8
+        solid_part(mut b, mut d, ol, ot, or, nt)
+        solid_part(mut b, mut d, ol, nt, nl, ne)
+        solid_part(mut b, mut d, nr, nt, or, ne)
+        solid_part(mut b, mut d, ol, ne, or, oe)
+        inner_rect(mut b, mut d, il, it, ir, ie)
+    }
+    b.clip = K_NONE
+}
+/// SkScan::FrameRect
+priv fn hard_frame(mut b: Blitter, mut d: Bitmap, r: Rect, w: Point) {
+    let o = r.outset(w.x / 2.0, w.y / 2.0)
+    if r.r - r.l <= w.x || r.b - r.t <= w.y {
+        if r.r - r.l == 0.0 {
+            o.t = r.t
+            o.b = r.b
+        }
+        if r.b - r.t == 0.0 {
+            o.l = r.l
+            o.r = r.r
+        }
+        return hard_rect(mut b, mut d, o)
+    }
+    hard_rect(mut b, mut d, Rect { l: o.l, t: o.t, r: o.r, b: o.t + w.y })
+    hard_rect(mut b, mut d, Rect { l: o.l, t: o.b - w.y, r: o.r, b: o.b })
+    hard_rect(mut b, mut d, Rect { l: o.l, t: o.t + w.y, r: o.l + w.x, b: o.b - w.y })
+    hard_rect(mut b, mut d, Rect { l: o.r - w.x, t: o.t + w.y, r: o.r, b: o.b - w.y })
+}
+/// SkScan::HairRect
+priv fn hard_hair_rect(mut b: Blitter, mut d: Bitmap, q: Rect) {
+    let whole = IRect { l: std.f32.floor(q.l).to_i32(), t: std.f32.floor(q.t).to_i32(), r: std.f32.floor(q.r + 1.0).to_i32(), b: std.f32.floor(q.b + 1.0).to_i32() }
+    let area = b.rc.box
+    let .Some(r) = whole.intersect(area.outset(1, 1)) else { return }
+    if !area.meets(r) { return }
+    cut_to(mut b, area)
+    let w = r.r - r.l
+    let h = r.b - r.t
+    if w <= 2 || h <= 2 { blit_rect(mut b, mut d, r.l, r.t, w, h) } else {
+        blit_h(mut b, mut d, r.l, r.t, w)
+        blit_rect(mut b, mut d, r.l, r.t + 1, 1, h - 2)
+        blit_rect(mut b, mut d, r.r - 1, r.t + 1, 1, h - 2)
+        blit_h(mut b, mut d, r.l, r.b - 1, w)
+    }
+    b.clip = K_NONE
+}
+/// Joined hairlines: SkScan::HairLine and AntiHairLine with the canvas's clip. `lone` ones are a call
+/// of their own.
+priv fn hair_lines(mut b: Blitter, mut d: Bitmap, p: [Point], aa: bool, lone: bool) {
+    let clip: Option<IRect> = .Some(b.rc.box)
+    let was = b.soft
+    if was {
+        let r = bounds_or_empty(p)
+        let q = if aa { r.round_out().outset(1, 1) } else { r.outset(0.5, 0.5).round_out() }
+        if aa_solid(b.rc, q.l, q.t, q.r, q.b, b.row) {
+            b.soft = lone
+            clip = .None
+        } else { b.twice = lone }
+    }
+    for i in 1..p.len() { any_hair(mut b, mut d, p[i - 1], p[i], clip, aa) }
+    b.soft = was
+    b.twice = false
+}
+priv fn soft_hair_rect(mut b: Blitter, mut d: Bitmap, r: Rect) {
+    let q: [Point; 5] = [pt(r.l, r.t), pt(r.r, r.t), pt(r.r, r.b), pt(r.l, r.b), pt(r.l, r.t)]
+    hair_lines(mut b, mut d, q, true, false)
+}
+
+// Dashed lines as rectangles
+
+/// Where the dashes of an upright or level line are, if it is simple enough: SkDashImpl::onAsPoints.
+priv struct DashRects {
+    /// Half the size of each
+    size: Point
+    at: Vec<Point>
+    first: Rect
+    last: Rect
+}
+priv fn near_one(x: f32) -> bool { fabs(1.0 - x) <= NEARLY_ZERO || fabs(-1.0 - x) <= NEARLY_ZERO }
+priv fn dash_rects(p0: Point, p1: Point, dash: Dash, k: Paint, m: Matrix, area: IRect) -> Option<DashRects> {
+    if k.width <= 0.0 || k.cap != CAP_BUTT || dash.lengths.len() != 2 || !m.keeps_rects() { return .None }
+    let on = dash.lengths[0]
+    let off = dash.lengths[1]
+    if !(fabs(on - off) <= NEARLY_ZERO) || on != std.f32.floor(on) || off != std.f32.floor(off) { return .None }
+    let .Some(s) = trim_line(p0, p1, k, m, area, dash.total) else { return .None }
+    let len = plen(psub(s.1, s.0))
+    let t = psub(s.1, s.0)
+    if pzero(t) { return .None }
+    t = pmul(t, 1.0 / len)
+    let half = k.width / 2.0
+    let level = near_one(t.x)
+    if !level && !near_one(t.y) { return .None }
+    let o = DashRects { size: if level { pt(on / 2.0, half) } else { pt(half, on / 2.0) }, at: [], first: NO_RECT, last: NO_RECT }
+    let start = fmin(len, dash.first)
+    let lead = start > 0.0 || dash.index == 0
+    let left = len
+    if lead {
+        if dash.index == 0 {
+            if start > 0.0 { left -= start }
+            left -= off
+            if left < 0.0 { left = 0.0 }
+        } else { left -= start }
+    }
+    let count = left / dash.total
+    if !finite(count) || count > 1000000.0 { return .None }
+    let mid = std.f32.floor(count).to_i32()
+    left -= mid.to_f32() * dash.total
+    let more = false
+    if left > 0.0 { if left < on { more = true } else { mid += 1 } }
+    let dist: f32 = 0.0
+    if lead {
+        if dash.index == 0 {
+            if start > 0.0 {
+                let c = padd(s.0, pmul(t, start / 2.0))
+                if start < on { o.first = around(c, if level { pt(start / 2.0, half) } else { pt(half, start / 2.0) }) } else { o.at.push(c) }
+                dist += start
+            }
+            dist += off
+        } else { dist += start }
+    }
+    if mid != 0 {
+        dist += on / 2.0
+        for i in 0..mid {
+            o.at.push(padd(s.0, pmul(t, dist)))
+            dist += dash.total
+        }
+        dist -= on / 2.0
+    }
+    if more {
+        let e = len - dist
+        o.last = around(padd(s.0, pmul(t, dist + e / 2.0)), if level { pt(e / 2.0, half) } else { pt(half, e / 2.0) })
+    }
+    .Some(move o)
+}
+priv fn around(c: Point, h: Point) -> Rect { Rect { l: c.x - h.x, t: c.y - h.y, r: c.x + h.x, b: c.y + h.y } }
+/// The line cut to what `area` lets see, in step with the dashes.
+priv fn trim_line(p0: Point, p1: Point, k: Paint, m: Matrix, area: IRect, total: f32) -> Option<(Point, Point)> {
+    let d = psub(p1, p0)
+    if (d.x != 0.0) == (d.y != 0.0) { return .None }
+    let o = k.width / 2.0
+    if k.join == JOIN_MITER { o *= k.miter }
+    let .Some(i) = m.invert() else { return .None }
+    let b = i.map_rect(area.to_rect().outset(o, o))
+    let up = d.y != 0.0
+    let lo = if up { p0.y } else { p0.x }
+    let hi = if up { p1.y } else { p1.x }
+    let back = hi < lo
+    if back { std.mem.swap(mut lo, mut hi) }
+    let l = if up { b.t } else { b.l }
+    let r = if up { b.b } else { b.r }
+    if hi <= l || lo >= r { return .None }
+    if lo < l { lo = l - ((l - lo) % total) }
+    if hi > r { hi = r + ((hi - r) % total) }
+    if back { std.mem.swap(mut lo, mut hi) }
+    .Some(if up { (pt(p0.x, lo), pt(p1.x, hi)) } else { (pt(lo, p0.y), pt(hi, p1.y)) })
+}
+
+// The calls
+
+/// Whether nothing of a shape with these bounds can show.
+priv fn unseen(c: Canvas, r: Rect, p: Paint) -> bool {
+    if !r.is_finite() { return true }
+    let o: f32 = 0.0
+    if p.style != FILL {
+        o = 1.0
+        if p.width != 0.0 {
+            let k: f32 = 1.0
+            if p.join == JOIN_MITER { k = fmax(k, p.miter) }
+            if p.cap == CAP_SQUARE { k = fmax(k, 1.41421356) }
+            o = p.width / 2.0 * k
+        }
+    }
+    let q = c.m.map_rect(r.outset(o, o))
+    let b = c.blit.rc.box
+    if b.is_empty() { return true }
+    let e = b.outset(1, 1).to_rect()
+    !(q.is_finite() && fmax(q.l, e.l) < fmin(q.r, e.r) && fmax(q.t, e.t) < fmin(q.b, e.b))
+}
+priv fn dashes(p: Paint) -> bool { p.dash_on > 0.0 || p.dash_off > 0.0 }
+priv fn draw_made(mut c: Canvas, paint: Paint, st: Store) {
+    let p = Path.new()
+    std.mem.swap(mut p, mut c.made)
+    let m = c.m
+    draw_outline(mut c, p, paint, m, st)
+    std.mem.swap(mut p, mut c.made)
+}
+priv fn draw_rect_path(mut c: Canvas, r: Rect, paint: Paint, st: Store) {
+    c.made.clear()
+    add_rect_at(mut c.made, r, false, 0)
+    draw_made(mut c, paint, st)
+}
+/// SkDraw::drawRect
+priv fn draw_box(mut c: Canvas, r: Rect, p: Paint, st: Store) {
+    if c.blit.rc.box.is_empty() { return }
+    let style = if p.style == STROKE_AND_FILL && p.width == 0.0 { FILL } else { p.style }
+    let w = ORIGIN
+    if dashes(p) || p.blur > 0.0 || !c.m.keeps_rects() || style == STROKE_AND_FILL { return draw_rect_path(mut c, r, p, st) }
+    if style == STROKE && p.width != 0.0 {
+        if r.is_empty() || p.join != JOIN_MITER || p.miter < 1.41421356 { return draw_rect_path(mut c, r, p, st) }
+        let v = c.m.map_vector(pt(p.width, p.width))
+        w = pt(fabs(v.x), fabs(v.y))
+    }
+    let q: [Point; 2] = [pt(r.l, r.t), pt(r.r, r.b)]
+    c.m.map_all(mut q)
+    let k = (Rect { l: q[0].x, t: q[0].y, r: q[1].x, b: q[1].y }).sorted()
+    let o = k
+    if p.style != FILL { o = if p.width == 0.0 { k.outset(1.0, 1.0) } else { k.outset(w.x / 2.0, w.y / 2.0) } }
+    if too_big(o) { return }
+    let hair = style == STROKE && p.width == 0.0
+    if !fits_fixed(o) && !hair { return draw_rect_path(mut c, r, p, st) }
+    if !c.blit.rc.box.meets(o.round_out()) { return }
+    set_ink(mut c.blit, st, p, c.m)
+    let aa = p.aa != 0
+    if hair { if aa { soft_hair_rect(mut c.blit, mut c.dev, k) } else { hard_hair_rect(mut c.blit, mut c.dev, k) } } else if style == STROKE {
+        if aa { soft_frame(mut c.blit, mut c.dev, k, w) } else { hard_frame(mut c.blit, mut c.dev, k, w) }
+    } else if aa { soft_rect(mut c.blit, mut c.dev, k) } else { hard_rect(mut c.blit, mut c.dev, k) }
+}
+pub fn Canvas.draw_rect(mut c: Canvas, r: Rect, p: Paint, st: Store) {
+    let s = r.sorted()
+    if !unseen(c, s, p) { draw_box(mut c, s, p, st) }
+}
+pub fn Canvas.draw_oval(mut c: Canvas, r: Rect, p: Paint, st: Store) {
+    let s = r.sorted()
+    if unseen(c, s, p) { return }
+    c.made.clear()
+    add_oval_at(mut c.made, s, false, 1)
+    draw_made(mut c, p, st)
+}
+pub fn Canvas.draw_circle(mut c: Canvas, x: f32, y: f32, radius: f32, p: Paint, st: Store) {
+    let r = if radius < 0.0 { 0.0 } else { radius }
+    c.draw_oval(Rect { l: x - r, t: y - r, r: x + r, b: y + r }, p, st)
+}
+pub fn Canvas.draw_rrect(mut c: Canvas, q: RRect, p: Paint, st: Store) {
+    if q.kind == RR_RECT { return c.draw_rect(q.rect, p, st) }
+    if q.kind == RR_OVAL { return c.draw_oval(q.rect, p, st) }
+    if unseen(c, q.rect, p) { return }
+    c.made.clear()
+    c.made.add_rrect(q, false)
+    draw_made(mut c, p, st)
+}
+pub fn Canvas.draw_round_rect(mut c: Canvas, r: Rect, radius: f32, p: Paint, st: Store) { c.draw_rrect(RRect.with_radii(r, [pt(radius, radius); 4]), p, st) }
+/// The ring between two rounded rectangles.
+pub fn Canvas.draw_drrect(mut c: Canvas, outer: RRect, inner: RRect, p: Paint, st: Store) {
+    if outer.kind == RR_EMPTY { return }
+    if inner.kind == RR_EMPTY { return c.draw_rrect(outer, p, st) }
+    if !outer.rect.contains(inner.rect) || unseen(c, outer.rect, p) { return }
+    c.made.clear()
+    c.made.add_rrect(outer, false)
+    c.made.add_rrect(inner, false)
+    c.made.set_even_odd(true)
+    draw_made(mut c, p, st)
+}
+pub fn Canvas.draw_line(mut c: Canvas, x0: f32, y0: f32, x1: f32, y1: f32, paint: Paint, st: Store) {
+    let p = as_stroke(paint)
+    if c.blit.rc.box.is_empty() { return }
+    let q: [Point; 2] = [pt(x0, y0), pt(x1, y1)]
+    if p.width == 0.0 && !dashes(p) && p.blur <= 0.0 {
+        c.m.map_all(mut q)
+        if !(finite(q[0].x) && finite(q[0].y) && finite(q[1].x) && finite(q[1].y)) { return }
+        set_ink(mut c.blit, st, p, c.m)
+        return hair_lines(mut c.blit, mut c.dev, q, p.aa != 0, true)
+    }
+    if !(finite(x0) && finite(y0) && finite(x1) && finite(y1)) { return }
+    if paint_dash(p) is .Some(dash) {
+        if dash_rects(q[0], q[1], dash, p, c.m, c.blit.rc.box) is .Some(o) { return draw_dash_rects(mut c, o, p, st) }
+    }
+    c.made.clear()
+    c.made.move_to(x0, y0)
+    c.made.line_to(x1, y1)
+    draw_made(mut c, p, st)
+}
+/// Lines and dots are strokes whatever the paint says; one that says it fills has no width to give.
+priv fn as_stroke(p: Paint) -> Paint { if p.style == FILL { Paint { style: STROKE, width: 0.0, cap: CAP_BUTT, join: JOIN_MITER, miter: 4.0, ..p } } else { Paint { style: STROKE, ..p } } }
+priv fn draw_dash_rects(mut c: Canvas, o: DashRects, paint: Paint, st: Store) {
+    let p = Paint { style: FILL, dash_on: 0.0, dash_off: 0.0, ..paint }
+    if !o.first.is_empty() { draw_rect_path(mut c, o.first, p, st) }
+    if !o.last.is_empty() { draw_rect_path(mut c, o.last, p, st) }
+    if o.size.x == o.size.y { return draw_squares(mut c, o.at, p, st) }
+    for a in o.at { draw_box(mut c, around(a, o.size), p, st) }
+}
+priv fn draw_squares(mut c: Canvas, at: [Point], p: Paint, st: Store) {
+    let h = p.width / 2.0
+    for a in at {
+        let l = a.x - h
+        let t = a.y - h
+        draw_box(mut c, Rect { l, t, r: l + p.width, b: t + p.width }, p, st)
+    }
+}
+/// Dots as wide as the stroke, round or square by its caps.
+pub fn Canvas.draw_points(mut c: Canvas, at: [Point], paint: Paint, st: Store) {
+    if at.len() == 0 || c.blit.rc.box.is_empty() { return }
+    let p = as_stroke(paint)
+    let round = p.cap == CAP_ROUND
+    let h: f32 = -1.0
+    if !dashes(p) && p.blur <= 0.0 {
+        if p.width == 0.0 { h = 0.5 } else if !round && c.m.is_scale_translate() && fabs(c.m.sx - c.m.sy) <= NEARLY_ZERO { h = p.width * fabs(c.m.sx) / 2.0 }
+    }
+    if h > 0.0 && fits_fixed(c.blit.rc.box.to_rect()) { return draw_dots(mut c, at, h, p, st) }
+    for a in at { if !finite(a.x) || !finite(a.y) { return } }
+    let k = Paint { style: FILL, ..p }
+    if !round { return draw_squares(mut c, at, k, st) }
+    let r = p.width / 2.0
+    let o = Path.new()
+    add_oval_at(mut o, Rect { l: -r, t: -r, r, b: r }, false, 1)
+    for a in at {
+        if dashes(k) {
+            // Dashes do nothing to a filled shape, but its way is another one
+            transform_into(o, Matrix.translate(a.x, a.y), mut c.made)
+            draw_made(mut c, k, st)
+            continue
+        }
+        let m = c.m.concat(Matrix.translate(a.x, a.y))
+        draw_outline(mut c, o, k, m, st)
+    }
+}
+priv fn draw_dots(mut c: Canvas, at: [Point], h: f32, p: Paint, st: Store) {
+    set_ink(mut c.blit, st, p, c.m)
+    let area = c.blit.rc.box
+    let e = area.to_rect()
+    let i: u64 = 0
+    // Skia maps 32 at a time and gives up at the first lot with a hole in it
+    while i < at.len() {
+        let q: [Point; 32] = [ORIGIN; 32]
+        let n = std.num.min(at.len() - i, 32)
+        for k in 0..n { q[k] = at[i + k] }
+        c.m.map_all(mut q[0..n])
+        for k in 0..n { if !finite(q[k].x) || !finite(q[k].y) { return } }
+        for k in 0..n {
+            if p.aa == 0 && h <= 0.5 {
+                let x = std.f32.floor(q[k].x).to_i32()
+                let y = std.f32.floor(q[k].y).to_i32()
+                if x >= area.l && x < area.r && y >= area.t && y < area.b { hard_irect(mut c.blit, mut c.dev, IRect { l: x, t: y, r: x + 1, b: y + 1 }) }
+                continue
+            }
+            let .Some(r) = around(q[k], pt(h, h)).intersect(e) else { continue }
+            let f = to_fixed(r)
+            if p.aa != 0 { soft_xrect(mut c.blit, mut c.dev, f) } else {
+                c.blit.twice = c.blit.soft
+                hard_irect(mut c.blit, mut c.dev, IRect { l: fix_near(f.l), t: fix_near(f.t), r: fix_near(f.r), b: fix_near(f.b) })
+                c.blit.twice = false
+            }
+        }
+        i += n
+    }
+}

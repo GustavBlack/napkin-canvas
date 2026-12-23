@@ -145,6 +145,8 @@ priv struct Slot {
     align: css.TextAlign
     /// Width to cut the content to before the ellipsis; negative for no ellipsis.
     dots: f32
+    /// What stands there is the string of `text-overflow`.
+    own: bool
     /// Starts at the `text-box-edge` if it is the first with something on it.
     trim: bool
 }
@@ -181,6 +183,9 @@ priv fn place_line(p: Prepared, s: css.Styles, mut d: Desk, mut out: Paragraph, 
     for i in trim..cut.to.byte { if p.marks.flags[i.to_u64()] & B_WIDE != 0 { stays = true } }
     let solid = false
     let full = false
+    // A line that runs one way is cut as it is read; one that does not, as it is seen.
+    let mixed = slot.dots >= 0.0 && runs_against(p, cut, base)
+    let most = if mixed { 0.0 - 1.0 } else { slot.dots }
     let k = cut.from.item
     while k <= cut.to.item && k.to_u64() < p.items.len() {
         let it = p.items[k.to_u64()]
@@ -198,12 +203,12 @@ priv fn place_line(p: Prepared, s: css.Styles, mut d: Desk, mut out: Paragraph, 
                         let lead = if g == cut.from.byte { start_fix(p, g) } else { 0.0 }
                         let lw = if e == cut.to.byte || (cut.planned && e == trim) { end_width(p, g, a, e, lead) } else { span_width(p, g, a, e, lead) }
                         if e == cut.to.byte { lw += cut.trim }
-                        if slot.dots >= 0.0 && w + lw > slot.dots {
+                        if most >= 0.0 && w + lw > most {
                             // The ellipsis replaces what does not fit; one character always stays.
                             let c = a
                             for x in a + 1..e {
                                 if p.marks.flags[x.to_u64()] & B_CLUSTER == 0 { continue }
-                                if w + span_width(p, g, a, x, lead) > slot.dots && (solid || c > a) { break }
+                                if w + span_width(p, g, a, x, lead) > most && (solid || c > a) { break }
                                 c = x
                             }
                             if c == a && !solid { c = e }
@@ -255,7 +260,7 @@ priv fn place_line(p: Prepared, s: css.Styles, mut d: Desk, mut out: Paragraph, 
             }
             .Atom => {
                 let a = p.atoms[it.inst.to_u64()]
-                if slot.dots >= 0.0 && w + a.w > slot.dots && solid { full = true }
+                if most >= 0.0 && w + a.w > most && solid { full = true }
                 {
                     let me = d.leaves.len().to_u32()
                     d.leaves.push(Leaf { kind: .Atom, item: k, a: it.start, b: it.end, w: a.w, node: at, level: it.level, gone: full })
@@ -324,10 +329,16 @@ priv fn place_line(p: Prepared, s: css.Styles, mut d: Desk, mut out: Paragraph, 
         d.open.truncate(d.open.len() - 1)
         d.nodes[d.open[d.open.len() - 1].to_u64()].leaves += 1
     }
-    if slot.dots >= 0.0 && !p.ellipsis.is_empty() {
-        let dw = ceil64(p.ellipsis[0].width.to_f64())
-        d.leaves.push(Leaf { kind: .Dots, item: cut.from.item, a: 0, b: 0, w: dw, node: 0, level: base })
-        w += dw
+    if slot.dots >= 0.0 && (slot.own || !p.ellipsis.is_empty()) {
+        if mixed { w = cut_seen(p, mut d, w, slot.dots, f.rtl) }
+        let n = if slot.own { p.ending.len() } else { 1 }
+        for i in 0..n {
+            // From left to right, which in a line to the left is the wrong way round.
+            let k = if f.rtl { n - 1 - i } else { i }
+            let dw = ceil64(if slot.own { p.ending[k].width } else { p.ellipsis[0].width }.to_f64())
+            d.leaves.push(Leaf { kind: .Dots, item: cut.from.item, a: k.to_u32(), b: if slot.own { 1 } else { 0 }, w: dw, node: 0, level: base })
+            w += dw
+        }
         out.clipped = true
         solid = true
     }
@@ -402,6 +413,78 @@ priv fn place_line(p: Prepared, s: css.Styles, mut d: Desk, mut out: Paragraph, 
     }
     out.lines.push(Line { x: left, y: top, w, h: up + down, baseline, runs: first_run, run_count: out.runs.len().to_u32() - first_run })
     top + up + down - slot.y
+}
+
+priv fn extras_width(all: Vec<Extra>) -> f32 {
+    let w: f32 = 0.0
+    for x in all { w += ceil64(x.width.to_f64()) }
+    w
+}
+
+/// Whether something on the line runs against its direction.
+priv fn runs_against(p: Prepared, cut: Cut, base: u8) -> bool {
+    let k = cut.from.item.to_u64()
+    while k <= cut.to.item.to_u64() && k < p.items.len() {
+        if p.items[k].kind is .Text && p.items[k].level & 1 != base { return true }
+        k += 1
+    }
+    false
+}
+
+/// Takes from the end of the line that is seen until the rest is no wider than `room`; one character
+/// stays. Returns the width left.
+priv fn cut_seen(p: Prepared, mut d: Desk, w_: f32, room: f32, rtl: bool) -> f32 {
+    let w = w_
+    order_leaves(mut d, rtl)
+    let left = d.order.len()
+    while w > room && left > 0 {
+        let i = d.order[if rtl { d.order.len() - left } else { left - 1 }].to_u64()
+        left -= 1
+        let l = d.leaves[i]
+        if l.hang || !(l.kind is .Text | .Tab | .Atom | .Hyphen) { continue }
+        // Whether something with a width stays before it.
+        let alone = true
+        for k in 0..left { if d.leaves[d.order[if rtl { d.order.len() - 1 - k } else { k }].to_u64()].w > 0.0 { alone = false } }
+        let keep = room - (w - l.w)
+        if l.kind is .Text && (keep > 0.0 || alone) {
+            let g = p.items[l.item.to_u64()].group
+            // The end of its text is at the end of the line, or its start is.
+            let ahead = (l.level & 1 == 1) == rtl
+            let best = NONE
+            let wide: f32 = 0.0
+            let x = l.a + 1
+            while x < l.b {
+                if p.marks.flags[x.to_u64()] & B_CLUSTER != 0 {
+                    let v = if ahead { span_width(p, g, l.a, x, l.lead) } else { span_width(p, g, x, l.b, 0.0) }
+                    if ahead && (v <= keep || best == NONE && alone) || !ahead && (v <= keep && best == NONE) {
+                        best = x
+                        wide = v
+                    } else if !ahead && alone && best == NONE && next_cluster(p, x) >= l.b {
+                        best = x
+                        wide = v
+                    }
+                }
+                x += 1
+            }
+            if best != NONE {
+                if ahead { d.leaves[i].b = best } else { d.leaves[i].a = best }
+                d.leaves[i].w = wide
+                w += wide - l.w
+                return w
+            }
+            if alone { return w }
+        }
+        if alone { return w }
+        w -= l.w
+        d.leaves[i].gone = true
+        d.leaves[i].w = 0.0
+    }
+    w
+}
+priv fn next_cluster(p: Prepared, x_: u32) -> u32 {
+    let x = x_ + 1
+    while x.to_u64() < p.marks.flags.len() && p.marks.flags[x.to_u64()] & B_CLUSTER == 0 { x += 1 }
+    x
 }
 
 /// Byte from which the line has nothing but spaces that hang or vanish.
@@ -649,7 +732,7 @@ priv fn walk(p: Prepared, s: css.Styles, mut d: Desk, mut out: Paragraph, line: 
                 pen += leaf.w
             }
             .Hyphen => pen = emit_extra(p, mut out, p.hyphens[leaf.a.to_u64()], leaf, line, pen, baseline + node.shift)
-            .Dots => pen = emit_extra(p, mut out, p.ellipsis[0], leaf, line, pen, baseline)
+            .Dots => pen = emit_extra(p, mut out, if leaf.b == 1 { p.ending[leaf.a.to_u64()] } else { p.ellipsis[0] }, leaf, line, pen, baseline)
             .Empty => {}
         }
     }

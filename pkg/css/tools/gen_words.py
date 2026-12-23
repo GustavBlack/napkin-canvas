@@ -45,6 +45,7 @@ text-top text-bottom middle
 disc square decimal decimal-leading-zero lower-roman upper-roman lower-alpha upper-alpha lower-latin upper-latin lower-greek disclosure-open disclosure-closed inside outside
 rtl ltr
 underline overline line-through blink from-font skip-ink all
+ease ease-in ease-out ease-in-out step-start step-end cubic-bezier steps running forwards backwards reverse system additive-symbols negative prefix suffix pad fallback cyclic numeric additive extends
 pixelated crisp-edges -webkit-optimize-contrast optimizespeed optimizequality smooth high-quality
 open-quote close-quote no-open-quote no-close-quote
 currentcolor transparent light dark only
@@ -87,7 +88,7 @@ plaintext isolate-override embed bidi-override
 bounding-box visiblepainted visiblefill visiblestroke painted
 aria-hidden on off each-line hanging inline-start inline-end block-start block-end small-caption alternate alternate-reverse
 last-baseline symbolic visiblestroke box fixed-position weight none-font
-geometricprecision datetime-local antialiased subpixel-antialiased scroll-state anchored block-size min-block-size max-block-size max-inline-size min-inline-size crispedges align clear wrap start text x-start x-end y-start y-end auto-flow border padding content separate ellipsis important infinite bgcolor face cellpadding cellspacing valign hspace vspace nowrap noshade rows cols bordercolor compact marginwidth marginheight frameborder value reversed checkbox radio submit reset range file summary tel email number password date month week time
+geometricprecision datetime-local textfield searchfield menulist menulist-button listbox progress-bar push-button square-button slider-horizontal base-select antialiased subpixel-antialiased scroll-state anchored block-size min-block-size max-block-size max-inline-size min-inline-size crispedges align clear wrap start text x-start x-end y-start y-end auto-flow border padding content separate ellipsis important infinite bgcolor face cellpadding cellspacing valign hspace vspace nowrap noshade rows cols bordercolor compact marginwidth marginheight frameborder value reversed checkbox radio submit reset range file summary tel email number password date month week time
 """.split()
 
 TAGS = """
@@ -102,8 +103,8 @@ font-variant-ligatures! font-variant-caps! font-variant-numeric! font-variant-ea
 text-align! text-align-last! text-indent! text-transform! white-space-collapse! text-wrap-mode! text-wrap-style!
 word-break! overflow-wrap! tab-size! text-shadow! -webkit-text-stroke-width! -webkit-text-stroke-color! -webkit-text-fill-color!
 visibility! list-style-type! list-style-position! list-style-image! border-spacing! border-collapse! quotes!
-caption-side! pointer-events! image-rendering! -webkit-font-smoothing! text-underline-offset! text-decoration-skip-ink!
-display container-type container-name position top right bottom left inset-inline-start inset-inline-end z-index float clear box-sizing
+caption-side! pointer-events! image-rendering! accent-color! -webkit-font-smoothing! text-underline-offset! text-decoration-skip-ink!
+display container-type container-name appearance position top right bottom left inset-inline-start inset-inline-end z-index float clear box-sizing
 width height min-width min-height max-width max-height aspect-ratio
 margin-top margin-right margin-bottom margin-left margin-inline-start margin-inline-end
 padding-top padding-right padding-bottom padding-left padding-inline-start padding-inline-end
@@ -124,6 +125,7 @@ filter backdrop-filter translate rotate scale transform transform-origin clip-pa
 text-decoration-line text-decoration-style text-decoration-color text-decoration-thickness
 object-fit object-position content counter-reset counter-increment counter-set
 -webkit-box-orient -webkit-box-align -webkit-box-pack
+animation-name animation-duration animation-delay animation-iteration-count animation-direction animation-fill-mode animation-play-state animation-timing-function animation-timeline
 fill! fill-opacity! fill-rule! clip-rule! stroke! stroke-width! stroke-opacity! stroke-linecap! stroke-linejoin! stroke-miterlimit! stroke-dasharray! stroke-dashoffset!
 text-anchor! paint-order! marker-start! marker-mid! marker-end! color-interpolation! shape-rendering! color-interpolation-filters!
 stop-color stop-opacity flood-color flood-opacity lighting-color dominant-baseline! baseline-shift vector-effect transform-box mask-type
@@ -135,11 +137,20 @@ all font font-variant margin padding border border-top border-right border-botto
 border-inline border-block border-inline-start border-inline-end border-inline-width border-inline-style border-inline-color border-block-width border-block-style border-block-color
 margin-inline margin-block padding-inline padding-block inset inset-inline inset-block
 overflow container flex flex-flow gap place-items place-content place-self grid grid-template grid-area grid-row grid-column
-background background-position mask mask-position list-style text-decoration outline white-space text-wrap -webkit-text-stroke marker border-image
+background background-position mask mask-position list-style text-decoration outline white-space text-wrap -webkit-text-stroke marker border-image animation
 """.split()
 
 # Other spellings of a longhand or shorthand.
 ALIAS = dict(l.split() for l in """
+-webkit-animation animation
+-webkit-animation-name animation-name
+-webkit-animation-duration animation-duration
+-webkit-animation-delay animation-delay
+-webkit-animation-iteration-count animation-iteration-count
+-webkit-animation-direction animation-direction
+-webkit-animation-fill-mode animation-fill-mode
+-webkit-animation-play-state animation-play-state
+-webkit-animation-timing-function animation-timing-function
 inline-size width
 block-size height
 min-inline-size min-width
@@ -186,6 +197,7 @@ line-clamp -webkit-line-clamp
 -webkit-transform transform
 -webkit-transform-origin transform-origin
 -webkit-box-shadow box-shadow
+-webkit-appearance appearance
 -webkit-box-sizing box-sizing
 -webkit-border-radius border-radius
 -webkit-border-top-left-radius border-top-left-radius
@@ -218,7 +230,7 @@ line-clamp -webkit-line-clamp
 
 # Properties Chrome has that change nothing here: valid in @supports, dropped otherwise.
 IGNORED = """
-accent-color align-tracks alignment-baseline animation animation-composition animation-delay animation-direction animation-duration animation-fill-mode animation-iteration-count animation-name animation-play-state animation-range animation-timeline animation-timing-function app-region appearance -webkit-appearance backface-visibility -webkit-backface-visibility
+align-tracks alignment-baseline animation-composition animation-range app-region backface-visibility -webkit-backface-visibility
 border-image-outset border-image-repeat border-image-slice border-image-source border-image-width break-after break-before break-inside buffered-rendering caret-color caret-shape clip color-interpolation color-rendering column-count column-fill column-rule column-rule-color column-rule-style column-rule-width column-span column-width columns
 contain-intrinsic-block-size contain-intrinsic-height contain-intrinsic-inline-size contain-intrinsic-size contain-intrinsic-width content-visibility corner-shape cursor empty-cells field-sizing font-palette font-size-adjust font-synthesis font-synthesis-weight font-synthesis-style font-synthesis-small-caps font-variant-emoji forced-color-adjust
 hanging-punctuation hyphenate-character hyphenate-limit-chars hyphens image-orientation initial-letter interactivity interpolate-size line-break mask-border mask-type math-depth math-shift math-style object-view-box offset offset-anchor offset-distance offset-path offset-position offset-rotate orphans

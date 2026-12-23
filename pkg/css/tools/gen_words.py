@@ -136,7 +136,7 @@ unicode-bidi text-box-trim box-decoration-break initial-letter
 object-fit object-position
 border-image-source border-image-slice border-image-width border-image-outset border-image-repeat
 corner-top-left-shape corner-top-right-shape corner-bottom-right-shape corner-bottom-left-shape
-perspective perspective-origin backface-visibility transform-style clip object-view-box resize overflow-clip-margin
+perspective perspective-origin backface-visibility transform-style clip object-view-box resize field-sizing overflow-clip-margin
 offset-path offset-distance offset-rotate offset-anchor offset-position
 shape-outside shape-margin shape-image-threshold anchor-name anchor-scope position-anchor position-area margin-trim
 column-count column-width column-fill column-span
@@ -273,7 +273,7 @@ font-width font-stretch
 IGNORED = """
 align-tracks alignment-baseline animation-composition animation-range app-region buffered-rendering caret-color
 caret-shape color-interpolation color-rendering
-cursor empty-cells field-sizing font-palette font-size-adjust font-synthesis font-synthesis-weight
+cursor empty-cells font-palette font-size-adjust font-synthesis font-synthesis-weight
 font-synthesis-style font-synthesis-small-caps font-variant-emoji forced-color-adjust hanging-punctuation hyphenate-character
 hyphens interactivity interpolate-size line-break mask-border mask-type math-depth math-shift math-style overflow-anchor
 overscroll-behavior overscroll-behavior-x overscroll-behavior-y page

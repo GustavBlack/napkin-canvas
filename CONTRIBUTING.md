@@ -4,47 +4,48 @@ Thanks for looking. Bug reports, rendering mismatches and pull requests are all 
 
 ## Build and test
 
-You need Rust 1.96 or newer. The native app builds on macOS (Apple Silicon); every headless
-command also builds on Linux.
+You need [Blood](https://blood-lang.org), in the version `workspace.blood` names, and a C++ compiler
+(the Xcode command line tools, or `clang` with the fontconfig and freetype headers on Linux). The
+native app builds on macOS (Apple Silicon); every headless command also builds on Linux.
 
 ```bash
-cargo fmt --check && cargo check --workspace && cargo test --workspace
-```
+curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+sh install.sh --version 0.0.19
+export PATH="$HOME/.blood/bin:$PATH"
 
-The first build downloads or compiles Skia and takes a few minutes.
-
-On Linux, build without the app:
-
-```bash
-cargo build -p canvas-cli --no-default-features
+blood pkg fetch                 # the packages of the standard distribution
+pkg/sk/native/build.sh          # downloads Skia and HarfBuzz, and compiles the wrapper
+blood check && scripts/test.sh
+scripts/build.sh                # target/release/napkin
 ```
 
 Smoke-test the headless path before opening a pull request:
 
 ```bash
-cargo run -p canvas-cli -- shot examples/demo-deck/01-cover.html -o /tmp/cover.png
-cargo run -p canvas-cli -- pdf examples/demo-deck -o /tmp/demo-deck.pdf
-cargo run -p canvas-cli -- inspect examples/demo-deck/02-overview.html
+target/release/napkin shot examples/demo-deck/01-cover.html -o /tmp/cover.png
+target/release/napkin pdf examples/demo-deck -o /tmp/demo-deck.pdf
+target/release/napkin inspect examples/demo-deck/02-overview.html
 ```
 
 ## Two rules that reviews enforce
 
-1. **Crate boundaries stay strict.** `canvas-model` has no GUI, Skia or Blitz dependency.
-   [ARCHITECTURE.md](ARCHITECTURE.md) lists what each crate owns.
+1. **Package boundaries stay strict.** `model` has no drawing, engine or foreign code in it.
+   [ARCHITECTURE.md](ARCHITECTURE.md) lists what each package owns.
 2. **Write-back stays lossless.** Editing an element's text or inline style must change only
-   those bytes. A patch that reformats unrelated HTML is a bug, and the `canvas-html` tests
-   check for one-line diffs.
+   those bytes. A patch that reformats unrelated HTML is a bug, and the `src` tests check for
+   one-line diffs.
 
 ## Reporting a rendering bug
 
-Artboards are laid out by [Blitz](https://github.com/DioxusLabs/blitz), not by a browser, so
-some CSS renders differently or not at all. A useful report has:
+Artboards are laid out by an engine of our own (`pkg/dom`, `css`, `txt`, `layout`, `vg`, `paint`), and
+the aim is what Chrome draws. A useful report has:
 
 - the smallest `.html` file that shows the problem,
 - the output of `napkin shot FILE -o out.png`,
-- what a browser draws for the same file.
+- what Chrome draws for the same file (`tools/chrome_ref.py FILE --png chrome.png`).
 
-If the cause is in Blitz, Stylo, Taffy or Parley, we will help you take it upstream.
+A fix in the engine should name the rule in the specification it follows. `tools/wpt.py` runs the
+reference tests of Web Platform Tests, and a change should not lower its totals.
 
 ## Pull requests
 

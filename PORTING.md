@@ -12,8 +12,9 @@ This branch (`blood-rewrite`) replaces the Rust workspace in `crates/` with Bloo
 | `sk` | `skia-safe`: C ABI over the prebuilt Skia m157 libraries (`pkg/sk/native`) | - |
 | `dom` | `html5ever` / `blitz-html`: HTML parser and node tree | - |
 | `css` | `stylo` / `cssparser`: parser, selectors, cascade, computed values | `dom` |
-| `layout` | `taffy` + `parley`: block, inline, flex, grid, positioned layout, text shaping | `dom`, `css`, `sk` |
-| `vg` | `usvg`: SVG painting | `dom`, `css`, `sk` |
+| `txt` | `parley`, `fontique`: font matching, shaping, bidi, line breaking, inline boxes | `css`, `sk` |
+| `layout` | `taffy`, `blitz-dom` layout: boxes, block, float, inline, flex, grid, table, positioned | `dom`, `css`, `txt` |
+| `vg` | `usvg`: SVG painting | `dom`, `css`, `sk`, `txt` |
 | `paint` | `blitz-paint`: boxes to a Skia canvas | `layout`, `vg`, ... |
 | `doc` | `canvas-html`: `document`, `hit_test`, `diagnostics`, `net`, `fonts` | engine, `src`, `model` |
 | `render` | `canvas-render` | `doc`, `sk`, `model` |
@@ -40,14 +41,19 @@ This branch (`blood-rewrite`) replaces the Rust workspace in `crates/` with Bloo
    the running Napkin Canvas app. Never run `cargo build`/`cargo test` (the disk is nearly full). The
    reference binary is `/Users/rassulw/canvas-rs/target/release/napkin`; run it with a scratch `HOME`
    and `NAPKIN_HOME`, on copies of files. Do not write anywhere else under `/Users/rassulw/canvas-rs`.
-6. **Comments are rare** and say why, never what. No history, no "ported from".
+6. **The disk is nearly full.** Check `df -h /System/Volumes/Data` now and then; under 1 GB free, stop
+   and report. Keep scratch files in your worktree's `.scratch/` (ignored by git) and delete them. Never
+   delete anything you did not make.
+7. **Comments are rare** and say why, never what. No history, no "ported from".
 
 ## The engine
 
 `dom.parse` → `css` computes `css.Styles` → `txt` lays out inline content → `layout` makes
 `layout.Layout` → `paint` (with `vg` for SVG) draws on an `sk.Canvas`. The types they share are in
-`pkg/{css,txt,layout,vg}/types.blood`: that is the contract. Adding a field with a default is fine
-(say so in your report); renaming or reshaping one is not, because others are coding against it.
+`pkg/{css,txt,layout,vg}/types.blood` and the functions they call in `api.blood` (`paint/paint.blood`):
+that is the contract. Adding a field with a default is fine (say so in your report); renaming or
+reshaping one is not, because others are coding against it. If the contract is wrong, say how in your
+report and do the closest thing that works.
 
 - **What is right:** the CSS and HTML specifications, as Chromium draws them. The Rust binary is the
   first reference because it is at hand, but it stands on Blitz, which has gaps (no `position:

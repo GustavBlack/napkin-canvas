@@ -14,4 +14,5 @@ if [ ! -s "$lib" ] || [ pkg/sk/native/nk_skia.cpp -nt "$lib" ]; then
 	pkg/sk/native/build.sh
 fi
 mkdir -p target/release
+[ -d .blood/pkgs ] || blood pkg fetch
 blood build --release pkg/napkin -o target/release/napkin

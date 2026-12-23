@@ -61,7 +61,9 @@ report and do the closest thing that works.
   differ, follow the specification and note it.
 - **How to compare:** `napkin shot page.html -o out.png` for pixels and `napkin inspect page.html`
   for the box of every element, from the reference binary. Within 0.5 px per box is the aim.
-  Chromium, when you need it: `npx playwright` may be installed; do not download browsers.
+- **Chrome is the judge:** `tools/chrome_ref.py page.html -W 1920 -H 1080 --png a.png --boxes a.json`
+  gives its pixels and the border box of every element (a throwaway profile, about 5 s a run; one at a
+  time, memory is short too).
 - **Sources to read:** the crates the Rust version uses are in
   `~/.cargo/registry/src/index.crates.io-*/` (`taffy-0.16.1`, `parley-0.14.0`, `parley_engine-0.14.0`,
   `fontique-0.14.0`, `blitz-dom-0.3.0-beta.7`, `blitz-paint-0.3.0-beta.7`, `usvg-0.51.0`,

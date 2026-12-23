@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""Reference rendering of a page by Chrome: a PNG and the border box of every element.
+
+    tools/chrome_ref.py page.html -W 1920 -H 1080 --png out.png --boxes out.json
+
+Boxes are [{path, tag, id, class, x, y, w, h}] in document order; path is the child index of each
+ancestor from <html>. Runs headless with a throwaway profile."""
+import argparse, html, json, os, pathlib, re, shutil, subprocess, tempfile
+
+CHROME = os.environ.get("CHROME", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+SCRIPT = """<script id="__ref">addEventListener('load',async()=>{await document.fonts.ready;
+const out=[];const walk=(e,p)=>{if(e.id==='__ref'||e.id==='__out')return;const r=e.getBoundingClientRect();
+out.push({path:p,tag:e.localName,id:e.id,class:e.getAttribute('class')||'',x:r.x,y:r.y,w:r.width,h:r.height});
+[...e.children].forEach((c,i)=>walk(c,p+'/'+i))};walk(document.documentElement,'0');
+const s=document.createElement('script');s.type='application/json';s.id='__out';s.textContent=JSON.stringify(out);
+document.documentElement.append(s)})</script>"""
+
+
+def main():
+    a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    a.add_argument("page")
+    a.add_argument("-W", type=int, default=1920)
+    a.add_argument("-H", type=int, default=1080)
+    a.add_argument("--png")
+    a.add_argument("--boxes")
+    o = a.parse_args()
+    page = pathlib.Path(o.page).resolve()
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="chrome-ref-"))
+    base = [CHROME, "--headless=new", "--disable-gpu", "--no-first-run", "--hide-scrollbars",
+            "--allow-file-access-from-files", "--force-device-scale-factor=1", "--force-color-profile=srgb",
+            f"--user-data-dir={tmp}/profile", f"--window-size={o.W},{o.H}", "--virtual-time-budget=3000"]
+    try:
+        if o.png:
+            subprocess.run(base + [f"--screenshot={pathlib.Path(o.png).resolve()}", page.as_uri()],
+                           check=True, capture_output=True, timeout=90)
+        if o.boxes:
+            src = page.read_text(encoding="utf-8")
+            head = f'<base href="{html.escape(page.as_uri())}">'
+            m = re.search(r"<head[^>]*>", src, re.I)
+            src = src[: m.end()] + head + src[m.end():] if m else head + src
+            copy = tmp / "page.html"
+            copy.write_text(src + SCRIPT, encoding="utf-8")
+            r = subprocess.run(base + ["--dump-dom", copy.as_uri()], check=True, capture_output=True, text=True, timeout=90)
+            m = re.search(r'<script type="application/json" id="__out">(.*?)</script>', r.stdout, re.S)
+            boxes = [b for b in json.loads(m.group(1)) if not (b["tag"] == "base")]
+            pathlib.Path(o.boxes).write_text(json.dumps(boxes, indent=0))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

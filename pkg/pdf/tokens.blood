@@ -1,0 +1,363 @@
+/// Reading PDF syntax in place: every function takes the bytes and an offset and answers offsets.
+namespace pdf
+
+/// Whether `needle` stands at `i`. `false` past the end.
+@inline
+priv fn at(b: [u8], i: u64, needle: [u8]) -> bool {
+    i <= b.len() && needle.len() <= b.len() - i && b[i..i + needle.len()].eq(needle)
+}
+
+/// Whether the byte at `i` is `c`. `false` past the end.
+@inline
+priv fn byte_is(b: [u8], i: u64, c: u8) -> bool { i < b.len() && b[i] == c }
+
+@inline
+priv fn is_pdf_ws(b: u8) -> bool {
+    b == ' ' || b == '\n' || b == '\r' || b == '\t' || b == 0 || b == 12
+}
+
+@inline
+priv fn is_pdf_delim(b: u8) -> bool {
+    match b {
+        '(' | ')' | '<' | '>' | '[' | ']' | '{' | '}' | '/' | '%' => true,
+        _ => false,
+    }
+}
+
+@inline
+priv fn is_pdf_boundary(b: u8) -> bool { is_pdf_ws(b) || is_pdf_delim(b) }
+
+@inline
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Whether whatever ends at `i` may end there: at the end of `b` or before a boundary byte.
+@inline
+priv fn ends_token(b: [u8], i: u64) -> bool { i >= b.len() || is_pdf_boundary(b[i]) }
+
+@inline
+priv fn skip_pdf_ws(bytes: [u8], i: u64) -> u64 {
+    let j = i
+    while j < bytes.len() && is_pdf_ws(bytes[j]) { j += 1 }
+    j
+}
+
+/// The end of the run of regular characters that starts at `i`.
+@inline
+priv fn word_end(bytes: [u8], i: u64) -> u64 {
+    let j = i
+    while j < bytes.len() && !is_pdf_boundary(bytes[j]) { j += 1 }
+    j
+}
+
+/// Skips a PDF comment (`%...`), literal string (`(...)` with nested parens and escapes),
+/// hex string (`<...>`), or `/Name` starting at `i`. Returns the index immediately after the
+/// token, or `.None` if `bytes[i]` does not start one (note `<<` returns `.None`).
+priv fn skip_pdf_opaque(bytes: [u8], i: u64) -> Option<u64> {
+    let n = bytes.len()
+    if i >= n { return .None }
+    match bytes[i] {
+        '/' => .Some(word_end(bytes, i + 1)),
+        '<' => {
+            if byte_is(bytes, i + 1, '<') { return .None }
+            let end = bytes.find_byte(i + 1, n, '>')
+            .Some(if end < n { end + 1 } else { n })
+        },
+        '(' => {
+            let j = i + 1
+            let depth: u64 = 1
+            while j < n && depth > 0 {
+                let c = bytes[j]
+                if c == '\\' {
+                    j = if j + 2 < n { j + 2 } else { n }
+                    continue
+                }
+                if c == '(' { depth += 1 } else if c == ')' { depth -= 1 }
+                j += 1
+            }
+            .Some(j)
+        },
+        '%' => .Some(bytes.find_byte2(i + 1, n, '\n', '\r')),
+        _ => .None,
+    }
+}
+
+/// Reads an unsigned ASCII integer starting at `i`, returning `(value, next_index)`. `.None`
+/// without a digit there, or when the number does not fit.
+priv fn parse_ascii_usize(bytes: [u8], i: u64) -> Option<(u64, u64)> {
+    let j = i
+    let value: u64 = 0
+    while j < bytes.len() && is_digit(bytes[j]) {
+        let d = (bytes[j] - '0').to_u64()
+        if value > (std.u64.MAX - d) / 10 { return .None }
+        value = value * 10 + d
+        j += 1
+    }
+    if j == i { return .None }
+    .Some((value, j))
+}
+
+/// Parses an indirect object reference `<id> 0 R` starting at `i`, returning `(id, next_index)`.
+priv fn parse_indirect_ref(bytes: [u8], i: u64) -> Option<(u64, u64)> {
+    let (id, id_end) = parse_ascii_usize(bytes, i)?
+    if id_end >= bytes.len() || !is_pdf_ws(bytes[id_end]) { return .None }
+    let end = generation_and_r(bytes, id_end)?
+    .Some((id, end))
+}
+
+/// The index after the ` 0 R` that starts with the whitespace at `i`.
+priv fn generation_and_r(bytes: [u8], i: u64) -> Option<u64> {
+    let g = skip_pdf_ws(bytes, i)
+    if !byte_is(bytes, g, '0') || g + 1 >= bytes.len() || !is_pdf_ws(bytes[g + 1]) { return .None }
+    let r = skip_pdf_ws(bytes, g + 1)
+    if byte_is(bytes, r, 'R') && ends_token(bytes, r + 1) { .Some(r + 1) } else { .None }
+}
+
+/// Parses a PDF numeric token (integer or fixed-point real, rejecting exponent notation and
+/// `NaN`/`inf`) starting at `i`, returning `(value, next_index)`.
+priv fn parse_pdf_f64(bytes: [u8], i: u64) -> Option<(f64, u64)> {
+    let j = i
+    let digits: u64 = 0
+    let dots: u64 = 0
+    while j < bytes.len() {
+        let c = bytes[j]
+        if is_digit(c) {
+            digits += 1
+        } else if c == '.' && dots == 0 {
+            dots += 1
+        } else if !((c == '+' || c == '-') && j == i) {
+            break
+        }
+        j += 1
+    }
+    if digits == 0 || !ends_token(bytes, j) { return .None }
+    let value = parse_f64(bytes[i..j])?
+    .Some((value, j))
+}
+
+/// The finite number written in all of `text`.
+priv fn parse_f64(text: [u8]) -> Option<f64> {
+    let v = (try std.num.parse_f64_bytes(text)).ok()?
+    if v.is_finite() { .Some(v) } else { .None }
+}
+
+/// `v` with at most `decimals` places, no trailing zeros and never scientific notation.
+priv fn push_pdf_number(mut out: std.bytes.Bytes, v: f64, decimals: u8) {
+    let s: str = ""
+    s.push_f64_ties_even(v, decimals)
+    let text: [u8] = s
+    let end = text.len()
+    while end > 0 && text[end - 1] == '0' { end -= 1 }
+    while end > 0 && text[end - 1] == '.' { end -= 1 }
+    if end == 0 || text[..end].eq(b"-0") || text[..end].eq(b"-") { out.push_byte('0') } else { out.push_bytes(text[..end]) }
+}
+
+/// Formats a finite `f64` as a PDF 32000-1 §7.3.3 real/integer (never scientific notation).
+priv fn format_pdf_f64(v: f64) -> str {
+    let out = std.bytes.Bytes.new()
+    push_pdf_number(mut out, v, 15)
+    out.to_str() ?? ""
+}
+
+/// Parses a direct `/Length <N>` entry at dictionary nesting depth 1, returning the parsed length
+/// and the exact byte range of the `<N>` digits within `dict_region`.
+/// Returns `.None` if `/Length` is absent or is an indirect reference (`<N> <G> R`).
+priv fn find_direct_stream_length(dict_region: [u8]) -> Option<(u64, u64, u64)> {
+    let i: u64 = 0
+    let depth: u64 = 0
+    let found: Option<(u64, u64, u64)> = .None
+    while i < dict_region.len() {
+        if skip_pdf_opaque(dict_region, i) is .Some(next) {
+            if depth == 1 && dict_region[i..next].eq(b"/Length") {
+                let start = skip_pdf_ws(dict_region, next)
+                let (len, end) = parse_ascii_usize(dict_region, start)?
+                if !ends_token(dict_region, end) { return .None }
+                if parse_indirect_ref(dict_region, start).is_some() { return .None }
+                found = .Some((len, start, end))
+                i = end
+                continue
+            }
+            i = next
+        } else if at(dict_region, i, b"<<") {
+            depth += 1
+            i += 2
+        } else if at(dict_region, i, b">>") {
+            if depth == 0 { return .None }
+            depth -= 1
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    found
+}
+
+/// Where the parts of an indirect object lie, as offsets into its bytes.
+@derive(Copy, Eq)
+priv struct StreamSpan {
+    /// The dictionary, trimmed.
+    pub dict_from: u64
+    pub dict_to: u64
+    /// The stream's payload.
+    pub from: u64
+    pub to: u64
+}
+
+/// What [[pdf.locate_object_stream]] found.
+@derive(Copy, Eq)
+priv enum Located {
+    /// The object holds no stream.
+    Plain
+    Stream(StreamSpan)
+    /// A malformed stream, or one with an indirect `/Length`.
+    Malformed
+}
+
+/// Splits a live indirect object body (starting after `<id> 0 obj`) to locate its stream. All
+/// offsets are relative to `raw`.
+priv fn locate_object_stream(raw: [u8], body_start: u64) -> Located {
+    let i = body_start
+    let depth: u64 = 0
+    while i < raw.len() {
+        if skip_pdf_opaque(raw, i) is .Some(next) {
+            i = next
+            continue
+        }
+        let c = raw[i]
+        if c == '<' {
+            // Anything but `<<` is a hex string, skipped above.
+            depth += 1
+            i += 2
+            continue
+        }
+        if c == '>' && byte_is(raw, i + 1, '>') {
+            if depth == 0 { return .Malformed }
+            depth -= 1
+            i += 2
+            continue
+        }
+        if depth == 0 && c == 's' && at(raw, i, b"stream") && (i == body_start || is_pdf_boundary(raw[i - 1])) {
+            let after = i + 6
+            let from = if at(raw, after, b"\r\n") { after + 2 } else if byte_is(raw, after, '\n') { after + 1 } else { 0u64 }
+            if from == 0 {
+                i += 1
+                continue
+            }
+            let .Some((len, _, _)) = find_direct_stream_length(raw[body_start..i]) else { return .Malformed }
+            if len > raw.len() - from { return .Malformed }
+            let to = from + len
+            let end = to
+            if at(raw, end, b"\r\n") { end += 2 } else if byte_is(raw, end, '\n') || byte_is(raw, end, '\r') { end += 1 }
+            if !at(raw, end, b"endstream") || !ends_token(raw, end + 9) { return .Malformed }
+            let (dict_from, dict_to) = trimmed(raw, body_start, i)
+            return .Stream(StreamSpan { dict_from, dict_to, from, to })
+        }
+        i += 1
+    }
+    .Plain
+}
+
+/// Whitespace as `trim_ascii` counts it: the PDF set without NUL.
+@inline
+priv fn is_ascii_ws(b: u8) -> bool { b == ' ' || b == '\n' || b == '\r' || b == '\t' || b == 12 }
+
+/// `from..to` without the ASCII whitespace at its ends.
+priv fn trimmed(b: [u8], from: u64, to: u64) -> (u64, u64) {
+    let (f, t) = (from, to)
+    while f < t && is_ascii_ws(b[f]) { f += 1 }
+    while t > f && is_ascii_ws(b[t - 1]) { t -= 1 }
+    (f, t)
+}
+
+priv fn trim(b: [u8]) -> [u8] from { b } {
+    let (f, t) = trimmed(b, 0, b.len())
+    b[f..t]
+}
+
+/// Copies `bytes` into `out`, rewriting `<old> 0 R` indirect references to `<new> 0 R` when
+/// `remap` holds a new number for `old`, while leaving comments, literal strings, hex strings, and
+/// `/Name` tokens untouched.
+priv fn rewrite_pdf_refs(bytes: [u8], remap: Remap, mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    let copy_from: u64 = 0
+    while i < bytes.len() {
+        if skip_pdf_opaque(bytes, i) is .Some(next) {
+            i = next
+            continue
+        }
+        let c = bytes[i]
+        if c == '<' {
+            i += 2
+            continue
+        }
+        if !is_digit(c) || (i > 0 && !is_pdf_boundary(bytes[i - 1])) {
+            i += 1
+            continue
+        }
+        let .Some((id, id_end)) = parse_ascii_usize(bytes, i) else {
+            i += 1
+            continue
+        }
+        if id_end < bytes.len() && is_pdf_ws(bytes[id_end]) && remap.get(id) is .Some(canon) {
+            if generation_and_r(bytes, id_end) is .Some(end) {
+                out.push_bytes(bytes[copy_from..i])
+                out.push_u64(canon)
+                out.push_str(" 0 R")
+                i = end
+                copy_from = end
+                continue
+            }
+        }
+        i = id_end
+    }
+    out.push_bytes(bytes[copy_from..])
+}
+
+/// Every object number `bytes` refers to, in the order met, repeats included.
+priv fn collect_refs(bytes: [u8], mut out: Vec<u64>) {
+    let i: u64 = 0
+    while i < bytes.len() {
+        if skip_pdf_opaque(bytes, i) is .Some(next) {
+            i = next
+            continue
+        }
+        let c = bytes[i]
+        if c == '<' {
+            i += 2
+        } else if is_digit(c) && (i == 0 || is_pdf_boundary(bytes[i - 1])) {
+            if parse_indirect_ref(bytes, i) is .Some((id, end)) {
+                out.push(id)
+                i = end
+            } else {
+                while i < bytes.len() && is_digit(bytes[i]) { i += 1 }
+            }
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// New object numbers for old ones.
+@derive(std.Default)
+pub struct Remap {
+    /// Indexed by the old number; 0, never a live object, stands for "unchanged".
+    priv to: Vec<u64>
+    priv used: u64
+}
+
+pub fn Remap.new(count: u64) -> Remap { Remap { to: Vec.filled(count, 0u64), used: 0 } }
+
+pub fn Remap.is_empty(r: Remap) -> bool { r.used == 0 }
+
+@inline
+pub fn Remap.get(r: Remap, id: u64) -> Option<u64> {
+    if id < r.to.len() && r.to[id] != 0 { .Some(r.to[id]) } else { .None }
+}
+
+@inline
+pub fn Remap.contains(r: Remap, id: u64) -> bool { r.get(id).is_some() }
+
+/// `old` must be below the count the map was made with, and `new` a live object's number.
+pub fn Remap.insert(mut r: Remap, old: u64, new: u64) {
+    if r.to[old] == 0 { r.used += 1 }
+    r.to[old] = new
+}

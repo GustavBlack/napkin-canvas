@@ -1,0 +1,358 @@
+/// Walks the elements: structure, transforms, and the effects that apply to an element as a whole.
+namespace vg
+
+priv fn draws(tag: str) -> bool {
+    match tag {
+        "g" | "a" | "svg" | "use" | "switch" | "image" | "text" => true
+        _ => is_shape(tag)
+    }
+}
+
+/// `overflow` other than `visible`.
+priv fn clips(st: css.Style) -> bool { st.overflow_x != .Visible || st.overflow_y != .Visible }
+
+priv fn children(c: sk.Canvas, x: Cx, id: u32, up: css.SvgStyle, e: Env, mut f: txt.Fonts) needs { sk.Lib } {
+    let k = first_child(x, id)
+    while k != dom.NONE {
+        node(c, x, k, up, e, mut f)
+        k = next_of(x, k)
+    }
+}
+
+priv fn node(c: sk.Canvas, x: Cx, id: u32, up: css.SvgStyle, e: Env, mut f: txt.Fonts) needs { sk.Lib } {
+    if !is_svg(x, id) || !draws(tag_of(x, id)) || style_of(x, id).outside is .None { return }
+    if e.used {
+        let env = e
+        let st = inherit(x, id, up, mut env)
+        element(c, x, id, st, env, mut f)
+    } else {
+        element(c, x, id, svg_style_of(x, id), e, mut f)
+    }
+}
+
+priv fn is_hidden(x: Cx, id: u32, e: Env) -> bool { if e.used { e.hidden } else { style_of(x, id).text.visibility != .Visible } }
+
+priv fn element(c: sk.Canvas, x: Cx, id: u32, st: css.SvgStyle, e: Env, mut f: txt.Fonts) needs { sk.Lib } {
+    let box_style = style_of(x, id)
+    let env = e
+    let n = c.save()
+    defer c.restore_to(n)
+    let mark = sk.pool_begin()
+    defer sk.pool_end(mark)
+    if !box_style.transforms.is_empty() {
+        let m = transform_of(x, id, box_style, e, mut f)
+        if !invertible(m) { return }
+        c.concat(m)
+        env.m = mul(e.m, m)
+    }
+    let blend = blend_mode(box_style.blend)
+    let opacity = std.f32.clamp(box_style.opacity, 0.0, 1.0)
+    if opacity <= 0.0 { return }
+    let filtered = !box_style.filters.is_empty()
+    let masked = if st.mask.is_empty() { dom.NONE } else { mask_node(x, st.mask) }
+    let clipped = !st.clip_path.is_empty() || !(box_style.clip_path is .None)
+    if !filtered && masked == dom.NONE && !clipped && blend == sk.SRC_OVER && !box_style.isolate {
+        if opacity >= 1.0 {
+            content(c, x, id, st, 1.0, env, mut f)
+            return
+        }
+        if one_paint(x, id, st) {
+            content(c, x, id, st, opacity, env, mut f)
+            return
+        }
+        layer(c, x, id, st, sk.Paint.alpha(opacity), env)
+        content(c, x, id, st, 1.0, env, mut f)
+        c.restore()
+        return
+    }
+
+    let box = if filtered || masked != dom.NONE || clipped { bounds(x, id, env, mut f) } else { Option<sk.Rect>.None }
+    if clipped {
+        if clip_of(x, st, box_style, box, env, mut f) is .Some(p) { c.clip_path(p) }
+    }
+    let filter = sk.NO_FILTER
+    if filtered {
+        match filters_of(x, box_style.filters, box, env, mut f) {
+            .Some(g) => { filter = g }
+            // A filter with an empty region shows nothing.
+            .None => { return }
+        }
+    }
+    let grouped = blend != sk.SRC_OVER || opacity < 1.0 || masked != dom.NONE || box_style.isolate
+    if grouped { c.save_layer(sk.Paint { blend, ..sk.Paint.alpha(opacity) }) }
+    if !filter.is_none() { c.save_layer(sk.Paint { filter, ..sk.Paint.alpha(1.0) }) }
+    content(c, x, id, st, 1.0, env, mut f)
+    if !filter.is_none() { c.restore() }
+    if masked != dom.NONE { apply_mask(c, x, masked, box, env, mut f) }
+    if grouped { c.restore() }
+}
+
+/// Opens an opacity layer, no larger than a simple shape needs.
+priv fn layer(c: sk.Canvas, x: Cx, id: u32, st: css.SvgStyle, p: sk.Paint, e: Env) needs { sk.Lib } {
+    let plain = is_shape(tag_of(x, id)) && st.marker_start.is_empty() && st.marker_mid.is_empty() && st.marker_end.is_empty() && !st.non_scaling_stroke
+    if plain && geo_bounds(geo_of(x, id, e)) is .Some(r) {
+        let w = if st.stroke is .None { 1.0 } else { (resolve_len(x, st.stroke_width, .Diag, e) ?? 1.0) * std.f32.max(2.0, st.stroke_miter) + 1.0 }
+        c.save_layer_in(r.x - w, r.y - w, r.w + 2.0 * w, r.h + 2.0 * w, p, sk.NO_FILTER)
+    } else {
+        c.save_layer(p)
+    }
+}
+
+/// The element puts down one coat of paint, so its opacity can go into the paint.
+priv fn one_paint(x: Cx, id: u32, st: css.SvgStyle) -> bool {
+    let tag = tag_of(x, id)
+    if tag == "image" { return true }
+    if !is_shape(tag) { return false }
+    if !st.marker_start.is_empty() || !st.marker_mid.is_empty() || !st.marker_end.is_empty() { return false }
+    st.fill is .None || st.stroke is .None
+}
+
+priv fn content(c: sk.Canvas, x: Cx, id: u32, st: css.SvgStyle, alpha: f32, e: Env, mut f: txt.Fonts) needs { sk.Lib } {
+    match tag_of(x, id) {
+        "g" | "a" => children(c, x, id, st, e, mut f)
+        "svg" => viewport(c, x, id, st, geometry(x, id, "width", .X, e), geometry(x, id, "height", .Y, e), e, mut f)
+        "use" => use_element(c, x, id, st, e, mut f)
+        "switch" => {
+            let k = chosen(x, id)
+            if k != dom.NONE { node(c, x, k, st, e, mut f) }
+        }
+        "image" => if !is_hidden(x, id, e) { image(c, x, id, alpha, e, mut f) }
+        "text" => text(c, x, id, st, e, mut f)
+        _ => if !is_hidden(x, id, e) { shape(c, x, id, st, alpha, e, mut f) }
+    }
+}
+
+/// The child a `<switch>` shows. `<foreignObject>` is passed over in favour of what follows it.
+priv fn chosen(x: Cx, id: u32) -> u32 {
+    let k = first_child(x, id)
+    while k != dom.NONE {
+        if is_svg(x, k) && draws(tag_of(x, k)) && attr(x, k, "requiredExtensions").is_none() {
+            let .Some(langs) = attr(x, k, "systemLanguage") else { return k }
+            let list: str = langs.to_owned()
+            for l in list.split(",") {
+                let w: view str = l.trim_view()
+                if w == "en" || w.starts_with("en-") { return k }
+            }
+        }
+        k = next_of(x, k)
+    }
+    dom.NONE
+}
+
+/// A nested `<svg>` or a `<symbol>`; `w` and `h` are its size when given.
+priv fn viewport(c: sk.Canvas, x: Cx, id: u32, st: css.SvgStyle, w: Option<f32>, h: Option<f32>, e: Env, mut f: txt.Fonts) needs { sk.Lib } {
+    let left: f32 = 0.0
+    let top: f32 = 0.0
+    if tag_of(x, id) == "svg" {
+        left = geometry(x, id, "x", .X, e) ?? 0.0
+        top = geometry(x, id, "y", .Y, e) ?? 0.0
+    }
+    let wide = w ?? e.vw
+    let high = h ?? e.vh
+    if !(wide > 0.0) || !(high > 0.0) { return }
+    if clips(style_of(x, id)) { c.clip_rect(left, top, wide, high) }
+    let env = Env { vw: wide, vh: high, svg: id, ..e }
+    let m = move_by(left, top)
+    if view_box(word(x, id, "viewBox")) is .Some(v) {
+        if v.w <= 0.0 || v.h <= 0.0 { return }
+        m = fit(v, aspect(word(x, id, "preserveAspectRatio")), left, top, wide, high)
+        env.vw = v.w
+        env.vh = v.h
+    }
+    c.concat(m)
+    env.m = mul(e.m, m)
+    children(c, x, id, st, env, mut f)
+}
+
+/// What a `<use>` shows, or `NONE`.
+priv fn used_node(x: Cx, id: u32, e: Env) -> u32 {
+    if e.depth >= MAX_DEPTH { return dom.NONE }
+    let at = find_href(x, id)
+    if at == dom.NONE || !is_svg(x, at) { return dom.NONE }
+    let up = id
+    while up != dom.NONE {
+        if up == at { return dom.NONE }
+        up = parent_of(x, up)
+    }
+    if tag_of(x, at) == "symbol" || draws(tag_of(x, at)) { at } else { dom.NONE }
+}
+
+/// The environment inside the copy.
+priv fn use_env(x: Cx, id: u32, at: u32, e: Env) -> Env {
+    let own = style_of(x, id).text
+    Env {
+        depth: e.depth + 1,
+        used: true,
+        color: if e.used { e.color } else { own.color },
+        hidden: if e.used { e.hidden } else { own.visibility != .Visible },
+        use_node: if e.used { e.use_node } else { id },
+        use_edge: if e.used { e.use_edge } else { parent_of(x, at) },
+        ..e
+    }
+}
+
+priv fn use_element(c: sk.Canvas, x: Cx, id: u32, st: css.SvgStyle, e: Env, mut f: txt.Fonts) needs { sk.Lib } {
+    let at = used_node(x, id, e)
+    if at == dom.NONE { return }
+    let m = move_by(geometry(x, id, "x", .X, e) ?? 0.0, geometry(x, id, "y", .Y, e) ?? 0.0)
+    c.concat(m)
+    let env = use_env(x, id, at, e)
+    env.m = mul(e.m, m)
+    let tag = tag_of(x, at)
+    if tag == "symbol" || tag == "svg" {
+        if style_of(x, at).outside is .None && tag == "svg" { return }
+        let inner = inherit(x, at, st, mut env)
+        let w = geometry(x, id, "width", .X, e)
+        let h = geometry(x, id, "height", .Y, e)
+        if tag == "svg" {
+            w = if w.is_some() { w } else { geometry(x, at, "width", .X, e) }
+            h = if h.is_some() { h } else { geometry(x, at, "height", .Y, e) }
+        }
+        viewport(c, x, at, inner, w, h, env, mut f)
+    } else {
+        node(c, x, at, st, env, mut f)
+    }
+}
+
+// ---- transforms
+
+priv fn transform_box(x: Cx, id: u32) -> view str from x {
+    if decl(x, id, "transform-box") is .Some(v) { return v }
+    word(x, id, "transform-box")
+}
+
+/// An element's own transform, around its origin.
+priv fn transform_of(x: Cx, id: u32, st: css.Style, e: Env, mut f: txt.Fonts) -> [f32; 6] needs { sk.Lib } {
+    let area = sk.Rect { x: 0.0, y: 0.0, w: e.vw, h: e.vh }
+    let which = transform_box(x, id)
+    if which == "fill-box" || which == "content-box" || which == "stroke-box" || which == "border-box" {
+        area = bounds(x, id, e, mut f) ?? sk.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        if which == "stroke-box" || which == "border-box" { area = grow_stroke(x, id, area, e) }
+    }
+    let ox = area.x + (x.s.px(st.transform_origin.x, area.w) ?? 0.0)
+    let oy = area.y + (x.s.px(st.transform_origin.y, area.h) ?? 0.0)
+    let m = transform_ops(x, st.transforms, area.w, area.h)
+    if ox == 0.0 && oy == 0.0 { return m }
+    mul(mul(move_by(ox, oy), m), move_by(- ox, - oy))
+}
+
+priv fn grow_stroke(x: Cx, id: u32, r: sk.Rect, e: Env) -> sk.Rect {
+    let st = svg_style_of(x, id)
+    if st.stroke is .None { return r }
+    let k = (resolve_len(x, st.stroke_width, .Diag, e) ?? 1.0) / 2.0
+    sk.Rect { x: r.x - k, y: r.y - k, w: r.w + 2.0 * k, h: r.h + 2.0 * k }
+}
+
+priv fn transform_ops(x: Cx, ops: Vec<css.TransformOp>, w: f32, h: f32) -> [f32; 6] {
+    let m: [f32; 6] = sk.IDENTITY
+    for op in ops {
+        let next: [f32; 6] = match op {
+            .Matrix { a, b, c, d, e, f } => [a, b, c, d, e, f]
+            .Translate(p) => move_by(x.s.px(p.x, w) ?? 0.0, x.s.px(p.y, h) ?? 0.0)
+            .Scale { x: a, y: b } => [a, 0.0, 0.0, b, 0.0, 0.0]
+            .Rotate(d) => turn(d)
+            .Skew { x: a, y: b } => skew(a, b)
+            .Matrix3d(i) => {
+                let q = x.s.matrices[i.to_u64()]
+                [q[0], q[1], q[4], q[5], q[12], q[13]]
+            }
+        }
+        m = mul(m, next)
+    }
+    m
+}
+
+priv fn blend_mode(b: css.Blend) -> i32 {
+    match b {
+        .Normal => sk.SRC_OVER
+        .Multiply => sk.MULTIPLY
+        .Screen => sk.SCREEN
+        .Overlay => sk.OVERLAY
+        .Darken => sk.DARKEN
+        .Lighten => sk.LIGHTEN
+        .ColorDodge => sk.COLOR_DODGE
+        .ColorBurn => sk.COLOR_BURN
+        .HardLight => sk.HARD_LIGHT
+        .SoftLight => sk.SOFT_LIGHT
+        .Difference => sk.DIFFERENCE
+        .Exclusion => sk.EXCLUSION
+        .Hue => sk.HUE
+        .Saturation => sk.SATURATION
+        .Color => sk.COLOR
+        .Luminosity => sk.LUMINOSITY
+        .PlusLighter => sk.PLUS
+    }
+}
+
+// ---- bounding boxes
+
+/// The object bounding box in the element's own space, without strokes, clips and effects.
+priv fn bounds(x: Cx, id: u32, e: Env, mut f: txt.Fonts) -> Option<sk.Rect> needs { sk.Lib } {
+    let tag = tag_of(x, id)
+    match tag {
+        "g" | "a" => bounds_inside(x, id, e, mut f)
+        "switch" => {
+            let k = chosen(x, id)
+            if k == dom.NONE { .None } else { outer_bounds(x, k, e, mut f) }
+        }
+        "svg" | "symbol" => bounds_viewport(x, id, geometry(x, id, "width", .X, e), geometry(x, id, "height", .Y, e), e, mut f)
+        "use" => {
+            let at = used_node(x, id, e)
+            if at == dom.NONE { return .None }
+            let env = use_env(x, id, at, e)
+            let r = match tag_of(x, at) {
+                "symbol" | "svg" => bounds_viewport(x, at, geometry(x, id, "width", .X, e), geometry(x, id, "height", .Y, e), env, mut f)
+                _ => outer_bounds(x, at, env, mut f)
+            }
+            let .Some(q) = r else { return .None }
+            .Some(sk.Rect { x: q.x + (geometry(x, id, "x", .X, e) ?? 0.0), y: q.y + (geometry(x, id, "y", .Y, e) ?? 0.0), w: q.w, h: q.h })
+        }
+        "image" => image_rect(x, id, e)
+        "text" => text_bounds(x, id, e, mut f)
+        _ => {
+            let mark = sk.pool_begin()
+            defer sk.pool_end(mark)
+            geo_bounds(geo_of(x, id, e))
+        }
+    }
+}
+
+/// The same after the element's transform.
+priv fn outer_bounds(x: Cx, id: u32, e: Env, mut f: txt.Fonts) -> Option<sk.Rect> needs { sk.Lib } {
+    if !is_svg(x, id) || !draws(tag_of(x, id)) { return .None }
+    let st = style_of(x, id)
+    if st.outside is .None { return .None }
+    let .Some(r) = bounds(x, id, e, mut f) else { return .None }
+    if st.transforms.is_empty() { return .Some(r) }
+    .Some(map_rect(transform_of(x, id, st, e, mut f), r))
+}
+
+priv fn bounds_inside(x: Cx, id: u32, e: Env, mut f: txt.Fonts) -> Option<sk.Rect> needs { sk.Lib } {
+    let out: Option<sk.Rect> = .None
+    let k = first_child(x, id)
+    while k != dom.NONE {
+        out = join(out, outer_bounds(x, k, e, mut f))
+        k = next_of(x, k)
+    }
+    out
+}
+
+priv fn bounds_viewport(x: Cx, id: u32, w: Option<f32>, h: Option<f32>, e: Env, mut f: txt.Fonts) -> Option<sk.Rect> needs { sk.Lib } {
+    let left: f32 = 0.0
+    let top: f32 = 0.0
+    if tag_of(x, id) == "svg" {
+        left = geometry(x, id, "x", .X, e) ?? 0.0
+        top = geometry(x, id, "y", .Y, e) ?? 0.0
+    }
+    let wide = w ?? e.vw
+    let high = h ?? e.vh
+    let env = Env { vw: wide, vh: high, svg: id, ..e }
+    let m = move_by(left, top)
+    if view_box(word(x, id, "viewBox")) is .Some(v) {
+        m = fit(v, aspect(word(x, id, "preserveAspectRatio")), left, top, wide, high)
+        env.vw = v.w
+        env.vh = v.h
+    }
+    let .Some(r) = bounds_inside(x, id, env, mut f) else { return .None }
+    .Some(map_rect(m, r))
+}

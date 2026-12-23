@@ -1,0 +1,345 @@
+/// `Share`: photos downscaled and encoded once as baseline JPEG, everything else left sharp.
+namespace pdf
+
+/// Baseline JPEG quality for photographic RGB images in `Share`.
+priv const SHARE_JPEG_QUALITY: u32 = 86
+
+/// Baseline JPEG quality matching Skia's default `Original` encoder when preserving smooth
+/// grayscale `ExtGState /SMask` blur masks emitted at `encoding_quality = 101` in `Share` mode.
+priv const SHARE_BLUR_MASK_JPEG_QUALITY: u32 = 90
+
+/// Minimum dimensions and encoded byte size for a photographic image to be re-encoded in `Share`.
+priv const SHARE_MIN_EDGE: u32 = 160
+priv const SHARE_MIN_PIXELS: u64 = 65_536
+priv const SHARE_MIN_BYTES: u64 = 16_384
+
+/// Already-JPEG streams within `2880×1620` at or below this bytes-per-pixel ratio are treated as
+/// already efficient and left untouched to avoid double lossy re-encoding.
+priv const SHARE_ALREADY_EFFICIENT_BPP: f64 = 0.30
+
+/// Minimum dimensions/size for re-encoding a smooth grayscale `ExtGState /SMask` blur mask.
+priv const MASK_MIN_PIXELS: u64 = 32_768
+priv const MASK_MIN_BYTES: u64 = 16_384
+
+/// Flate images smaller than this are not worth a prediction filter.
+priv const PREDICT_MIN_BYTES: u64 = 4096
+
+@derive(Copy, Eq)
+priv enum ImageColorSpace { DeviceRgb, DeviceGray, Other }
+
+@derive(Copy, Eq)
+priv enum ImageFilter { None, Flate, Dct, Other }
+
+@derive(Copy, Eq)
+priv struct ImageInfo {
+    width: u32
+    height: u32
+    bits_per_component: u32
+    color_space: ImageColorSpace
+    filter: ImageFilter
+    has_smask_or_mask: bool
+    is_image_mask: bool
+    has_decode_or_parms: bool
+    smask_ref: Option<u64>
+    mask_ref: Option<u64>
+}
+
+/// What the share pass left as it was and what it shrank.
+@derive(Copy, Eq, std.Default)
+pub struct OptimizeStats {
+    /// Bytes of RGB images Skia wrote losslessly that no JPEG replaced.
+    pub kept_skia_flate_rgb_bytes: u64
+    /// Source pixels of the photos that were scaled down.
+    pub resized_photo_pixels: u64
+}
+
+/// A whole direct number that fits 32 bits.
+priv fn parse_direct_u32(val: Option<[u8]>) -> Option<u32> {
+    let v = trim(val?)
+    let digits: u64 = if byte_is(v, 0, '+') { 1 } else { 0 }
+    let (n, end) = parse_ascii_usize(v, digits)?
+    if end != v.len() || n > std.u32.MAX.to_u64() { return .None }
+    .Some(n.to_u32())
+}
+
+priv fn image_filter(value: Option<[u8]>) -> ImageFilter {
+    let .Some(raw) = value else { return .None }
+    let v = trim(raw)
+    let name = if v.len() >= 2 && v[0] == '[' && v[v.len() - 1] == ']' { trim(v[1..v.len() - 1]) } else { v }
+    if name.eq(b"/FlateDecode") { .Flate } else if name.eq(b"/DCTDecode") { .Dct } else { .Other }
+}
+
+/// The object a value refers to.
+priv fn ref_of(value: Option<[u8]>) -> Option<u64> {
+    let (id, _) = parse_indirect_ref(trim(value?), 0)?
+    .Some(id)
+}
+
+priv fn inspect_image(dict: [u8], entries: [DictSpan]) -> Option<ImageInfo> {
+    if !entry_is(dict, entries, b"/Subtype", b"/Image") { return .None }
+    let width = parse_direct_u32(find_dict_entry(dict, entries, b"/Width"))?
+    let height = parse_direct_u32(find_dict_entry(dict, entries, b"/Height"))?
+    if width == 0 || height == 0 { return .None }
+    let is_image_mask = entry_is(dict, entries, b"/ImageMask", b"true")
+    let bits = parse_direct_u32(find_dict_entry(dict, entries, b"/BitsPerComponent"))
+    let color_space = if entry_is(dict, entries, b"/ColorSpace", b"/DeviceRGB") {
+        ImageColorSpace.DeviceRgb
+    } else if entry_is(dict, entries, b"/ColorSpace", b"/DeviceGray") {
+        ImageColorSpace.DeviceGray
+    } else {
+        ImageColorSpace.Other
+    }
+    let smask = find_dict_entry(dict, entries, b"/SMask")
+    let mask = find_dict_entry(dict, entries, b"/Mask")
+    .Some(ImageInfo {
+        width,
+        height,
+        bits_per_component: bits ?? (if is_image_mask { 1u32 } else { 0u32 }),
+        color_space,
+        filter: image_filter(find_dict_entry(dict, entries, b"/Filter")),
+        has_smask_or_mask: smask.is_some() || mask.is_some(),
+        is_image_mask,
+        has_decode_or_parms: find_dict_entry(dict, entries, b"/Decode").is_some()
+            || find_dict_entry(dict, entries, b"/DecodeParms").is_some(),
+        smask_ref: ref_of(smask),
+        mask_ref: ref_of(mask),
+    })
+}
+
+/// `rgb` as baseline JPEG with 4:2:0 chroma.
+priv fn encode_baseline_jpeg_rgb(rgb: [u8], width: u32, height: u32, quality: u32) -> Option<Vec<u8>> needs { sk.Lib } {
+    let pixels = width.to_u64() * height.to_u64()
+    if rgb.len() != pixels * 3 { return .None }
+    let rgba: Vec<u8> = Vec.filled(pixels * 4, 255u8)
+    for i in 0..pixels {
+        rgba[i * 4] = rgb[i * 3]
+        rgba[i * 4 + 1] = rgb[i * 3 + 1]
+        rgba[i * 4 + 2] = rgb[i * 3 + 2]
+    }
+    sk.jpeg_encode(width.to_i32(), height.to_i32(), false, rgba, quality.to_i32(), 0)
+}
+
+/// `gray`, one byte a pixel, as baseline JPEG.
+priv fn encode_baseline_jpeg_gray(gray: [u8], width: u32, height: u32, quality: u32) -> Option<Vec<u8>> needs { sk.Lib } {
+    if gray.len() != width.to_u64() * height.to_u64() { return .None }
+    sk.jpeg_encode(width.to_i32(), height.to_i32(), true, gray, quality.to_i32(), 0)
+}
+
+/// The pixels of a JPEG that is exactly `width`×`height`.
+priv fn decode_jpeg_rgb(jpeg: [u8], width: u32, height: u32) -> Option<Vec<u8>> needs { sk.Lib } {
+    if !at(jpeg, 0, b"\xff\xd8\xff") { return .None }
+    let image = sk.Image.from_encoded(jpeg)
+    defer sk.Image.free(image)
+    let (w, h) = (width.to_i32(), height.to_i32())
+    if image.width() != w || image.height() != h { return .None }
+    let px = image.pixels(0, 0, w, h)
+    let pixels = width.to_u64() * height.to_u64()
+    if px.len() != pixels * 4 { return .None }
+    // Packed in place: the copy would be the size of the image again.
+    for i in 0..pixels {
+        px[i * 3] = px[i * 4]
+        px[i * 3 + 1] = px[i * 4 + 1]
+        px[i * 3 + 2] = px[i * 4 + 2]
+    }
+    px.truncate(pixels * 3)
+    .Some(px)
+}
+
+/// The value PNG's Paeth filter predicts from the bytes to the left, above, and above left.
+@inline
+priv fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let (ai, bi, ci) = (a.to_i32(), b.to_i32(), c.to_i32())
+    let pa = (bi - ci).abs()
+    let pb = (ai - ci).abs()
+    let pc = (ai + bi - ci - ci).abs()
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+/// Losslessly re-encodes a raw 8-bit RGB image using PDF `FlateDecode` with PNG Paeth
+/// prediction (`/Predictor 14`, PDF 32000-1 §7.4.4.4) when it shrinks the payload enough to beat
+/// the `/DecodeParms` dictionary overhead (e.g. small smooth-gradient icons that Skia emitted as
+/// unpredicted zlib when running at `encoding_quality = 101`).
+priv fn try_png_paeth_rgb(src: [u8], mut o: PdfObj, rgb: [u8], width: u32, height: u32) {
+    let row = width.to_u64() * 3
+    let h = height.to_u64()
+    if rgb.len() != row * h || rgb.len() == 0 { return }
+    // A row of zeros above the first one stands for the pixels that are not there.
+    let zeros: Vec<u8> = Vec.zeroed_u8(row)
+    let filtered = Vec.zeroed_u8((row + 1) * h)
+    for y in 0..h {
+        let cur = rgb[y * row..(y + 1) * row]
+        let up: [u8] = if y > 0 { rgb[(y - 1) * row..y * row] } else { zeros.view_of() }
+        let to = y * (row + 1)
+        filtered[to] = 4
+        for x in 0..3 { filtered[to + 1 + x] = cur[x].wrapping_sub(paeth(0, up[x], 0)) }
+        for x in 3..row { filtered[to + 1 + x] = cur[x].wrapping_sub(paeth(cur[x - 3], up[x], up[x - 3])) }
+    }
+    let encoded = deflate_zlib_best(filtered)
+    let parms = std.bytes.Bytes.new()
+    parms.push_str("<</Predictor 14/Colors 3/BitsPerComponent 8/Columns ")
+    parms.push_u64(width.to_u64())
+    parms.push_str(">>")
+    if encoded.len() + 12 + parms.len() + 8 >= piece_bytes(src, o.stream).len() { return }
+    let body = piece_bytes(src, o.body)
+    let .Some(spans) = parse_dict_entries(body) else { return }
+    let entries = DictEntries.from_spans(body, spans)
+    entries.set(b"/Filter", b"/FlateDecode")
+    entries.set(b"/DecodeParms", parms)
+    entries.set_number(b"/Length", encoded.len())
+    o.body = .Own(entries.build())
+    o.stream = .Own(encoded)
+}
+
+/// Puts `jpeg` in place of the image's stream.
+priv fn replace_with_jpeg(src: [u8], mut o: PdfObj, move jpeg: Vec<u8>, width: u32, height: u32) {
+    let body = piece_bytes(src, o.body)
+    let .Some(spans) = parse_dict_entries(body) else { return }
+    let entries = DictEntries.from_spans(body, spans)
+    entries.set_number(b"/Width", width.to_u64())
+    entries.set_number(b"/Height", height.to_u64())
+    entries.set(b"/Filter", b"/DCTDecode")
+    // Omit /ColorTransform so PDF 32000-1 §7.4.8 default (1, YCbCr -> RGB) applies cleanly
+    // alongside Skia's standard JFIF 4:2:0 output.
+    entries.remove(b"/ColorTransform")
+    entries.set_number(b"/Length", jpeg.len())
+    o.body = .Own(entries.build())
+    o.stream = .Own(jpeg)
+}
+
+/// How each object number is used by others.
+priv struct Uses {
+    /// As an image's `/SMask` or `/Mask`.
+    image_mask: Vec<bool>
+    /// From a form drawn as an `ExtGState` soft mask.
+    in_smask_form: Vec<bool>
+    /// From anywhere else.
+    elsewhere: Vec<bool>
+}
+
+priv fn mark(mut flags: Vec<bool>, id: u64) {
+    if id < flags.len() { flags[id] = true }
+}
+
+/// Identifies every object referenced as an image mask (`/SMask` or `/Mask`) or inside an
+/// `ExtGState /SMask` Form XObject, so masks and transparency are never treated as photos.
+priv fn find_uses(src: [u8], doc: ParsedPdf) -> Uses {
+    let none: Vec<bool> = Vec.filled(doc.count, false)
+    let uses = Uses { image_mask: none.clone(), in_smask_form: none.clone(), elsewhere: none }
+    let forms: Set<u64> = Set.new()
+    for o in doc.objs {
+        let body = piece_bytes(src, o.body)
+        collect_smask_form_ids(body, mut forms)
+        let .Some(spans) = parse_dict_entries(body) else { continue }
+        if inspect_image(body, spans) is .Some(info) {
+            if info.smask_ref is .Some(id) { mark(mut uses.image_mask, id) }
+            if info.mask_ref is .Some(id) { mark(mut uses.image_mask, id) }
+        }
+    }
+    let refs: Vec<u64> = []
+    for o in doc.objs {
+        refs.clear()
+        collect_refs(piece_bytes(src, o.body), mut refs)
+        if forms.contains(o.id) {
+            for id in refs { mark(mut uses.in_smask_form, id) }
+        } else {
+            for id in refs { mark(mut uses.elsewhere, id) }
+        }
+    }
+    refs.clear()
+    collect_refs(doc.trailer_dict, mut refs)
+    for id in refs { mark(mut uses.elsewhere, id) }
+    uses
+}
+
+/// Preserves Skia's own q90 baseline grayscale encoding for smooth box-shadow blur masks
+/// emitted as FlateDecode when Share runs Skia at encoding_quality = 101, avoiding ~10x
+/// shadow bloat without changing resolution or touching sharp/bilevel/image masks.
+priv fn share_blur_mask(src: [u8], mut o: PdfObj, info: ImageInfo) needs { sk.Lib } {
+    let pixels = info.width.to_u64() * info.height.to_u64()
+    let before = piece_bytes(src, o.stream).len()
+    let .Some(gray) = inflate_zlib(piece_bytes(src, o.stream), pixels) else { return }
+    if gray.len() != pixels || !is_smooth_gray_mask(gray) { return }
+    let .Some(jpeg) = encode_baseline_jpeg_gray(gray, info.width, info.height, SHARE_BLUR_MASK_JPEG_QUALITY) else { return }
+    if jpeg.len() < before { replace_with_jpeg(src, mut o, jpeg, info.width, info.height) }
+}
+
+/// The image's pixels, three bytes each; `.None` when the stream does not hold exactly them.
+priv fn rgb_pixels(data: [u8], info: ImageInfo) -> Option<Vec<u8>> needs { sk.Lib } {
+    let expected = info.width.to_u64() * info.height.to_u64() * 3
+    let rgb = match info.filter {
+        .None => data.to_vec(),
+        .Flate => inflate_zlib(data, expected)?,
+        .Dct => decode_jpeg_rgb(data, info.width, info.height)?,
+        .Other => return .None,
+    }
+    if rgb.len() == expected { .Some(rgb) } else { .None }
+}
+
+/// Counts an RGB image that stays as Skia wrote it at `encoding_quality = 101`, after trying a
+/// prediction filter on it when its pixels are given.
+priv fn keep_flate(src: [u8], mut o: PdfObj, info: ImageInfo, rgb: Option<Vec<u8>>, mut stats: OptimizeStats) {
+    if rgb is .Some(px) { try_png_paeth_rgb(src, mut o, px, info.width, info.height) }
+    stats.kept_skia_flate_rgb_bytes += piece_bytes(src, o.stream).len()
+}
+
+priv fn share_photo(src: [u8], mut o: PdfObj, info: ImageInfo, from_skia_lossless: bool, mut stats: OptimizeStats) needs { sk.Lib } {
+    let pixels = info.width.to_u64() * info.height.to_u64()
+    let before = piece_bytes(src, o.stream).len()
+    let skia_flate = from_skia_lossless && info.filter == .Flate
+
+    if info.width < SHARE_MIN_EDGE || info.height < SHARE_MIN_EDGE || pixels < SHARE_MIN_PIXELS || before < SHARE_MIN_BYTES {
+        if skia_flate {
+            let rgb: Option<Vec<u8>> = .None
+            if before >= PREDICT_MIN_BYTES { rgb = inflate_zlib(piece_bytes(src, o.stream), pixels * 3) }
+            keep_flate(src, mut o, info, rgb, mut stats)
+        }
+        return
+    }
+
+    let (target_w, target_h) = share_target_size(info.width, info.height)
+    let resized = target_w != info.width || target_h != info.height
+    let recoding = info.filter == .Dct && !resized
+    if recoding && before.to_f64() / pixels.to_f64() <= SHARE_ALREADY_EFFICIENT_BPP { return }
+
+    let .Some(rgb) = rgb_pixels(piece_bytes(src, o.stream), info) else { return }
+    if is_non_photo_rgb(rgb, info.width, info.height) {
+        if skia_flate { keep_flate(src, mut o, info, .Some(rgb), mut stats) }
+        return
+    }
+    if resized { rgb = resize_rgb(rgb, info.width.to_u64(), info.height.to_u64(), target_w.to_u64(), target_h.to_u64()) }
+    let .Some(jpeg) = encode_baseline_jpeg_rgb(rgb, target_w, target_h, SHARE_JPEG_QUALITY) else { return }
+
+    // Keep the original if optimization doesn't win (and require >= 5% reduction before
+    // accepting a second lossy pass on a non-resized JPEG).
+    let wins = if recoding { jpeg.len() <= before * 95 / 100 } else { jpeg.len() < before }
+    if !wins {
+        if skia_flate { keep_flate(src, mut o, info, .None, mut stats) }
+        return
+    }
+    if resized { stats.resized_photo_pixels += pixels }
+    replace_with_jpeg(src, mut o, jpeg, target_w, target_h)
+}
+
+priv fn share_optimize_images(src: [u8], mut doc: ParsedPdf, from_skia_lossless: bool) -> OptimizeStats needs { sk.Lib } {
+    let stats = OptimizeStats.default()
+    let uses = find_uses(src, doc)
+    for o in mut doc.objs {
+        if o.stream is .Absent { continue }
+        let body = piece_bytes(src, o.body)
+        let .Some(spans) = parse_dict_entries(body) else { continue }
+        let .Some(info) = inspect_image(body, spans) else { continue }
+        if info.bits_per_component != 8 || info.is_image_mask || info.has_smask_or_mask || info.has_decode_or_parms || uses.image_mask[o.id] {
+            continue
+        }
+        let pixels = info.width.to_u64() * info.height.to_u64()
+        let in_mask = uses.in_smask_form[o.id]
+        if from_skia_lossless && info.color_space == .DeviceGray && info.filter == .Flate && in_mask
+            && !uses.elsewhere[o.id] && pixels >= MASK_MIN_PIXELS && pixels <= MAX_STREAM_BYTES
+            && piece_bytes(src, o.stream).len() >= MASK_MIN_BYTES {
+            share_blur_mask(src, mut o, info)
+        } else if info.color_space == .DeviceRgb && !in_mask && pixels <= MAX_STREAM_BYTES / 3 {
+            share_photo(src, mut o, info, from_skia_lossless, mut stats)
+        }
+    }
+    stats
+}

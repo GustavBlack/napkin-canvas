@@ -1,0 +1,101 @@
+namespace render
+
+priv fn painted(w: f32, h: f32, color: u32) -> sk.Picture needs { sk.Lib } {
+    let r = sk.Recorder.new()
+    let c = r.begin(0.0, 0.0, w, h)
+    c.draw_rect(0.0, 0.0, w / 2.0, h, sk.Paint.fill(sk.rgb(color)))
+    r.finish()
+}
+
+priv fn pixel(png: [u8], x: u32, y: u32) -> Vec<u8> {
+    let i = image.decode(png, image.Caps.default()) catch { _ => return [] }
+    let at = ((y * i.w + x) * 4).to_u64()
+    i.pixels.view_range(at, at + 4).to_vec()
+}
+
+test "shots are scaled, cropped and opaque" {
+    provide { sk.Lib } {
+        let p = painted(200.0, 100.0, 0xff0000)
+        let whole = render_picture_png(p, [200, 100], 1.0, .None) catch { _ => ShotResult { png: [], width: 0, height: 0 } }
+        assert whole.width == 200 && whole.height == 100
+        assert pixel(whole.png, 20, 50) == [255, 0, 0, 255]
+        assert pixel(whole.png, 150, 50) == [255, 255, 255, 255]
+        let crop = model.Rect { x: 90.0, y: 10.0, w: 40.0, h: 20.0 }
+        let part = render_picture_png(p, [200, 100], 2.0, .Some(crop)) catch { _ => ShotResult { png: [], width: 0, height: 0 } }
+        assert part.width == 80 && part.height == 40
+        assert pixel(part.png, 5, 5) == [255, 0, 0, 255]
+        assert pixel(part.png, 60, 5) == [255, 255, 255, 255]
+        // The scale is held to the limits, and a crop that misses the page is refused.
+        let huge = render_picture_png(p, [200, 100], 90.0, .None) catch { _ => ShotResult { png: [], width: 0, height: 0 } }
+        assert huge.width == 800
+        let missed = try { render_picture_png(p, [200, 100], 1.0, .Some(model.Rect { x: 300.0, y: 0.0, w: 10.0, h: 10.0 }))? }
+        match missed {
+            .Ok(_) => assert false
+            .Err(e) => assert "$e" == "crop 300,0 10x10 does not overlap the 200x100 artboard"
+        }
+        p.free()
+    }
+}
+
+test "png keeps alpha only where there is some" {
+    provide { sk.Lib } {
+        let clear = sk.Image.from_rgba(1, 2, false, [9, 8, 7, 255, 0, 0, 0, 0])
+        let a = encode_png(clear) catch { _ => [] }
+        assert a[25] == 6 && pixel(a, 0, 0) == [9, 8, 7, 255] && pixel(a, 0, 1) == [0, 0, 0, 0]
+        let solid = sk.Image.from_rgba(1, 2, false, [9, 8, 7, 255, 1, 2, 3, 255])
+        let b = encode_png(solid) catch { _ => [] }
+        assert b[25] == 2 && pixel(b, 0, 1) == [1, 2, 3, 255]
+        clear.free()
+        solid.free()
+    }
+}
+
+test "pictures become pages of half a point per pixel, and an empty deck is refused" {
+    provide { sk.Lib, std.sys.Host } {
+        std.r#test.with_temp_dir("napkin-export", { dir: str =>
+        let path = std.path.join(dir, "out/deck.pdf")
+        let pages: Vec<PdfPage> = [
+            PdfPage { picture: painted(1920.0, 1080.0, 0x3366ff), viewport: [1920, 1080] },
+            PdfPage { picture: painted(480.0, 240.0, 0x33ff66), viewport: [480, 240] },
+        ]
+        assert (try { export_pictures_pdf_with(pages, path, "Deck", .Original, GlyphText {})? }) is .Ok(_)
+        let text = std.text.from_utf8_lossy(std.sys.Fs.read(path) catch { _ => Vec.new<u8>() })
+        assert text.starts_with("%PDF-")
+        assert text.contains("/MediaBox [0 0 960 540]") && text.contains("/MediaBox [0 0 240 120]")
+        assert text.contains("(napkin-canvas)") && text.contains("/Count 2")
+        assert (try { export_pictures_pdf_with([], path, "Deck", .Original, GlyphText {})? }) is .Err(.EmptyDeck)
+        for p in pages { p.picture.free() }
+        })?
+    }
+}
+
+test "a subset tag and a variable instance suffix still name the font" {
+    let known: Map<u32, str> = Map.new()
+    known.insert(7, "-")
+    let t = GlyphText { fonts: [FontText { names: ["GlyphTextTest-Regular"], glyphs: known }] }
+    assert t.text_for("GlyphTextTest-Regular", 7) == .Some("-")
+    assert t.text_for("AAAAAA+GlyphTextTest-Regular_opsz1FFFD2_wght", 7) == .Some("-")
+    assert t.text_for("AAAAAA+GlyphTextTest-Regular", 8) == .None
+    assert t.text_for("AAAAAA+GlyphTextTest-RegularItalic", 7) == .None
+    assert t.text_for("AAAAAA+OtherFont", 7) == .None
+}
+
+test "substitutions of a real font are followed back to characters" {
+    provide { sk.Lib, std.sys.Host } {
+        let bytes = std.sys.Fs.read("examples/tideline/fonts/familjen-grotesk-0.ttf") catch { _ => Vec.new<u8>() }
+        let f = sk.Face.from_bytes(bytes, 0)
+        assert !f.is_none()
+        let .Some(t) = font_text(f.table(sk.tag("name")), f.table(sk.tag("cmap")), f.table(sk.tag("GSUB"))) else {
+            assert false
+            return
+        }
+        assert !t.names.is_empty() && t.glyphs.len() > 4
+    }
+}
+
+test "raster buckets are powers of two at or above the scale" {
+    assert raster_scale_bucket(1.0) == 0 && raster_scale_bucket(0.5000001) == -1 && raster_scale_bucket(0.51) == 0
+    assert raster_scale_bucket(9.0) == 2 && raster_scale_bucket(0.0) == 0 && raster_scale_bucket(0.0001) == -6
+    assert raster_bucket_scale(-2) == 0.25
+    assert fit_bucket(2, [8000, 100]) == 1
+}

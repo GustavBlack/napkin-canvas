@@ -1,0 +1,1464 @@
+/// Lossless byte-span source map for HTML artboards.
+///
+/// [[src.SourceMap.parse]] tokenizes a document without building a DOM and records, for every
+/// element, the UTF-8 byte ranges of the whole element, its opening tag, its `style` attribute
+/// and its primary direct text run, plus a CSS-like selector and the 1-based source line.
+///
+/// Every structural character in HTML is ASCII, so the tokenizer scans bytes and only ever cuts
+/// at ASCII positions: each span lies on a UTF-8 character boundary.
+namespace src;
+
+/// HTML void elements: they never have content or a closing tag.
+pub const VOID_ELEMENTS: [str; 14] = [
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
+    "track", "wbr",
+]
+
+/// Elements whose content is raw text that is never scanned for tags.
+pub const RAW_TEXT_ELEMENTS: [str; 6] = ["script", "style", "xmp", "iframe", "noembed", "noframes"]
+
+/// Elements whose content is escapable raw text: entities decode, tags do not.
+priv const RCDATA_ELEMENTS: [str; 2] = ["title", "textarea"]
+
+/// Elements (and their descendants) whose text is never user-editable slide copy.
+priv const NON_EDITABLE_CONTEXT: [str; 5] = ["head", "style", "script", "title", "template"]
+
+/// Elements whose whitespace is significant, so previews must not collapse it.
+priv const PRESERVE_WS_ELEMENTS: [str; 4] = ["pre", "textarea", "listing", "plaintext"]
+
+/// Document-structure elements where generated selector chains stop.
+priv const STRUCTURAL_ELEMENTS: [str; 3] = ["html", "head", "body"]
+
+/// Maximum number of classes spelled out in one selector segment.
+priv const MAX_SELECTOR_CLASSES: u64 = 3
+
+/// Start tags that implicitly close an open `<p>` in button scope.
+priv const P_CLOSERS: [str; 40] = [
+    "address", "article", "aside", "blockquote", "center", "details", "dialog", "dir", "div", "dl",
+    "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6",
+    "header", "hgroup", "hr", "li", "dd", "dt", "main", "menu", "nav", "ol", "p", "pre", "search",
+    "section", "summary", "table", "ul", "listing", "plaintext",
+]
+
+priv const HEADINGS: [str; 6] = ["h1", "h2", "h3", "h4", "h5", "h6"]
+
+priv const BUTTON_SCOPE: [str; 10] = [
+    "applet", "caption", "html", "table", "td", "th", "marquee", "object", "template", "button",
+]
+priv const LIST_ITEM_SCOPE: [str; 12] = [
+    "applet", "caption", "html", "table", "td", "th", "marquee", "object", "template", "ol", "ul",
+    "menu",
+]
+priv const DEFINITION_SCOPE: [str; 10] = [
+    "applet", "caption", "html", "table", "td", "th", "marquee", "object", "template", "dl",
+]
+priv const ROW_SCOPE: [str; 6] = ["html", "table", "template", "tbody", "thead", "tfoot"]
+priv const CELL_SCOPE: [str; 4] = ["html", "table", "template", "tr"]
+priv const TABLE_SCOPE: [str; 3] = ["html", "table", "template"]
+
+/// One HTML element with exact byte spans into the source text it was parsed from.
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct SourceElement {
+    /// Preorder element index (position in `SourceMap.elements`).
+    pub index: u64
+    /// Index of the parent element, `.None` for top-level elements.
+    pub parent: Option<u64>
+    /// Lowercased tag name.
+    pub tag: str
+    /// Value of the first `id` attribute (entity-decoded).
+    pub id_attr: Option<str>
+    /// Whitespace-separated values of the first `class` attribute (entity-decoded).
+    pub classes: Vec<str>
+    /// 1-based position among sibling elements with the same tag.
+    pub nth_of_type: u64
+    /// Unique CSS-like selector, e.g. `div.slide > div.header-block > h1.h2` or `#hero`.
+    pub selector: str
+    /// Whole element: `<tag ...>...</tag>`, `<tag .../>` or a void `<tag ...>`.
+    pub byte_span: model.ByteSpan
+    /// Opening tag only: `<tag ...>`.
+    pub open_tag_span: model.ByteSpan
+    /// Byte index of the opening tag's closing `>` (or of the `/` in `/>`).
+    pub open_tag_insert_pos: u64
+    /// Value inside the quotes of `style="..."` / `style='...'`.
+    pub style_attr_span: Option<model.ByteSpan>
+    /// The whole `style="..."` attribute, name and quotes included.
+    pub style_attr_full_span: Option<model.ByteSpan>
+    /// Primary direct text run (whitespace-trimmed) owned by this element.
+    pub text_span: Option<model.ByteSpan>
+    /// Entity-decoded, whitespace-normalized text of `text_span`.
+    pub text_preview: Option<str>
+    /// 1-based line number of the opening `<tag`.
+    pub line: u64
+    /// True when the element owns non-empty direct text outside `<head>`/`<style>`/`<script>`/`<title>`.
+    pub editable_text: bool
+}
+
+/// Byte-exact element map of an HTML document.
+@derive(std.Json, std.Eq, std.Default)
+@std.Json(rename_all: "camelCase")
+pub struct SourceMap {
+    /// All elements in document (preorder) order; `elements[i].index == i`.
+    pub elements: Vec<SourceElement>
+}
+
+/// Parses `html` into a lossless element map. Never fails: malformed input yields the
+/// best-effort map a browser would roughly build.
+pub fn SourceMap.parse(html: str) -> SourceMap {
+    let p = Parser { elems: [], best_run: [], foreign: [], stack: [] }
+    p.run(html)
+    finish_parse(move p, html)
+}
+
+pub fn SourceMap.len(m: SourceMap) -> u64 { m.elements.len() }
+
+pub fn SourceMap.is_empty(m: SourceMap) -> bool { m.elements.len() == 0 }
+
+/// Element by preorder index.
+pub fn SourceMap.get(m: SourceMap, index: u64) -> Option<view SourceElement> {
+    m.elements.get_view(index)
+}
+
+/// Preorder indices of the direct child elements of `index`, in document order.
+pub fn SourceMap.children(m: SourceMap, index: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..m.elements.len() {
+        if m.elements[i].parent is .Some(p) && p == index { out.push(i) }
+    }
+    out
+}
+
+/// First element (document order) matching `selector`.
+///
+/// Accepts any stored selector verbatim, plus `#id`, `.class`, `tag`, `*`, compound
+/// `tag.a.b#id`, pseudo-classes `:nth-of-type(N)`, `:nth-last-of-type(N)`, `:nth-child(N)`,
+/// `:nth-last-child(N)`, `:first-child`, `:last-child`, `:only-child`, `:first-of-type`,
+/// `:last-of-type`, `:only-of-type`, descendant and child (`>`) combinators, and
+/// comma-separated selector lists.
+pub fn SourceMap.find_by_selector(m: SourceMap, selector: str) -> Option<view SourceElement> from { m } {
+    let wanted: str = trim_unicode(selector)
+    if wanted.is_empty() { return .None }
+    for i in 0..m.elements.len() {
+        if m.elements[i].selector == wanted { return m.elements.get_view(i) }
+    }
+    let .Some(list) = parse_selector_list(wanted) else { return .None }
+    let tree = build_tree(m.elements)
+    for i in 0..m.elements.len() {
+        if matches_any(list, i, m.elements, tree) { return m.elements.get_view(i) }
+    }
+    .None
+}
+
+/// Indices of every element matching `selector`, in document order (empty if it does not parse).
+pub fn SourceMap.select_all(m: SourceMap, selector: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let .Some(list) = parse_selector_list(trim_unicode(selector)) else { return out }
+    let tree = build_tree(m.elements)
+    for i in 0..m.elements.len() {
+        if matches_any(list, i, m.elements, tree) { out.push(i) }
+    }
+    out
+}
+
+/// Element owning `span`: an exact element span, else an exact opening-tag / text / style
+/// span, else the innermost element whose `byte_span` contains `span`.
+pub fn SourceMap.find_by_byte_span(m: SourceMap, span: model.ByteSpan) -> Option<view SourceElement> from { m } {
+    for i in 0..m.elements.len() {
+        if m.elements[i].byte_span == span { return m.elements.get_view(i) }
+    }
+    let wanted: Option<model.ByteSpan> = .Some(span)
+    for i in 0..m.elements.len() {
+        if m.elements[i].open_tag_span == span
+            || m.elements[i].text_span == wanted
+            || m.elements[i].style_attr_span == wanted
+            || m.elements[i].style_attr_full_span == wanted
+        {
+            return m.elements.get_view(i)
+        }
+    }
+    match innermost(m.elements, span.start, span.end) {
+        .Some(i) => m.elements.get_view(i),
+        .None => .None,
+    }
+}
+
+/// Innermost element whose `byte_span` contains `offset`.
+pub fn SourceMap.element_at_offset(m: SourceMap, offset: u64) -> Option<view SourceElement> from { m } {
+    if offset == std.u64.MAX { return .None }
+    match innermost(m.elements, offset, offset + 1) {
+        .Some(i) => m.elements.get_view(i),
+        .None => .None,
+    }
+}
+
+/// The shortest element covering `[start, end]`; the later one wins a tie.
+priv fn innermost(elems: [SourceElement], start: u64, end: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_len: u64 = 0
+    for i in 0..elems.len() {
+        let span: model.ByteSpan = elems[i].byte_span
+        if span.start <= start && end <= span.end {
+            let width: u64 = span.len()
+            if best.is_none() || width <= best_len {
+                best = .Some(i)
+                best_len = width
+            }
+        }
+    }
+    best
+}
+
+/// Best source element for a DOM node described by a renderer.
+///
+/// Only elements with the same tag qualify. Candidates are scored by `id` (decisive),
+/// class-set overlap, `text_hint` against `text_preview` (whitespace-insensitive), and
+/// `nth_tag_occurrence`, the node's 0-based index among all elements with this tag in document
+/// order. Ties go to the earliest element.
+pub fn SourceMap.find_best_match(
+    m: SourceMap,
+    tag: str,
+    id: Option<str>,
+    classes: [str],
+    text_hint: Option<str>,
+    nth_tag_occurrence: Option<u64>,
+) -> Option<view SourceElement> from { m } {
+    let hint: str = ""
+    if text_hint is .Some(h) { hint = collapse_ws(h) }
+    let seen: u64 = 0
+    let best: Option<u64> = .None
+    let best_score: f64 = 0.0
+    for i in 0..m.elements.len() {
+        if !std.text.eq_ignore_ascii_case(m.elements[i].tag, tag) { continue }
+        let occurrence: u64 = seen
+        seen += 1
+        let score: f64 = match_score(m.elements[i], id, classes, hint)
+        if nth_tag_occurrence is .Some(n) {
+            if n == occurrence {
+                score += 10.0
+            } else {
+                let diff: u64 = if n > occurrence { n - occurrence } else { occurrence - n }
+                let capped: u64 = if diff > 10 { 10 } else { diff }
+                score -= 0.1 * capped.to_f64()
+            }
+        }
+        if best.is_none() || score > best_score {
+            best = .Some(i)
+            best_score = score
+        }
+    }
+    match best {
+        .Some(i) => m.elements.get_view(i),
+        .None => .None,
+    }
+}
+
+priv fn match_score(e: SourceElement, id: Option<str>, classes: [str], hint: str) -> f64 {
+    let score: f64 = 0.0
+    match id {
+        .Some(want) => match e.id_attr {
+            .Some(have) => if want == have { score += 100.0 } else { score -= 5.0 },
+            .None => score -= 1.0,
+        },
+        .None => if e.id_attr.is_some() { score -= 0.5 },
+    }
+    let shared: u64 = 0
+    for c in classes {
+        if e.classes.contains(c) { shared += 1 }
+    }
+    let widest: u64 = if classes.len() > e.classes.len() { classes.len() } else { e.classes.len() }
+    if widest == 0 || (shared == classes.len() && shared == e.classes.len()) {
+        score += 6.0
+    } else {
+        score += 4.0 * shared.to_f64() / widest.to_f64()
+    }
+    if !hint.is_empty() && e.text_preview is .Some(preview) {
+        let p: str = collapse_ws(preview)
+        if p == hint {
+            score += 8.0
+        } else if !p.is_empty() && (p.contains(hint) || hint.contains(p)) {
+            score += 3.0
+        }
+    }
+    score
+}
+
+/// 1-based line number of byte `offset` in `html` (clamped to the document).
+pub fn SourceMap.line_of_offset(html: str, offset: u64) -> u64 {
+    let end: u64 = if offset < html.len() { offset } else { html.len() }
+    let line: u64 = 1
+    for i in 0..end {
+        if html.byte(i) == '\n' { line += 1 }
+    }
+    line
+}
+
+/// HTML whitespace: space, tab, LF, FF, CR.
+priv fn is_html_ws(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12 }
+
+/// Unicode `White_Space` trimming; `std.text.trim` only knows ASCII.
+priv fn trim_start_unicode(s: str) -> str {
+    let start: u64 = 0
+    while start < s.len() {
+        let d = s.decode_char(start)
+        if !std.text.is_whitespace(d.c) { break }
+        start += d.len
+    }
+    s[start..].clone()
+}
+
+priv fn trim_end_unicode(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0 {
+        let at: u64 = s.floor_char_boundary(end - 1)
+        let d = s.decode_char(at)
+        if !std.text.is_whitespace(d.c) { break }
+        end = at
+    }
+    s[..end].clone()
+}
+
+priv fn trim_unicode(s: str) -> str {
+    let head: str = trim_start_unicode(s)
+    trim_end_unicode(head)
+}
+
+priv fn trim_html_ws(s: str) -> str {
+    let start: u64 = 0
+    let end: u64 = s.len()
+    while start < end && is_html_ws(s.byte(start)) { start += 1 }
+    while end > start && is_html_ws(s.byte(end - 1)) { end -= 1 }
+    s[start..end].clone()
+}
+
+/// Collapses runs of HTML whitespace into one space and trims the ends.
+priv fn collapse_ws(s: str) -> str {
+    let out: str = ""
+    let pending_space: bool = false
+    let copied: u64 = 0
+    let i: u64 = 0
+    let n: u64 = s.len()
+    while i < n {
+        if !is_html_ws(s.byte(i)) {
+            i += 1
+            continue
+        }
+        if i > copied {
+            if pending_space { out.push(" ") }
+            out.push(s[copied..i])
+            pending_space = true
+        }
+        while i < n && is_html_ws(s.byte(i)) { i += 1 }
+        copied = i
+    }
+    if n > copied {
+        if pending_space { out.push(" ") }
+        out.push(s[copied..n])
+    }
+    out
+}
+
+/// Decodes HTML character references (`&amp;`, `&#1046;`, `&#x416;`, `&nbsp;`, ...).
+/// Unknown named references are left verbatim.
+pub fn decode_entities(s: str) -> str {
+    let n: u64 = s.len()
+    let out: str = ""
+    let i: u64 = 0
+    let copied: u64 = 0
+    while i < n {
+        if s.byte(i) == '&' && char_ref_at(s, i) is .Some(r) {
+            out.push(s[copied..i])
+            out.push(r.text)
+            i += r.len
+            copied = i
+            continue
+        }
+        i += 1
+    }
+    out.push(s[copied..])
+    out
+}
+
+/// Decodes entities in a raw text run, optionally collapsing HTML whitespace runs to single
+/// spaces (as rendering does), and trims HTML whitespace from both ends.
+pub fn normalize_text(raw: str, collapse_whitespace: bool) -> str {
+    let n: u64 = raw.len()
+    let out: str = ""
+    let i: u64 = 0
+    let copied: u64 = 0
+    while i < n {
+        let b: u8 = raw.byte(i)
+        if b == '&' {
+            if char_ref_at(raw, i) is .Some(r) {
+                out.push(raw[copied..i])
+                out.push(r.text)
+                i += r.len
+                copied = i
+                continue
+            }
+        } else if collapse_whitespace && is_html_ws(b) {
+            out.push(raw[copied..i])
+            while i < n && is_html_ws(raw.byte(i)) { i += 1 }
+            out.push(" ")
+            copied = i
+            continue
+        }
+        i += 1
+    }
+    out.push(raw[copied..])
+    trim_html_ws(out)
+}
+
+/// A character reference: its decoded text and its byte length in the source.
+priv struct CharRef {
+    text: str
+    len: u64
+}
+
+/// Parses the character reference starting at `s[i] == '&'`. Numeric references may omit the
+/// trailing `;`; named references must include it.
+priv fn char_ref_at(s: str, i: u64) -> Option<CharRef> {
+    let n: u64 = s.len()
+    if i >= n || s.byte(i) != '&' { return .None }
+    if i + 1 < n && s.byte(i + 1) == '#' {
+        let hex: bool = i + 2 < n && (s.byte(i + 2) == 'x' || s.byte(i + 2) == 'X')
+        let start: u64 = if hex { i + 3 } else { i + 2 }
+        let radix: u64 = if hex { 16 } else { 10 }
+        let j: u64 = start
+        let value: u64 = 0
+        while j < n && digit_value(s.byte(j)) < radix {
+            // Saturates past the last scalar, so a long digit run cannot overflow.
+            if value <= 0x10FFFF { value = value * radix + digit_value(s.byte(j)) }
+            j += 1
+        }
+        if j == start { return .None }
+        let end: u64 = if j < n && s.byte(j) == ';' { j + 1 } else { j }
+        return .Some(CharRef { text: scalar_text(value), len: end - i })
+    }
+    let j: u64 = i + 1
+    while j < n && j - i <= 32 && std.text.is_ascii_alnum(s.byte(j)) { j += 1 }
+    if j == i + 1 || j >= n || s.byte(j) != ';' { return .None }
+    let name: str = s[i + 1..j]
+    match named_entity(name) {
+        .Some(text) => .Some(CharRef { text, len: j + 1 - i }),
+        .None => .None,
+    }
+}
+
+priv fn digit_value(b: u8) -> u64 {
+    if b >= '0' && b <= '9' { (b - '0').to_u64() }
+    else if b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 }
+    else if b >= 'A' && b <= 'F' { (b - 'A').to_u64() + 10 }
+    else { 99 }
+}
+
+priv fn scalar_text(value: u64) -> str {
+    let c: u32 = if value == 0 || value > 0x10FFFF || (value >= 0xD800 && value <= 0xDFFF) {
+        0xFFFD
+    } else {
+        value.to_u32()
+    }
+    std.text.from_scalar(c)
+}
+
+priv fn named_entity(name: str) -> Option<str> {
+    let text: str = match name {
+        "amp" | "AMP" => "&",
+        "lt" | "LT" => "<",
+        "gt" | "GT" => ">",
+        "quot" | "QUOT" => "\"",
+        "apos" => "'",
+        "nbsp" => "\u{a0}",
+        "ensp" => "\u{2002}",
+        "emsp" => "\u{2003}",
+        "thinsp" => "\u{2009}",
+        "hairsp" => "\u{200a}",
+        "zwnj" => "\u{200c}",
+        "zwj" => "\u{200d}",
+        "lrm" => "\u{200e}",
+        "rlm" => "\u{200f}",
+        "shy" => "\u{ad}",
+        "ndash" => "–",
+        "mdash" => "—",
+        "minus" => "−",
+        "lsquo" => "‘",
+        "rsquo" => "’",
+        "sbquo" => "‚",
+        "ldquo" => "“",
+        "rdquo" => "”",
+        "bdquo" => "„",
+        "laquo" => "«",
+        "raquo" => "»",
+        "lsaquo" => "‹",
+        "rsaquo" => "›",
+        "hellip" => "…",
+        "middot" => "·",
+        "bull" => "•",
+        "prime" => "′",
+        "Prime" => "″",
+        "dagger" => "†",
+        "Dagger" => "‡",
+        "permil" => "‰",
+        "numero" => "№",
+        "copy" | "COPY" => "©",
+        "reg" | "REG" => "®",
+        "trade" => "™",
+        "deg" => "°",
+        "plusmn" => "±",
+        "times" => "×",
+        "divide" => "÷",
+        "frac12" => "½",
+        "frac14" => "¼",
+        "frac34" => "¾",
+        "sup1" => "¹",
+        "sup2" => "²",
+        "sup3" => "³",
+        "micro" => "µ",
+        "para" => "¶",
+        "sect" => "§",
+        "cent" => "¢",
+        "pound" => "£",
+        "yen" => "¥",
+        "euro" => "€",
+        "curren" => "¤",
+        "not" => "¬",
+        "brvbar" => "¦",
+        "iexcl" => "¡",
+        "iquest" => "¿",
+        "ordf" => "ª",
+        "ordm" => "º",
+        "larr" => "←",
+        "rarr" => "→",
+        "uarr" => "↑",
+        "darr" => "↓",
+        "harr" => "↔",
+        "lArr" => "⇐",
+        "rArr" => "⇒",
+        "hArr" => "⇔",
+        "infin" => "∞",
+        "ne" => "≠",
+        "le" => "≤",
+        "ge" => "≥",
+        "asymp" => "≈",
+        "check" => "✓",
+        "cross" => "✗",
+        "star" => "☆",
+        "starf" => "★",
+        "hearts" => "♥",
+        "loz" => "◊",
+        "agrave" => "à",
+        "aacute" => "á",
+        "acirc" => "â",
+        "auml" => "ä",
+        "aring" => "å",
+        "ccedil" => "ç",
+        "egrave" => "è",
+        "eacute" => "é",
+        "ecirc" => "ê",
+        "euml" => "ë",
+        "iacute" => "í",
+        "iuml" => "ï",
+        "ntilde" => "ñ",
+        "oacute" => "ó",
+        "ouml" => "ö",
+        "oslash" => "ø",
+        "uacute" => "ú",
+        "uuml" => "ü",
+        "szlig" => "ß",
+        "Auml" => "Ä",
+        "Ouml" => "Ö",
+        "Uuml" => "Ü",
+        "Eacute" => "É",
+        _ => return .None,
+    }
+    .Some(text)
+}
+
+// Tokenizer
+
+/// Parsed start (or end) tag.
+priv struct Tag {
+    name: str
+    /// Byte index just past the closing `>`.
+    end: u64
+    /// Byte index of `>` or of the `/` in `/>`.
+    insert_pos: u64
+    self_closing: bool = false
+    id: Option<str> = .None
+    classes: Option<Vec<str>> = .None
+    style_value: Option<model.ByteSpan> = .None
+    style_full: Option<model.ByteSpan> = .None
+}
+
+@derive(Copy)
+priv enum Markup {
+    /// A literal `<` that is plain text.
+    Text
+    /// Comment, doctype, CDATA, processing instruction or bogus comment ending at the index.
+    Skip(u64)
+    EndTag
+    StartTag
+}
+
+/// Position just past the first `>` at or after `from`, or the end of the document.
+priv fn skip_to_gt(b: [u8], from: u64) -> u64 {
+    if from >= b.len() { return b.len() }
+    let at: u64 = b.find_byte(from, b.len(), '>')
+    if at < b.len() { at + 1 } else { b.len() }
+}
+
+priv fn has_at(b: [u8], at: u64, needle: str) -> bool {
+    if at + needle.len() > b.len() { return false }
+    for i in 0..needle.len() {
+        if b[at + i] != needle.byte(i) { return false }
+    }
+    true
+}
+
+priv fn has_at_ignore_case(b: [u8], at: u64, needle: str) -> bool {
+    if at + needle.len() > b.len() { return false }
+    for i in 0..needle.len() {
+        if std.text.ascii_lower(b[at + i]) != std.text.ascii_lower(needle.byte(i)) { return false }
+    }
+    true
+}
+
+/// End of the construct closed by `needle`, searched from `from`; the document end without it.
+priv fn skip_past(b: [u8], from: u64, needle: str) -> u64 {
+    let at: u64 = from
+    while at + needle.len() <= b.len() {
+        if has_at(b, at, needle) { return at + needle.len() }
+        at += 1
+    }
+    b.len()
+}
+
+priv fn classify(b: [u8], lt: u64) -> Markup {
+    let len: u64 = b.len()
+    if lt + 1 >= len { return .Text }
+    let next: u8 = b[lt + 1]
+    if next == '!' {
+        if has_at(b, lt, "<!--") {
+            let body: u64 = lt + 4
+            if has_at(b, body, ">") { return .Skip(body + 1) }
+            if has_at(b, body, "->") { return .Skip(body + 2) }
+            return .Skip(skip_past(b, body, "-->"))
+        }
+        if has_at_ignore_case(b, lt, "<![cdata[") {
+            return .Skip(skip_past(b, lt + 9, "]]>"))
+        }
+        return .Skip(skip_to_gt(b, lt + 2))
+    }
+    if next == '?' { return .Skip(skip_to_gt(b, lt + 2)) }
+    if next == '/' {
+        if lt + 2 >= len { return .Text }
+        let c: u8 = b[lt + 2]
+        if std.text.is_ascii_alpha(c) { return .EndTag }
+        if c == '>' { return .Skip(lt + 3) }
+        return .Skip(skip_to_gt(b, lt + 2))
+    }
+    if std.text.is_ascii_alpha(next) { return .StartTag }
+    .Text
+}
+
+priv fn split_classes(value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..=value.len() {
+        if i == value.len() || is_html_ws(value.byte(i)) {
+            if i > start {
+                let class: str = value[start..i].clone()
+                out.push(move class)
+            }
+            start = i + 1
+        }
+    }
+    out
+}
+
+/// Parses a tag whose name starts at `name_start`. `.None` when the document ends inside the
+/// tag (browsers drop such a tag).
+priv fn parse_tag(html: str, name_start: u64) -> Option<Tag> {
+    let b: [u8] = html
+    let len: u64 = b.len()
+    let i: u64 = name_start
+    while i < len && !is_html_ws(b[i]) && b[i] != '/' && b[i] != '>' { i += 1 }
+    let raw_name: str = html[name_start..i].clone()
+    let tag = Tag { name: std.text.ascii_lower_str(raw_name), end: len, insert_pos: len }
+    loop {
+        while i < len && (is_html_ws(b[i]) || (b[i] == '/' && !(i + 1 < len && b[i + 1] == '>'))) {
+            i += 1
+        }
+        if i >= len { return .None }
+        if b[i] == '>' {
+            tag.insert_pos = i
+            tag.end = i + 1
+            return .Some(move tag)
+        }
+        if b[i] == '/' {
+            // Only reachable when followed by '>'.
+            tag.insert_pos = i
+            tag.end = i + 2
+            tag.self_closing = true
+            return .Some(move tag)
+        }
+        // Attribute name; its first character may be '='.
+        let name_from: u64 = i
+        i += 1
+        while i < len && !is_html_ws(b[i]) && b[i] != '/' && b[i] != '>' && b[i] != '=' { i += 1 }
+        let name_to: u64 = i
+        let j: u64 = i
+        while j < len && is_html_ws(b[j]) { j += 1 }
+        let value: Option<model.ByteSpan> = .None
+        let full_end: u64 = name_to
+        if j < len && b[j] == '=' {
+            j += 1
+            while j < len && is_html_ws(b[j]) { j += 1 }
+            if j >= len { return .None }
+            let q: u8 = b[j]
+            if q == '"' || q == '\'' {
+                let from: u64 = j + 1
+                let to: u64 = b.find_byte(from, len, q)
+                if to >= len { return .None }
+                value = .Some(model.ByteSpan.new(from, to))
+                full_end = to + 1
+                i = to + 1
+            } else if q == '>' {
+                value = .Some(model.ByteSpan.new(j, j))
+                full_end = j
+                i = j
+            } else {
+                let from: u64 = j
+                while j < len && !is_html_ws(b[j]) && b[j] != '>' { j += 1 }
+                value = .Some(model.ByteSpan.new(from, j))
+                full_end = j
+                i = j
+            }
+        }
+        let attr: str = html[name_from..name_to]
+        let value_text: str = ""
+        if value is .Some(v) { value_text = html[v.start..v.end] }
+        if std.text.eq_ignore_ascii_case(attr, "id") {
+            if tag.id.is_none() { tag.id = .Some(decode_entities(value_text)) }
+        } else if std.text.eq_ignore_ascii_case(attr, "class") {
+            if tag.classes.is_none() {
+                let decoded: str = decode_entities(value_text)
+                tag.classes = .Some(split_classes(decoded))
+            }
+        } else if std.text.eq_ignore_ascii_case(attr, "style") && tag.style_full.is_none() {
+            tag.style_full = .Some(model.ByteSpan.new(name_from, full_end))
+            tag.style_value = .Some(value ?? model.ByteSpan.new(name_to, name_to))
+        }
+    }
+}
+
+/// Finds the end tag closing a raw-text element: `(close_start, close_end)`, or `(len, len)`
+/// when the element runs to the end of the document.
+priv fn find_raw_close(b: [u8], from: u64, name: str) -> (u64, u64) {
+    let len: u64 = b.len()
+    let pos: u64 = from
+    while pos + 2 <= len {
+        if has_at(b, pos, "</") {
+            let name_end: u64 = pos + 2 + name.len()
+            if has_at_ignore_case(b, pos + 2, name)
+                && (name_end == len || is_html_ws(b[name_end]) || b[name_end] == '/' || b[name_end] == '>')
+            {
+                return (pos, skip_to_gt(b, name_end))
+            }
+            pos += 2
+        } else {
+            pos += 1
+        }
+    }
+    (len, len)
+}
+
+priv fn in_list(list: [str], name: str) -> bool {
+    for item in list {
+        if item == name { return true }
+    }
+    false
+}
+
+priv struct Parser {
+    elems: Vec<SourceElement>
+    best_run: Vec<Option<model.ByteSpan>>
+    foreign: Vec<bool>
+    stack: Vec<u64>
+}
+
+priv fn Parser.run(mut p: Parser, html: str) {
+    let b: [u8] = html
+    let len: u64 = b.len()
+    let pos: u64 = 0
+    let text_start: u64 = 0
+    while pos < len {
+        let lt: u64 = b.find_byte(pos, len, '<')
+        if lt >= len { break }
+        let next: u64 = 0
+        match classify(b, lt) {
+            .Text => {
+                pos = lt + 1
+                continue
+            },
+            .Skip(end) => {
+                p.add_text(html, text_start, lt)
+                next = end
+            },
+            .EndTag => {
+                p.add_text(html, text_start, lt)
+                next = p.end_tag(html, lt)
+            },
+            .StartTag => {
+                p.add_text(html, text_start, lt)
+                next = p.start_tag(html, lt)
+            },
+        }
+        pos = next
+        text_start = next
+    }
+    p.add_text(html, text_start, len)
+    for e in p.stack {
+        p.elems[e].byte_span.end = len
+    }
+    p.stack.clear()
+}
+
+priv fn Parser.start_tag(mut p: Parser, html: str, lt: u64) -> u64 {
+    let len: u64 = html.len()
+    let .Some(tag) = parse_tag(html, lt + 1) else { return len }
+    let in_foreign: bool = p.stack.len() > 0 && p.foreign[p.stack[p.stack.len() - 1]]
+    if !in_foreign { p.implicit_close(tag.name, lt) }
+    let parent: Option<u64> = .None
+    if p.stack.len() > 0 { parent = .Some(p.stack[p.stack.len() - 1]) }
+    let foreign: bool = in_foreign || tag.name == "svg" || tag.name == "math"
+    let index: u64 = p.elems.len()
+    let name: str = tag.name.clone()
+    let classes: Vec<str> = []
+    if tag.classes is .Some(found) { classes = found.clone() }
+    let span: model.ByteSpan = model.ByteSpan.new(lt, tag.end)
+    let tag_end: u64 = tag.end
+    let self_closing: bool = tag.self_closing
+    p.elems.push(SourceElement {
+        index,
+        parent,
+        tag: name.clone(),
+        id_attr: tag.id.clone(),
+        classes,
+        nth_of_type: 0,
+        selector: "",
+        byte_span: span,
+        open_tag_span: span,
+        open_tag_insert_pos: tag.insert_pos,
+        style_attr_span: tag.style_value,
+        style_attr_full_span: tag.style_full,
+        text_span: .None,
+        text_preview: .None,
+        line: 0,
+        editable_text: false,
+    })
+    p.best_run.push(.None)
+    p.foreign.push(foreign)
+
+    if (!foreign && in_list(VOID_ELEMENTS, name)) || (foreign && self_closing) { return tag_end }
+    let raw: bool = in_list(RAW_TEXT_ELEMENTS, name)
+    let rcdata: bool = !foreign && in_list(RCDATA_ELEMENTS, name)
+    if raw || rcdata {
+        let (close_start, close_end) = find_raw_close(html, tag_end, name)
+        if rcdata { p.consider_run(html, index, tag_end, close_start) }
+        p.elems[index].byte_span.end = close_end
+        return close_end
+    }
+    if !foreign && name == "plaintext" {
+        p.consider_run(html, index, tag_end, len)
+        p.elems[index].byte_span.end = len
+        return len
+    }
+    p.stack.push(index)
+    tag_end
+}
+
+priv fn Parser.end_tag(mut p: Parser, html: str, lt: u64) -> u64 {
+    let .Some(tag) = parse_tag(html, lt + 2) else { return html.len() }
+    if tag.name != "br" {
+        let k: u64 = p.stack.len()
+        while k > 0 {
+            k -= 1
+            if p.elems[p.stack[k]].tag == tag.name {
+                p.pop_to(k + 1, lt)
+                let e: u64 = p.stack[k]
+                p.stack.truncate(k)
+                p.elems[e].byte_span.end = tag.end
+                break
+            }
+        }
+    }
+    tag.end
+}
+
+/// Pops elements until the stack has `depth` entries, closing them at `at`.
+priv fn Parser.pop_to(mut p: Parser, depth: u64, at: u64) {
+    while p.stack.len() > depth {
+        let e: u64 = p.stack[p.stack.len() - 1]
+        p.stack.truncate(p.stack.len() - 1)
+        p.elems[e].byte_span.end = at
+    }
+}
+
+priv fn Parser.close_in_scope(mut p: Parser, targets: [str], at: u64, boundaries: [str]) {
+    let k: u64 = p.stack.len()
+    while k > 0 {
+        k -= 1
+        let e: u64 = p.stack[k]
+        if in_list(targets, p.elems[e].tag) {
+            p.pop_to(k, at)
+            return
+        }
+        if in_list(boundaries, p.elems[e].tag) || p.foreign[e] { return }
+    }
+}
+
+priv fn Parser.close_top(mut p: Parser, targets: [str], at: u64) {
+    if p.stack.len() == 0 { return }
+    let top: u64 = p.stack[p.stack.len() - 1]
+    if in_list(targets, p.elems[top].tag) {
+        p.stack.truncate(p.stack.len() - 1)
+        p.elems[top].byte_span.end = at
+    }
+}
+
+/// Optional end tags implied by a new start tag (simplified HTML tree construction).
+priv fn Parser.implicit_close(mut p: Parser, name: str, at: u64) {
+    if in_list(P_CLOSERS, name) { p.close_in_scope(["p"], at, BUTTON_SCOPE) }
+    match name {
+        "li" => p.close_in_scope(["li"], at, LIST_ITEM_SCOPE),
+        "dt" | "dd" => p.close_in_scope(["dt", "dd"], at, DEFINITION_SCOPE),
+        "option" => p.close_top(["option"], at),
+        "optgroup" => {
+            p.close_top(["option"], at)
+            p.close_top(["optgroup"], at)
+        },
+        "tr" => p.close_in_scope(["tr"], at, ROW_SCOPE),
+        "td" | "th" => p.close_in_scope(["td", "th"], at, CELL_SCOPE),
+        "tbody" | "thead" | "tfoot" => p.close_in_scope(["tbody", "thead", "tfoot"], at, TABLE_SCOPE),
+        _ => if in_list(HEADINGS, name) { p.close_top(HEADINGS, at) },
+    }
+}
+
+priv fn Parser.add_text(mut p: Parser, html: str, start: u64, end: u64) {
+    if start < end && p.stack.len() > 0 {
+        let top: u64 = p.stack[p.stack.len() - 1]
+        p.consider_run(html, top, start, end)
+    }
+}
+
+/// Records `[from, to)` (trimmed) as the element's primary text if it is the longest run so far.
+priv fn Parser.consider_run(mut p: Parser, html: str, elem: u64, from: u64, to: u64) {
+    let start: u64 = from
+    let end: u64 = to
+    while start < end && is_html_ws(html.byte(start)) { start += 1 }
+    while end > start && is_html_ws(html.byte(end - 1)) { end -= 1 }
+    if start >= end { return }
+    let longer: bool = match p.best_run[elem] {
+        .Some(run) => end - start > run.len(),
+        .None => true,
+    }
+    if longer { p.best_run[elem] = .Some(model.ByteSpan.new(start, end)) }
+}
+
+priv fn finish_parse(move p: Parser, html: str) -> SourceMap {
+    let elems: Vec<SourceElement> = std.mem.take(mut p.elems)
+    let n: u64 = elems.len()
+    let line_starts: Vec<u64> = [0]
+    for i in 0..html.len() {
+        if html.byte(i) == '\n' { line_starts.push(i + 1) }
+    }
+    let tree = build_tree(elems)
+    let non_editable: Vec<bool> = []
+    let keep_ws: Vec<bool> = []
+    for i in 0..n {
+        let inherited_non_editable: bool = false
+        let inherited_keep_ws: bool = false
+        if elems[i].parent is .Some(parent) {
+            inherited_non_editable = non_editable[parent]
+            inherited_keep_ws = keep_ws[parent]
+        }
+        non_editable.push(inherited_non_editable || in_list(NON_EDITABLE_CONTEXT, elems[i].tag))
+        keep_ws.push(inherited_keep_ws || in_list(PRESERVE_WS_ELEMENTS, elems[i].tag))
+        elems[i].nth_of_type = tree.nth_of_type[i]
+        elems[i].line = count_at_most(line_starts, elems[i].byte_span.start)
+        if p.best_run[i] is .Some(run) {
+            let raw: str = html[run.start..run.end]
+            let preview: str = normalize_text(raw, !keep_ws[i])
+            if !preview.is_empty() {
+                elems[i].text_span = .Some(run)
+                elems[i].text_preview = .Some(move preview)
+                elems[i].editable_text = !non_editable[i]
+            }
+        }
+    }
+    let selectors: Vec<str> = build_selectors(elems, tree)
+    for i in 0..n {
+        elems[i].selector = selectors[i].clone()
+    }
+    SourceMap { elements: elems }
+}
+
+/// How many entries of the ascending `sorted` are `<= x`.
+priv fn count_at_most(sorted: [u64], x: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = sorted.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        if sorted[mid] <= x { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+// Tree indexes
+
+priv struct Tree {
+    children: Vec<Vec<u64>>
+    roots: Vec<u64>
+    child_pos: Vec<u64>
+    sibling_count: Vec<u64>
+    nth_of_type: Vec<u64>
+    type_count: Vec<u64>
+}
+
+priv fn build_tree(elems: [SourceElement]) -> Tree {
+    let n: u64 = elems.len()
+    let tree = Tree {
+        children: [],
+        roots: [],
+        child_pos: [],
+        sibling_count: [],
+        nth_of_type: [],
+        type_count: [],
+    }
+    for _ in 0..n {
+        let none: Vec<u64> = []
+        tree.children.push(move none)
+        tree.child_pos.push(0)
+        tree.sibling_count.push(0)
+        tree.nth_of_type.push(0)
+        tree.type_count.push(0)
+    }
+    for i in 0..n {
+        match elems[i].parent {
+            .Some(p) => if p < n { tree.children[p].push(i) } else { tree.roots.push(i) },
+            .None => tree.roots.push(i),
+        }
+    }
+    count_siblings(elems, tree.roots, mut tree.child_pos, mut tree.sibling_count, mut tree.nth_of_type, mut tree.type_count)
+    for p in 0..n {
+        count_siblings(elems, tree.children[p], mut tree.child_pos, mut tree.sibling_count, mut tree.nth_of_type, mut tree.type_count)
+    }
+    tree
+}
+
+priv fn count_siblings(
+    elems: [SourceElement],
+    sibs: [u64],
+    mut child_pos: Vec<u64>,
+    mut sibling_count: Vec<u64>,
+    mut nth_of_type: Vec<u64>,
+    mut type_count: Vec<u64>,
+) {
+    let counts: Map<str, u64> = Map.new()
+    for k in 0..sibs.len() {
+        let c: u64 = sibs[k]
+        child_pos[c] = k + 1
+        sibling_count[c] = sibs.len()
+        let count: u64 = (counts.lookup(elems[c].tag) ?? 0) + 1
+        counts.insert(elems[c].tag.clone(), count)
+        nth_of_type[c] = count
+    }
+    for c in sibs {
+        type_count[c] = counts.lookup(elems[c].tag) ?? 0
+    }
+}
+
+// Selector generation
+
+/// Escapes `s` as a CSS identifier.
+priv fn css_ident(s: str) -> str {
+    let out: str = ""
+    let k: u64 = 0
+    let dashed: bool = s.starts_with("-")
+    for c in s.chars() {
+        let digit: bool = c >= '0' && c <= '9'
+        let leading_digit: bool = digit && (k == 0 || (k == 1 && dashed))
+        let cu: u32 = c
+        if leading_digit || cu < 32 || cu == 127 {
+            out.push("\\")
+            std.text.push_hex_u64(mut out, cu.to_u64(), 1)
+            out.push(" ")
+        } else if cu < 128 && !(std.text.is_ascii_alnum(cu.to_u8()) || cu == '-' || cu == '_') {
+            out.push("\\")
+            out.push_char(c)
+        } else {
+            out.push_char(c)
+        }
+        k += 1
+    }
+    if out == "-" { out = "\\-" }
+    out
+}
+
+priv fn build_selectors(elems: [SourceElement], tree: Tree) -> Vec<str> {
+    let n: u64 = elems.len()
+    let id_counts: Map<str, u64> = Map.new()
+    let by_tag: Map<str, Vec<u64>> = Map.new()
+    for i in 0..n {
+        if elems[i].id_attr is .Some(id) && !id.is_empty() {
+            let count: u64 = (id_counts.lookup(id) ?? 0) + 1
+            id_counts.insert(id.clone(), count)
+        }
+        by_tag.push_entry(elems[i].tag.clone(), i)
+    }
+    let segments: Vec<str> = []
+    for i in 0..n {
+        segments.push(segment(elems, tree, i))
+    }
+    let out: Vec<str> = []
+    for i in 0..n {
+        if unique_id(elems[i], id_counts) is .Some(anchor) {
+            out.push(anchor.clone())
+            continue
+        }
+        // Innermost segment first.
+        let chain: Vec<str> = [segments[i].clone()]
+        let cur: Option<u64> = elems[i].parent
+        while cur is .Some(p) {
+            if p >= n { break }
+            if unique_id(elems[p], id_counts) is .Some(anchor) {
+                chain.push(anchor.clone())
+                break
+            }
+            if in_list(STRUCTURAL_ELEMENTS, elems[p].tag) && is_unique(chain, i, elems, tree, by_tag) {
+                break
+            }
+            chain.push(segments[p].clone())
+            cur = elems[p].parent
+        }
+        out.push(join_chain(chain))
+    }
+    out
+}
+
+priv fn unique_id(e: SourceElement, id_counts: Map<str, u64>) -> Option<str> {
+    let .Some(id) = e.id_attr else { return .None }
+    if id.is_empty() || (id_counts.lookup(id) ?? 0) != 1 { return .None }
+    let anchor: str = "#"
+    anchor.push(css_ident(id))
+    .Some(anchor)
+}
+
+priv fn join_chain(chain: [str]) -> str {
+    let out: str = ""
+    let k: u64 = chain.len()
+    while k > 0 {
+        k -= 1
+        out.push(chain[k])
+        if k > 0 { out.push(" > ") }
+    }
+    out
+}
+
+/// Whether the selector spelled by `chain` matches element `i` and nothing else.
+priv fn is_unique(chain: [str], i: u64, elems: [SourceElement], tree: Tree, by_tag: Map<str, Vec<u64>>) -> bool {
+    let .Some(list) = parse_selector_list(join_chain(chain)) else { return false }
+    let .Some(candidates) = by_tag.get_view(elems[i].tag) else { return false }
+    let hits: u64 = 0
+    for c in candidates.view_of() {
+        if matches_any(list, c, elems, tree) {
+            hits += 1
+            if hits > 1 || c != i { return false }
+        }
+    }
+    hits == 1
+}
+
+/// `tag.class1.class2[:nth-of-type(N)]`, with `:nth-of-type` only when siblings are ambiguous.
+priv fn segment(elems: [SourceElement], tree: Tree, i: u64) -> str {
+    let classes: Vec<str> = []
+    for c in elems[i].classes {
+        if !classes.contains(c) { classes.push(c.clone()) }
+        if classes.len() == MAX_SELECTOR_CLASSES { break }
+    }
+    let out: str = css_ident(elems[i].tag)
+    for c in classes {
+        out.push(".")
+        out.push(css_ident(c))
+    }
+    let ambiguous: bool = match elems[i].parent {
+        .Some(p) => if p < elems.len() {
+            has_twin(elems, tree.children[p], i, classes)
+        } else {
+            has_twin(elems, tree.roots, i, classes)
+        },
+        .None => has_twin(elems, tree.roots, i, classes),
+    }
+    if ambiguous {
+        out.push(":nth-of-type(")
+        out.push_u64(tree.nth_of_type[i])
+        out.push(")")
+    }
+    out
+}
+
+priv fn has_twin(elems: [SourceElement], sibs: [u64], i: u64, classes: [str]) -> bool {
+    for j in sibs {
+        if j != i && elems[j].tag == elems[i].tag && has_all(elems[j].classes, classes) { return true }
+    }
+    false
+}
+
+priv fn has_all(have: [str], want: [str]) -> bool {
+    for c in want {
+        if !in_list(have, c) { return false }
+    }
+    true
+}
+
+// Selector parsing and matching
+
+@derive(Copy)
+priv enum Pseudo {
+    NthOfType(u64)
+    NthLastOfType(u64)
+    NthChild(u64)
+    NthLastChild(u64)
+    FirstChild
+    LastChild
+    OnlyChild
+    FirstOfType
+    LastOfType
+    OnlyOfType
+}
+
+priv struct Compound {
+    tag: Option<str> = .None
+    ids: Vec<str> = []
+    classes: Vec<str> = []
+    pseudos: Vec<Pseudo> = []
+}
+
+@derive(Copy)
+priv enum Combinator {
+    Child
+    Descendant
+}
+
+priv struct ComplexSelector {
+    parts: Vec<Compound>
+    /// `combinators[k]` sits between `parts[k]` and `parts[k + 1]`.
+    combinators: Vec<Combinator>
+}
+
+priv fn skip_ws(c: [std.text.Char], mut i: u64) -> bool {
+    let start: u64 = i
+    while i < c.len() && std.text.is_whitespace(c[i]) { i += 1 }
+    i > start
+}
+
+priv fn parse_selector_list(input: str) -> Option<Vec<ComplexSelector>> {
+    let c: Vec<std.text.Char> = []
+    for ch in input.chars() { c.push(ch) }
+    let i: u64 = 0
+    let _ = skip_ws(c, mut i)
+    if i >= c.len() { return .None }
+    let list: Vec<ComplexSelector> = []
+    let parts: Vec<Compound> = []
+    let combinators: Vec<Combinator> = []
+    loop {
+        let .Some(part) = parse_compound(c, mut i) else { return .None }
+        parts.push(move part)
+        let had_ws: bool = skip_ws(c, mut i)
+        if i >= c.len() { break }
+        if c[i] == '>' {
+            i += 1
+            let _ = skip_ws(c, mut i)
+            combinators.push(.Child)
+        } else if c[i] == ',' {
+            i += 1
+            let _ = skip_ws(c, mut i)
+            list.push(ComplexSelector {
+                parts: std.mem.take(mut parts),
+                combinators: std.mem.take(mut combinators),
+            })
+        } else if had_ws {
+            combinators.push(.Descendant)
+        } else {
+            return .None
+        }
+    }
+    list.push(ComplexSelector { parts, combinators })
+    .Some(move list)
+}
+
+priv fn is_ident_char(ch: std.text.Char) -> bool {
+    std.text.is_alphanumeric(ch) || ch == '-' || ch == '_' || ch > 127
+}
+
+priv fn parse_compound(c: [std.text.Char], mut i: u64) -> Option<Compound> {
+    let start: u64 = i
+    let out = Compound {}
+    if i < c.len() {
+        if c[i] == '*' {
+            i += 1
+        } else if is_ident_char(c[i]) || c[i] == '\\' {
+            let .Some(tag) = parse_ident(c, mut i) else { return .None }
+            out.tag = .Some(std.text.ascii_lower_str(tag))
+        }
+    }
+    while i < c.len() {
+        if c[i] == '#' {
+            i += 1
+            let .Some(id) = parse_ident(c, mut i) else { return .None }
+            out.ids.push(move id)
+        } else if c[i] == '.' {
+            i += 1
+            let .Some(class) = parse_ident(c, mut i) else { return .None }
+            out.classes.push(move class)
+        } else if c[i] == ':' {
+            i += 1
+            let .Some(pseudo) = parse_pseudo(c, mut i) else { return .None }
+            out.pseudos.push(pseudo)
+        } else {
+            break
+        }
+    }
+    if i > start { .Some(move out) } else { .None }
+}
+
+priv fn hex_of(ch: std.text.Char) -> u64 {
+    let cu: u32 = ch
+    if cu < 128 { digit_value(cu.to_u8()) } else { 99 }
+}
+
+priv fn parse_ident(c: [std.text.Char], mut i: u64) -> Option<str> {
+    let out: str = ""
+    while i < c.len() {
+        if c[i] == '\\' {
+            i += 1
+            let digits: u64 = 0
+            let value: u64 = 0
+            while digits < 6 && i < c.len() && hex_of(c[i]) < 16 {
+                value = value * 16 + hex_of(c[i])
+                digits += 1
+                i += 1
+            }
+            if digits == 0 {
+                if i >= c.len() { return .None }
+                out.push_char(c[i])
+                i += 1
+            } else {
+                out.push(scalar_text(value))
+                if i < c.len() && std.text.is_whitespace(c[i]) { i += 1 }
+            }
+        } else if is_ident_char(c[i]) {
+            out.push_char(c[i])
+            i += 1
+        } else {
+            break
+        }
+    }
+    if out.is_empty() { .None } else { .Some(move out) }
+}
+
+priv fn parse_pseudo(c: [std.text.Char], mut i: u64) -> Option<Pseudo> {
+    let .Some(raw_name) = parse_ident(c, mut i) else { return .None }
+    let name: str = std.text.ascii_lower_str(raw_name)
+    let arg: Option<u64> = .None
+    if i < c.len() && c[i] == '(' {
+        i += 1
+        let text: str = ""
+        while i < c.len() && c[i] != ')' {
+            text.push_char(c[i])
+            i += 1
+        }
+        if i >= c.len() { return .None }
+        i += 1
+        let number: u64 = try { std.num.parse_u64(trim_unicode(text))? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        if number == 0 { return .None }
+        arg = .Some(number)
+    }
+    match arg {
+        .Some(n) => match name {
+            "nth-of-type" => .Some(.NthOfType(n)),
+            "nth-last-of-type" => .Some(.NthLastOfType(n)),
+            "nth-child" => .Some(.NthChild(n)),
+            "nth-last-child" => .Some(.NthLastChild(n)),
+            _ => .None,
+        },
+        .None => match name {
+            "first-child" => .Some(.FirstChild),
+            "last-child" => .Some(.LastChild),
+            "only-child" => .Some(.OnlyChild),
+            "first-of-type" => .Some(.FirstOfType),
+            "last-of-type" => .Some(.LastOfType),
+            "only-of-type" => .Some(.OnlyOfType),
+            _ => .None,
+        },
+    }
+}
+
+priv fn matches_compound(c: Compound, i: u64, elems: [SourceElement], tree: Tree) -> bool {
+    if c.tag is .Some(t) && !std.text.eq_ignore_ascii_case(elems[i].tag, t) { return false }
+    for id in c.ids {
+        let same: bool = match elems[i].id_attr {
+            .Some(have) => have == id,
+            .None => false,
+        }
+        if !same { return false }
+    }
+    if !has_all(elems[i].classes, c.classes) { return false }
+    let pos: u64 = tree.child_pos[i]
+    let count: u64 = tree.sibling_count[i]
+    let nth: u64 = tree.nth_of_type[i]
+    let of_type: u64 = tree.type_count[i]
+    for p in c.pseudos {
+        let ok: bool = match p {
+            .NthOfType(n) => nth == n,
+            .NthLastOfType(n) => of_type + 1 - nth == n,
+            .NthChild(n) => pos == n,
+            .NthLastChild(n) => count + 1 - pos == n,
+            .FirstChild => pos == 1,
+            .LastChild => pos == count,
+            .OnlyChild => count == 1,
+            .FirstOfType => nth == 1,
+            .LastOfType => nth == of_type,
+            .OnlyOfType => of_type == 1,
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn matches_any(list: [ComplexSelector], i: u64, elems: [SourceElement], tree: Tree) -> bool {
+    for s in list {
+        if s.parts.len() > 0 && match_part(s, s.parts.len() - 1, i, elems, tree) { return true }
+    }
+    false
+}
+
+priv fn match_part(s: ComplexSelector, k: u64, i: u64, elems: [SourceElement], tree: Tree) -> bool {
+    if !matches_compound(s.parts[k], i, elems, tree) { return false }
+    if k == 0 { return true }
+    let ancestor: Option<u64> = elems[i].parent
+    match s.combinators[k - 1] {
+        .Child => match ancestor {
+            .Some(p) => p < elems.len() && match_part(s, k - 1, p, elems, tree),
+            .None => false,
+        },
+        .Descendant => {
+            while ancestor is .Some(a) {
+                if a >= elems.len() { break }
+                if match_part(s, k - 1, a, elems, tree) { return true }
+                ancestor = elems[a].parent
+            }
+            false
+        },
+    }
+}

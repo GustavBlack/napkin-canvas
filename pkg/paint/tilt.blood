@@ -1,0 +1,112 @@
+/// Perspective. `sk.Canvas.concat` takes affine maps only, so a tilted element is recorded once and
+/// drawn in triangles, each under the affine map that is exact at its corners. They follow the lines
+/// of equal depth, so few of them are enough.
+namespace paint
+
+priv const BANDS: u32 = 24
+
+/// The affine map that takes three points to three others.
+priv fn through(a: [f32; 6], b: [f32; 6]) -> Option<Plane> {
+    let from = Plane { m: [a[0], a[2], a[4], a[1], a[3], a[5], 1.0, 1.0, 1.0] }
+    let to = Plane { m: [b[0], b[2], b[4], b[1], b[3], b[5], 1.0, 1.0, 1.0] }
+    match from.inverse() {
+        .Some(back) => {
+            let p = to.after(back)
+            .Some(Plane { m: [p.m[0], p.m[1], p.m[2], p.m[3], p.m[4], p.m[5], 0.0, 0.0, 1.0] })
+        }
+        .None => .None
+    }
+}
+
+/// Draws a picture of `area` through a perspective map: as pixels, or as vectors in a PDF.
+priv fn draw_tilted(c: sk.Canvas, pic: sk.Picture, room: layout.Rect, p: Plane, o: Options) needs { sk.Lib } {
+    let area = inflate(room, 2.0)
+    if o.pdf {
+        bands(c, p, area, .Vectors(pic))
+        return
+    }
+    let seen = p.bounds(area)
+    let zoom = o.scale * std.f32.clamp(std.f32.max(seen.w / area.w, seen.h / area.h), 1.0, 2.0)
+    zoom = std.f32.min(zoom, 4096.0 / std.f32.max(area.w, area.h))
+    let s = sk.Surface.raster(std.f32.ceil(area.w * zoom).to_i32(), std.f32.ceil(area.h * zoom).to_i32(), 0.0, 0.0)
+    if s.is_none() { return }
+    let sc = s.canvas()
+    sc.scale(zoom, zoom)
+    sc.translate(- area.x, - area.y)
+    sc.draw_picture(pic)
+    let i = s.snapshot()
+    s.free()
+    bands(c, p, area, .Pixels { image: i, zoom })
+    i.free()
+}
+
+@derive(Copy)
+priv enum Sheet {
+    Vectors(sk.Picture)
+    Pixels { image: sk.Image, zoom: f32 }
+}
+
+priv fn bands(c: sk.Canvas, p: Plane, area: layout.Rect, sheet: Sheet) needs { sk.Lib } {
+    // A frame along the depth gradient: u across it, v along it.
+    let len = std.f32.hypot(p.m[6], p.m[7])
+    if !(len > 0.0) || is_empty(area) { return }
+    let dx = p.m[6] / len
+    let dy = p.m[7] / len
+    let cx = area.x + area.w / 2.0
+    let cy = area.y + area.h / 2.0
+    let deep = (std.f32.abs(dx) * area.w + std.f32.abs(dy) * area.h) / 2.0
+    let wide = (std.f32.abs(dy) * area.w + std.f32.abs(dx) * area.h) / 2.0
+    let n = BANDS.to_f32()
+    for i in 0..BANDS {
+        let v0 = deep * (2.0 * i.to_f32() / n - 1.0)
+        let v1 = deep * (2.0 * (i.to_f32() + 1.0) / n - 1.0)
+        let q: [f32; 8] = [
+            cx + dx * v0 + dy * wide, cy + dy * v0 - dx * wide,
+            cx + dx * v0 - dy * wide, cy + dy * v0 + dx * wide,
+            cx + dx * v1 - dy * wide, cy + dy * v1 + dx * wide,
+            cx + dx * v1 + dy * wide, cy + dy * v1 - dx * wide,
+        ]
+        tilted_triangle(c, sheet, p, area, [q[0], q[1], q[2], q[3], q[4], q[5]])
+        tilted_triangle(c, sheet, p, area, [q[0], q[1], q[4], q[5], q[6], q[7]])
+    }
+}
+
+priv fn tilted_triangle(c: sk.Canvas, sheet: Sheet, p: Plane, area: layout.Rect, a: [f32; 6]) needs { sk.Lib } {
+    let .Some(q0) = p.map(a[0], a[1]) else { return }
+    let .Some(q1) = p.map(a[2], a[3]) else { return }
+    let .Some(q2) = p.map(a[4], a[5]) else { return }
+    let b: [f32; 6] = [q0.0, q0.1, q1.0, q1.1, q2.0, q2.1]
+    let .Some(m) = through(a, b) else { return }
+    let edge = sk.Path.new()
+    if sheet is .Pixels { image, zoom } {
+        // Without anti-aliasing every pixel is in one triangle; the edges of the element are soft in
+        // the image itself.
+        edge.move_to(b[0], b[1])
+        edge.line_to(b[2], b[3])
+        edge.line_to(b[4], b[5])
+        edge.close()
+        let k = m.six()
+        let z = 1.0 / zoom
+        let shader = sk.Shader.image(image, sk.TILE_DECAL, sk.TILE_DECAL, sk.LINEAR, [
+            k[0] * z, k[1] * z, k[2] * z, k[3] * z,
+            k[0] * area.x + k[2] * area.y + k[4], k[1] * area.x + k[3] * area.y + k[5],
+        ])
+        c.draw_path(edge, sk.Paint { shader, aa: 0, ..sk.Paint.fill(sk.BLACK) })
+        return
+    }
+    let mx = (b[0] + b[2] + b[4]) / 3.0
+    let my = (b[1] + b[3] + b[5]) / 3.0
+    for i in 0..3 {
+        // A little over the edge, so that neighbours leave no seam.
+        let ex = b[i * 2] - mx
+        let ey = b[i * 2 + 1] - my
+        let k = 1.0 + 0.5 / std.f32.max(0.5, std.f32.hypot(ex, ey))
+        if i == 0 { edge.move_to(mx + ex * k, my + ey * k) } else { edge.line_to(mx + ex * k, my + ey * k) }
+    }
+    edge.close()
+    let _ = c.save()
+    c.clip_path(edge)
+    c.concat(m.six())
+    if sheet is .Vectors(pic) { c.draw_picture(pic) }
+    c.restore()
+}

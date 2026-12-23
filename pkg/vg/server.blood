@@ -1,0 +1,242 @@
+/// Paint servers: gradients and patterns.
+namespace vg
+
+/// What an area is filled with. `Tiles` is a pattern in a PDF, where a shader would become pixels:
+/// the picture is the caller's to free.
+@derive(Copy)
+enum Brush {
+    None
+    Paint(sk.Paint)
+    Tiles { pic: sk.Picture, w: f32, h: f32, m: [f32; 6], alpha: f32 }
+}
+
+priv fn to_sk(c: css.Color, alpha: f32) -> sk.Color { sk.Color { r: c.r, g: c.g, b: c.b, a: c.a * alpha } }
+
+/// `box` is the bounding box of what is painted; `out` maps the element's space to the one the
+/// paint is used in.
+priv fn brush(x: Cx, p: css.SvgPaint, alpha: f32, box: Option<sk.Rect>, out: [f32; 6], e: Env, mut f: txt.Fonts) -> Brush needs { sk.Lib } {
+    match p {
+        .None => .None
+        .Color(c) => .Paint(sk.Paint.fill(to_sk(c, alpha)))
+        .Url { id, fallback } => {
+            let at = find(x, id)
+            if at != dom.NONE && is_svg(x, at) && e.depth < MAX_DEPTH {
+                let made = match tag_of(x, at) {
+                    "linearGradient" | "radialGradient" => gradient(x, at, alpha, box, out, e)
+                    "pattern" => pattern(x, at, alpha, box, out, e, mut f)
+                    _ => Option<Brush>.None
+                }
+                if made is .Some(b) { return b }
+            }
+            match fallback {
+                .Some(c) => .Paint(sk.Paint.fill(to_sk(c, alpha)))
+                .None => .None
+            }
+        }
+        .ContextFill | .ContextStroke => {
+            // The shape's own box and space, seen from the marker.
+            if e.host == dom.NONE { return .None }
+            let host = svg_style_of(x, e.host)
+            let fills = p is .ContextFill
+            if (if fills { host.fill is .ContextFill | .ContextStroke } else { host.stroke is .ContextFill | .ContextStroke }) { return .None }
+            let back = if invertible(e.m) { mul(inverse(e.m), e.host_m) } else { sk.IDENTITY }
+            let env = Env { host: dom.NONE, ..e }
+            let area = geo_bounds(geo_of(x, e.host, e))
+            brush(x, if fills { host.fill } else { host.stroke }, alpha * (if fills { host.fill_opacity } else { host.stroke_opacity }), area, mul(out, back), env, mut f)
+        }
+    }
+}
+
+/// The first of `id` and what it links to that satisfies `has`; at most a few steps.
+priv fn chain(x: Cx, id: u32, tags: str) -> Vec<u32> {
+    let out: Vec<u32> = [id]
+    let at = id
+    while out.len() < 16 {
+        let next = find_href(x, at)
+        if next == dom.NONE || out.contains(next) || !is_svg(x, next) || !tags.contains(tag_of(x, next)) { break }
+        out.push(next)
+        at = next
+    }
+    out
+}
+/// Whose `name` counts along an `href` chain.
+priv fn owner(x: Cx, links: Vec<u32>, name: str, tag: str) -> u32 {
+    for id in links {
+        if (tag.is_empty() || tag_of(x, id) == tag) && attr(x, id, name).is_some() { return id }
+    }
+    dom.NONE
+}
+priv fn chain_word(x: Cx, links: Vec<u32>, name: str) -> view str from x {
+    let id = owner(x, links, name, "")
+    if id == dom.NONE { x.plain_svg.mask } else { word(x, id, name) }
+}
+/// A coordinate of a server: a share of the box, or a length in user space.
+priv fn chain_length(x: Cx, links: Vec<u32>, name: str, tag: str, axis: Axis, in_box: bool, otherwise: Length, e: Env) -> f32 {
+    let id = owner(x, links, name, tag)
+    let l = if id == dom.NONE { otherwise } else { length(word(x, id, name)) ?? otherwise }
+    server_length(x, if id == dom.NONE { links[0] } else { id }, l, axis, in_box, e)
+}
+priv fn server_length(x: Cx, id: u32, l: Length, axis: Axis, in_box: bool, e: Env) -> f32 {
+    if in_box && l.unit == .Pct { l.v } else { resolve(x, id, l, axis, e) }
+}
+
+/// Maps the unit square onto a box.
+priv fn box_map(r: sk.Rect) -> [f32; 6] { [r.w, 0.0, 0.0, r.h, r.x, r.y] }
+
+priv fn server_transform(x: Cx, links: Vec<u32>, name: str) -> Option<[f32; 6]> {
+    let id = owner(x, links, name, "")
+    if id == dom.NONE { return .Some(sk.IDENTITY) }
+    let m = transform_list(word(x, id, name)) ?? sk.IDENTITY
+    if invertible(m) { .Some(m) } else { .None }
+}
+
+/// `.None` when the gradient cannot be used and the fallback counts.
+priv fn gradient(x: Cx, id: u32, alpha: f32, box: Option<sk.Rect>, out: [f32; 6], e: Env) -> Option<Brush> needs { sk.Lib } {
+    let links = chain(x, id, "linearGradient radialGradient")
+    let in_box = chain_word(x, links, "gradientUnits") != "userSpaceOnUse"
+    let m = out
+    if in_box {
+        let .Some(r) = box else { return .None }
+        if r.w <= 0.0 || r.h <= 0.0 { return .None }
+        m = mul(m, box_map(r))
+    }
+    let .Some(own) = server_transform(x, links, "gradientTransform") else { return .None }
+    m = mul(m, own)
+
+    let colors: Vec<sk.Color> = []
+    let positions: Vec<f32> = []
+    for link in links {
+        let c = first_child(x, link)
+        let last: f32 = 0.0
+        while c != dom.NONE {
+            if is_svg(x, c) && tag_of(x, c) == "stop" {
+                let o = length(word(x, c, "offset")) ?? Length { v: 0.0 }
+                last = std.f32.max(last, std.f32.clamp(o.v, 0.0, 1.0))
+                let st = svg_style_of(x, c)
+                colors.push(to_sk(st.stop_color, st.stop_opacity))
+                positions.push(last)
+            }
+            c = next_of(x, c)
+        }
+        if !colors.is_empty() { break }
+    }
+    let n = colors.len()
+    if n == 0 { return .Some(.None) }
+    let flat = Brush.Paint(sk.Paint.fill(colors[n - 1].fade(alpha)))
+    if n == 1 { return .Some(flat) }
+    let tile: i32 = match chain_word(x, links, "spreadMethod") {
+        "reflect" => sk.TILE_MIRROR
+        "repeat" => sk.TILE_REPEAT
+        _ => sk.TILE_CLAMP
+    }
+    let stops = sk.Stops { colors, positions, tile, premultiplied: false, space: sk.IN_DESTINATION, matrix: m.to_vec() }
+    let zero = Length { v: 0.0, unit: .Pct }
+    let full = Length { v: 1.0, unit: .Pct }
+    let half = Length { v: 0.5, unit: .Pct }
+    let shader = if tag_of(x, id) == "linearGradient" {
+        let tag = "linearGradient"
+        let x1 = chain_length(x, links, "x1", tag, .X, in_box, zero, e)
+        let y1 = chain_length(x, links, "y1", tag, .Y, in_box, zero, e)
+        let x2 = chain_length(x, links, "x2", tag, .X, in_box, full, e)
+        let y2 = chain_length(x, links, "y2", tag, .Y, in_box, zero, e)
+        if x1 == x2 && y1 == y2 { return .Some(flat) }
+        sk.Shader.linear(x1, y1, x2, y2, stops)
+    } else {
+        let tag = "radialGradient"
+        let cx = chain_length(x, links, "cx", tag, .X, in_box, half, e)
+        let cy = chain_length(x, links, "cy", tag, .Y, in_box, half, e)
+        let r = chain_length(x, links, "r", tag, .Diag, in_box, half, e)
+        let fx = if owner(x, links, "fx", tag) == dom.NONE { cx } else { chain_length(x, links, "fx", tag, .X, in_box, half, e) }
+        let fy = if owner(x, links, "fy", tag) == dom.NONE { cy } else { chain_length(x, links, "fy", tag, .Y, in_box, half, e) }
+        let fr = chain_length(x, links, "fr", tag, .Diag, in_box, zero, e)
+        if r <= 0.0 { return .Some(flat) }
+        sk.Shader.radial(cx, cy, r, fx, fy, std.f32.max(fr, 0.0), stops)
+    }
+    if shader.is_none() { return .Some(flat) }
+    .Some(.Paint(sk.Paint { shader, ..sk.Paint.fill(sk.Color { r: 0.0, g: 0.0, b: 0.0, a: alpha }) }))
+}
+
+priv fn pattern(x: Cx, id: u32, alpha: f32, box: Option<sk.Rect>, out: [f32; 6], e: Env, mut f: txt.Fonts) -> Option<Brush> needs { sk.Lib } {
+    let links = chain(x, id, "pattern")
+    let in_box = chain_word(x, links, "patternUnits") != "userSpaceOnUse"
+    let area = box ?? sk.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let zero = Length { v: 0.0 }
+    let r = sk.Rect {
+        x: chain_length(x, links, "x", "", .X, in_box, zero, e),
+        y: chain_length(x, links, "y", "", .Y, in_box, zero, e),
+        w: chain_length(x, links, "width", "", .X, in_box, zero, e),
+        h: chain_length(x, links, "height", "", .Y, in_box, zero, e),
+    }
+    if in_box { r = sk.Rect { x: area.x + r.x * area.w, y: area.y + r.y * area.h, w: r.w * area.w, h: r.h * area.h } }
+    if !(r.w > 0.0) || !(r.h > 0.0) || !std.f32.is_finite(r.w * r.h) { return .None }
+    let .Some(own) = server_transform(x, links, "patternTransform") else { return .None }
+
+    let source = dom.NONE
+    for link in links {
+        let c = first_child(x, link)
+        while c != dom.NONE && !is_svg(x, c) { c = next_of(x, c) }
+        if c != dom.NONE {
+            source = link
+            break
+        }
+    }
+    if source == dom.NONE { return .None }
+
+    let inner: [f32; 6] = sk.IDENTITY
+    if view_box(chain_word(x, links, "viewBox")) is .Some(v) {
+        if v.w <= 0.0 || v.h <= 0.0 { return .None }
+        inner = fit(v, aspect(chain_word(x, links, "preserveAspectRatio")), 0.0, 0.0, r.w, r.h)
+    } else if chain_word(x, links, "patternContentUnits") == "objectBoundingBox" {
+        if area.w <= 0.0 || area.h <= 0.0 { return .None }
+        inner = [area.w, 0.0, 0.0, area.h, 0.0, 0.0]
+    }
+
+    let m = mul(mul(out, own), move_by(r.x, r.y))
+    let pic = {
+        let mark = sk.pool_begin()
+        defer sk.pool_end(mark)
+        let rec = sk.Recorder.new()
+        let c = rec.begin(0.0, 0.0, r.w, r.h)
+        c.clip_rect(0.0, 0.0, r.w, r.h)
+        c.concat(inner)
+        let env = env_at(x, source, e)
+        env.m = mul(mul(e.m, m), inner)
+        children(c, x, source, svg_style_of(x, source), env, mut f)
+        rec.finish()
+    }
+    if x.target.pdf { return .Some(.Tiles { pic, w: r.w, h: r.h, m, alpha }) }
+    defer pic.free()
+    let shader = sk.Shader.picture(pic, sk.Rect { x: 0.0, y: 0.0, w: r.w, h: r.h }, m)
+    if shader.is_none() { return .Some(.None) }
+    .Some(.Paint(sk.Paint { shader, ..sk.Paint.fill(sk.Color { r: 0.0, g: 0.0, b: 0.0, a: alpha }) }))
+}
+
+/// Covers the clip with a pattern, tile by tile, so that it stays vector.
+priv fn draw_tiles(c: sk.Canvas, x: Cx, pic: sk.Picture, w: f32, h: f32, m: [f32; 6], alpha: f32) needs { sk.Lib } {
+    if !invertible(m) { return }
+    let n = c.save()
+    defer c.restore_to(n)
+    c.concat(m)
+    let r = c.clip_bounds()
+    let x0 = std.f32.floor(r.x / w)
+    let y0 = std.f32.floor(r.y / h)
+    let nx = std.f32.ceil((r.x + r.w) / w) - x0
+    let ny = std.f32.ceil((r.y + r.h) / h) - y0
+    if !(nx > 0.0) || !(ny > 0.0) { return }
+    if nx * ny > 60000.0 {
+        let mark = sk.pool_begin()
+        defer sk.pool_end(mark)
+        let shader = sk.Shader.picture(pic, sk.Rect { x: 0.0, y: 0.0, w, h }, [])
+        c.draw_paint(sk.Paint { shader, ..sk.Paint.fill(sk.Color { r: 0.0, g: 0.0, b: 0.0, a: alpha }) })
+        return
+    }
+    if alpha < 1.0 { c.save_layer(sk.Paint.alpha(alpha)) }
+    for j in 0..ny.to_u64() {
+        for i in 0..nx.to_u64() {
+            let k = c.save()
+            c.translate((x0 + i.to_f32()) * w, (y0 + j.to_f32()) * h)
+            c.draw_picture(pic)
+            c.restore_to(k)
+        }
+    }
+}

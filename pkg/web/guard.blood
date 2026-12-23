@@ -1,0 +1,180 @@
+/// The security guard of `canvas-server`: DNS rebinding, Origin/CSRF with CORS, preflights and
+/// token authentication.
+namespace web
+
+/// `localhost`, `::1` or `127.0.0.0/8`. Wildcard binds (`0.0.0.0`, `::`) are not loopback.
+pub fn is_loopback_host(host: str) -> bool {
+    let name: str = std.text.trim(host)
+    let start: u64 = 0
+    let end: u64 = name.len()
+    while start < end && name.byte(start) == '[' { start += 1 }
+    while end > start && name.byte(end - 1) == ']' { end -= 1 }
+    let bare: str = name[start..end].clone()
+    if lower(bare) == "localhost" || bare == "::1" { return true }
+    if (try std.sys.Ipv4Addr.parse(bare)) is .Ok(ip) {
+        return "${ip}".starts_with("127.")
+    }
+    if (try std.sys.Ipv6Addr.parse(bare)) is .Ok(ip) {
+        return "${ip}" == "::1"
+    }
+    false
+}
+
+/// `host[:port]` without the port (IPv6 literals lose their brackets).
+pub fn host_name(authority: str) -> str {
+    if authority.starts_with("[") {
+        let close: u64 = 1
+        while close < authority.len() && authority.byte(close) != ']' { close += 1 }
+        return authority[1..close].clone()
+    }
+    let at: u64 = authority.len()
+    while at > 0 && authority.byte(at - 1) != ':' { at -= 1 }
+    if at == 0 { authority.clone() } else { authority[0..at - 1].clone() }
+}
+
+priv fn public_url_host(public_url: Option<str>) -> Option<str> {
+    let .Some(url) = public_url else { return .None }
+    let .Ok(parsed) = try std.url.parse(std.text.trim(url)) else { return .None }
+    let host: str = parsed.host.clone()
+    if host.is_empty() { return .None }
+    let start: u64 = if host.starts_with("[") { 1 } else { 0 }
+    let end: u64 = if host.ends_with("]") { host.len() - 1 } else { host.len() }
+    .Some(host[start..end].clone())
+}
+
+priv fn url_origin(url: str) -> Option<str> {
+    let .Ok(parsed) = try std.url.parse(url) else { return .None }
+    let origin: str = parsed.origin()
+    if origin == "null" { .None } else { .Some(origin) }
+}
+
+priv fn trim_slashes(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0 && s.byte(end - 1) == '/' { end -= 1 }
+    s[0..end].clone()
+}
+
+/// What the guard decided about a request.
+pub struct Verdict {
+    /// The reply to send instead of running the handler.
+    pub reply: Option<Response>,
+    /// CORS fields to add to whatever is sent.
+    pub cors: Vec<Header>,
+}
+
+priv fn forbidden(message: str) -> Verdict {
+    Verdict { reply: .Some(Response.error(403, message)), cors: [] }
+}
+
+priv fn cors_headers(origin: str, preflight: bool) -> Vec<Header> {
+    let out: Vec<Header> = [
+        Header { name: "access-control-allow-origin", value: origin.clone() },
+        Header { name: "access-control-allow-credentials", value: "true" },
+        Header { name: "vary", value: "Origin" },
+    ]
+    if preflight {
+        out.push(Header {
+            name: "access-control-allow-headers",
+            value: "Content-Type, Authorization, X-Canvas-Token, X-Canvas-Agent",
+        })
+        out.push(Header { name: "access-control-allow-methods", value: "GET, POST, OPTIONS" })
+    }
+    out
+}
+
+priv fn same_text(a: str, b: str) -> bool { lower(a) == lower(b) }
+
+/// Refuses DNS rebinding on loopback binds, enforces the Origin/CSRF and CORS allowlist, answers
+/// preflights, and checks the bearer token or session cookie when `config.token` is set.
+pub fn security_guard(config: Config, request: Request) -> Verdict {
+    let host: str = std.text.trim(request.header("host") ?? "")
+
+    // 1. DNS rebinding guard on loopback binds (still allowing reverse-proxied public_url hosts).
+    if is_loopback_host(config.host) && !host.is_empty() {
+        let requested: str = host_name(host)
+        let matches_public: bool = match public_url_host(config.public_url) {
+            .Some(public_host) => same_text(requested, public_host),
+            .None => false,
+        }
+        if !is_loopback_host(requested) && !matches_public {
+            return forbidden("This canvas only answers requests addressed to localhost, not $host")
+        }
+    }
+
+    // 2. Origin / CSRF guard and CORS allowlist.
+    let cors_origin: Option<str> = .None
+    if request.has_header("origin") {
+        let .Some(raw_origin) = request.header("origin") else {
+            return forbidden("Requests from web pages with invalid Origin headers are not accepted")
+        }
+        let origin: str = trim_slashes(std.text.trim(raw_origin))
+        let authority: Option<str> = authority_of(origin)
+
+        let matches_host: bool = match authority {
+            .Some(a) => !host.is_empty() && same_text(a, host),
+            .None => false,
+        }
+        let matches_forwarded: bool = false
+        if request.header("x-forwarded-host") is .Some(value) {
+            let forwarded: str = std.text.trim(first_of_list(value))
+            if !forwarded.is_empty() && authority_of(origin) is .Some(a) {
+                matches_forwarded = same_text(a, forwarded)
+            }
+        }
+        let matches_public: bool = false
+        if config.public_url.clone() is .Some(url) && url_origin(std.text.trim(url)) is .Some(public_origin) {
+            matches_public = same_text(public_origin, origin)
+                || (url_origin(origin) is .Some(parsed) && same_text(public_origin, parsed))
+        }
+
+        let allowed: bool = false
+        for entry in config.allowed_origins {
+            let candidate: str = trim_slashes(std.text.trim(entry))
+            if !candidate.is_empty() && (candidate == "*" || same_text(candidate, origin)) { allowed = true }
+        }
+
+        if !(matches_host || matches_forwarded || matches_public) && !allowed {
+            return forbidden("Requests from web pages are not accepted by the canvas server")
+        }
+        if allowed { cors_origin = .Some(std.text.trim(raw_origin)) }
+    }
+
+    // 3. Preflight.
+    if request.method == "OPTIONS" {
+        let cors: Vec<Header> = match cors_origin {
+            .Some(o) => cors_headers(o, true),
+            .None => [],
+        }
+        return Verdict { reply: .Some(Response.new(204)), cors }
+    }
+
+    let cors: Vec<Header> = match cors_origin {
+        .Some(o) => cors_headers(o, false),
+        .None => [],
+    }
+
+    // 4. Token / session authentication.
+    if config.token.clone() is .Some(expected) {
+        let public: bool = false
+        for path in config.public_paths {
+            if path == request.path { public = true }
+        }
+        if !public && !is_authorized(request, expected) {
+            return Verdict { reply: .Some(Response.error(401, "Authentication required")), cors }
+        }
+    }
+
+    Verdict { reply: .None, cors }
+}
+
+/// What follows `://` in an origin.
+priv fn authority_of(origin: str) -> Option<str> {
+    let at: u64 = 0
+    while at + 3 <= origin.len() {
+        if origin.byte(at) == ':' && origin.byte(at + 1) == '/' && origin.byte(at + 2) == '/' {
+            return .Some(origin[at + 3..origin.len()].clone())
+        }
+        at += 1
+    }
+    .None
+}

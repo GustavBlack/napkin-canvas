@@ -1,0 +1,313 @@
+/// Parsing of request heads, bodies framing, percent-encoding.
+namespace web
+
+/// Why a request cannot be served; `status` is the reply.
+pub struct Reject {
+    pub status: u16,
+    pub why: str,
+}
+
+pub const MAX_HEADERS: u64 = 100
+
+priv fn reject(status: u16, why: str) -> Reject { Reject { status, why: why.clone() } }
+
+/// Index just past the blank line ending a head that starts at `from`, when it is there.
+pub fn head_end(data: [u8], from: u64) -> Option<u64> {
+    let i: u64 = from
+    while i + 1 < data.len {
+        if data[i] == '\n' {
+            if data[i + 1] == '\n' { return .Some(i + 2) }
+            if data[i + 1] == '\r' && i + 2 < data.len && data[i + 2] == '\n' { return .Some(i + 3) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn is_token_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        || b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\'' || b == '*'
+        || b == '+' || b == '-' || b == '.' || b == '^' || b == '_' || b == '`' || b == '|' || b == '~'
+}
+
+pub fn is_token(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !is_token_byte(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn text_of(data: [u8], from: u64, to: u64) -> str {
+    std.text.from_utf8_lossy(data[from..to])
+}
+
+priv fn find_in(data: [u8], from: u64, to: u64, needle: u8) -> Option<u64> {
+    let at: u64 = from
+    while at < to {
+        if data[at] == needle { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+/// The head `data[from..to]` (request line, header fields and the blank line).
+pub fn parse_head(data: [u8], from: u64, to: u64) -> Request fails { Reject } {
+    let line_end: u64 = find_in(data, from, to, '\n') ?? to
+    let end: u64 = if line_end > from && data[line_end - 1] == '\r' { line_end - 1 } else { line_end }
+
+    let Some(first) = find_in(data, from, end, ' ') else { fail reject(400, "no request target") }
+    let Some(second) = find_in(data, first + 1, end, ' ') else { fail reject(400, "no HTTP version") }
+    for i in from..first {
+        if !is_token_byte(data[i]) { fail reject(400, "malformed method") }
+    }
+    if first == from || second == first + 1 { fail reject(400, "malformed request line") }
+    for i in first + 1..second {
+        if data[i] <= 32 || data[i] >= 127 { fail reject(400, "malformed request target") }
+    }
+    let method: str = text_of(data, from, first)
+    let target: str = text_of(data, first + 1, second)
+    let version: str = text_of(data, second + 1, end)
+    let minor: u8 = if version == "HTTP/1.1" {
+        1
+    } else if version == "HTTP/1.0" {
+        0
+    } else if version.starts_with("HTTP/") {
+        fail reject(505, "unsupported HTTP version")
+    } else {
+        fail reject(400, "malformed request line")
+    }
+
+    let headers: Vec<Field> = []
+    let at: u64 = line_end + 1
+    while at < to {
+        let next: u64 = find_in(data, at, to, '\n') ?? to
+        let stop: u64 = if next > at && data[next - 1] == '\r' { next - 1 } else { next }
+        if stop == at { break }
+        if headers.len() >= MAX_HEADERS { fail reject(431, "too many header fields") }
+        headers.push(parse_field(data, at, stop)?)
+        at = next + 1
+    }
+
+    let (path, query) = split_target(method, target)?
+    Request {
+        method,
+        target: target.clone(),
+        path: path.clone(),
+        query: query.clone(),
+        minor,
+        headers,
+        body: std.bytes.Bytes.new(),
+    }
+}
+
+priv fn parse_field(data: [u8], from: u64, to: u64) -> Field fails { Reject } {
+    let Some(colon) = find_in(data, from, to, ':') else { fail reject(400, "header field without a colon") }
+    if colon == from { fail reject(400, "empty header name") }
+    for i in from..colon {
+        // Also refuses a space before the colon and folded continuation lines.
+        if !is_token_byte(data[i]) { fail reject(400, "malformed header name") }
+    }
+    let start: u64 = colon + 1
+    let end: u64 = to
+    while start < end && (data[start] == ' ' || data[start] == '\t') { start += 1 }
+    while end > start && (data[end - 1] == ' ' || data[end - 1] == '\t') { end -= 1 }
+    let ascii: bool = true
+    for i in start..end {
+        let b: u8 = data[i]
+        if (b < 32 && b != '\t') || b == 127 { fail reject(400, "control character in a header") }
+        if b >= 128 { ascii = false }
+    }
+    Field { name: lower(text_of(data, from, colon)), value: text_of(data, start, end), ascii }
+}
+
+/// `(path, query)` of an origin-form, absolute-form or `*` request target.
+priv fn split_target(method: str, target: str) -> (str, str) fails { Reject } {
+    let rest: str = target.clone()
+    if target == "*" {
+        if method != "OPTIONS" { fail reject(400, "malformed request target") }
+        return ("*", "")
+    }
+    if !rest.starts_with("/") {
+        let lowered: str = lower(rest)
+        if !(lowered.starts_with("http://") || lowered.starts_with("https://")) {
+            fail reject(400, "malformed request target")
+        }
+        let after: u64 = if lowered.starts_with("https://") { 8 } else { 7 }
+        let slash: u64 = after
+        while slash < rest.len() && rest.byte(slash) != '/' && rest.byte(slash) != '?' { slash += 1 }
+        let tail: str = rest[slash..rest.len()].clone()
+        rest = if tail.starts_with("/") { tail } else { "/$tail" }
+    }
+    let hash: u64 = 0
+    while hash < rest.len() && rest.byte(hash) != '#' { hash += 1 }
+    let mark: u64 = 0
+    while mark < hash && rest.byte(mark) != '?' { mark += 1 }
+    let query: str = if mark < hash { rest[mark + 1..hash].clone() } else { "" }
+    (rest[0..mark].clone(), query)
+}
+
+/// How the body of a request is delimited.
+@derive(Copy)
+pub struct Framing {
+    pub chunked: bool,
+    pub length: u64,
+    /// The connection must not be reused after this request.
+    pub close: bool,
+}
+
+pub fn framing(request: Request) -> Framing fails { Reject } {
+    let chunked: bool = false
+    let encoded: bool = false
+    let length: Option<u64> = .None
+    let close: bool = request.minor == 0
+    let keep_alive: bool = false
+    for field in request.headers {
+        if field.name == "transfer-encoding" {
+            if request.minor == 0 { fail reject(400, "transfer-encoding in HTTP/1.0") }
+            encoded = true
+            for coding in field.value.split(",") {
+                let name: str = lower(std.text.trim(coding))
+                if name.is_empty() { continue }
+                if chunked { fail reject(400, "chunked is not the last coding") }
+                chunked = name == "chunked"
+            }
+        } else if field.name == "content-length" {
+            let n: u64 = parse_length(field.value)?
+            if length is .Some(before) && before != n { fail reject(400, "conflicting content-length") }
+            length = .Some(n)
+        } else if field.name == "connection" {
+            for option in field.value.split(",") {
+                let name: str = lower(std.text.trim(option))
+                if name == "close" { close = true }
+                if name == "keep-alive" { keep_alive = true }
+            }
+        }
+    }
+    if encoded && !chunked { fail reject(400, "unsupported transfer-encoding") }
+    if request.minor == 0 && keep_alive { close = false }
+    // Both framings at once is how requests are smuggled: serve it, then hang up.
+    if chunked && length.is_some() { close = true }
+    Framing { chunked, length: if chunked { 0 } else { length ?? 0 }, close }
+}
+
+priv fn parse_length(s: str) -> u64 fails { Reject } {
+    if s.is_empty() { fail reject(400, "empty content-length") }
+    let total: u64 = 0
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b < '0' || b > '9' { fail reject(400, "malformed content-length") }
+        if total > 100000000000000000 { fail reject(413, "content-length out of range") }
+        total = total * 10 + (b - '0').to_u64()
+    }
+    total
+}
+
+/// The size on a chunk-size line (`1a2;ext=1`), without its line end.
+pub fn chunk_size(line: str) -> u64 fails { Reject } {
+    let total: u64 = 0
+    let digits: u64 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        let .Some(digit) = hex_value(line.byte(i)) else { break }
+        if total > 1099511627776 { fail reject(413, "chunk size out of range") }
+        total = total * 16 + digit.to_u64()
+        digits += 1
+        i += 1
+    }
+    while i < line.len() && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1 }
+    if digits == 0 || (i < line.len() && line.byte(i) != ';') { fail reject(400, "malformed chunk size") }
+    total
+}
+
+// Encodings.
+
+pub fn lower(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.to_str() ?? ""
+}
+
+pub fn hex_digit(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'a' + (n - 10) }
+}
+
+priv fn hex_value(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+/// `%XX` escapes decoded into `out`; a malformed escape stays as written.
+priv fn decode_into(s: str, plus_is_space: bool, mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == '%' && i + 2 < s.len() {
+            if hex_value(s.byte(i + 1)) is .Some(high) && hex_value(s.byte(i + 2)) is .Some(low) {
+                out.push_byte(high * 16 + low)
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(if plus_is_space && b == '+' { ' ' } else { b })
+        i += 1
+    }
+}
+
+/// A path segment decoded, or `.None` when it is not UTF-8.
+pub fn percent_decode(s: str) -> Option<str> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    decode_into(s, false, mut out)
+    match (try out.to_str()) {
+        .Ok(text) => .Some(text.clone()),
+        .Err(_) => .None,
+    }
+}
+
+/// A query key or value: `+` is a space, bad UTF-8 is replaced.
+pub fn form_decode(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    decode_into(s, true, mut out)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn split_pair(pair: str) -> (str, str) {
+    let at: u64 = 0
+    while at < pair.len() && pair.byte(at) != '=' { at += 1 }
+    if at >= pair.len() { return (pair.clone(), "") }
+    (pair[0..at].clone(), pair[at + 1..pair.len()].clone())
+}
+
+pub fn reason_phrase(status: u16) -> str {
+    if status == 100 { "Continue" }
+    else if status == 200 { "OK" }
+    else if status == 201 { "Created" }
+    else if status == 202 { "Accepted" }
+    else if status == 204 { "No Content" }
+    else if status == 301 { "Moved Permanently" }
+    else if status == 302 { "Found" }
+    else if status == 303 { "See Other" }
+    else if status == 304 { "Not Modified" }
+    else if status == 400 { "Bad Request" }
+    else if status == 401 { "Unauthorized" }
+    else if status == 403 { "Forbidden" }
+    else if status == 404 { "Not Found" }
+    else if status == 405 { "Method Not Allowed" }
+    else if status == 408 { "Request Timeout" }
+    else if status == 409 { "Conflict" }
+    else if status == 413 { "Payload Too Large" }
+    else if status == 415 { "Unsupported Media Type" }
+    else if status == 422 { "Unprocessable Entity" }
+    else if status == 429 { "Too Many Requests" }
+    else if status == 431 { "Request Header Fields Too Large" }
+    else if status == 500 { "Internal Server Error" }
+    else if status == 501 { "Not Implemented" }
+    else if status == 503 { "Service Unavailable" }
+    else if status == 505 { "HTTP Version Not Supported" }
+    else { "Status" }
+}

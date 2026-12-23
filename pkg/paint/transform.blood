@@ -1,5 +1,5 @@
-/// `transform` as a map of the plane. 3D functions are multiplied out in 4x4 and then projected: the
-/// element is flat, so what is left is a 3x3 homography.
+/// `transform` and what goes with it. Matrices are 4x4 as long as they add up in a 3D scene; an
+/// element is flat, so what it is drawn with is a 3x3 homography.
 namespace paint
 
 /// Row by row; the last row is 0, 0, 1 for an affine map.
@@ -115,35 +115,167 @@ priv fn op_plane(s: css.Styles, op: css.TransformOp, w: f32, h: f32) -> Plane {
             affine(cos, sin, - sin, cos, 0.0, 0.0)
         }
         .Skew { x, y } => affine(1.0, std.f32.tan(y * DEG), std.f32.tan(x * DEG), 1.0, 0.0, 0.0)
-        .Matrix3d(_) => PLANE
+        .Matrix3d(_) | .Offset => PLANE
     }
 }
 
-/// The map of a box's own `transform` in page coordinates, or `.None` without one.
-priv fn own_plane(s: css.Styles, b: layout.Box) -> Option<Plane> {
-    if b.anonymous || b.kind == .Inline { return .None }
+priv const SOLID: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+
+/// The plane z = 0 seen from the front.
+priv fn flat(m: [f32; 16]) -> Plane { Plane { m: [m[0], m[4], m[12], m[1], m[5], m[13], m[3], m[7], m[15]] } }
+
+/// `m` around a point instead of the corner of the page.
+priv fn around(m: [f32; 16], x: f32, y: f32, z: f32) -> [f32; 16] {
+    let to = SOLID
+    to[12] = x
+    to[13] = y
+    to[14] = z
+    let back = SOLID
+    back[12] = - x
+    back[13] = - y
+    back[14] = - z
+    mul44(mul44(to, m), back)
+}
+
+/// Whether anything moves a box besides layout.
+priv fn is_moved_box(s: css.Styles, l: layout.Layout, id: u32) -> bool {
+    let b = l.boxes[id.to_u64()]
+    if b.anonymous || b.kind == .Inline { return false }
+    !s.all[b.style.to_u64()].transforms.is_empty()
+}
+
+/// The element's parent box, past anonymous ones.
+priv fn holder_of(l: layout.Layout, id: u32) -> u32 {
+    let at = l.boxes[id.to_u64()].parent
+    while at != layout.NONE && l.boxes[at.to_u64()].anonymous { at = l.boxes[at.to_u64()].parent }
+    at
+}
+
+/// `transform-style: preserve-3d`, where nothing makes the element flat after all.
+priv fn keeps_3d(s: css.Styles, l: layout.Layout, id: u32) -> bool {
+    let b = l.boxes[id.to_u64()]
+    if b.anonymous || b.kind == .Inline { return false }
     let st = s.all[b.style.to_u64()]
-    if st.transforms.is_empty() { return .None }
-    let w = b.border.w
-    let h = b.border.h
-    let solid = false
+    st.preserve_3d && st.overflow_x == .Visible && st.overflow_y == .Visible && !st.isolate && !has_effects(st) && st.clip.is_none()
+}
+
+/// The captions of a table count in its transform.
+priv fn with_captions(s: css.Styles, l: layout.Layout, id: u32, r: layout.Rect) -> layout.Rect {
+    let b = l.boxes[id.to_u64()]
+    if b.kind != .Table { return r }
+    let all = r
+    for k in b.children {
+        let q = l.boxes[k.to_u64()]
+        if !q.anonymous && s.all[q.style.to_u64()].outside is .TableCaption { all = unite(all, q.border) }
+    }
+    all
+}
+
+priv fn reference_box(b: layout.Box, a: css.Area) -> layout.Rect {
+    if a == .Content || a == .Fill { return b.content_box() }
+    inset(b.border, sides_of(b, a))
+}
+
+/// The map of a box's own `transform` in page coordinates, or `.None` without one. The `perspective`
+/// of the element around it is part of it.
+priv fn own_solid(s: css.Styles, l: layout.Layout, id: u32) -> Option<[f32; 16]> {
+    if !is_moved_box(s, l, id) { return .None }
+    let b = l.boxes[id.to_u64()]
+    let st = s.all[b.style.to_u64()]
+    let r = with_captions(s, l, id, reference_box(b, st.transform_box))
+    let ox = r.x + px(s, st.transform_origin.x, r.w)
+    let oy = r.y + px(s, st.transform_origin.y, r.h)
+    let m = SOLID
     for op in st.transforms {
-        if op is .Matrix3d(_) { solid = true }
+        m = mul44(m, match op {
+            .Matrix3d(i) => s.matrices[i.to_u64()]
+            .Offset => {
+                let k = vg.motion(s, st.motion, track_of(s, l, b, st.motion, ox, oy))
+                lift(affine(k[0], k[1], k[2], k[3], k[4], k[5]))
+            }
+            _ => lift(op_plane(s, op, r.w, r.h))
+        })
     }
-    let p = PLANE
-    if solid {
-        let m = lift(PLANE)
-        for op in st.transforms {
-            m = mul44(m, match op {
-                .Matrix3d(i) => s.matrices[i.to_u64()]
-                _ => lift(op_plane(s, op, w, h))
-            })
+    m = around(m, ox, oy, st.transform_origin_z)
+    let up = holder_of(l, id)
+    if up != layout.NONE {
+        let around_it = s.all[l.boxes[up.to_u64()].style.to_u64()]
+        if around_it.perspective is .Some(far) {
+            let u = l.boxes[up.to_u64()].border
+            let eye = SOLID
+            eye[11] = -1.0 / std.f32.max(far, 1.0)
+            m = mul44(around(eye, u.x + px(s, around_it.perspective_origin.x, u.w), u.y + px(s, around_it.perspective_origin.y, u.h), 0.0), m)
         }
-        p = Plane { m: [m[0], m[4], m[12], m[1], m[5], m[13], m[3], m[7], m[15]] }
-    } else {
-        for op in st.transforms { p = p.after(op_plane(s, op, w, h)) }
     }
-    let ox = b.border.x + px(s, st.transform_origin.x, w)
-    let oy = b.border.y + px(s, st.transform_origin.y, h)
-    .Some(affine(1.0, 0.0, 0.0, 1.0, ox, oy).after(p).after(affine(1.0, 0.0, 0.0, 1.0, - ox, - oy)))
+    .Some(m)
+}
+priv fn own_plane(s: css.Styles, l: layout.Layout, id: u32) -> Option<Plane> {
+    match own_solid(s, l, id) {
+        .Some(m) => .Some(flat(m))
+        .None => .None
+    }
+}
+
+/// The edge of a box from the top left, clockwise.
+priv fn edge_verbs(o: Contour) -> Vec<vg.Verb> {
+    let out: Vec<vg.Verb> = []
+    let first = (o.q[0] + o.q[4], o.q[1])
+    out.push(.Move(first.0, first.1))
+    for i in [1u64, 2, 3, 0] {
+        let c = corner_at(o, i)
+        out.push(.Line(c.x + c.ux * c.lu, c.y + c.uy * c.lu))
+        if !(c.lu > 0.0 && c.lv > 0.0) { continue }
+        let x = c.x + c.vx * c.lv
+        let y = c.y + c.vy * c.lv
+        if c.k == 1.0 {
+            out.push(.Arc { rx: o.q[4 + i * 2], ry: o.q[5 + i * 2], turn: 0.0, large: false, clockwise: true, x, y })
+            continue
+        }
+        for j in 1..CURVE_STEPS {
+            if c.k == 0.0 { break }
+            let (u, v) = curve_at(c.k, j.to_f32() / CURVE_STEPS.to_f32())
+            out.push(.Line(c.x + c.ux * c.lu * u + c.vx * c.lv * v, c.y + c.uy * c.lu * u + c.vy * c.lv * v))
+        }
+        out.push(.Line(x, y))
+    }
+    out.push(.Close)
+    out
+}
+
+/// `offset-path` counts from the corner of the element's border box.
+priv fn track_of(s: css.Styles, l: layout.Layout, b: layout.Box, m: css.Motion, ox: f32, oy: f32) -> vg.Track {
+    let at = b.container
+    if at == layout.NONE {
+        at = b.parent
+        while at != layout.NONE && (l.boxes[at.to_u64()].kind is .Inline | .Lines) { at = l.boxes[at.to_u64()].parent }
+    }
+    let home = l.boxes[(if at == layout.NONE { 0 } else { at }).to_u64()]
+    let r = reference_box(home, m.box)
+    let none: Vec<vg.Verb> = []
+    let edge = if m.path is .Edge { edge_verbs(contour(box_frame(s, home), sides_of(home, m.box))) } else { none }
+    vg.Track { w: b.border.w, h: b.border.h, ox: ox - b.border.x, oy: oy - b.border.y, room: sk.Rect { x: r.x - b.border.x, y: r.y - b.border.y, w: r.w, h: r.h }, edge, dx: b.border.x, dy: b.border.y }
+}
+
+/// Whether the plane shows its back: which way its normal points once all of `m` is applied.
+priv fn is_turned(m: [f32; 16]) -> bool { det3(flat(m).m) * det4(m) < 0.0 }
+
+priv fn det3(p: [f32; 9]) -> f32 {
+    p[0] * (p[4] * p[8] - p[5] * p[7]) - p[1] * (p[3] * p[8] - p[5] * p[6]) + p[2] * (p[3] * p[7] - p[4] * p[6])
+}
+priv fn det4(m: [f32; 16]) -> f32 {
+    let sum: f32 = 0.0
+    for c in 0..4 {
+        // Along the first row, without row 0 and column c.
+        let q: [f32; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        let k: u64 = 0
+        for r in 1..4 {
+            for i in 0..4 {
+                if i == c { continue }
+                q[k] = m[i * 4 + r]
+                k += 1
+            }
+        }
+        sum += m[c * 4] * det3(q) * (if c % 2 == 0 { 1.0 } else { -1.0 })
+    }
+    sum
 }

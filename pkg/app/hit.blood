@@ -1,0 +1,335 @@
+/// Geometry of the pointer on the board: what is under it, and how a drag resizes or shapes a box.
+///
+/// *Screen* points are logical window points, *world* points are board coordinates, and *artboard*
+/// points are CSS pixels inside an artboard's viewport.
+namespace app
+
+/// Grab radius (screen points) around resize handles and edges.
+pub const HANDLE_HIT_RADIUS: f64 = 6.0
+
+/// How far from a drawing a click still lands on it, in world units.
+priv const DRAWING_SLACK: f64 = 4.0
+/// Smallest area the Area tool creates (world px).
+priv const MIN_AREA_SIZE: (f64, f64) = (60.0, 40.0)
+priv const TAU: f64 = 6.283185307179586
+
+/// One of the eight grips around a selected card or element.
+@derive(Copy, Eq, Show)
+pub enum ResizeHandle {
+    TopLeft
+    Top
+    TopRight
+    Right
+    BottomRight
+    Bottom
+    BottomLeft
+    Left
+}
+
+/// Every handle, corners first.
+pub const RESIZE_HANDLES: [ResizeHandle; 8] = [
+    .TopLeft, .TopRight, .BottomRight, .BottomLeft, .Top, .Right, .Bottom, .Left,
+]
+
+pub fn ResizeHandle.moves_left(h: ResizeHandle) -> bool { h is .TopLeft | .Left | .BottomLeft }
+pub fn ResizeHandle.moves_right(h: ResizeHandle) -> bool { h is .TopRight | .Right | .BottomRight }
+pub fn ResizeHandle.moves_top(h: ResizeHandle) -> bool { h is .TopLeft | .Top | .TopRight }
+pub fn ResizeHandle.moves_bottom(h: ResizeHandle) -> bool { h is .BottomLeft | .Bottom | .BottomRight }
+pub fn ResizeHandle.is_corner(h: ResizeHandle) -> bool { h is .TopLeft | .TopRight | .BottomRight | .BottomLeft }
+
+/// Where this handle sits on `rect` (for drawing the grip squares).
+pub fn ResizeHandle.position(h: ResizeHandle, rect: model.Rect) -> model.Point {
+    let x = if h.moves_left() { rect.x } else if h.moves_right() { rect.right() } else { rect.x + rect.w / 2.0 }
+    let y = if h.moves_top() { rect.y } else if h.moves_bottom() { rect.bottom() } else { rect.y + rect.h / 2.0 }
+    model.Point.new(x, y)
+}
+
+/// World point to CSS px inside `card`'s viewport.
+pub fn world_to_artboard(card: model.Card, at: model.Point) -> model.Point {
+    let viewport = card.viewport_or_default()
+    let sx = if card.w > 0.0 { viewport[0].to_f64() / card.w } else { 1.0 }
+    let sy = if card.h > 0.0 { viewport[1].to_f64() / card.h } else { 1.0 }
+    model.Point.new((at.x - card.x) * sx, (at.y - card.y) * sy)
+}
+
+/// World units per CSS px of `card`'s viewport.
+priv fn artboard_scale(card: model.Card) -> (f64, f64) {
+    let viewport = card.viewport_or_default()
+    (card.w / std.f64.max(viewport[0].to_f64(), 1.0), card.h / std.f64.max(viewport[1].to_f64(), 1.0))
+}
+
+/// CSS px inside `card`'s viewport to world point.
+pub fn artboard_to_world(card: model.Card, at: model.Point) -> model.Point {
+    let (sx, sy) = artboard_scale(card)
+    model.Point.new(card.x + at.x * sx, card.y + at.y * sy)
+}
+
+/// An element box (artboard CSS px) in world space.
+pub fn element_world_rect(card: model.Card, rect: model.Rect) -> model.Rect {
+    let (sx, sy) = artboard_scale(card)
+    model.Rect.new(card.x + rect.x * sx, card.y + rect.y * sy, rect.w * sx, rect.h * sy)
+}
+
+/// The place in `board.cards` of the topmost card under a world point. Drawings (ink, shapes, text)
+/// are painted over the cards, so one whose stroke, outline or text is under the point comes first.
+/// Then the cards (artboards, images, notes, ideas), then a drawing whose bounds merely contain the
+/// point, then areas; within a layer later cards are on top. Areas are grabbed by their name tab
+/// above the box (the inside belongs to the marquee), the innermost tab winning when areas nest.
+pub fn hit_test_card(board: model.Board, at: model.Point) -> Option<u64> {
+    let cards: [model.Card] = board.cards
+    if last_card(cards, { card => is_drawing(card) && card_touched(card, at, DRAWING_SLACK) }) is .Some(i) { return .Some(i) }
+    if last_card(cards, { card => !card.kind.is_floating() && card.rect().contains(at) }) is .Some(i) { return .Some(i) }
+    if last_card(cards, { card => is_drawing(card) && drawing_rect(card).contains(at) }) is .Some(i) { return .Some(i) }
+    let best: Option<u64> = .None
+    for i in 0..cards.len() {
+        if cards[i].kind != .Area || !area_tab_rect(cards[i]).contains(at) { continue }
+        let smaller = if best is .Some(b) { cards[i].w * cards[i].h < cards[b].w * cards[b].h } else { true }
+        if smaller { best = .Some(i) }
+    }
+    best
+}
+
+/// `hit_test_card`, plus the 24 screen-px title strip drawn above each artboard card at least 56 px
+/// wide on screen.
+priv fn hit_test_card_or_header(board: model.Board, at: model.Point, zoom: f64) -> Option<u64> {
+    if hit_test_card(board, at) is .Some(i) { return .Some(i) }
+    if !std.f64.is_finite(zoom) || zoom <= 0.0 { return .None }
+    let strip = 24.0 / zoom
+    last_card(board.cards, { card =>
+        card.kind == .Artboard && card.w * zoom >= 56.0
+            && model.Rect.new(card.x, card.y - strip, card.w, strip).contains(at)
+    })
+}
+
+priv fn last_card(cards: [model.Card], pick: model.Card -> bool) -> Option<u64> {
+    for back in 1..=cards.len() {
+        if pick(cards[cards.len() - back]) { return .Some(cards.len() - back) }
+    }
+    .None
+}
+
+/// The resize grip of `card` under a world point (`zoom` sizes the grab radius).
+///
+/// Text has corner grips only, and smaller ones on small text: it resizes in proportion, so its
+/// edges do nothing, and its middle has to stay free to grab and double-click however small it is
+/// on screen.
+pub fn hit_test_resize_handle(card: model.Card, at: model.Point, zoom: f64) -> Option<ResizeHandle> {
+    let rect = card.rect()
+    if card.kind != .Text { return hit_test_handle_rect(rect, at, zoom) }
+    let reach = std.f64.min(HANDLE_HIT_RADIUS / std.f64.max(zoom, 1.0e-6), std.f64.min(rect.w, rect.h) / 4.0)
+    for handle in RESIZE_HANDLES {
+        let grip = handle.position(rect)
+        if handle.is_corner() && std.f64.abs(at.x - grip.x) <= reach && std.f64.abs(at.y - grip.y) <= reach {
+            return .Some(handle)
+        }
+    }
+    .None
+}
+
+/// The resize grip of a world rect under a world point: corners first, then anywhere along an edge,
+/// within `HANDLE_HIT_RADIUS` screen points.
+pub fn hit_test_handle_rect(rect: model.Rect, at: model.Point, zoom: f64) -> Option<ResizeHandle> {
+    let reach = HANDLE_HIT_RADIUS / std.f64.max(zoom, 1.0e-6)
+    let within_x = at.x >= rect.x - reach && at.x <= rect.right() + reach
+    let within_y = at.y >= rect.y - reach && at.y <= rect.bottom() + reach
+    for handle in RESIZE_HANDLES {
+        let grip = handle.position(rect)
+        let near_x = std.f64.abs(at.x - grip.x) <= reach
+        let near_y = std.f64.abs(at.y - grip.y) <= reach
+        let hit = if handle.is_corner() {
+            near_x && near_y
+        } else if handle.moves_top() || handle.moves_bottom() {
+            near_y && within_x
+        } else {
+            near_x && within_y
+        }
+        if hit { return .Some(handle) }
+    }
+    .None
+}
+
+/// `orig` resized by dragging `handle` by (`dx`, `dy`), never below `least`; the opposite edge stays
+/// put. `keep_aspect` locks the width/height ratio (corners follow the larger change).
+pub fn resized_rect(orig: model.Rect, handle: ResizeHandle, dx: f64, dy: f64, keep_aspect: bool, least: (f64, f64)) -> model.Rect {
+    let horizontal = handle.moves_left() || handle.moves_right()
+    let vertical = handle.moves_top() || handle.moves_bottom()
+    let w = if handle.moves_left() { orig.w - dx } else if handle.moves_right() { orig.w + dx } else { orig.w }
+    let h = if handle.moves_top() { orig.h - dy } else if handle.moves_bottom() { orig.h + dy } else { orig.h }
+    w = std.f64.max(w, least.0)
+    h = std.f64.max(h, least.1)
+    if keep_aspect && orig.w > 0.0 && orig.h > 0.0 {
+        let ratio = orig.w / orig.h
+        let by_width = if horizontal && vertical {
+            std.f64.abs(w / orig.w - 1.0) >= std.f64.abs(h / orig.h - 1.0)
+        } else {
+            horizontal
+        }
+        if by_width { h = w / ratio } else { w = h * ratio }
+        if w < least.0 {
+            w = least.0
+            h = w / ratio
+        }
+        if h < least.1 {
+            h = least.1
+            w = h * ratio
+        }
+    }
+    let x = if handle.moves_left() { orig.right() - w } else { orig.x }
+    let y = if handle.moves_top() { orig.bottom() - h } else { orig.y }
+    model.Rect.new(x, y, w, h)
+}
+
+priv fn dist(a: model.Point, b: model.Point) -> f64 { std.f64.hypot(a.x - b.x, a.y - b.y) }
+
+priv fn rect_between(a: model.Point, b: model.Point) -> model.Rect {
+    model.Rect.new(std.f64.min(a.x, b.x), std.f64.min(a.y, b.y), std.f64.abs(a.x - b.x), std.f64.abs(a.y - b.y))
+}
+
+priv fn round_rect(r: model.Rect) -> model.Rect {
+    model.Rect.new(std.f64.round(r.x), std.f64.round(r.y), std.f64.round(r.w), std.f64.round(r.h))
+}
+
+priv fn encloses(outer: model.Rect, inner: model.Rect) -> bool {
+    inner.x >= outer.x && inner.y >= outer.y && inner.right() <= outer.right() && inner.bottom() <= outer.bottom()
+}
+
+/// Cards that are marks on the board, not boxes: picked by their own bounds, under the boxes.
+priv fn is_drawing(card: model.Card) -> bool { card.kind is .Ink | .Shape | .Text }
+
+priv fn is_connectable(card: model.Card) -> bool { !(card.kind is .Ink | .Area) }
+
+/// Whether a pointer at `at`, reaching `reach` world units around itself, is on `card` as it is
+/// drawn. Strokes and outlines are tested as the lines they are, not by their bounding box, so a
+/// point beside a diagonal stroke or inside an empty frame is not on it. Artboards, images and areas
+/// never count: this is for the marks and notes laid over them.
+priv fn card_touched(card: model.Card, at: model.Point, reach: f64) -> bool {
+    let rect = card.rect()
+    match card.kind {
+        .Note | .Idea | .Text => rect.contains(at),
+        .Ink => {
+            let half_width = if card.ink is .Some(.Marker) { 7.0 } else { 1.5 }
+            let line: Vec<model.Point> = []
+            if card.points is .Some(p) {
+                for i in 0..p.len() / 2 { line.push(model.Point.new(card.x + p[i * 2], card.y + p[i * 2 + 1])) }
+            }
+            near_path(line, false, at, reach + half_width)
+        }
+        .Shape => {
+            let figure: model.Figure = card.figure ?? .Rect
+            let open = figure is .Line | .Arrow
+            if card.fill is .Some(true) && !open { return rect.contains(at) }
+            near_path(outline(card, figure), !open, at, reach + 1.5)
+        }
+        .Artboard | .Image | .Area => false,
+    }
+}
+
+/// The corners of a shape as it is drawn, in world units.
+priv fn outline(card: model.Card, figure: model.Figure) -> Vec<model.Point> {
+    let rect = card.rect()
+    let c = rect.center()
+    match figure {
+        .Line | .Arrow => {
+            if card.points is .Some(p) && p.len() >= 4 {
+                let n = p.len()
+                return [
+                    model.Point.new(card.x + p[0], card.y + p[1]),
+                    model.Point.new(card.x + p[n - 2], card.y + p[n - 1]),
+                ]
+            }
+            [model.Point.new(rect.x, rect.y), model.Point.new(rect.right(), rect.bottom())]
+        }
+        .Rect => [
+            model.Point.new(rect.x, rect.y),
+            model.Point.new(rect.right(), rect.y),
+            model.Point.new(rect.right(), rect.bottom()),
+            model.Point.new(rect.x, rect.bottom()),
+        ],
+        .Triangle => [
+            model.Point.new(c.x, rect.y),
+            model.Point.new(rect.right(), rect.bottom()),
+            model.Point.new(rect.x, rect.bottom()),
+        ],
+        .Diamond => [
+            model.Point.new(c.x, rect.y),
+            model.Point.new(rect.right(), c.y),
+            model.Point.new(c.x, rect.bottom()),
+            model.Point.new(rect.x, c.y),
+        ],
+        .Ellipse => Vec.from_fn(48, { k =>
+            let a = k.to_f64() * TAU / 48.0
+            model.Point.new(c.x + std.f64.cos(a) * rect.w / 2.0, c.y + std.f64.sin(a) * rect.h / 2.0)
+        }),
+        // As the renderer draws it, sitting a little low in its box.
+        .Star => Vec.from_fn(10, { k =>
+            let a = k.to_f64() * TAU / 10.0 - TAU / 4.0
+            let r = if k % 2 == 0 { 1.0 } else { 0.42 }
+            model.Point.new(
+                c.x + std.f64.cos(a) * rect.w / 2.0 * r,
+                c.y + std.f64.sin(a) * rect.h / 2.0 * r + rect.h / 2.0 * 0.06,
+            )
+        }),
+    }
+}
+
+priv fn near_path(points: [model.Point], closed: bool, at: model.Point, slack: f64) -> bool {
+    let n = points.len()
+    if n == 0 { return false }
+    if n == 1 { return dist(points[0], at) <= slack }
+    for i in 0..(if closed { n } else { n - 1 }) {
+        if dist_to_segment(at, points[i], points[(i + 1) % n]) <= slack { return true }
+    }
+    false
+}
+
+/// Distance from `p` to the segment from `a` to `b`.
+priv fn dist_to_segment(p: model.Point, a: model.Point, b: model.Point) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len2 = dx * dx + dy * dy
+    if len2 <= 2.220446049250313e-16 { return dist(p, a) }
+    let t = std.f64.clamp(((p.x - a.x) * dx + (p.y - a.y) * dy) / len2, 0.0, 1.0)
+    dist(p, model.Point.new(a.x + dx * t, a.y + dy * t))
+}
+
+/// A drawing's grab box: its bounds with a little slack so thin strokes stay clickable.
+priv fn drawing_rect(card: model.Card) -> model.Rect {
+    let r = card.rect()
+    model.Rect.new(r.x - DRAWING_SLACK, r.y - DRAWING_SLACK, r.w + DRAWING_SLACK * 2.0, r.h + DRAWING_SLACK * 2.0)
+}
+
+/// The name tab above an area's box.
+priv fn area_tab_rect(area: model.Card) -> model.Rect {
+    model.Rect.new(area.x, area.y - model.AREA_TAB, area.w, model.AREA_TAB)
+}
+
+/// What a card occupies on screen for framing (areas include their tab).
+priv fn fit_rect(card: model.Card) -> model.Rect {
+    if card.kind != .Area { return card.rect() }
+    model.Rect.new(card.x, card.y - model.AREA_TAB, card.w, card.h + model.AREA_TAB)
+}
+
+/// Smallest size a card of `kind` resizes down to (world px).
+priv fn min_card_size(kind: model.CardKind) -> (f64, f64) {
+    match kind {
+        .Area => MIN_AREA_SIZE,
+        .Shape | .Ink => (12.0, 12.0),
+        .Text => (4.0, 8.0),
+        .Note | .Idea => (140.0, 48.0),
+        .Artboard | .Image => (80.0, 45.0),
+    }
+}
+
+/// Shift-drag constraint: square boxes, and 45° steps for lines and arrows.
+priv fn constrain(start: model.Point, end: model.Point, figure: model.Figure) -> model.Point {
+    let dx = end.x - start.x
+    let dy = end.y - start.y
+    if figure is .Line | .Arrow {
+        let length = std.f64.hypot(dx, dy)
+        let step = TAU / 8.0
+        let angle = std.f64.round(std.f64.atan2(dy, dx) / step) * step
+        return model.Point.new(start.x + length * std.f64.cos(angle), start.y + length * std.f64.sin(angle))
+    }
+    let side = std.f64.max(std.f64.abs(dx), std.f64.abs(dy))
+    model.Point.new(start.x + (if dx < 0.0 { -side } else { side }), start.y + (if dy < 0.0 { -side } else { side }))
+}

@@ -6,9 +6,15 @@ namespace css
 @derive(Copy, Eq)
 priv enum Comb { Descendant, Child, Next, Later }
 
+/// The namespaces something can be in.
+@derive(Copy, Eq)
+priv enum Realm { Html, Svg, MathMl, Xlink, Xml, Other }
+
 @derive(Copy)
 priv enum Simple {
     Any
+    /// Its namespace.
+    In(Realm)
     /// The name in lower case.
     Tag(u32)
     Class(u32)
@@ -42,6 +48,8 @@ priv struct Sel {
     /// Ids, classes and elements, 10 bits each.
     spec: u32
     pseudo: Pseudo
+    /// Whose marker it is, for `::before::marker`.
+    of: Pseudo = .None
     /// Bits of the names its ancestors must have; see `name_bit`.
     mask: u64
 }
@@ -71,8 +79,11 @@ priv struct Draft {
     classes: u32 = 0
     tags: u32 = 0
     pseudo: Pseudo = .None
+    of: Pseudo = .None
     /// Names a pseudo-element that nothing generates here.
     dead: bool = false
+    /// The last pseudo-element is one that acts like an element.
+    part: bool = false
 }
 
 @derive(Copy, Eq)
@@ -90,8 +101,9 @@ priv fn name_bit(name: u32) -> u64 {
 }
 
 /// A comma-separated list to the end of the window. `parent` is the list `&` stands for.
-priv fn selector_list(mut d: Db, kind: SelKind, parent: u32, forgiving: bool, depth: u32) -> u32 fails { Bad } {
+priv fn selector_list(mut d: Db, kind: SelKind, parent: u32, lenient: bool, depth: u32) -> u32 fails { Bad } {
     let found: Vec<Sel> = []
+    let forgiving = lenient && !d.strict
     if depth > 16 {
         fail Bad {}
     }
@@ -111,6 +123,10 @@ priv fn selector_list(mut d: Db, kind: SelKind, parent: u32, forgiving: bool, de
             d.at = from
             while !done(d) && peek(d).kind != .Comma {
                 step(mut d)
+            }
+            // `&` counts even in a selector that is left out.
+            for i in from..d.at {
+                d.amp = d.amp || is_delim(d.toks[i.to_u64()], '&')
             }
         }
         if done(d) {
@@ -163,6 +179,10 @@ priv fn complex(mut d: Db, kind: SelKind, parent: u32, depth: u32) -> Sel fails 
         if compound(mut d, mut s, parent, depth)? {
             explicit = true
         }
+        // Inside `:is()` and the like no pseudo-element can be meant.
+        if depth > 0 && (s.pseudo != .None || s.dead) {
+            fail Bad {}
+        }
         if done(d) || peek(d).kind == .Comma {
             break
         }
@@ -183,7 +203,7 @@ priv fn complex(mut d: Db, kind: SelKind, parent: u32, depth: u32) -> Sel fails 
     explicit = explicit || d.amp
     d.amp = d.amp || outer_amp
     if kind == .Nested && !explicit {
-        let whole = Draft { parts: Vec.with_capacity(8), starts: [0], ids: s.ids, classes: s.classes, tags: s.tags, pseudo: s.pseudo, dead: s.dead }
+        let whole = Draft { parts: Vec.with_capacity(8), starts: [0], ids: s.ids, classes: s.classes, tags: s.tags, pseudo: s.pseudo, of: s.of, dead: s.dead }
         nesting(mut d, mut whole, parent)?
         whole.parts.push(.Then(.Descendant))
         let shift = whole.parts.len().to_u32()
@@ -250,7 +270,7 @@ priv fn seal(mut d: Db, s: Draft) -> Sel {
     if s.dead {
         d.simples.push(.Never)
     }
-    Sel { at, n: d.simples.len().to_u32() - at, spec: pack_spec(s.ids, s.classes, s.tags), pseudo: s.pseudo, mask }
+    Sel { at, n: d.simples.len().to_u32() - at, spec: pack_spec(s.ids, s.classes, s.tags), pseudo: s.pseudo, of: s.of, mask }
 }
 
 priv fn add_spec(mut s: Draft, spec: u32) {
@@ -263,9 +283,25 @@ priv fn list_spec(d: Db, list: u32) -> u32 {
     let l = d.sel_lists[list.to_u64()]
     let most: u32 = 0
     for i in l.at..l.at + l.n {
-        most = std.num.max(most, d.sels[i.to_u64()].spec)
+        // A pseudo-element cannot be what `&` stands for.
+        let s = d.sels[i.to_u64()]
+        if s.pseudo == .None && !(s.n > 0 && d.simples[(s.at + s.n - 1).to_u64()] is .Never) {
+            most = std.num.max(most, s.spec)
+        }
     }
     most
+}
+
+priv fn asks_has(d: Db, l: SelList) -> bool {
+    for i in l.at..l.at + l.n {
+        let s = d.sels[i.to_u64()]
+        for k in s.at..s.at + s.n {
+            if d.simples[k.to_u64()] is .Has(_) {
+                return true
+            }
+        }
+    }
+    false
 }
 
 /// `&`
@@ -276,6 +312,11 @@ priv fn nesting(mut d: Db, mut s: Draft, parent: u32) fails { Bad } {
     }
     add_spec(mut s, list_spec(d, parent))
     let l = d.sel_lists[parent.to_u64()]
+    if d.in_has && asks_has(d, l) {
+        // `:has()` in `:has()` matches nothing.
+        s.parts.push(.Never)
+        return
+    }
     if l.n == 1 && s.starts.len() == 1 && d.sels[l.at.to_u64()].pseudo == .None {
         s.parts.push(.Splice(l.at))
     } else {
@@ -283,26 +324,53 @@ priv fn nesting(mut d: Db, mut s: Draft, parent: u32) fails { Bad } {
     }
 }
 
+priv fn eat_bar(mut d: Db) -> bool {
+    peek(d).flags & F_SPACE == 0 && eat_delim(mut d, '|')
+}
+/// What a namespace prefix was declared as; one that was not makes a selector invalid.
+priv fn realm_of(d: Db, prefix: u32) -> Realm fails { Bad } {
+    for x in d.prefixes {
+        if x.0 == prefix {
+            return x.1
+        }
+    }
+    fail Bad {}
+}
+
 priv fn attribute(mut d: Db) -> u32 fails { Bad } {
     let w = enter(mut d)
+    let bar = false
     if eat_delim(mut d, '*') {
-        if !eat_delim(mut d, '|') {
+        bar = true
+        if !eat_bar(mut d) {
             fail Bad {}
         }
     } else if is_delim(peek(d), '|') {
+        bar = true
         d.at += 1
     }
     let t = peek(d)
-    if t.kind != .Ident {
+    if t.kind != .Ident || (bar && t.flags & F_SPACE != 0) {
         fail Bad {}
     }
     d.at += 1
-    if is_delim(peek(d), '|') && peek_at(d, 1).kind == .Ident {
-        d.at += 1
-        t = peek(d)
-        d.at += 1
-    }
     let one = AttrTest { name: intern_lower(mut d, t), raw: intern_tok(mut d, t), op: 0, value: NONE, fold: false }
+    let m = peek_at(d, 1)
+    if !bar && is_delim(peek(d), '|') && m.kind == .Ident {
+        if (peek(d).flags | m.flags) & F_SPACE != 0 {
+            fail Bad {}
+        }
+        d.at += 2
+        // The parser keeps the few attributes that are in a namespace as `xlink:href`.
+        let front = match realm_of(d, one.raw)? {
+            .Xlink => "xlink:"
+            .Xml => "xml:"
+            _ => "|"
+        }
+        let full: str = "$front${std.text.from_utf8_lossy(tok_text(d, m))}"
+        one.name = intern(mut d, full)
+        one.raw = one.name
+    }
     if !done(d) {
         let o = peek(d)
         if o.kind != .Delim {
@@ -338,6 +406,7 @@ priv fn attribute(mut d: Db) -> u32 fails { Bad } {
 priv fn compound(mut d: Db, mut s: Draft, parent: u32, depth: u32) -> bool fails { Bad } {
     let first = d.at
     let amp = false
+    let typed = false
     loop {
         let t = peek(d)
         if d.at != first && (t.flags & F_SPACE) != 0 {
@@ -350,6 +419,7 @@ priv fn compound(mut d: Db, mut s: Draft, parent: u32, depth: u32) -> bool fails
                     fail Bad {}
                 }
                 d.at += 1
+                typed = true
                 type_name(mut d, mut s, t)?
             }
             .Hash => {
@@ -381,7 +451,24 @@ priv fn compound(mut d: Db, mut s: Draft, parent: u32, depth: u32) -> bool fails
                         }
                     } else {
                         s.parts.push(.Any)
+                        if d.default_ns is .Some(r) {
+                            s.parts.push(.In(r))
+                        }
                     }
+                    typed = true
+                }
+                '|' => {
+                    // `|name`: in no namespace, where no element of a page is.
+                    let n = peek_at(d, 1)
+                    if d.at != first || !(n.kind == .Ident || is_delim(n, '*')) || n.flags & F_SPACE != 0 {
+                        fail Bad {}
+                    }
+                    d.at += 2
+                    if n.kind == .Ident {
+                        s.tags += 1
+                    }
+                    s.parts.push(.Never)
+                    typed = true
                 }
                 '.' => {
                     let n = peek_at(d, 1)
@@ -419,6 +506,10 @@ priv fn compound(mut d: Db, mut s: Draft, parent: u32, depth: u32) -> bool fails
     if d.at == first {
         fail Bad {}
     }
+    let last = done(d) || peek(d).kind == .Comma
+    if !typed && !amp && (depth == 0 || !last) && d.default_ns is .Some(r) {
+        s.parts.push(.In(r))
+    }
     amp
 }
 
@@ -430,7 +521,8 @@ priv fn push_tag(mut d: Db, mut s: Draft, t: Tok) {
 priv fn type_name(mut d: Db, mut s: Draft, t: Tok) fails { Bad } {
     let bar = peek(d)
     if is_delim(bar, '|') && (bar.flags & F_SPACE) == 0 {
-        // Namespaces are not told apart: `svg|a` is `a`.
+        let prefix = intern_tok(mut d, t)
+        s.parts.push(.In(realm_of(d, prefix)?))
         d.at += 1
         let n = peek(d)
         d.at += 1
@@ -444,25 +536,58 @@ priv fn type_name(mut d: Db, mut s: Draft, t: Tok) fails { Bad } {
         return
     }
     push_tag(mut d, mut s, t)
+    if d.default_ns is .Some(r) {
+        s.parts.push(.In(r))
+    }
 }
 
 priv fn pseudo_element(mut s: Draft, w: W, custom: bool) fails { Bad } {
+    // What has a pseudo-element of its own: `::before::marker`, `::details-content::before`.
+    if s.pseudo is .Before | .After && w == .Marker {
+        s.of = s.pseudo
+        s.pseudo = .Marker
+        s.tags += 1
+        return
+    }
+    if s.part && w is .Before | .After | .FirstLine | .FirstLetter {
+        s.part = false
+        s.pseudo = .None
+        s.dead = true
+        s.tags += 1
+        return
+    }
     if s.pseudo != .None || s.dead {
         fail Bad {}
     }
+    s.part = w is .DetailsContent | .FileSelectorButton | .Part | .Slotted
     s.tags += 1
     match w {
         .Before => { s.pseudo = .Before }
         .After => { s.pseudo = .After }
         .Marker => { s.pseudo = .Marker }
         .Placeholder | .WebkitInputPlaceholder => { s.pseudo = .Placeholder }
-        .FirstLine | .FirstLetter | .Selection | .Backdrop | .FileSelectorButton | .Cue | .GrammarError | .SpellingError | .TargetText | .DetailsContent | .Highlight | .Part | .Slotted | .ViewTransition => { s.dead = true }
+        .FirstLine => {
+            s.pseudo = .FirstLine
+        }
+        .FirstLetter => {
+            s.pseudo = .FirstLetter
+        }
+        .Selection | .Backdrop | .FileSelectorButton | .Cue | .GrammarError | .SpellingError | .TargetText | .DetailsContent | .Highlight | .Part | .Slotted | .ViewTransition | .Picker | .PickerIcon | .Checkmark => { s.dead = true }
         _ => {
             if !custom {
                 fail Bad {}
             }
             s.dead = true
         }
+    }
+}
+
+/// Names behind `::-webkit-` that `@supports` says yes to; in a rule every one of them is taken.
+priv fn is_webkit_part(s: [u8]) -> bool {
+    let name = std.text.ascii_lower_str(std.text.from_utf8_lossy(s[8..s.len()]))
+    match name {
+        "scrollbar" | "scrollbar-button" | "scrollbar-corner" | "scrollbar-thumb" | "scrollbar-track" | "scrollbar-track-piece" | "resizer" | "slider-thumb" | "slider-runnable-track" | "slider-container" | "search-cancel-button" | "search-results-button" | "search-decoration" | "file-upload-button" | "inner-spin-button" | "outer-spin-button" | "details-marker" | "input-placeholder" | "progress-bar" | "progress-inner-element" | "progress-value" | "meter-bar" | "meter-inner-element" | "meter-optimum-value" | "meter-suboptimum-value" | "meter-even-less-good-value" | "calendar-picker-indicator" | "clear-button" | "color-swatch" | "color-swatch-wrapper" | "credentials-auto-fill-button" | "datetime-edit" | "datetime-edit-fields-wrapper" | "date-and-time-value" | "textfield-decoration-container" => true
+        _ => false
     }
 }
 
@@ -477,7 +602,7 @@ priv fn pseudo(mut d: Db, mut s: Draft, parent: u32, depth: u32) fails { Bad } {
         if n.kind != .Ident && n.kind != .Function || (n.flags & F_SPACE) != 0 {
             fail Bad {}
         }
-        let custom = tok_text(d, n).starts_with(b"-webkit-")
+        let custom = tok_text(d, n).starts_with(b"-webkit-") && (!d.strict || is_webkit_part(tok_text(d, n)))
         step(mut d)
         pseudo_element(mut s, n.word, custom)?
         return
@@ -501,9 +626,17 @@ priv fn pseudo(mut d: Db, mut s: Draft, parent: u32, depth: u32) fails { Bad } {
                 s.parts.push(.Nth { a: 0, b: 1, of: NONE, last: false, typed: true })
                 .Nth { a: 0, b: 1, of: NONE, last: true, typed: true }
             }
-            .Root | .Empty | .Link | .AnyLink | .Checked | .Disabled | .Enabled | .ReadOnly | .ReadWrite | .Required | .Optional | .PlaceholderShown | .Default | .Indeterminate | .Defined | .Open => .State(t.word)
+            .Visited | .Link => {
+                d.any_visited = true
+                .State(t.word)
+            }
+            .Root | .Empty | .AnyLink | .Checked | .Disabled | .Enabled | .ReadOnly | .ReadWrite | .Required | .Optional | .PlaceholderShown | .Default | .Indeterminate | .Defined | .Open => .State(t.word)
             .Scope => .Scope
-            .Visited | .Hover | .Active | .Focus | .FocusWithin | .FocusVisible | .Target | .TargetWithin | .LocalLink | .Host | .PopoverOpen | .Modal | .Fullscreen | .WebkitFullScreen | .Autofill | .WebkitAutofill | .UserValid | .UserInvalid | .Invalid | .OutOfRange | .Playing | .Paused | .Past | .Future | .Current | .PictureInPicture | .Seeking | .Stalled | .Buffering | .Muted | .VolumeLocked => .Never
+            .Target => {
+                d.asks_target = true
+                if d.target == NONE { .Never } else { .Id(d.target) }
+            }
+            .Hover | .Active | .Focus | .FocusWithin | .FocusVisible | .TargetWithin | .LocalLink | .Host | .PopoverOpen | .Modal | .Fullscreen | .WebkitFullScreen | .Autofill | .WebkitAutofill | .UserValid | .UserInvalid | .Invalid | .OutOfRange | .Playing | .Paused | .Past | .Future | .Current | .PictureInPicture | .Seeking | .Stalled | .Buffering | .Muted | .VolumeLocked => .Never
             .Valid | .InRange => .State(t.word)
             _ => fail Bad {}
         }
@@ -539,7 +672,11 @@ priv fn pseudo_fn(mut d: Db, mut s: Draft, f: W, parent: u32, depth: u32) fails 
             s.parts.push(.Not(list))
         }
         .Has => {
-            let list = selector_list(mut d, .Relative, parent, false, depth)?
+            let outer = d.in_has
+            d.in_has = true
+            let r = try selector_list(mut d, .Relative, parent, false, depth)
+            d.in_has = outer
+            let list = r?
             add_spec(mut s, list_spec(d, list))
             d.any_has = true
             s.parts.push(.Has(list))
@@ -609,7 +746,7 @@ priv fn an_plus_b(mut d: Db) -> (i32, i32) fails { Bad } {
         if (t.flags & F_INT) == 0 {
             fail Bad {}
         }
-        return (0, t.num.to_i32())
+        return (0, small_int(t.num))
     }
     let a: i32 = 1
     let rest: Vec<u8> = []
@@ -617,7 +754,7 @@ priv fn an_plus_b(mut d: Db) -> (i32, i32) fails { Bad } {
         if (t.flags & F_INT) == 0 {
             fail Bad {}
         }
-        a = t.num.to_i32()
+        a = small_int(t.num)
         rest = std.slice.to_vec(tok_text(d, t))
     } else if t.kind == .Ident {
         rest = std.slice.to_vec(tok_text(d, t))
@@ -638,7 +775,7 @@ priv fn an_plus_b(mut d: Db) -> (i32, i32) fails { Bad } {
         let n = peek(d)
         if n.kind == .Number && (n.flags & F_SIGN) != 0 && (n.flags & F_INT) != 0 {
             d.at += 1
-            return (a, n.num.to_i32())
+            return (a, small_int(n.num))
         }
         if is_delim(n, '+') || is_delim(n, '-') {
             let m = peek_at(d, 1)
@@ -646,7 +783,7 @@ priv fn an_plus_b(mut d: Db) -> (i32, i32) fails { Bad } {
                 fail Bad {}
             }
             d.at += 2
-            let b = m.num.to_i32()
+            let b = small_int(m.num)
             return (a, if n.ch == '-' { 0 - b } else { b })
         }
         return (a, 0)
@@ -660,7 +797,7 @@ priv fn an_plus_b(mut d: Db) -> (i32, i32) fails { Bad } {
             fail Bad {}
         }
         d.at += 1
-        return (a, 0 - m.num.to_i32())
+        return (a, 0 - small_int(m.num))
     }
     let b: i32 = 0
     for i in 2..rest.len() {
@@ -670,4 +807,8 @@ priv fn an_plus_b(mut d: Db) -> (i32, i32) fails { Bad } {
         b = b * 10 + (rest[i] - '0').to_i32()
     }
     (a, 0 - b)
+}
+/// No element has a place beyond this, and sums of two such numbers fit.
+priv fn small_int(n: f32) -> i32 {
+    std.f32.clamp(n, -1000000000.0, 1000000000.0).to_i32()
 }

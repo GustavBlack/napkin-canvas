@@ -1,0 +1,439 @@
+namespace app
+
+priv const SLIDES: [str; 4] = ["01-cover.html", "02-overview.html", "03-agents.html", "04-features.html"]
+
+priv fn deck_dir() -> str needs { std.sys.Fs } { canonical("examples/demo-deck") }
+
+/// A private copy of the demo deck in `into`.
+priv fn copy_deck(into: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = canonical(into)
+    let from = deck_dir()
+    for entry in std.sys.Fs.list(from)? {
+        if entry.kind is .File { std.sys.Fs.write("$dir/${entry.name}", std.sys.Fs.read("$from/${entry.name}")?)? }
+    }
+    dir
+}
+
+priv fn artboard_card(id: str, html: str, x: f64, y: f64, order: Option<u32>) -> model.Card needs { std.sys.Random } {
+    let card = model.Card.new(.Artboard, model.Rect.new(x, y, 480.0, 270.0))
+    card.id = id.clone()
+    card.html_path = .Some(html.clone())
+    card.viewport = .Some([1920, 1080])
+    card.order = order
+    card
+}
+
+priv fn deck_board(dir: str) -> model.Board needs { std.sys.Random } {
+    let board = model.Board {}
+    for i in 0..SLIDES.len() {
+        board.cards.push(artboard_card("slide-${i + 1}", "$dir/${SLIDES[i]}", i.to_f64() * 520.0, 0.0, .Some(i.to_u32() + 1)))
+    }
+    board
+}
+
+priv fn new_manager() -> ArtboardManager { ArtboardManager.new(watcher.SelfWriteGuard.new(), "/nowhere") }
+
+priv fn is_live(m: ArtboardManager, id: str) -> bool { m.page(id).is_some() }
+
+priv fn text_of(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(path)? }
+
+/// The title of the first slide.
+priv fn hero(mut m: ArtboardManager) -> model.ElementHit needs { sk.Lib, std.sys.Fs, std.sys.Stdio } fails { NotFound } {
+    m.find_element("slide-1", ".hero-title") ?? fail NotFound {}
+}
+
+priv fn middle(r: model.Rect) -> model.Point { model.Point.new(r.x + r.w / 2.0, r.y + r.h / 2.0) }
+
+priv fn patch_of(selector: str) -> src.StylePatch { src.StylePatch { selector: .Some(selector.clone()) } }
+
+test "evicted documents keep their pictures and are not loaded again by a sync" {
+    provide { std.sys.Host, sk.Lib } {
+        let dir = deck_dir()
+        let board = deck_board(dir)
+        let m = new_manager()
+        defer m.free()
+        m.set_max_live_docs(2)
+        assert m.sync_board_cards(board, dir) == 4
+        assert m.doc_count() == 2
+        assert m.pictures.len() == 4 && m.thumbnails.len() == 4
+        assert !is_live(m, "slide-1") && !is_live(m, "slide-2")
+        assert is_live(m, "slide-3") && is_live(m, "slide-4")
+        assert m.doc_path("slide-1").is_some() && m.doc_path("slide-2").is_some()
+
+        assert m.sync_board_cards(board, dir) == 0
+        assert m.doc_count() == 2
+        assert !is_live(m, "slide-1")
+    }
+}
+
+test "the pinned artboard is never evicted" {
+    provide { std.sys.Host, sk.Lib } {
+        let dir = deck_dir()
+        let m = new_manager()
+        defer m.free()
+        m.set_max_live_docs(2)
+        m.set_pinned_artboard(.Some("slide-1"))
+        assert m.sync_board_cards(deck_board(dir), dir) == 4
+        assert m.doc_count() == 2
+        assert is_live(m, "slide-1") && is_live(m, "slide-4")
+        assert m.pictures.len() == 4 && m.thumbnails.len() == 4
+
+        m.set_pinned_artboard(.None)
+        m.set_max_live_docs(1)
+        assert m.doc_count() == 1
+        assert is_live(m, "slide-4")
+    }
+}
+
+test "finding an element loads an evicted document again" {
+    provide { std.sys.Host, sk.Lib } {
+        let dir = deck_dir()
+        let m = new_manager()
+        defer m.free()
+        m.set_max_live_docs(2)
+        let _ = m.sync_board_cards(deck_board(dir), dir)
+        assert !is_live(m, "slide-1") && !is_live(m, "slide-2")
+
+        let title = hero(mut m)?
+        assert is_live(m, "slide-1") && m.doc_count() == 2
+
+        let hit = m.hit_test("slide-2", model.Point.new(400.0, 200.0)) ?? fail NotFound {}
+        assert hit.rect.w > 0.0 && hit.rect.h > 0.0
+        assert is_live(m, "slide-2") && m.doc_count() == 2
+
+        let again = m.hit_test("slide-1", middle(title.rect)) ?? fail NotFound {}
+        assert again.rect.w > 0.0
+        assert m.doc_count() == 2
+    }
+}
+
+test "a changed stylesheet refreshes evicted artboards too" {
+    provide { std.sys.Host, sk.Lib } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = copy_deck(temp.path())?
+        let board = deck_board(dir)
+        let m = new_manager()
+        defer m.free()
+        m.set_max_live_docs(2)
+        assert m.sync_board_cards(board, dir) == 4
+
+        let tokens = "$dir/tokens.css"
+        for a in m.artboards { assert a.loaded_assets.contains(tokens) }
+        std.sys.write_text(tokens, "${text_of(tokens)?}\n.slide { outline: 1px solid red; }\n")?
+        assert m.reload_path(tokens, board) == 4
+        assert m.doc_count() == 2
+        assert m.pictures.len() == 4 && m.thumbnails.len() == 4
+
+        let evicted = ""
+        for a in m.artboards { if !is_live(m, a.id) { evicted = a.id.clone() } }
+        let path = m.doc_path(evicted) ?? ""
+        let before = m.revision(evicted)
+        std.sys.write_text(path, text_of(path)?.replace("</body>", "<p>updated</p></body>"))?
+        assert m.reload_path(path, board) == 1
+        assert m.revision(evicted) != before
+        assert m.doc_count() == 2
+    }
+}
+
+test "exporting a pdf leaves evicted documents evicted" {
+    provide { std.sys.Host, sk.Lib } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = deck_dir()
+        let board = deck_board(dir)
+        let m = new_manager()
+        defer m.free()
+        m.set_max_live_docs(2)
+        let _ = m.sync_board_cards(board, dir)
+        let out = "${temp.path()}/deck.pdf"
+        assert m.export_deck_pdf(board, [], out, .Original)? == 4
+        assert m.doc_count() == 2
+        let bytes = std.sys.Fs.read(out)?
+        assert bytes.len() > 1024 && std.text.from_utf8_lossy(bytes[0..4]) == "%PDF"
+        assert m.export_deck_pdf(board, ["slide-2"], out, .Original)? == 1
+    }
+}
+
+test "the demo deck loads with pictures and thumbnails" {
+    provide { std.sys.Host, sk.Lib } {
+        let dir = deck_dir()
+        let board = deck_board(dir)
+        let m = new_manager()
+        defer m.free()
+        assert m.sync_board_cards(board, dir) == 4
+        assert m.doc_count() == 4
+        for card in board.cards {
+            assert m.pictures.lookup(card.id) is .Some(p) && !p.is_none()
+            let thumb = m.thumbnails.lookup(card.id) ?? fail NotFound {}
+            assert thumb.width() == 480 && thumb.height() == 270
+            assert m.load_error(card.id).is_none()
+        }
+        assert m.sync_board_cards(board, dir) == 0
+
+        board.cards.truncate(2)
+        assert m.sync_board_cards(board, dir) == 0
+        assert m.doc_count() == 2
+        assert !m.pictures.contains("slide-3") && !m.thumbnails.contains("slide-4")
+    }
+}
+
+test "elements are found under the pointer and by selector" {
+    provide { std.sys.Host, sk.Lib } {
+        let dir = deck_dir()
+        let m = new_manager()
+        defer m.free()
+        let _ = m.sync_board_cards(deck_board(dir), dir)
+        let title = hero(mut m)?
+        assert title.editable_text
+        let hit = m.hit_test("slide-1", middle(title.rect)) ?? fail NotFound {}
+        assert hit.selector.starts_with(title.selector)
+        assert hit.rect.w > 0.0 && hit.rect.h > 0.0 && hit.line > 0
+        assert m.hit_test("missing", model.Point.new(10.0, 10.0)).is_none()
+        let same = m.find_element("slide-1", title.selector) ?? fail NotFound {}
+        assert same.selector == title.selector
+    }
+}
+
+test "a text edit changes only its bytes and goes back and forth through undo" {
+    provide { std.sys.Host, sk.Lib } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = copy_deck(temp.path())?
+        let m = new_manager()
+        defer m.free()
+        let ui = render.Ui.new()
+        defer ui.free()
+        let _ = m.sync_board_cards(deck_board(dir), dir)
+        let path = "$dir/01-cover.html"
+        let original = text_of(path)?
+
+        // Type over the title: Cyrillic, and a composition still open at the commit.
+        let title = hero(mut m)?
+        assert m.begin_inline_edit("slide-1", title)
+        assert m.edit_inline(mut ui) { mut e =>
+            e.select_all()
+            e.insert_text("Привет, мир")
+            e.set_preedit(.Some("!"))
+        }
+        assert m.preview_dirty && m.refresh_inline_preview()
+        assert text_of(path)? == original
+
+        let done = m.commit_inline_edit()? ?? fail NotFound {}
+        assert done.card_id == "slide-1" && m.inline_editor.is_none()
+        let edited = text_of(path)?
+        assert edited.contains("Привет, мир!")
+        assert doc.content_revision(edited) == done.revision
+        assert m.guard.is_self_write(path, done.revision)
+        assert m.revision("slide-1") == .Some(done.revision.clone())
+
+        // Everything before and after the text is the same, byte for byte.
+        let head: u64 = 0
+        while original.byte(head) == edited.byte(head) { head += 1 }
+        let tail: u64 = 0
+        while original.byte(original.len() - 1 - tail) == edited.byte(edited.len() - 1 - tail) { tail += 1 }
+        for i in head..original.len() - tail { assert original.byte(i) != '<' && original.byte(i) != '>' }
+        for i in head..edited.len() - tail { assert edited.byte(i) != '<' && edited.byte(i) != '>' }
+
+        assert m.can_undo("slide-1") && m.undo_html("slide-1")?
+        assert text_of(path)? == original
+        assert m.revision("slide-1") == .Some(doc.content_revision(original))
+        assert m.redo_html("slide-1")?
+        assert text_of(path)? == edited
+        assert !m.redo_html("slide-1")?
+
+        // A nudge and a resize in one group are one step.
+        m.begin_undo_group("slide-1")
+        let nudge = patch_of(title.selector)
+        nudge.nudge = .Some([12.0, -4.0])
+        let moved = m.apply_patch("slide-1", nudge)? ?? fail NotFound {}
+        assert moved.element.selector == title.selector
+        let resize = patch_of(title.selector)
+        resize.resize = .Some([.Some(900.0), .None])
+        let resized = m.apply_patch("slide-1", resize)? ?? fail NotFound {}
+        m.end_undo_group()
+        let patched = text_of(path)?
+        assert patched.contains("translate(") && patched.contains("width")
+        assert m.guard.is_self_write(path, resized.revision)
+        assert m.undo_html("slide-1")?
+        assert text_of(path)? == edited
+
+        // A cancelled edit leaves the file and the document as they were.
+        assert m.begin_inline_edit("slide-1", hero(mut m)?)
+        let _ = m.edit_inline(mut ui) { mut e => e.insert_text(" draft") }
+        let _ = m.refresh_inline_preview()
+        m.cancel_inline_edit()
+        assert text_of(path)? == edited
+        assert m.page("slide-1") is .Some(page) && page.html == edited
+    }
+}
+
+test "changes made by others are picked up and our own are not echoed" {
+    provide { std.sys.Host, sk.Lib } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = copy_deck(temp.path())?
+        let board = deck_board(dir)
+        let m = new_manager()
+        defer m.free()
+        let _ = m.sync_board_cards(board, dir)
+
+        let path = "$dir/02-overview.html"
+        let before = m.revision("slide-2")
+        std.sys.write_text(path, text_of(path)?.replace("</body>", "<p>agent</p></body>"))?
+        assert m.reload_path(path, board) == 1
+        assert m.revision("slide-2") != before
+
+        let tokens = "$dir/tokens.css"
+        std.sys.write_text(tokens, "${text_of(tokens)?}\n.slide { outline: 1px solid red; }\n")?
+        let linked: u64 = 0
+        for card in board.cards { if m.page(card.id) is .Some(page) && page.depends_on(tokens) { linked += 1 } }
+        assert linked >= 1
+        assert m.reload_path(tokens, board) == linked
+
+        let patch = patch_of(hero(mut m)?.selector)
+        patch.nudge = .Some([1.0, 0.0])
+        assert m.apply_patch("slide-1", patch)?.is_some()
+        assert m.reload_path("$dir/01-cover.html", board) == 0
+    }
+}
+
+test "a deck is ordered by number, then by place" {
+    provide { std.sys.Host, sk.Lib } {
+        let board = deck_board(deck_dir())
+        board.cards[0].order = .None
+        board.cards[0].y = 400.0
+        board.cards[1].order = .None
+        board.cards[2].order = .Some(2)
+        board.cards[3].order = .Some(1)
+        assert std.text.join(deck_order(board), " ") == "slide-4 slide-3 slide-2 slide-1"
+
+        let m = new_manager()
+        defer m.free()
+        assert (try { m.export_deck_pdf(model.Board {}, [], "/nowhere/deck.pdf", .Original)? }) is .Err(.Render(.EmptyDeck))
+    }
+}
+
+test "image cards load and missing files are reported once" {
+    provide { std.sys.Host, sk.Lib } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = canonical(temp.path())
+        std.sys.write_text("$dir/logo.svg", r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20" fill="red"/></svg>"#)?
+        let image = model.Card.new(.Image, model.Rect.new(0.0, 0.0, 200.0, 100.0))
+        image.id = "img"
+        image.image = .Some("logo.svg")
+        let board = model.Board { cards: [image, artboard_card("ghost", "nope.html", 0.0, 0.0, .None)] }
+        let m = new_manager()
+        defer m.free()
+        assert m.sync_board_cards(board, dir) == 1
+        assert m.card_images.contains("img")
+        assert m.load_error("ghost").is_some()
+        assert m.sync_board_cards(board, dir) == 0
+        assert m.load_error("ghost").is_some()
+    }
+}
+
+test "source paths and font steps" {
+    provide { std.sys.Host } {
+        let base = deck_dir()
+        let resolved = resolve_source_path("01-cover.html", base, "/nowhere") ?? ""
+        assert resolved == "$base/01-cover.html"
+        assert resolve_source_path("file://$resolved", "/", "/nowhere") == .Some(resolved.clone())
+        assert resolve_source_path("https://example.com/a.png", base, "/nowhere").is_none()
+        assert resolve_source_path("  ", base, "/nowhere").is_none()
+
+        assert resolve_source_path("~/deck/a.html", base, "/nowhere") == .Some("/nowhere/deck/a.html")
+
+        assert parse_css_px("86px") == .Some(86.0)
+        assert parse_css_px("1.5rem") == .Some(24.0)
+        assert parse_css_px("auto").is_none()
+        assert stepped_font_size(.Some("86px"), true) == "95px"
+        assert stepped_font_size(.Some("86px"), false) == "78px"
+        assert stepped_font_size(.Some("8px"), true) == "9px"
+        assert stepped_font_size(.Some("6px"), false) == "6px"
+        assert stepped_font_size(.None, true) == "18px"
+    }
+}
+
+test "cyrillic text stays mapped to its source through previews and commits" {
+    provide { std.sys.Host, sk.Lib } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = canonical(temp.path())
+        let file = "$dir/cyrillic.html"
+        let initial = "<!doctype html><html><head><meta charset=\"utf-8\"></head><body>\n<div id=\"a93Z\">Как меняется погода осенью</div>\n<div id=\"a963\">Чай с лимоном</div>\n</body></html>\n"
+        std.sys.write_text(file, initial)?
+        let board = model.Board { cards: [artboard_card("1B", file, 0.0, 0.0, .Some(1))] }
+        let m = new_manager()
+        defer m.free()
+        let ui = render.Ui.new()
+        defer ui.free()
+        assert m.sync_board_cards(board, dir) == 1
+
+        // The preview has the revision of the file it is saved as; the source map must follow anyway.
+        let heading = m.find_element("1B", "#a93Z") ?? fail NotFound {}
+        assert heading.editable_text && heading.line > 0
+        assert m.begin_inline_edit("1B", heading)
+        let _ = m.edit_inline(mut ui) { mut e =>
+            e.backspace()
+            e.backspace()
+            e.backspace()
+        }
+        assert m.refresh_inline_preview()
+        assert m.commit_inline_edit()?.is_some()
+        let edited = m.find_element("1B", "#a93Z") ?? fail NotFound {}
+        assert edited.line > 0 && edited.editable_text
+
+        let second = m.find_element("1B", "#a963") ?? fail NotFound {}
+        assert second.editable_text && second.line > 0
+        assert m.begin_inline_edit("1B", second)
+        let _ = m.edit_inline(mut ui) { mut e =>
+            e.select_all()
+            e.insert_text("Кофе с молоком")
+        }
+        assert m.refresh_inline_preview()
+        assert m.commit_inline_edit()?.is_some()
+
+        assert m.undo_html("1B")? && m.undo_html("1B")?
+        assert text_of(file)? == initial
+
+        let restored = m.find_element("1B", "#a93Z") ?? fail NotFound {}
+        assert restored.text == .Some("Как меняется погода осенью")
+        assert m.begin_inline_edit("1B", restored)
+        let _ = m.edit_inline(mut ui) { mut e =>
+            e.insert_text(" в 2026")
+            let _ = e.undo()
+            e.insert_text("!")
+        }
+        assert m.refresh_inline_preview()
+        assert m.commit_inline_edit()?.is_some()
+        assert text_of(file)?.contains(">Как меняется погода осенью!<")
+
+        let reloaded = new_manager()
+        defer reloaded.free()
+        assert reloaded.sync_board_cards(board, dir) == 1
+        let text = (reloaded.find_element("1B", "#a93Z") ?? fail NotFound {}).text
+        assert text == .Some("Как меняется погода осенью!")
+    }
+}
+
+test "the caret lands on the glyph under the pointer" {
+    provide { std.sys.Host, sk.Lib } {
+        let dir = deck_dir()
+        let m = new_manager()
+        defer m.free()
+        let ui = render.Ui.new()
+        defer ui.free()
+        let _ = m.sync_board_cards(deck_board(dir), dir)
+        let title = hero(mut m)?
+        assert m.begin_inline_edit("slide-1", title)
+        let y = title.rect.y + 5.0
+        assert m.place_inline_caret(mut ui, model.Point.new(title.rect.x - 50.0, y), false, .Some(title.styles))
+        assert m.inline_editor is .Some(e) && e.cursor == 0
+        assert m.place_inline_caret(mut ui, model.Point.new(title.rect.x + 9999.0, title.rect.y + title.rect.h * 3.0), true, .Some(title.styles))
+        assert m.inline_editor is .Some(e) && e.selected_range() == .Some((0, e.buffer.len()))
+        assert m.select_inline_word_at(mut ui, model.Point.new(title.rect.x + 4.0, y), .Some(title.styles))
+        assert m.inline_editor is .Some(e) && e.selected_range() is .Some(r) && r.0 == 0 && r.1 > 0 && r.1 <= e.buffer.len()
+    }
+}

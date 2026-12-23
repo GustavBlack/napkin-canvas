@@ -16,9 +16,12 @@ priv fn outer_h(e: Eng, id: u64, v: f32) -> f32 {
 priv fn width_len(mut e: Eng, s: css.Styles, id: u64, l: css.Len, basis: f32, avail: f32, hb: f32) -> f32 {
     match l {
         .Auto => std.f32.NAN
-        .MinContent => content_min(mut e, s, id, hb) + pads_x(e, id)
-        .MaxContent => content_max(mut e, s, id, hb) + pads_x(e, id)
+        .Stretch => if avail.is_nan() || avail > FAR { std.f32.NAN } else { max(avail, pads_x(e, id)) }
+        .MinContent => or(ratio_content(mut e, s, id, hb), content_min(mut e, s, id, hb) + pads_x(e, id))
+        .MaxContent => or(ratio_content(mut e, s, id, hb), content_max(mut e, s, id, hb) + pads_x(e, id))
         .FitContent => {
+            let r = ratio_content(mut e, s, id, hb)
+            if !r.is_nan() { return r }
             let p = pads_x(e, id)
             max(content_min(mut e, s, id, hb) + p, min(avail, content_max(mut e, s, id, hb) + p))
         }
@@ -29,9 +32,45 @@ priv fn width_len(mut e: Eng, s: css.Styles, id: u64, l: css.Len, basis: f32, av
     }
 }
 
+/// What the content sizes of a box with an `aspect-ratio` and a height are; NaN for other boxes.
+priv fn ratio_content(mut e: Eng, s: css.Styles, id: u64, hb: f32) -> f32 {
+    if e.st[id].aspect.is_nan() || e.nd[id].replaced { return std.f32.NAN }
+    let h = own_h(e, s, id, hb)
+    if h.is_nan() { h } else { by_ratio(mut e, s, id, h, hb) }
+}
+
+/// The height a box has whatever is in it, by its style or because a flex container stretches it.
+priv fn own_h(e: Eng, s: css.Styles, id: u64, hb: f32) -> f32 {
+    let h = height_len(e, s, id, e.st[id].height, hb)
+    if h.is_nan() { e.nd[id].cross_h } else { clamp_h(e, s, id, h, hb) }
+}
+
+/// Sets what `own_h` answers for a stretched item. What was measured with another height goes.
+priv fn set_cross_h(mut e: Eng, id: u64, h: f32) {
+    if !same(e.nd[id].cross_h, h) {
+        e.nd[id].cross_h = h
+        e.nd[id].min = std.f32.NAN
+    }
+}
+
 priv fn height_len(e: Eng, s: css.Styles, id: u64, l: css.Len, basis: f32) -> f32 {
+    if l is .Stretch {
+        if basis.is_nan() { return basis }
+        let mt = if meets_edge(e, id, 0) { 0.0 } else { px0(s, e.st[id].margin[0], 0.0) }
+        let mb = if meets_edge(e, id, 2) { 0.0 } else { px0(s, e.st[id].margin[2], 0.0) }
+        return max(basis - mt - mb, pads_y(e, id))
+    }
     let v = px(s, l, basis)
     if v.is_nan() { v } else { outer_h(e, id, v) }
+}
+
+/// Whether the margin of a box in flow could collapse with that of its container, had it no siblings.
+priv fn meets_edge(e: Eng, id: u64, side: u64) -> bool {
+    let up = e.boxes[id].parent
+    if up == NONE || e.nd[id].level != .Flow || e.nd[up.to_u64()].disp != .Block || e.nd[up.to_u64()].root {
+        return false
+    }
+    e.boxes[up.to_u64()].border_w[side] + e.boxes[up.to_u64()].padding_w[side] == 0.0
 }
 
 priv fn clamp_w(mut e: Eng, s: css.Styles, id: u64, w: f32, basis: f32, avail: f32, hb: f32) -> f32 {
@@ -101,12 +140,15 @@ priv fn known_h(e: Eng, s: css.Styles, id: u64, sp: Space, w: f32) -> f32 {
 
 /// Whether the known height only comes from `aspect-ratio`, so content may push it further.
 priv fn ratio_grows(e: Eng, s: css.Styles, id: u64, sp: Space) -> bool {
-    sp.fh.is_nan() && !e.st[id].aspect.is_nan() && is_auto(e.st[id].min_h) && !scrolls(e.st[id].over_y) && height_len(e, s, id, e.st[id].height, sp.h).is_nan()
+    e.nd[id].contain & css.CONTAIN_SIZE == 0 && sp.fh.is_nan() && !e.st[id].aspect.is_nan() && is_auto(e.st[id].min_h) && !scrolls(e.st[id].over_y) && is_auto(e.st[id].height)
 }
 
 /// Shrink-to-fit width of a float, atom, positioned box or table. `avail` excludes its margins.
 priv fn fit_w(mut e: Eng, s: css.Styles, id: u64, avail: f32, basis: f32, hb: f32) -> f32 {
     if e.nd[id].replaced {
+        if e.st[id].width is .Stretch && !avail.is_nan() {
+            return clamp_replaced_w(mut e, s, id, max(avail, pads_x(e, id)), basis, used_ratio(e, id))
+        }
         return replaced_size(mut e, s, id, Space { w: basis, h: hb }).0
     }
     let w = width_len(mut e, s, id, e.st[id].width, basis, avail, hb)
@@ -123,7 +165,18 @@ priv fn fit_w(mut e: Eng, s: css.Styles, id: u64, avail: f32, basis: f32, hb: f3
     if e.nd[id].disp == .Table {
         w = max(w, content_min(mut e, s, id, hb) + pads_x(e, id))
     }
-    clamp_w(mut e, s, id, w, basis, avail, hb)
+    clamp_w(mut e, s, id, transferred(e, s, id, w, hb), basis, avail, hb)
+}
+
+/// Bounds an automatic width by `min-height` and `max-height` through `aspect-ratio`.
+priv fn transferred(e: Eng, s: css.Styles, id: u64, w: f32, hb: f32) -> f32 {
+    if e.st[id].aspect.is_nan() || !is_auto(e.st[id].width) && !is_keyword(e.st[id].width) || !height_len(e, s, id, e.st[id].height, hb).is_nan() {
+        return w
+    }
+    let hi = height_len(e, s, id, e.st[id].max_h, hb)
+    let lo = height_len(e, s, id, e.st[id].min_h, hb)
+    let out = if hi.is_nan() { w } else { min(w, ratio_w(e, id, hi)) }
+    if lo.is_nan() { out } else { max(out, ratio_w(e, id, lo)) }
 }
 
 /// Width of a block-level box in flow: it fills its container.
@@ -141,5 +194,5 @@ priv fn flow_w(mut e: Eng, s: css.Styles, id: u64, avail: f32, basis: f32, hb: f
             w = by_ratio(mut e, s, id, clamp_h(e, s, id, h, hb), hb)
         }
     }
-    clamp_w(mut e, s, id, or(w, avail), basis, avail, hb)
+    clamp_w(mut e, s, id, transferred(e, s, id, or(w, avail), hb), basis, avail, hb)
 }

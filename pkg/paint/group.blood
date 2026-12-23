@@ -5,26 +5,11 @@ namespace paint
 priv fn group(cx: Cx, c: sk.Canvas, mut fonts: txt.Fonts, id: u32, from: u64, to: u64) needs { sk.Lib } {
     let mark = sk.pool_begin()
     let depth = c.save()
-    let b = box_of(cx, id)
-    match own_plane(cx.s, b) {
-        .Some(p) => {
-            if p.is_affine() {
-                let m = p.six()
-                // Nothing is left to see of a box turned edge-on.
-                if std.f32.abs(m[0] * m[3] - m[1] * m[2]) > 1.0e-9 {
-                    c.concat(m)
-                    effects(cx, c, mut fonts, id, from, to)
-                }
-            } else {
-                let area = overlap(ink_of(cx, from, to), inflate(b.border, 1000.0))
-                let rec = sk.Recorder.new()
-                effects(cx, rec.begin(area.x, area.y, area.w, area.h), mut fonts, id, from, to)
-                let pic = rec.finish()
-                if !is_empty(area) { draw_tilted(c, pic, area, p, cx.o) }
-                pic.free()
-            }
-        }
-        .None => effects(cx, c, mut fonts, id, from, to)
+    if keeps_3d(cx.s, cx.l, id) {
+        scene(cx, c, mut fonts, id, from, to)
+    } else {
+        let m = own_solid(cx.s, cx.l, id) ?? SOLID
+        if !is_hidden_back(cx.s, cx.l, id, m) && go_to(c, m) { effects(cx, c, mut fonts, id, from, to) }
     }
     c.restore_to(depth)
     sk.pool_end(mark)
@@ -33,18 +18,23 @@ priv fn group(cx: Cx, c: sk.Canvas, mut fonts: txt.Fonts, id: u32, from: u64, to
 priv fn effects(cx: Cx, c: sk.Canvas, mut fonts: txt.Fonts, id: u32, from: u64, to: u64) needs { sk.Lib } {
     let st = css_of(cx, id)
     if st.opacity <= 0.0 { return }
-    if !(st.clip_path is .None) || st.clip_box != .Border {
+    if has_clip(st) && st.clip is .Some(o) {
+        let r = clip_rect_of(cx.s, box_of(cx, id), o)
+        if is_empty(r) { return }
+        c.clip_rect(r.x, r.y, r.w, r.h)
+    }
+    if !(st.clip_path is .None) || st.clip_box != .NoClip {
         if !clip_to_path(cx, c, mut fonts, id, st) { return }
     }
     let masked = has_mask(st)
-    let layered = st.opacity < 1.0 || st.blend != .Normal || !st.filters.is_empty() || masked || cx.plan.blends[id.to_u64()]
+    let layered = st.opacity < 1.0 || st.blend != .Normal || !st.filters.is_empty() || masked || cx.plan.blends[id.to_u64()] || cx.plan.behind[id.to_u64()]
     let glass = !st.backdrop.is_empty()
     if !layered && !glass {
         run(cx, c, mut fonts, from, to)
         return
     }
     let f = box_frame(cx.s, box_of(cx, id))
-    if masked && simple_mask(cx, st, f).is_some() { clip_shape(c, area_shape(f, st.masks[0].clip)) }
+    if masked && simple_mask(cx, id, st, f).is_some() { clip_shape(c, area_shape(f, st.masks[0].clip)) }
     let ink = if st.filters.is_empty() { ink_of(cx, from, to) } else { inflate(ink_of(cx, from, to), 1.0) }
     let whole = if glass { unite(ink, frame_rect(f)) } else { ink }
     let paint = sk.Paint { blend: blend_of(st.blend), ..sk.Paint.alpha(st.opacity) }
@@ -53,23 +43,24 @@ priv fn effects(cx: Cx, c: sk.Canvas, mut fonts: txt.Fonts, id: u32, from: u64, 
     if glass {
         let r = frame_rect(f)
         let through = filter_chain(cx, mut fonts, id, st.backdrop, .Some(r))
-        let shape = rounded(r, f.radii)
+        let shape = area_shape(f, .Border)
         // The backdrop and the element go on one after the other, each with the opacity.
-        if !masked && st.blend == .Normal {
+        if !masked && st.blend == .Normal && filter.is_none() {
             let _ = c.save()
             clip_shape(c, shape)
             c.save_layer_in(r.x, r.y, r.w, r.h, sk.Paint.alpha(st.opacity), through)
             c.restore()
             c.restore()
         } else {
-            c.save_layer_in(whole.x, whole.y, whole.w, whole.h, paint, through)
+            // `filter` works on both together.
+            c.save_layer_in(whole.x, whole.y, whole.w, whole.h, if masked { paint } else { sk.Paint { filter, ..paint } }, through)
             let _ = c.save()
-            if has_radii(f.radii) { c.clip_out_rrect(shape) } else { c.clip_out_rect(r.x, r.y, r.w, r.h) }
+            clip_out(c, shape)
             c.draw_rect(whole.x - 1.0, whole.y - 1.0, whole.w + 2.0, whole.h + 2.0, sk.Paint { blend: sk.CLEAR, ..sk.Paint.fill(sk.BLACK) })
             c.restore()
-            if !filter.is_none() { c.save_layer_in(ink.x, ink.y, ink.w, ink.h, sk.Paint { filter, ..sk.Paint.alpha(1.0) }, sk.NO_FILTER) }
+            if masked && !filter.is_none() { c.save_layer_in(ink.x, ink.y, ink.w, ink.h, sk.Paint { filter, ..sk.Paint.alpha(1.0) }, sk.NO_FILTER) }
             run(cx, c, mut fonts, from, to)
-            if !filter.is_none() { c.restore() }
+            if masked && !filter.is_none() { c.restore() }
             if masked { apply_masks(cx, c, mut fonts, id, st, f, whole) }
             c.restore()
             return
@@ -114,6 +105,7 @@ priv fn ink_of(cx: Cx, from: u64, to: u64) -> layout.Rect {
                 r = inflate(box_of(cx, step.id).border, st.outline.width + std.f32.max(0.0, st.outline_offset) + 1.0)
             }
             .Rules => r = inflate(box_of(cx, step.id).border, 40.0)
+            .Canvas => r = EVERYWHERE
             .Lines => r = lines_ink(cx, step.id)
             .Inside => {
                 let b = box_of(cx, step.id)
@@ -129,20 +121,28 @@ priv fn ink_of(cx: Cx, from: u64, to: u64) -> layout.Rect {
 }
 
 priv fn group_ink(cx: Cx, id: u32, from: u64, to: u64) -> layout.Rect {
-    let st = css_of(cx, id)
-    let r = ink_of(cx, from, to)
-    if !st.backdrop.is_empty() { r = unite(r, box_of(cx, id).border) }
-    r = inflate(r, filter_reach(cx, st.filters))
-    match own_plane(cx.s, box_of(cx, id)) {
+    if keeps_3d(cx.s, cx.l, id) { return scene_ink(cx, id, from, to) }
+    let r = effects_ink(cx, id, ink_of(cx, from, to))
+    match own_plane(cx.s, cx.l, id) {
         .Some(p) => p.bounds(r)
         .None => r
     }
+}
+/// Room for the effects of `id` around what is drawn in it.
+priv fn effects_ink(cx: Cx, id: u32, ink: layout.Rect) -> layout.Rect {
+    let st = css_of(cx, id)
+    let r = if st.backdrop.is_empty() { ink } else { unite(ink, box_of(cx, id).border) }
+    inflate(r, filter_reach(cx, st.filters))
 }
 
 priv fn box_ink(cx: Cx, id: u32, r: layout.Rect) -> layout.Rect {
     let out: f32 = 1.0
     if !box_of(cx, id).anonymous {
-        for sh in css_of(cx, id).shadows {
+        let st = css_of(cx, id)
+        if !(st.border_image.source is .None) {
+            for by in image_outset(cx, st, box_of(cx, id).border_w) { out = std.f32.max(out, by + 1.0) }
+        }
+        for sh in st.shadows {
             if !sh.inset {
                 out = std.f32.max(out, std.f32.max(std.f32.abs(sh.dx), std.f32.abs(sh.dy)) + sh.blur * 1.5 + std.f32.max(0.0, sh.spread) + 1.0)
             }
@@ -156,12 +156,24 @@ priv fn lines_ink(cx: Cx, id: u32) -> layout.Rect {
     let para = cx.l.text[b.text.to_u64()]
     let (ox, oy) = text_origin(b)
     let all = layout.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    // Decorations can be longer than their text.
+    let lines_out: f32 = 0.0
+    let over: Vec<Applied> = []
+    block_decorations(cx, id, mut over)
+    for f in para.fragments { add_decoration(cx, f.id, id, mut over) }
+    for a in over {
+        if !trims(a.d) { continue }
+        let long: f32 = 0.0
+        for l in decorated_lines(cx, a) { long += l.2 }
+        lines_out = std.f32.max(lines_out, std.f32.max(0.0 - a.d.inset_start - a.d.share_start * long, 0.0 - a.d.inset_end - a.d.share_end * long))
+    }
     for r in para.runs {
         let ts = cx.s.all[r.style.to_u64()].text
         // Swashes and accents leave the font's own box; decorations stay within a size of it.
         let out = r.size + ts.stroke_width
         for sh in ts.shadows { out = std.f32.max(out, r.size + std.f32.max(std.f32.abs(sh.dx), std.f32.abs(sh.dy)) + sh.blur * 1.5) }
         for a in [cx.s.all[r.style.to_u64()].decoration] { out += (a.offset ?? 0.0) + (a.thickness ?? 0.0) * 4.0 }
+        out += lines_out
         all = unite(all, inflate(layout.Rect { x: ox + r.x, y: oy + r.y - r.ascent, w: r.width, h: r.ascent + r.descent }, out))
     }
     for f in para.fragments { all = unite(all, box_ink(cx, f.id, layout.Rect { x: ox + f.x, y: oy + f.y, w: f.w, h: f.h })) }

@@ -414,6 +414,10 @@ NK void nk_translate(SkCanvas* c, float x, float y) { c->translate(x, y); }
 NK void nk_scale(SkCanvas* c, float x, float y) { c->scale(x, y); }
 NK void nk_rotate(SkCanvas* c, float deg) { c->rotate(deg); }
 NK void nk_concat(SkCanvas* c, const float* m, size_t) { c->concat(m6(m)); }
+// Row major 3x3: may carry perspective.
+NK void nk_concat9(SkCanvas* c, const float* m, size_t) {
+    c->concat(SkMatrix::MakeAll(m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8]));
+}
 NK void nk_set_matrix(SkCanvas* c, const float* m, size_t) { c->setMatrix(m6(m)); }
 NK void nk_get_matrix(SkCanvas* c, float* o, size_t) {
     SkMatrix m = c->getTotalMatrix();
@@ -997,6 +1001,49 @@ NK int64_t nk_text_breaks(const char* t, size_t n, int32_t kind) {
     std::vector<uint32_t> v;
     if (it && it->setText(t, static_cast<int>(n)))
         for (auto p = it->first(); !it->isDone() && p >= 0; p = it->next()) v.push_back(static_cast<uint32_t>(p));
+    return give(v.data(), v.size() * 4);
+}
+
+// Where the system's dictionary of language `lang` lets the word `t` be hyphenated: UTF-8 offsets as u32.
+// Nothing outside macOS.
+NK int64_t nk_text_hyphens(const char* t, size_t n, const char* lang, size_t nl) {
+    std::vector<uint32_t> v;
+#ifdef __APPLE__
+    static std::mutex lock;
+    static std::unordered_map<std::string, CFLocaleRef> locales;
+    std::lock_guard<std::mutex> guard(lock);
+    std::string key(lang, nl);
+    auto it = locales.find(key);
+    if (it == locales.end()) {
+        CFLocaleRef made = nullptr;
+        if (CFStringRef id = CFStringCreateWithBytes(nullptr, reinterpret_cast<const UInt8*>(lang), static_cast<CFIndex>(nl), kCFStringEncodingUTF8, false)) {
+            made = CFLocaleCreate(nullptr, id);
+            CFRelease(id);
+        }
+        if (made && !CFStringIsHyphenationAvailableForLocale(made)) {
+            CFRelease(made);
+            made = nullptr;
+        }
+        it = locales.emplace(key, made).first;
+    }
+    CFStringRef word = it->second ? CFStringCreateWithBytes(nullptr, reinterpret_cast<const UInt8*>(t), static_cast<CFIndex>(n), kCFStringEncodingUTF8, false) : nullptr;
+    if (word) {
+        // Asked from every index: going back from one answer to the next skips some.
+        CFIndex len = CFStringGetLength(word), last = len;
+        for (CFIndex at = len; at > 1; at--) {
+            CFIndex next = CFStringGetHyphenationLocationBeforeIndex(word, at, CFRangeMake(0, len), 0, it->second, nullptr);
+            if (next == kCFNotFound || next <= 0 || next >= last) continue;
+            CFIndex bytes = 0;
+            CFStringGetBytes(word, CFRangeMake(0, next), kCFStringEncodingUTF8, 0, false, nullptr, 0, &bytes);
+            v.push_back(static_cast<uint32_t>(bytes));
+            last = next;
+        }
+        CFRelease(word);
+    }
+#else
+    (void)t, (void)n, (void)lang, (void)nl;
+#endif
+    std::reverse(v.begin(), v.end());
     return give(v.data(), v.size() * 4);
 }
 

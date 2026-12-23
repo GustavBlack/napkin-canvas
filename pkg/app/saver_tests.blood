@@ -1,0 +1,165 @@
+namespace app
+
+priv fn allow(file: str, mode: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/chmod")
+    cmd.args = [mode.clone(), file.clone()]
+    try { std.sys.Process.run(cmd)? } catch { _ => return false }
+    true
+}
+
+priv fn server_in(dir: str, project: str, mirrored: bool) -> server.CanvasServer
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random } fails { server.ServerError }
+{
+    server.CanvasServer.new(server.ServerConfig {
+        port: 0, data_dir: "$dir/.canvas-data", default_project: project.clone(),
+        workspace_dir: if mirrored { .Some(dir.clone()) } else { .None },
+    })?
+}
+
+priv fn noted(board: model.Board, text: str) -> model.Board needs { std.sys.Random } fails { model.ModelError } {
+    let out = board.clone()
+    let input = model.CardAddInput.new(.Note)
+    input.text = .Some(text.clone())
+    let _ = out.add_card(input, .None)?
+    out
+}
+
+priv fn blank(state: server.AppState, project: str) needs { std.sys.Clock, std.sys.Fs } fails { model.ModelError } {
+    provide { model.StoreListener = server.StoreEvents(state.collab) } { state.store.save(project, model.Board {})? }
+}
+
+test "a save keeps an agent's card and a write of ours is announced" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = canonical(temp.path())
+        for name in ["01-cover.html", "tokens.css"] {
+            std.sys.Fs.write("$dir/$name", std.sys.Fs.read("examples/demo-deck/$name")?)?
+        }
+        let s = server_in(dir, "saver", true)?
+        defer s.close()
+        let events = s.state.subscribe("saver")
+        defer events.close()
+
+        // The slide in the workspace is mirrored as a card.
+        let base = s.state.board("saver")?
+        assert base.cards.len() == 1
+        let slide = base.cards[0].id.clone()
+
+        // The person adds a note while an agent adds an idea.
+        let local = noted(base, "person")?
+        let idea = model.CardAddInput.new(.Idea)
+        idea.text = .Some("agent")
+        provide { model.StoreListener = server.StoreEvents(s.state.collab) } { let _ = s.state.store.add_card("saver", idea, .Some("codex"))? }
+        provide { model.StoreListener = server.StoreEvents(s.state.collab) } { persist_board(s.state, "saver", base, local)? }
+        let texts: Vec<str> = []
+        for c in s.state.board("saver")?.cards { texts.push(c.text.clone() ?? "") }
+        assert texts.len() == 3 && texts.contains("person") && texts.contains("agent")
+
+        provide { model.StoreListener = server.StoreEvents(s.state.collab) } {
+            announce_write(s.state, "saver", dir, "", "$dir/01-cover.html", "rev-from-app")
+        }
+        assert s.state.board("saver")?.card(slide) is .Some(c) && c.revision == .Some("rev-from-app")
+        let told = false
+        while events.next(0) is .Event(e) {
+            if e.event is .ArtboardReloaded { card_id, revision, .. } { told = card_id == slide && revision == "rev-from-app" }
+        }
+        assert told
+    }
+}
+
+test "a refused save is kept and goes through when access comes back" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = canonical(temp.path())
+        let s = server_in(dir, "retry", false)?
+        defer s.close()
+        blank(s.state, "retry")?
+        let file = "$dir/.canvas-data/projects/retry/board.json"
+        assert allow(file, "000")
+        let edited = noted(model.Board {}, "kept")?
+        let saver = Saver.new()
+        defer saver.release()
+        let woke: std.sync.Channel<u8> = std.sync.Channel.unbounded<u8>()
+        defer std.sync.Channel.release(move woke)
+        let refused: Option<str> = .None
+        let after: Option<str> = .Some("never tried")
+        let seen = false
+        scope {
+            let running = fork { saver.run(s.state, "retry", dir, "", || { let _ = woke.send(1) }) }
+            seen = saver.save(model.Board {}, edited)
+            seen = seen && woke.recv_timeout(10000000000).is_ok()
+            refused = saver.error()
+            // The same edit is written without anyone asking again.
+            seen = seen && allow(file, "644")
+            seen = seen && woke.recv_timeout(SAVE_RETRY_NS + 10000000000).is_ok()
+            after = saver.error()
+            let _ = saver.finish(std.time.seconds(10))
+            running.join_ok()
+        }
+        assert seen
+        assert refused is .Some(why) && why.contains("board.json")
+        assert after.is_none()
+        let saved = s.state.board("retry")?
+        assert saved.cards.len() == 1 && saved.cards[0].text == .Some("kept")
+    }
+}
+
+test "an edit refused until the very end is tried once more on closing" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = canonical(temp.path())
+        let s = server_in(dir, "late", false)?
+        defer s.close()
+        blank(s.state, "late")?
+        let file = "$dir/.canvas-data/projects/late/board.json"
+        assert allow(file, "000")
+        let edited = noted(model.Board {}, "kept")?
+        let done = false
+        let saver = Saver.new()
+        defer saver.release()
+        let woke: std.sync.Channel<u8> = std.sync.Channel.unbounded<u8>()
+        defer std.sync.Channel.release(move woke)
+        scope {
+            let running = fork { saver.run(s.state, "late", dir, "", || { let _ = woke.send(1) }) }
+            let _ = saver.save(model.Board {}, edited)
+            let _ = woke.recv_timeout(10000000000)
+            done = allow(file, "644") && saver.finish(std.time.seconds(4))
+            running.join_ok()
+        }
+        assert done
+        assert s.state.board("late")?.cards.len() == 1
+    }
+}
+
+test "closing waits for the last edit to be on disk" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = canonical(temp.path())
+        let s = server_in(dir, "last", false)?
+        defer s.close()
+        blank(s.state, "last")?
+        // Many edits in a row, the way typing queues them, and then the window closes.
+        let boards: Vec<model.Board> = [model.Board {}]
+        for n in 0..40 { boards.push(noted(boards[n], "note $n")?) }
+        let saver = Saver.new()
+        defer saver.release()
+        let queued: u64 = 0
+        let finished = false
+        let on_disk: Option<u64> = .None
+        scope {
+            let running = fork { saver.run(s.state, "last", dir, "", || ()) }
+            for n in 0..40 { if saver.save(boards[n], boards[n + 1]) { queued += 1 } }
+            finished = saver.finish(std.time.seconds(30))
+            on_disk = (try s.state.board("last")).ok().map({ move b => b.cards.len() })
+            running.join_ok()
+        }
+        assert queued == 40 && finished && on_disk == .Some(40)
+        // Closing twice is harmless, and nothing more is taken.
+        assert saver.finish(std.time.millis(10))
+        assert !saver.save(boards[0], boards[1])
+    }
+}

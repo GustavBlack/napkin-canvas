@@ -1,0 +1,257 @@
+/// The pictures on the home screen: a board's first artboards, drawn from their files and kept as
+/// one small PNG per board in `<napkin home>/previews`, so the next start shows them at once.
+///
+/// They are kept beside the boards list, not in the boards' own folders: looking at the home screen
+/// writes nothing into anyone's project, a folder that cannot be written still gets a picture, and
+/// a board whose folder is gone keeps the last one it had.
+///
+/// Next to each PNG a small JSON file names every file the picture was made from (the artboards and
+/// the stylesheets, fonts and images they load) with its size and time of change. The picture is
+/// made again when any of them, or the choice of artboards, is different.
+namespace app
+
+/// Artboards shown in one picture.
+priv const PREVIEW_ARTBOARDS: u64 = 4
+/// Pixel size of a picture: a card is about 340 points wide, on a 2x display.
+priv const PREVIEW_W: i32 = 720
+priv const PREVIEW_H: i32 = (720.0 / render.HOME_PREVIEW_ASPECT).to_i32()
+priv const PREVIEW_PADDING: f32 = 36.0
+priv const PREVIEW_GAP: f32 = 24.0
+/// An artboard taller than this many times its width shows its top.
+priv const PREVIEW_TALLEST: f32 = 1.3
+/// Raise it when pictures are drawn differently, to have old ones made again.
+priv const PREVIEW_VERSION: u32 = 2
+
+/// A file a picture was made from, as it was then. No `size` means it was not there.
+@derive(Eq, std.Json)
+priv struct Stamp {
+    path: str
+    size: Option<u64>
+    @std.Json(rename: "changedNs")
+    changed_ns: i64
+}
+
+priv fn Stamp.of(path: str) -> Stamp needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat(path) catch { _ => return Stamp { path: path.clone(), size: .None, changed_ns: 0 } }
+    Stamp { path: path.clone(), size: .Some(info.len), changed_ns: info.modified.ns }
+}
+
+/// An artboard in a picture: its file and the size it is laid out at.
+@derive(Eq, std.Json)
+priv struct Shown {
+    path: str
+    width: u32
+    height: u32
+}
+
+@derive(std.Json)
+priv struct Recipe {
+    version: u32
+    artboards: Vec<Shown>
+    files: Vec<Stamp>
+}
+
+/// What `Previews.update` found.
+pub enum PreviewUpdate {
+    /// The picture kept is still right.
+    Same
+    /// The receiver owns the image.
+    New(sk.Image)
+    /// The board has no artboard to show.
+    Blank
+}
+
+/// The folder of pictures.
+pub struct Previews {
+    dir: str
+    /// What `~/` in a card's path stands for.
+    home: str
+}
+
+/// File name, without extension, of a board's picture. The same folder opened as another project,
+/// or with its data elsewhere, is another board.
+priv fn preview_key(record: model.BoardRecord) -> str {
+    watcher.sha256_hex(std.bytes.of_str("${record.folder}\n${record.data_dir}\n${record.project}"))[..32].clone()
+}
+
+priv fn Previews.png(p: Previews, record: model.BoardRecord) -> str { "${p.dir}/${preview_key(record)}.png" }
+priv fn Previews.recipe(p: Previews, record: model.BoardRecord) -> str { "${p.dir}/${preview_key(record)}.json" }
+
+/// The picture made last time, whether or not the board has changed since. The caller frees it.
+pub fn Previews.cached(p: Previews, record: model.BoardRecord) -> Option<sk.Image> needs { sk.Lib, std.sys.Fs } {
+    let bytes = std.sys.Fs.read(p.png(record)) catch { _ => return .None }
+    let packed = sk.Image.from_encoded(bytes)
+    if packed.is_none() { return .None }
+    defer packed.free()
+    // Decoded here, on the caller's thread, not by the first frame that draws it.
+    let (w, h) = (packed.width(), packed.height())
+    let image = sk.Image.from_rgba(w, h, false, packed.pixels(0, 0, w, h))
+    if image.is_none() { .None } else { .Some(image) }
+}
+
+/// Draws the board's picture again if what it was made from has changed.
+pub fn Previews.update(p: Previews, mut cache: render.ArtboardCache, record: model.BoardRecord) -> PreviewUpdate
+    needs { sk.Lib, std.sys.Fs, std.sys.Clock } fails { AppError }
+{
+    if !is_dir(record.folder) { return .Same }
+    let artboards = first_artboards(record, p.home)?
+    let (png, json) = (p.png(record), p.recipe(record))
+    if artboards.is_empty() {
+        std.sys.Fs.remove(png) ?? ()
+        std.sys.Fs.remove(json) ?? ()
+        return .Blank
+    }
+    if is_file(png) && read_recipe(json) is .Some(kept) && kept.version == PREVIEW_VERSION && kept.artboards == artboards {
+        let holds = true
+        for stamp in kept.files { if Stamp.of(stamp.path) != stamp { holds = false } }
+        if holds { return .Same }
+    }
+    let (image, files) = draw_preview(mut cache, artboards)?
+    // A picture that cannot be kept is still shown; it is made again next time.
+    try { p.keep(png, json, image, Recipe { version: PREVIEW_VERSION, artboards, files })? } catch { _ => {} }
+    .New(image)
+}
+
+priv fn read_recipe(path: str) -> Option<Recipe> needs { std.sys.Fs } {
+    try { .Some(std.json.decode_bytes<Recipe>(std.sys.Fs.read(path)?)?) } catch { _ => .None }
+}
+
+priv fn Previews.keep(p: Previews, png: str, json: str, image: sk.Image, recipe: Recipe)
+    needs { sk.Lib, std.sys.Fs } fails { std.sys.IoError, render.RenderError }
+{
+    std.sys.Fs.make_dir_all(p.dir)?
+    // The recipe goes last: a picture without a matching one is made again.
+    std.sys.Fs.remove(json) ?? ()
+    render.write_bytes_atomic(png, render.encode_png(image)?)?
+    render.write_bytes_atomic(json, std.bytes.of_str(std.json.encode(recipe)))?
+}
+
+/// Deletes the pictures of boards that are not among `records`.
+pub fn Previews.tidy(p: Previews, records: [model.BoardRecord]) needs { std.sys.Fs } {
+    let keys: Set<str> = Set.new()
+    for record in records { let _ = keys.insert(preview_key(record)) }
+    let entries = std.sys.Fs.list(p.dir) catch { _ => return }
+    for entry in entries {
+        if !entry.name.ends_with(".png") && !entry.name.ends_with(".json") { continue }
+        let stem = entry.name[..entry.name.rfind(".") ?? 0].clone()
+        let ours = stem.len() == 32
+        for b in std.bytes.of_str(stem) { if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { ours = false } }
+        if ours && !keys.contains(stem) { std.sys.Fs.remove("${p.dir}/${entry.name}") ?? () }
+    }
+}
+
+/// The board's first artboards that are there to draw, in deck order.
+priv fn first_artboards(record: model.BoardRecord, home: str) -> Vec<Shown> needs { std.sys.Fs, std.sys.Clock } fails { AppError } {
+    let board = model.Store.new(record.data_dir).get(record.project) catch { why => fail AppError.Model(why) }
+    let out: Vec<Shown> = []
+    for id in deck_order(board) {
+        if out.len() == PREVIEW_ARTBOARDS { break }
+        let .Some(card) = board.card(id) else { continue }
+        let .Some(raw) = card.html_path else { continue }
+        let .Some(path) = resolve_source_path(raw, record.folder, home) else { continue }
+        let size = card.viewport_or_default()
+        if is_file(path) { out.push(Shown { path, width: size[0], height: size[1] }) }
+    }
+    out
+}
+
+/// Where artboards of these sizes go: all of one height, in one row or two, whichever shows them
+/// larger, as a block in the middle of the picture. On whole pixels.
+priv fn arrange(sizes: [(f32, f32)]) -> Vec<sk.Rect> {
+    let count = sizes.len()
+    let aspects: Vec<f32> = []
+    for s in sizes { aspects.push(s.0 / s.1) }
+    let (one_row, two_rows) = (std.num.max(count, 1), std.num.max((count + 1) / 2, 1))
+    // Two rows only when that is clearly larger: side by side reads as a sequence.
+    let columns = if row_height(aspects, two_rows) > row_height(aspects, one_row) * 1.15 { two_rows } else { one_row }
+    let each = std.f32.max(row_height(aspects, columns).floor(), 1.0)
+    let block: f32 = 0.0
+    let row = 0
+    while row < count {
+        let (width, end) = (0.0 - PREVIEW_GAP, std.num.min(row + columns, count))
+        for i in row..end { width += placed_width(aspects[i], each) + PREVIEW_GAP }
+        block = std.f32.max(block, width)
+        row = end
+    }
+    let rows = ((count + columns - 1) / columns).to_f32()
+    let left = ((PREVIEW_W.to_f32() - block) / 2.0).round()
+    let top = ((PREVIEW_H.to_f32() - each * rows - PREVIEW_GAP * (rows - 1.0)) / 2.0).round()
+    let places: Vec<sk.Rect> = []
+    let x = left
+    for i in 0..count {
+        if i % columns == 0 { x = left }
+        let w = placed_width(aspects[i], each)
+        places.push(sk.Rect { x, y: top + (i / columns).to_f32() * (each + PREVIEW_GAP), w, h: each })
+        x += w + PREVIEW_GAP
+    }
+    places
+}
+
+priv fn placed_width(aspect: f32, height: f32) -> f32 { std.f32.max((aspect * height).floor(), 1.0) }
+
+/// The height every artboard gets in rows of `columns`.
+priv fn row_height(aspects: [f32], columns: u64) -> f32 {
+    let (w, h) = (PREVIEW_W.to_f32() - PREVIEW_PADDING * 2.0, PREVIEW_H.to_f32() - PREVIEW_PADDING * 2.0)
+    let rows = ((aspects.len() + columns - 1) / columns).to_f32()
+    let least = (h - PREVIEW_GAP * (rows - 1.0)) / rows
+    let row = 0
+    while row < aspects.len() {
+        let end = std.num.min(row + columns, aspects.len())
+        let sum: f32 = 0.0
+        for i in row..end { sum += aspects[i] }
+        least = std.f32.min(least, (w - PREVIEW_GAP * ((end - row).to_f32() - 1.0)) / sum)
+        row = end
+    }
+    least
+}
+
+/// Draws the artboards on a transparent ground, so that one picture suits both themes, and returns
+/// it with every file that went into it. The caller frees the image.
+priv fn draw_preview(mut cache: render.ArtboardCache, artboards: [Shown]) -> (sk.Image, Vec<Stamp>)
+    needs { sk.Lib, std.sys.Fs } fails { AppError }
+{
+    let surface = sk.Surface.raster(PREVIEW_W, PREVIEW_H, 0.0, 0.0)
+    if surface.is_none() { fail AppError.Render(.Surface { width: PREVIEW_W, height: PREVIEW_H }) }
+    defer surface.free()
+    let c = surface.canvas()
+    c.clear(sk.TRANSPARENT)
+    let files: Vec<Stamp> = []
+    let sizes: Vec<(f32, f32)> = []
+    for a in artboards {
+        let (w, h) = (std.num.max(a.width, 1).to_f32(), std.num.max(a.height, 1).to_f32())
+        sizes.push((w, std.f32.min(h, w * PREVIEW_TALLEST)))
+    }
+    let places = arrange(sizes)
+    for i in 0..artboards.len() {
+        let a = artboards[i]
+        // Noted before it is read: a file saved meanwhile then counts as changed.
+        note_file(mut files, a.path)
+        let page = doc.ArtboardDoc.from_file(mut cache.engine, a.path, [a.width, a.height], 1.0) catch { _ => continue }
+        for path in page.loaded_assets { note_file(mut files, path) }
+        // One that is not there yet may be written later.
+        for path in page.missing_files() { note_file(mut files, path) }
+        let recorded = try { cache.paint_to_picture(page)? }
+        page.free()
+        let picture = match recorded { .Ok(p) => p, .Err(why) => fail AppError.Render(why) }
+        let at = places[i]
+        // Drawn at twice the size and halved, which keeps small text and photos smooth.
+        let drawn = render.rasterize_region(picture, sk.Rect { x: 0.0, y: 0.0, w: sizes[i].0, h: sizes[i].1 }, (at.w.to_i32() * 2, at.h.to_i32() * 2))
+        picture.free()
+        let .Some(image) = drawn else { continue }
+        let shadow = sk.Paint.fill(sk.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.22 })
+        shadow.blur = 6.0
+        c.draw_round_rect(at.x, at.y + 3.0, at.w, at.h, 5.0, shadow)
+        let _ = c.save()
+        c.clip_rrect(sk.rrect(at.x, at.y, at.w, at.h, 5.0))
+        c.draw_image(image, sk.Rect { x: 0.0, y: 0.0, w: at.w * 2.0, h: at.h * 2.0 }, at, sk.LINEAR, sk.Paint.fill(sk.BLACK))
+        c.restore()
+        image.free()
+        c.draw_round_rect(at.x, at.y, at.w, at.h, 5.0, sk.Paint.stroke(sk.Color { r: 0.5, g: 0.5, b: 0.5, a: 0.35 }, 1.0))
+    }
+    (surface.snapshot(), files)
+}
+
+priv fn note_file(mut files: Vec<Stamp>, path: str) needs { std.sys.Fs } {
+    for stamp in files { if stamp.path == path { return } }
+    files.push(Stamp.of(path))
+}

@@ -42,7 +42,7 @@ Zero open firewall ports, automatic HTTPS certificates, and private access acros
      # NAPKIN_PUBLIC_URL=https://<machine>.<tailnet>.ts.net
      docker compose up -d --build
      ```
-   - **Or natively on the VM** (see [Option C](#option-c-bare-metal-ubuntudebian-vm--systemd), with `NAPKIN_HOST=127.0.0.1` in `/etc/napkin-canvas.env`).
+   - **Or natively on the VM** (see [Option C](#option-c-bare-metal-ubuntu-2404-or-debian-13-or-newer--systemd), with `NAPKIN_HOST=127.0.0.1` in `/etc/napkin-canvas.env`).
 
 2. Publish it privately on your tailnet with automatic TLS:
    ```bash
@@ -78,9 +78,9 @@ Automatic Let's Encrypt TLS on a public domain with SSE streaming (`flush_interv
 
 ---
 
-### Option C: Bare-metal Ubuntu / Debian VM + systemd
+### Option C: Bare-metal Ubuntu 24.04 or Debian 13 (or newer) + systemd
 
-1. **Install build dependencies, runtime font libraries, and fonts:**
+1. **Install build dependencies (clang 16 or newer), runtime font libraries, and fonts:**
    ```bash
    sudo apt-get update
    sudo apt-get install -y --no-install-recommends \

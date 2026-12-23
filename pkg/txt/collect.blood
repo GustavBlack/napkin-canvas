@@ -13,7 +13,7 @@ pub enum Kind {
     Open
     Close
     Float
-    /// A bidi control that a change of direction puts around an inline box.
+    /// Characters that are not in the source: bidi controls, or a zero width space.
     Control
 }
 
@@ -79,6 +79,70 @@ priv struct Collector {
     /// Has something outside ASCII, atoms aside; has right-to-left text or bidi controls.
     wide: bool = false
     bidi: bool = false
+    /// Boxes whose `unicode-bidi` is in force, innermost last, with their style and piece.
+    turned: Vec<Turned> = []
+}
+
+/// A box with controls around it, which a forced break ends and starts again.
+@derive(Copy)
+priv struct Turned {
+    bidi: css.UnicodeBidi
+    rtl: bool
+    id: u32
+    style: u32
+    look: u32
+    piece: u32
+    parent: u32
+}
+
+/// The controls of css-writing-modes 2.4.2.
+priv fn turn_on(b: css.UnicodeBidi, rtl: bool) -> str {
+    match b {
+        .Normal => ""
+        .Embed => if rtl { "\u{202b}" } else { "\u{202a}" }
+        .Isolate => if rtl { "\u{2067}" } else { "\u{2066}" }
+        .Override => if rtl { "\u{202e}" } else { "\u{202d}" }
+        .IsolateOverride => if rtl { "\u{2068}\u{202e}" } else { "\u{2068}\u{202d}" }
+        .Plaintext => "\u{2068}"
+    }
+}
+priv fn turn_off(b: css.UnicodeBidi) -> str {
+    match b {
+        .Normal => ""
+        .Embed | .Override => "\u{202c}"
+        .Isolate | .Plaintext => "\u{2069}"
+        .IsolateOverride => "\u{202c}\u{2069}"
+    }
+}
+priv fn put_turn(mut c: Collector, t: Turned, on: bool) {
+    let at = c.out.len().to_u32()
+    c.out.push_str(if on { turn_on(t.bidi, t.rtl) } else { turn_off(t.bidi) })
+    put_item(mut c, .Control, t.id, t.style, t.look, t.piece, at, t.parent)
+}
+/// A forced break. Controls do not reach past it.
+priv fn put_newline(mut c: Collector, id: u32, style: u32, k: u32, piece: u32, parent: u32) {
+    let n = c.turned.len()
+    for i in 0..n {
+        let t = c.turned[n - 1 - i]
+        put_turn(mut c, Turned { parent, ..t }, false)
+    }
+    let at = c.out.len().to_u32()
+    c.out.push_byte('\n')
+    put_item(mut c, .Newline, id, style, k, piece, at, parent)
+    for i in 0..n {
+        let t = c.turned[i]
+        put_turn(mut c, Turned { parent, ..t }, true)
+    }
+    c.start = c.out.len().to_u32()
+}
+/// Lets a line end here.
+priv fn put_opportunity(mut c: Collector, id: u32, style: u32, k: u32, piece: u32, parent: u32) {
+    if c.out.len().to_u32() > c.start { put_item(mut c, .Text, id, style, k, piece, c.start, parent) }
+    let at = c.out.len().to_u32()
+    c.out.push_str("\u{200b}")
+    c.wide = true
+    put_item(mut c, .Control, id, style, k, piece, at, parent)
+    c.start = c.out.len().to_u32()
 }
 
 @inline
@@ -205,10 +269,8 @@ priv fn put_collapsed(mut c: Collector, raw: str, look: Look, lang: str, base: u
             if c.out.len().to_u32() > c.start { put_item(mut c, .Text, id, style, k, piece, c.start, parent) }
             for x in i..j {
                 if is_feed(b[x]) {
-                    let at = c.out.len().to_u32()
                     map_to(mut c, base, x)
-                    c.out.push_byte('\n')
-                    put_item(mut c, .Newline, id, style, k, piece, at, parent)
+                    put_newline(mut c, id, style, k, piece, parent)
                 }
             }
             c.start = c.out.len().to_u32()
@@ -218,7 +280,7 @@ priv fn put_collapsed(mut c: Collector, raw: str, look: Look, lang: str, base: u
             if look.wrap && !c.space_wraps {
                 // The space that stays does not allow a break, this one does.
                 map_to(mut c, base, i)
-                c.out.push_str("\u{200b}")
+                put_opportunity(mut c, id, style, k, piece, parent)
                 c.space_wraps = true
             }
             if feeds > 0 { c.space_feed = true }
@@ -248,7 +310,7 @@ priv fn put_preserved(mut c: Collector, raw: str, look: Look, lang: str, base: u
             // As in Chrome, a line may end after the spaces it starts with; they are not kerned.
             put_text(mut c, raw, i, lead, look, lang, base)
             map_to(mut c, base, lead)
-            c.out.push_str("\u{200b}")
+            put_opportunity(mut c, id, style, k, piece, parent)
             i = lead
         }
         put_text(mut c, raw, i, j, look, lang, base)
@@ -260,11 +322,15 @@ priv fn put_preserved(mut c: Collector, raw: str, look: Look, lang: str, base: u
             c.out.push_byte(' ')
         } else {
             if c.out.len().to_u32() > c.start { put_item(mut c, .Text, id, style, k, piece, c.start, parent) }
-            let at = c.out.len().to_u32()
             map_to(mut c, base, j)
-            c.out.push_byte(b[j])
-            put_item(mut c, if b[j] == '\t' { .Tab } else { .Newline }, id, style, k, piece, at, parent)
-            if b[j] == '\n' { c.fresh = true }
+            if b[j] == '\n' {
+                put_newline(mut c, id, style, k, piece, parent)
+                c.fresh = true
+            } else {
+                let at = c.out.len().to_u32()
+                c.out.push_byte('\t')
+                put_item(mut c, .Tab, id, style, k, piece, at, parent)
+            }
             c.start = c.out.len().to_u32()
         }
         c.before = 0
@@ -285,11 +351,20 @@ priv fn put_piece(mut c: Collector, text: str, look: Look, s: css.Styles, id: u3
 }
 
 /// Runs the pieces through the collector. `look` gives the paragraph's index of a style.
-priv fn collect(mut c: Collector, pieces: Vec<Piece>, looks: Vec<Look>, look_at: Vec<u32>, s: css.Styles, root: u32) {
+priv fn collect(mut c: Collector, pieces: Vec<Piece>, looks: Vec<Look>, look_at: Vec<u32>, s: css.Styles, root: u32, block: u32) {
     let open: Vec<u32> = []
     let parent = NONE
     let rtl = looks[root.to_u64()].rtl
+    let own = s.all[block.to_u64()].bidi
     if rtl { c.bidi = true }
+    if own is .Plaintext { c.bidi = true }
+    if own is .Override | .IsolateOverride {
+        c.bidi = true
+        c.wide = true
+        let t = Turned { bidi: .Override, rtl, id: css.NONE, style: block, look: root, piece: 0, parent: NONE }
+        c.turned.push(t)
+        put_turn(mut c, t, true)
+    }
     for i in 0..pieces.len() {
         let p = i.to_u32()
         let k = look_at[i]
@@ -301,17 +376,17 @@ priv fn collect(mut c: Collector, pieces: Vec<Piece>, looks: Vec<Look>, look_at:
                 for x in base..c.spans.len() { c.spans[x].src += from }
             }
             .Open { style, id, edge } => {
-                let up = if parent == NONE { rtl } else { c.boxes[parent.to_u64()].rtl }
-                let me = c.boxes.len().to_u32()
                 let turned = looks[k.to_u64()].rtl
-                let at = c.out.len().to_u32()
-                if turned != up {
+                let bidi = s.all[style.to_u64()].bidi
+                if bidi != .Normal {
                     c.bidi = true
                     c.wide = true
-                    c.out.push_str(if turned { "\u{2067}" } else { "\u{2066}" })
                     c.space = NONE
-                    put_item(mut c, .Control, id, style, k, p, at, parent)
+                    let t = Turned { bidi, rtl: turned, id, style, look: k, piece: p, parent }
+                    c.turned.push(t)
+                    put_turn(mut c, t, true)
                 }
+                let me = c.boxes.len().to_u32()
                 c.boxes.push(InlineBox { id, style, look: k, parent, left: edge, rtl: turned })
                 put_item(mut c, .Open, id, style, k, p, c.out.len().to_u32(), me)
                 open.push(parent)
@@ -323,12 +398,11 @@ priv fn collect(mut c: Collector, pieces: Vec<Piece>, looks: Vec<Look>, look_at:
                 c.boxes[parent.to_u64()].right = edge
                 put_item(mut c, .Close, id, b.style, b.look, p, c.out.len().to_u32(), parent)
                 parent = b.parent
-                let up = if parent == NONE { rtl } else { c.boxes[parent.to_u64()].rtl }
-                if b.rtl != up {
-                    let at = c.out.len().to_u32()
-                    c.out.push_str("\u{2069}")
+                if s.all[b.style.to_u64()].bidi != .Normal && !c.turned.is_empty() {
                     c.space = NONE
-                    put_item(mut c, .Control, id, b.style, b.look, p, at, parent)
+                    let t = c.turned[c.turned.len() - 1]
+                    c.turned.truncate(c.turned.len() - 1)
+                    put_turn(mut c, t, false)
                 }
             }
             .Atom { style, id, .. } => {
@@ -340,9 +414,7 @@ priv fn collect(mut c: Collector, pieces: Vec<Piece>, looks: Vec<Look>, look_at:
                 c.last = 0xfffc
             }
             .Break { style, id } => {
-                let at = c.out.len().to_u32()
-                c.out.push_byte('\n')
-                put_item(mut c, .Newline, id, style, k, p, at, parent)
+                put_newline(mut c, id, style, k, p, parent)
                 c.fresh = true
                 c.space = NONE
                 c.last = '\n'

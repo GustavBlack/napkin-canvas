@@ -1,0 +1,329 @@
+/// Coverage of a glyph the way a Mac draws it. Skia leaves this to the system there, and the system's
+/// rules are not written down anywhere, so these were measured: each constant is what makes the numbers
+/// come out as CoreGraphics' own.
+///
+/// Curves become lines, and a pixel is covered by exactly the area that lies in it. Smoothed text is
+/// bolder: every edge moves outwards. At small whole sizes the heights of `o` and `X` are made whole.
+namespace ras
+
+/// Where a face's letters end, in ems, for the sizes at which heights are made whole.
+@derive(Copy)
+priv struct Heights { small: f64 = 0.0, cap: f64 = 0.0, top: f64 = 0.0 }
+
+/// A font at one size, slant and weight.
+@derive(Copy)
+priv struct Shape {
+    /// From font units, y upwards, to pixels, y upwards.
+    a: f64
+    b: f64
+    c: f64
+    d: f64
+    /// How far each edge moves outwards.
+    bold: f64 = 0.0
+    /// The heights to make whole, in pixels, and what they become.
+    small: f64 = 0.0
+    cap: f64 = 0.0
+    top: f64 = 0.0
+    to_small: f64 = 0.0
+    to_cap: f64 = 0.0
+}
+/// Turns outlines into coverage.
+priv struct Tracer {
+    out: ot.Outline
+    x: Vec<f64>
+    y: Vec<f64>
+    /// Where each contour begins.
+    from: Vec<u64>
+    area: Vec<f64>
+}
+priv fn new_tracer() -> Tracer { Tracer { out: ot.Outline.new(), x: [], y: [], from: [], area: [] } }
+
+priv fn dabs(x: f64) -> f64 { std.f64.abs(x) }
+priv fn dmax(a: f64, b: f64) -> f64 { if a < b { b } else { a } }
+priv fn dmin(a: f64, b: f64) -> f64 { if b < a { b } else { a } }
+/// -1, 0 or 1
+priv fn side(x: f64) -> f64 { if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 } }
+
+/// Smoothed text of `size`, seen through `a b c d`, moves its edges by this. The system multiplies the
+/// wrong way round for turned text, so that it is not bolder at all at 45 degrees.
+priv fn bold_by(size: f64, a: f64, b: f64, c: f64, d: f64) -> f64 { dmin(size * std.f64.sqrt(dabs(a * d + b * c)) * 0.0116, 0.6) * 0.5 }
+
+// Whole heights
+
+/// Whether the part between the letters' middle and the top of small letters, and the part from there
+/// to the top of capitals, are stretched by about as much.
+priv fn even(s: f64, x: f64, to_s: f64, to_x: f64) -> bool {
+    let m = (x - s) / 2.0
+    let low = (to_s - m) / (s - m)
+    let high = 2.0 * (to_x - to_s) / (x - s) - 1.0
+    high >= 0.75 && high <= low + 0.3
+}
+/// What the heights of small letters and capitals become; the same when they stay.
+priv fn whole_heights(s: f64, x: f64) -> (f64, f64) {
+    if !(s > 1.0 && x > s) { return (s, x) }
+    let s0 = std.f64.floor(s)
+    let x0 = std.f64.floor(x)
+    let part = s - s0
+    let up = if part <= 0.02 { s0 } else { s0 + 1.0 }
+    let cap_up = if x - x0 <= 0.02 { x0 } else { x0 + 1.0 }
+    if part > 0.02 && part < 0.3 {
+        let gap = x0 - s0
+        let g = x - s
+        if (g >= gap - 0.095 * (gap - 1.0) && g <= gap + 0.1465 * (gap - 1.0)) || part < 0.06 { if even(s, x, s0, x0) { return (s0, x0) } }
+        if even(s, x, s0, cap_up) && cap_up - x < 0.3 { return (s0, cap_up) }
+    }
+    if even(s, x, up, cap_up) { return (up, cap_up) }
+    if 1.0 - 2.0 * (up - s) / (x - s) >= 1.0 / 3.0 { return (up, x) }
+    (s, x)
+}
+priv fn fit_heights(mut k: Shape, h: Heights, size: f64) {
+    if h.small <= 0.0 || h.cap <= h.small || size < 7.0 || size > 18.0 || size != std.f64.floor(size) { return }
+    let s = h.small * size
+    let x = h.cap * size
+    let (to_s, to_x) = whole_heights(s, x)
+    if to_s == s && to_x == x { return }
+    k.small = s
+    k.cap = x
+    k.top = dmax(h.top * size, x)
+    k.to_small = to_s
+    k.to_cap = to_x
+}
+priv fn fitted(k: Shape, y: f64) -> f64 {
+    if k.small == 0.0 { return y }
+    let low = (k.cap - k.small) / 2.0
+    if y <= low { return y }
+    if y <= k.small { return low + (y - low) * (k.to_small - low) / (k.small - low) }
+    let mid = (k.small + k.cap) / 2.0
+    let up = k.to_cap - k.cap
+    if y <= mid { return k.to_small + (y - k.small) * (mid + up - k.to_small) / (mid - k.small) }
+    if y <= k.cap { return y + up }
+    if y >= k.top { return y }
+    y + up * (k.top - y) / (k.top - k.cap)
+}
+
+// Lines
+
+priv fn trace_to(mut t: Tracer, x: f64, y: f64) {
+    let n = t.x.len()
+    if n > t.from[t.from.len() - 1] && t.x[n - 1] == x && t.y[n - 1] == y { return }
+    t.x.push(x)
+    t.y.push(y)
+}
+/// Halves a curve until its middle lies within a fifth of a pixel of the line's.
+priv fn trace_cubic(mut t: Tracer, p: [f64; 8], depth: i32) {
+    let e = dmax(dabs(p[0] - p[2] - p[4] + p[6]), dabs(p[1] - p[3] - p[5] + p[7]))
+    if e * 0.375 <= 0.2 || depth > 7 { return trace_to(mut t, p[6], p[7]) }
+    let l: [f64; 8] = p
+    let r: [f64; 8] = p
+    for i in 0..2u64 {
+        let a = (p[i] + p[2 + i]) / 2.0
+        let b = (p[2 + i] + p[4 + i]) / 2.0
+        let c = (p[4 + i] + p[6 + i]) / 2.0
+        let d = (a + b) / 2.0
+        let e = (b + c) / 2.0
+        let f = (d + e) / 2.0
+        l[2 + i] = a
+        l[4 + i] = d
+        l[6 + i] = f
+        r[i] = f
+        r[2 + i] = e
+        r[4 + i] = c
+    }
+    trace_cubic(mut t, l, depth + 1)
+    trace_cubic(mut t, r, depth + 1)
+}
+/// Reads the outline of `g` into lines in pixels, y upwards. False when there is nothing to draw.
+priv fn trace_glyph(mut t: Tracer, f: ot.Face, at: ot.Instance, g: u32, k: Shape) -> bool {
+    t.x.clear()
+    t.y.clear()
+    t.from.clear()
+    if !f.outline(at, g, mut t.out) { return false }
+    let i: u64 = 0
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let q: [f64; 6] = [0.0; 6]
+    for v in 0..t.out.verbs.len() {
+        let verb = t.out.verbs[v]
+        if verb == ot.CLOSE { continue }
+        let n: u64 = if verb == ot.CUBIC { 3 } else if verb == ot.QUAD { 2 } else { 1 }
+        for j in 0..n {
+            let px = t.out.points[i].to_f64()
+            let py = t.out.points[i + 1].to_f64()
+            i += 2
+            q[2 * j] = px * k.a + py * k.c
+            q[2 * j + 1] = fitted(k, px * k.b + py * k.d)
+        }
+        if verb == ot.MOVE {
+            t.from.push(t.x.len())
+            trace_to(mut t, q[0], q[1])
+        } else if t.from.len() == 0 { return false } else if verb == ot.LINE { trace_to(mut t, q[0], q[1]) } else if verb == ot.QUAD {
+            let e = dmax(dabs(x - 2.0 * q[0] + q[2]), dabs(y - 2.0 * q[1] + q[3])) / 4.0
+            let parts: u32 = 1
+            while e > 0.2 && parts < 256 {
+                e /= 4.0
+                parts *= 2
+            }
+            for j in 1..(parts + 1) {
+                let u = j.to_f64() / parts.to_f64()
+                let w = 1.0 - u
+                trace_to(mut t, w * w * x + 2.0 * w * u * q[0] + u * u * q[2], w * w * y + 2.0 * w * u * q[1] + u * u * q[3])
+            }
+        } else { trace_cubic(mut t, [x, y, q[0], q[1], q[2], q[3], q[4], q[5]], 0) }
+        x = q[2 * n - 2]
+        y = q[2 * n - 1]
+    }
+    t.x.len() > 0
+}
+/// The pixels its lines touch, y downwards, and one more all around; `x, y` move it right and down by
+/// less than a pixel.
+priv fn traced_box(t: Tracer, x: f64, y: f64) -> gfx.IRect {
+    let (l, r) = (t.x[0], t.x[0])
+    let (b, u) = (t.y[0], t.y[0])
+    for v in t.x {
+        l = dmin(l, v)
+        r = dmax(r, v)
+    }
+    for v in t.y {
+        b = dmin(b, v)
+        u = dmax(u, v)
+    }
+    let far: f64 = 32000.0
+    if !(l < r && b < u && l > -far && r < far && b > -far && u < far) { return gfx.NO_IRECT }
+    gfx.IRect { l: std.f64.floor(l).to_i32() - 1, t: std.f64.floor(-u).to_i32() - 1, r: std.f64.ceil(r + x).to_i32() + 1, b: std.f64.ceil(y - b).to_i32() + 1 }
+}
+/// Adds what a line covers to its right. Every row has a number per pixel and one more: what is added
+/// there counts for all that follows in the row.
+@overflow(wrap)
+priv fn cover_line(mut to: Vec<f64>, w: i32, h: i32, ax: f64, ay: f64, bx: f64, by: f64) {
+    if !(ay != by) { return }
+    let down = ay < by
+    let (x0, y0, x1, y1) = if down { (ax, ay, bx, by) } else { (bx, by, ax, ay) }
+    let k = (x1 - x0) / (y1 - y0)
+    let from = dmax(y0, 0.0)
+    let end = dmin(y1, h.to_f64())
+    let j = std.f64.floor(from).to_i32()
+    while j.to_f64() < end {
+        let t = dmax(from, j.to_f64())
+        let e = dmin(end, (j + 1).to_f64())
+        let row = to.slice_mut((j * (w + 1)).to_u64(), ((j + 1) * (w + 1)).to_u64())
+        j += 1
+        if e <= t { continue }
+        let xa = x0 + k * (t - y0)
+        let xb = x0 + k * (e - y0)
+        let lo = dmin(xa, xb)
+        let hi = dmax(xa, xb)
+        let tall = if down { e - t } else { t - e }
+        if hi - lo < 1e-12 {
+            let i = std.f64.floor(lo).to_i32()
+            if i < 0 { row[0] += tall } else if i < w {
+                row[i.to_u64()] += tall * ((i + 1).to_f64() - lo)
+                row[i.to_u64() + 1] += tall * (lo - i.to_f64())
+            }
+            continue
+        }
+        let i = std.f64.floor(lo).to_i32()
+        let per = tall / (hi - lo)
+        if i < 0 {
+            row[0] += per * (dmin(hi, 0.0) - lo)
+            i = 0
+        }
+        while i < w && i.to_f64() < hi {
+            let l = dmax(lo, i.to_f64())
+            let r = dmin(hi, (i + 1).to_f64())
+            let part = per * (r - l)
+            let mid = (l + r) / 2.0
+            row[i.to_u64()] += part * ((i + 1).to_f64() - mid)
+            row[i.to_u64() + 1] += part * (mid - i.to_f64())
+            i += 1
+        }
+    }
+}
+/// Adds the coverage of what was traced to the end of `px`, each number through `table`.
+priv fn cover_traced(mut t: Tracer, box: gfx.IRect, x: f64, y: f64, bold: f64, table: [u8; 256], mut px: Vec<u8>) {
+    let w = box.r - box.l
+    let h = box.b - box.t
+    let n = (w + 1).to_u64() * h.to_u64()
+    t.area.clear()
+    t.area.reserve(n)
+    for _ in 0..n { t.area.push(0.0) }
+    let ox = x - box.l.to_f64()
+    let oy = y - box.t.to_f64()
+    let size: f64 = 0.0
+    let ends = t.from.len()
+    for c in 0..ends {
+        let a = t.from[c]
+        let b = if c + 1 < ends { t.from[c + 1] } else { t.x.len() }
+        for i in a..b {
+            let j = if i + 1 < b { i + 1 } else { a }
+            size += t.x[i] * t.y[j] - t.x[j] * t.y[i]
+        }
+    }
+    let out = if size > 0.0 { -bold } else { bold }
+    for c in 0..ends {
+        let a = t.from[c]
+        let b = if c + 1 < ends { t.from[c + 1] } else { t.x.len() }
+        if b > a + 1 && t.x[b - 1] == t.x[a] && t.y[b - 1] == t.y[a] { b -= 1 }
+        if b < a + 2 { continue }
+        let (fx, fy, lx, ly) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+        for i in a..b {
+            let j = if i + 1 < b { i + 1 } else { a }
+            // The edges move apart, and lines join them again. All of it is lifted, so that the letters
+            // still stand on the line
+            let mx = ox - out * side(t.y[j] - t.y[i])
+            let my = oy - out * side(t.x[j] - t.x[i]) - bold
+            let (x0, y0, x1, y1) = (t.x[i] + mx, my - t.y[i], t.x[j] + mx, my - t.y[j])
+            if i == a {
+                fx = x0
+                fy = y0
+            } else if bold != 0.0 { cover_line(mut t.area, w, h, lx, ly, x0, y0) }
+            cover_line(mut t.area, w, h, x0, y0, x1, y1)
+            lx = x1
+            ly = y1
+        }
+        if bold != 0.0 { cover_line(mut t.area, w, h, lx, ly, fx, fy) }
+    }
+    px.reserve(w.to_u64() * h.to_u64())
+    let side = (w + 1).to_u64()
+    for j in 0..h.to_u64() {
+        let row = t.area.view_of()[(j * side)..(j * side + side)]
+        let sum: f64 = 0.0
+        for i in 0..w.to_u64() {
+            sum += row[i]
+            let v = std.f64.floor(dabs(sum) * 256.0 - 1e-6)
+            px.push(table[dmin(dmax(v, 0.0), 255.0).to_u64()])
+        }
+    }
+}
+/// The outline as a path in pixels, y downwards.
+priv fn glyph_path(mut t: Tracer, f: ot.Face, at: ot.Instance, g: u32, k: Shape, mut o: gfx.Path) -> bool {
+    o.clear()
+    if !f.outline(at, g, mut t.out) { return false }
+    let i: u64 = 0
+    let last = ORIGIN
+    let first = ORIGIN
+    let open = false
+    for v in t.out.verbs {
+        if v == ot.CLOSE {
+            if open { o.close() }
+            open = false
+            continue
+        }
+        let n: u64 = if v == ot.CUBIC { 3 } else if v == ot.QUAD { 2 } else { 1 }
+        let q: [gfx.Point; 3] = [ORIGIN; 3]
+        let moves = false
+        for j in 0..n {
+            let x = t.out.points[i].to_f64()
+            let y = t.out.points[i + 1].to_f64()
+            i += 2
+            q[j] = pt((x * k.a + y * k.c).to_f32(), (-(x * k.b + y * k.d)).to_f32())
+            if q[j] != last { moves = true }
+        }
+        if v == ot.MOVE { first = q[0] } else if moves {
+            if !open { o.move_to(first.x, first.y) }
+            open = true
+            if v == ot.LINE { o.line_to(q[0].x, q[0].y) } else if v == ot.QUAD { o.quad_to(q[0].x, q[0].y, q[1].x, q[1].y) } else { o.cubic_to(q[0].x, q[0].y, q[1].x, q[1].y, q[2].x, q[2].y) }
+        }
+        last = q[n - 1]
+    }
+    o.verbs.len() > 0
+}

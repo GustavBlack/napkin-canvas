@@ -1,0 +1,548 @@
+namespace css
+
+// Selectors against the tree. Nothing here recurses over the document.
+
+/// What selectors ask of an element, looked up once.
+@derive(Copy)
+priv struct Elem {
+    tag: u32 = NONE
+    id: u32 = NONE
+    /// Its classes that some selector names: `Doc.classes[cls..cls + cls_n]`.
+    cls: u32 = 0
+    cls_n: u32 = 0
+    /// Nearest element above, or `NONE`.
+    parent: u32 = NONE
+    /// 1 for the first element among its siblings.
+    place: u32 = 0
+    /// Names of its ancestors.
+    above: u64 = 0
+}
+
+priv struct Doc {
+    elems: Vec<Elem>
+    classes: Vec<u32>
+    /// Elements in document order.
+    order: Vec<u32>
+}
+
+priv fn scan(d: Db, t: dom.Tree) -> Doc {
+    let blank = Elem {}
+    let out = Doc { elems: Vec.filled(t.nodes.len(), blank), classes: Vec.with_capacity(t.nodes.len()), order: Vec.with_capacity(t.nodes.len()) }
+    let at = dom.Tree.next_preorder(t, 0, 0)
+    let lower: Vec<u8> = []
+    while at != dom.NONE {
+        let i = at.to_u64()
+        if t.nodes[i].kind == .Element {
+            let e = Elem { tag: known(d, t.nodes[i].tag), cls: out.classes.len().to_u32() }
+            let p = t.nodes[i].parent
+            if p != dom.NONE && t.nodes[p.to_u64()].kind == .Element {
+                e.parent = p
+                let up = out.elems[p.to_u64()]
+                e.above = up.above | own_bits(out, up)
+            }
+            let before = t.nodes[i].prev
+            while before != dom.NONE && t.nodes[before.to_u64()].kind != .Element {
+                before = t.nodes[before.to_u64()].prev
+            }
+            e.place = if before == dom.NONE { 1 } else { out.elems[before.to_u64()].place + 1 }
+            for k in 0..t.nodes[i].attrs.len() {
+                if t.nodes[i].attrs[k].name == "id" {
+                    e.id = if d.quirks { known(d, lowered(t.nodes[i].attrs[k].value)) } else { known(d, t.nodes[i].attrs[k].value) }
+                } else if t.nodes[i].attrs[k].name == "class" {
+                    let v: [u8] = t.nodes[i].attrs[k].value
+                    let from: u64 = 0
+                    while from < v.len() {
+                        while from < v.len() && is_blank(v[from]) {
+                            from += 1
+                        }
+                        let to = from
+                        while to < v.len() && !is_blank(v[to]) {
+                            to += 1
+                        }
+                        if to > from {
+                            let c = if d.quirks { known(d, lowered(v[from..to])) } else { known(d, v[from..to]) }
+                            if c != NONE {
+                                out.classes.push(c)
+                            }
+                        }
+                        from = to
+                    }
+                }
+            }
+            e.cls_n = out.classes.len().to_u32() - e.cls
+            out.elems[i] = e
+            out.order.push(at)
+        }
+        at = dom.Tree.next_preorder(t, at, 0)
+    }
+    out
+}
+
+priv fn lowered(s: [u8]) -> Vec<u8> {
+    let v = std.slice.to_vec(s)
+    for b in mut v {
+        b = lower_byte(b)
+    }
+    v
+}
+
+priv fn own_bits(doc: Doc, e: Elem) -> u64 {
+    let m: u64 = 0
+    if e.id != NONE {
+        m |= name_bit(e.id)
+    }
+    for k in e.cls..e.cls + e.cls_n {
+        m |= name_bit(doc.classes[k.to_u64()])
+    }
+    m
+}
+
+@derive(Copy, Eq)
+priv enum Hit {
+    Yes
+    No
+    /// Not from any ancestor either: the search up ran out.
+    Never
+}
+
+/// `scope` is what `:scope` is; `NONE` for the root element.
+priv fn matches(d: Db, t: dom.Tree, doc: Doc, s: Sel, e: u32, scope: u32) -> bool {
+    if (s.mask & doc.elems[e.to_u64()].above) != s.mask {
+        return false
+    }
+    run(d, t, doc, s.at.to_u64(), (s.at + s.n).to_u64(), e, scope) == .Yes
+}
+
+priv fn run(d: Db, t: dom.Tree, doc: Doc, from: u64, end: u64, e: u32, scope: u32) -> Hit {
+    let i = from
+    while i < end {
+        if d.simples[i] is .Then(c) {
+            return follow(d, t, doc, c, i + 1, end, e, scope)
+        }
+        if !simple(d, t, doc, d.simples[i], e, scope) {
+            return .No
+        }
+        i += 1
+    }
+    .Yes
+}
+
+priv fn prev_element(t: dom.Tree, e: u32) -> u32 {
+    let p = t.nodes[e.to_u64()].prev
+    while p != dom.NONE && t.nodes[p.to_u64()].kind != .Element {
+        p = t.nodes[p.to_u64()].prev
+    }
+    p
+}
+priv fn next_element(t: dom.Tree, e: u32) -> u32 {
+    let p = t.nodes[e.to_u64()].next
+    while p != dom.NONE && t.nodes[p.to_u64()].kind != .Element {
+        p = t.nodes[p.to_u64()].next
+    }
+    p
+}
+
+/// Its depth is bounded by the combinators of the selector.
+priv fn follow(d: Db, t: dom.Tree, doc: Doc, c: Comb, i: u64, end: u64, e: u32, scope: u32) -> Hit {
+    match c {
+        .Child => {
+            let p = doc.elems[e.to_u64()].parent
+            if p == NONE { .Never } else { run(d, t, doc, i, end, p, scope) }
+        }
+        .Descendant => {
+            let p = doc.elems[e.to_u64()].parent
+            while p != NONE {
+                let h = run(d, t, doc, i, end, p, scope)
+                if h != .No {
+                    return h
+                }
+                p = doc.elems[p.to_u64()].parent
+            }
+            .Never
+        }
+        .Next => {
+            let p = prev_element(t, e)
+            if p == NONE { .No } else { run(d, t, doc, i, end, p, scope) }
+        }
+        .Later => {
+            let p = prev_element(t, e)
+            while p != NONE {
+                let h = run(d, t, doc, i, end, p, scope)
+                if h != .No {
+                    return h
+                }
+                p = prev_element(t, p)
+            }
+            .No
+        }
+    }
+}
+
+priv fn any_of(d: Db, t: dom.Tree, doc: Doc, list: u32, e: u32, scope: u32) -> bool {
+    let l = d.sel_lists[list.to_u64()]
+    for i in l.at..l.at + l.n {
+        let s = d.sels[i.to_u64()]
+        if s.pseudo == .None && matches(d, t, doc, s, e, scope) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn simple(d: Db, t: dom.Tree, doc: Doc, s: Simple, e: u32, scope: u32) -> bool {
+    let i = e.to_u64()
+    match s {
+        .Any => true
+        .Tag { lower, raw } => doc.elems[i].tag == (if t.nodes[i].ns == .Html { lower } else { raw })
+        .Class(c) => {
+            let el = doc.elems[i]
+            for k in el.cls..el.cls + el.cls_n {
+                if doc.classes[k.to_u64()] == c {
+                    return true
+                }
+            }
+            false
+        }
+        .Id(n) => doc.elems[i].id == n
+        .Attr(a) => attr_matches(d, t, d.attrs[a.to_u64()], e)
+        .Is(l) => any_of(d, t, doc, l, e, scope)
+        .Not(l) => !any_of(d, t, doc, l, e, scope)
+        .Has(l) => has(d, t, doc, l, e)
+        .Nth { a, b, of, last, typed } => {
+            let n = place_of(d, t, doc, e, of, last, typed)
+            n > 0 && in_series(n, a, b)
+        }
+        .State(w) => state(t, doc, w, e)
+        .Lang(n) => lang_matches(t, d.names[n.to_u64()], e)
+        .Dir(rtl) => is_rtl(t, e) == rtl
+        .Scope => if scope == NONE { doc.elems[i].parent == NONE } else { e == scope }
+        .Then(_) | .Splice(_) => true
+        .Never => false
+    }
+}
+
+priv fn in_series(n: i32, a: i32, b: i32) -> bool {
+    let x = n.to_i64() - b.to_i64()
+    if a == 0 { x == 0 } else { x % a.to_i64() == 0 && x / a.to_i64() >= 0 }
+}
+
+/// Its number among the siblings that count, or 0 when it is not one of them.
+priv fn place_of(d: Db, t: dom.Tree, doc: Doc, e: u32, of: u32, last: bool, typed: bool) -> i32 {
+    if of == NONE && !typed && !last {
+        return doc.elems[e.to_u64()].place.to_i32()
+    }
+    if of != NONE && !any_of(d, t, doc, of, e, NONE) {
+        return 0
+    }
+    let n: i32 = 1
+    let at = if last { next_element(t, e) } else { prev_element(t, e) }
+    while at != NONE {
+        if of != NONE {
+            if any_of(d, t, doc, of, at, NONE) {
+                n += 1
+            }
+        } else if !typed || (t.nodes[at.to_u64()].tag == t.nodes[e.to_u64()].tag && t.nodes[at.to_u64()].ns == t.nodes[e.to_u64()].ns) {
+            n += 1
+        }
+        at = if last { next_element(t, at) } else { prev_element(t, at) }
+    }
+    n
+}
+
+/// `:has()`: tries everything the relative selectors could end at.
+priv fn has(d: Db, t: dom.Tree, doc: Doc, list: u32, e: u32) -> bool {
+    let l = d.sel_lists[list.to_u64()]
+    for i in l.at..l.at + l.n {
+        let s = d.sels[i.to_u64()]
+        // The last combinator is the first one written: it leads away from the element.
+        let lead: Comb = .Descendant
+        let deep = false
+        for k in s.at..s.at + s.n {
+            if d.simples[k.to_u64()] is .Then(c) {
+                lead = c
+                deep = deep || c is .Descendant | .Child
+            }
+        }
+        if lead is .Descendant | .Child {
+            let at = dom.Tree.next_preorder(t, e, e)
+            while at != dom.NONE {
+                if t.nodes[at.to_u64()].kind == .Element && matches(d, t, doc, s, at, e) {
+                    return true
+                }
+                at = dom.Tree.next_preorder(t, at, e)
+            }
+            continue
+        }
+        let sib = next_element(t, e)
+        while sib != NONE {
+            if matches(d, t, doc, s, sib, e) {
+                return true
+            }
+            if deep {
+                let at = dom.Tree.next_preorder(t, sib, sib)
+                while at != dom.NONE {
+                    if t.nodes[at.to_u64()].kind == .Element && matches(d, t, doc, s, at, e) {
+                        return true
+                    }
+                    at = dom.Tree.next_preorder(t, at, sib)
+                }
+            }
+            sib = next_element(t, sib)
+        }
+    }
+    false
+}
+
+@inline
+priv fn eq_fold(a: [u8], b: [u8], fold: bool) -> bool {
+    if !fold {
+        return std.slice.eq(a, b)
+    }
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if lower_byte(a[i]) != lower_byte(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn attr_matches(d: Db, t: dom.Tree, a: AttrTest, e: u32) -> bool {
+    let html = t.nodes[e.to_u64()].ns == .Html
+    let name: view str = d.names[(if html { a.name } else { a.raw }).to_u64()]
+    let .Some(value) = dom.Tree.attr(t, e, name) else { return false }
+    if a.op == 0 {
+        return true
+    }
+    let v: [u8] = value
+    let want: [u8] = d.names[a.value.to_u64()]
+    let n = want.len()
+    // Attributes HTML defines as case-insensitive.
+    let fold = a.fold || (html && (name == "type" || name == "dir" || name == "align" || name == "lang" || name == "method" || name == "rel" || name == "media" || name == "shape" || name == "checked" || name == "disabled"))
+    match a.op {
+        '=' => eq_fold(v, want, fold)
+        '~' => {
+            if n == 0 {
+                return false
+            }
+            let from: u64 = 0
+            while from < v.len() {
+                let to = from
+                while to < v.len() && !is_blank(v[to]) {
+                    to += 1
+                }
+                if eq_fold(v[from..to], want, fold) {
+                    return true
+                }
+                from = to + 1
+            }
+            false
+        }
+        '|' => v.len() >= n && eq_fold(v[0..n], want, fold) && (v.len() == n || v[n] == '-')
+        '^' => n > 0 && v.len() >= n && eq_fold(v[0..n], want, fold)
+        '$' => n > 0 && v.len() >= n && eq_fold(v[v.len() - n..v.len()], want, fold)
+        _ => {
+            if n == 0 || v.len() < n {
+                return false
+            }
+            for i in 0..v.len() - n + 1 {
+                if eq_fold(v[i..i + n], want, fold) {
+                    return true
+                }
+            }
+            false
+        }
+    }
+}
+
+priv fn has_attr(t: dom.Tree, e: u32, name: str) -> bool {
+    dom.Tree.attr(t, e, name) is .Some(_)
+}
+priv fn is_control(tag: str) -> bool {
+    tag == "input" || tag == "button" || tag == "select" || tag == "textarea" || tag == "optgroup" || tag == "option" || tag == "fieldset"
+}
+priv fn is_disabled(t: dom.Tree, e: u32) -> bool {
+    if has_attr(t, e, "disabled") {
+        return true
+    }
+    let tag: view str = t.nodes[e.to_u64()].tag
+    let p = t.nodes[e.to_u64()].parent
+    if tag == "option" {
+        return p != dom.NONE && dom.Tree.is_element(t, p, "optgroup") && has_attr(t, p, "disabled")
+    }
+    let below = e
+    while p != dom.NONE {
+        if dom.Tree.is_element(t, p, "fieldset") && has_attr(t, p, "disabled") {
+            // What is in its first legend stays usable.
+            let first = t.nodes[p.to_u64()].first_child
+            while first != dom.NONE && !dom.Tree.is_element(t, first, "legend") {
+                first = t.nodes[first.to_u64()].next
+            }
+            return first == dom.NONE || first != below
+        }
+        below = p
+        p = t.nodes[p.to_u64()].parent
+    }
+    false
+}
+
+priv fn state(t: dom.Tree, doc: Doc, w: W, e: u32) -> bool {
+    let i = e.to_u64()
+    let tag: view str = t.nodes[i].tag
+    let html = t.nodes[i].ns == .Html
+    match w {
+        .Root => doc.elems[i].parent == NONE
+        .Empty => {
+            let c = t.nodes[i].first_child
+            while c != dom.NONE {
+                let k = t.nodes[c.to_u64()].kind
+                if k == .Element || (k == .Text && !t.nodes[c.to_u64()].text.is_empty()) {
+                    return false
+                }
+                c = t.nodes[c.to_u64()].next
+            }
+            true
+        }
+        .Link | .AnyLink => (tag == "a" || tag == "area") && (has_attr(t, e, "href") || (!html && has_attr(t, e, "xlink:href")))
+        .Checked => html && ((tag == "input" && has_attr(t, e, "checked") && is_checkable(t, e)) || (tag == "option" && has_attr(t, e, "selected")))
+        .Disabled => html && is_control(tag) && is_disabled(t, e)
+        .Enabled => html && is_control(tag) && !is_disabled(t, e)
+        .Required => (tag == "input" || tag == "select" || tag == "textarea") && has_attr(t, e, "required")
+        .Optional => (tag == "input" || tag == "select" || tag == "textarea") && !has_attr(t, e, "required")
+        .ReadWrite => is_editable(t, e)
+        .ReadOnly => !is_editable(t, e)
+        .PlaceholderShown => {
+            if !((tag == "input" || tag == "textarea") && has_attr(t, e, "placeholder")) {
+                return false
+            }
+            if tag == "input" { (dom.Tree.attr(t, e, "value") ?? "").is_empty() } else { t.nodes[i].first_child == dom.NONE }
+        }
+        .Default => (tag == "input" && has_attr(t, e, "checked")) || (tag == "option" && has_attr(t, e, "selected"))
+        .Indeterminate => tag == "progress" && !has_attr(t, e, "value")
+        .Open => (tag == "details" || tag == "dialog") && has_attr(t, e, "open")
+        .Valid => tag == "form" || (is_control(tag) && !has_attr(t, e, "required"))
+        .InRange => tag == "input" && (has_attr(t, e, "min") || has_attr(t, e, "max"))
+        .Defined => !html || !tag.contains("-")
+        _ => false
+    }
+}
+priv fn is_checkable(t: dom.Tree, e: u32) -> bool {
+    let .Some(kind) = dom.Tree.attr(t, e, "type") else { return false }
+    std.text.eq_ignore_ascii_case(kind, "checkbox") || std.text.eq_ignore_ascii_case(kind, "radio")
+}
+priv fn is_editable(t: dom.Tree, e: u32) -> bool {
+    let tag: view str = t.nodes[e.to_u64()].tag
+    if tag == "input" {
+        return match word_of(dom.Tree.attr(t, e, "type") ?? "text") {
+            .Button | .Color | .Image => false
+            _ => !is_checkable(t, e) && !has_attr(t, e, "readonly") && !is_disabled(t, e)
+        }
+    }
+    if tag == "textarea" {
+        return !has_attr(t, e, "readonly") && !is_disabled(t, e)
+    }
+    let p = e
+    while p != dom.NONE {
+        if dom.Tree.attr(t, p, "contenteditable") is .Some(v) {
+            return v != "false"
+        }
+        p = t.nodes[p.to_u64()].parent
+    }
+    false
+}
+
+priv fn lang_matches(t: dom.Tree, want: str, e: u32) -> bool {
+    let p = e
+    while p != dom.NONE {
+        let own = dom.Tree.attr(t, p, "lang") ?? (dom.Tree.attr(t, p, "xml:lang") ?? "\u{0}")
+        if own != "\u{0}" {
+            return lang_range(own, want)
+        }
+        p = t.nodes[p.to_u64()].parent
+    }
+    false
+}
+/// Extended filtering of RFC 4647: `*-CH` and `de-DE` in `de-Latn-DE`.
+priv fn lang_range(own: str, want: str) -> bool {
+    let tag = std.text.ascii_lower_str(own).split("-")
+    let range = want.split("-")
+    if own.is_empty() || want.is_empty() {
+        return own.is_empty() && want.is_empty()
+    }
+    if range[0] != "*" && range[0] != tag[0] {
+        return false
+    }
+    let i: u64 = 1
+    let k: u64 = 1
+    while k < range.len() {
+        if range[k] == "*" {
+            k += 1
+        } else if i >= tag.len() {
+            return false
+        } else if tag[i] == range[k] {
+            i += 1
+            k += 1
+        } else if tag[i].len() == 1 {
+            return false
+        } else {
+            i += 1
+        }
+    }
+    true
+}
+
+/// The direction the markup gives an element: `dir`, or its nearest ancestor's.
+priv fn is_rtl(t: dom.Tree, e: u32) -> bool {
+    let p = e
+    while p != dom.NONE {
+        if dom.Tree.attr(t, p, "dir") is .Some(v) {
+            match word_of(v) {
+                .Rtl => { return true }
+                .Ltr => { return false }
+                .Auto => { return first_strong_rtl(t, p) }
+                _ => {}
+            }
+        }
+        p = t.nodes[p.to_u64()].parent
+    }
+    false
+}
+/// `dir=auto`: the first character with a direction decides.
+priv fn first_strong_rtl(t: dom.Tree, e: u32) -> bool {
+    let at = dom.Tree.next_preorder(t, e, e)
+    while at != dom.NONE {
+        if t.nodes[at.to_u64()].kind == .Text {
+            for c in t.nodes[at.to_u64()].text.chars() {
+                if (c >= 0x590 && c <= 0x8ff) || (c >= 0xfb1d && c <= 0xfdff) || (c >= 0xfe70 && c <= 0xfeff) || (c >= 0x10800 && c <= 0x10fff) || (c >= 0x1e800 && c <= 0x1efff) {
+                    return true
+                }
+                if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= 0xc0 && c != 0xd7 && c != 0xf7 && !(c >= 0x2000 && c <= 0x2bff)) {
+                    return false
+                }
+            }
+        }
+        at = dom.Tree.next_preorder(t, at, e)
+    }
+    false
+}
+
+/// Elements matching a selector list, in document order; `.None` when it does not parse.
+pub fn query(t: dom.Tree, selector: str) -> Option<Vec<u32>> {
+    let d = Db { env: Env { width: 0.0, height: 0.0 }, quirks: t.quirks }
+    let r = tokenize(mut d, selector)
+    d.at = r.0
+    d.end = r.1
+    let list = selector_list(mut d, .Plain, NONE, false, 0) catch {
+        Bad {} => { return .None }
+    }
+    let doc = scan(d, t)
+    let out: Vec<u32> = []
+    for e in doc.order {
+        if any_of(d, t, doc, list, e, NONE) {
+            out.push(e)
+        }
+    }
+    .Some(move out)
+}

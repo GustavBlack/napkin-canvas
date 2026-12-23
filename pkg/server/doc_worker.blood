@@ -1,0 +1,515 @@
+/// One document worker: its caches and what it does with a job.
+namespace server
+
+priv struct CachedDoc {
+    file: str
+    viewport: [u32; 2]
+    page: doc.ArtboardDoc
+    last_used: u64
+}
+
+/// What makes two screenshots the same picture.
+@derive(Eq)
+priv struct ShotKey {
+    file: str
+    viewport: [u32; 2]
+    scale: f32
+    crop: Option<model.Rect>
+    revision: str
+}
+
+priv struct CachedShot {
+    key: ShotKey
+    png_base64: str
+    width: u32
+    height: u32
+    overflows: Vec<doc.OverflowIssue>
+    net_failures: Vec<doc.NetFailure>
+    last_used: u64
+}
+
+struct DocWorker {
+    docs: Vec<CachedDoc>
+    shots: Vec<CachedShot>
+    cache: render.ArtboardCache
+    clock: u64
+    max_docs: u64
+}
+
+/// The longest one [[server.DocWorker.turn]] waits for a job.
+priv const TURN_NS: u64 = 100_000_000
+
+/// Runs worker `index` on the calling task until [[server.DocWorkers.shutdown]]. `guard` learns
+/// of every file a patch writes.
+pub fn run_doc_worker(w: DocWorkers, index: u64, guard: watcher.SelfWriteGuard) needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let me = DocWorker.new(w)
+    while me.turn(w, index, guard) {}
+    me.finish()
+}
+
+fn DocWorker.new(w: DocWorkers) -> DocWorker needs { sk.Lib } {
+    DocWorker { docs: [], shots: [], cache: render.ArtboardCache.new(), clock: 0, max_docs: std.num.max(MAX_CACHED_DOCS / w.queues.len(), 12) }
+}
+
+/// Does one job, if one comes soon; false once there will be no more.
+fn DocWorker.turn(mut me: DocWorker, w: DocWorkers, index: u64, guard: watcher.SelfWriteGuard) -> bool needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match move w.queues[index].recv_timeout(TURN_NS) {
+        .Ok(job) => {
+            me.take(move job, guard)
+            true
+        }
+        .Err(why) => !(why is .Closed)
+    }
+}
+
+fn DocWorker.finish(move me: DocWorker) needs { sk.Lib } {
+    me.invalidate_all()
+    let DocWorker { cache, .. } = move me
+    cache.free()
+}
+
+fn DocWorker.take(mut me: DocWorker, move job: Job, guard: watcher.SelfWriteGuard) needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match move job {
+        .Told(work) => { let _ = me.perform(work, guard) }
+        .Asked { work, reply } => {
+            // A patch writes to disk and an export makes a file: those run even when the caller
+            // went away.
+            let must = work is .Patch { .. } || work is .ExportPdf { .. }
+            if must || !reply.gone.is_cancelled() {
+                let _ = reply.to.try_send(me.perform(work, guard))
+            }
+            drop_reply(move reply)
+        }
+    }
+}
+
+fn DocWorker.perform(mut me: DocWorker, work: Work, guard: watcher.SelfWriteGuard) -> Outcome needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let done: Result<Outcome, ServerError> = try me.attempt(work, guard)
+    match move done {
+        .Ok(outcome) => outcome
+        .Err(why) => .Failed(why)
+    }
+}
+
+fn DocWorker.attempt(mut me: DocWorker, work: Work, guard: watcher.SelfWriteGuard) -> Outcome
+needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { ServerError } {
+    match work {
+        .Inspect { page, selector, point, limit } => .Inspected(me.inspect(page, filled(selector), point, limit)?)
+        .Fonts { dir, query } => .Listed(doc.list_fonts(.Some(dir.clone()), query))
+        .Tree { page, max_depth } => .Outlined(me.tree(page, max_depth)?)
+        .Element { page, selector } => {
+            let at = me.load(page.path, page.viewport)?
+            .Found(doc.find_element_by_selector(me.docs[at].page, selector))
+        }
+        .Patch { page, patch, expected_revision } => .Patched(me.patch(page, patch, filled(expected_revision), guard)?)
+        .Shot { page, selector, scale } => .Shot(me.shot(page, filled(selector), scale)?)
+        .ExportPdf { pages, out_path, compression } => .Exported(me.export_pdf(pages, out_path, compression)?)
+        .Warm(pages) => {
+            for page in pages { let _ = try me.load(page.path, page.viewport) }
+            .Counted(pages.len())
+        }
+        .Invalidate(path) => {
+            me.invalidate(path)
+            .Counted(0)
+        }
+        .InvalidateAll => {
+            me.invalidate_all()
+            .Counted(0)
+        }
+        .Count => .Counted(me.docs.len())
+    }
+}
+
+fn DocWorker.drop_doc(mut me: DocWorker, at: u64) needs { sk.Lib } {
+    if move me.docs.try_remove(at) is .Some(gone) {
+        let CachedDoc { page, .. } = move gone
+        page.free()
+    }
+}
+
+fn DocWorker.invalidate(mut me: DocWorker, path: str) needs { sk.Lib, std.sys.Fs } {
+    let canonical = resolved_or_same(path)
+    let gone: Vec<str> = [canonical.clone(), path.clone()]
+    let at = me.docs.len()
+    while at > 0 {
+        at -= 1
+        let file: str = me.docs[at].file.clone()
+        let assets = me.docs[at].page.loaded_assets.clone()
+        if file == canonical || file == path || assets.contains(canonical) || assets.contains(path) {
+            gone.push(file)
+            me.drop_doc(at)
+        }
+    }
+    me.shots.retain { shot => !gone.contains(shot.key.file) }
+}
+
+fn DocWorker.invalidate_all(mut me: DocWorker) needs { sk.Lib } {
+    while me.docs.len() > 0 { me.drop_doc(me.docs.len() - 1) }
+    me.shots.clear()
+}
+
+fn DocWorker.position(me: DocWorker, file: str, viewport: [u32; 2]) -> Option<u64> {
+    for i in 0..me.docs.len() { if me.docs[i].file == file && me.docs[i].viewport == viewport { return .Some(i) } }
+    .None
+}
+
+/// Loads the page if needed, rebuilds it when the file's bytes changed, and says where it is in
+/// `docs`.
+fn DocWorker.load(mut me: DocWorker, path: str, viewport: [u32; 2]) -> u64 needs { sk.Lib, std.sys.Fs } fails { ServerError } {
+    let file = canonical_file(path)?
+    let html = read_html(file)?
+    let revision = doc.content_revision(html)
+    me.clock += 1
+    let at: u64 = me.docs.len()
+    if me.position(file, viewport) is .Some(found) {
+        at = found
+        if me.docs[at].page.revision != revision {
+            me.docs[at].page.reload_html(mut me.cache.engine, move html)
+            me.shots.retain { shot => shot.key.file != file || shot.key.revision == revision }
+        }
+    } else {
+        if me.docs.len() >= me.max_docs { me.evict_oldest() }
+        let loaded: Result<doc.ArtboardDoc, doc.HtmlError> = try doc.ArtboardDoc.from_file_with_html(mut me.cache.engine, file, move html, revision, viewport, 1.0)
+        match move loaded {
+            .Ok(page) => {
+                at = me.docs.len()
+                me.docs.push(CachedDoc { file, viewport, page: move page, last_used: 0 })
+            }
+            .Err(why) => fail ServerError.from_html(why)
+        }
+    }
+    me.docs[at].last_used = me.clock
+    at
+}
+
+fn DocWorker.evict_oldest(mut me: DocWorker) needs { sk.Lib } {
+    if me.docs.is_empty() { return }
+    let oldest: u64 = 0
+    for i in 1..me.docs.len() { if me.docs[i].last_used < me.docs[oldest].last_used { oldest = i } }
+    me.drop_doc(oldest)
+}
+
+fn DocWorker.keep_shot(mut me: DocWorker, move shot: CachedShot) {
+    if me.shots.len() >= MAX_CACHED_SHOTS {
+        let oldest: u64 = 0
+        for i in 1..me.shots.len() { if me.shots[i].last_used < me.shots[oldest].last_used { oldest = i } }
+        let _ = me.shots.try_remove(oldest)
+    }
+    me.shots.push(shot)
+}
+
+fn DocWorker.inspect(mut me: DocWorker, asked: Page, selector: Option<str>, point: Option<(f64, f64)>, limit: Option<u64>) -> InspectOutput
+needs { sk.Lib, std.sys.Fs } fails { ServerError } {
+    let at = me.load(asked.path, asked.viewport)?
+    let page = me.docs[at].page
+    let elements: Vec<model.ElementHit> = []
+    let hit: Option<model.ElementHit> = .None
+    if point is .Some(p) {
+        elements = doc.hit_test_stack(page, p.0, p.1)
+        if selector is .Some(wanted) {
+            let spans = matching_spans(page, wanted)
+            elements.retain { el => spans.contains(el.byte_span) }
+        }
+        hit = doc.hit_test(page, p.0, p.1)
+    } else if selector is .Some(wanted) {
+        elements = select(page, wanted)
+    } else {
+        elements = doc.inspect_elements(page)
+    }
+    let total = elements.len()
+    let fallback = if point.is_none() && selector.is_none() { DEFAULT_INSPECT_ALL_LIMIT } else { DEFAULT_INSPECT_LIMIT }
+    let shown = std.num.min(std.num.clamp(limit ?? fallback, 1, MAX_INSPECT_LIMIT), total)
+    let hint: Option<str> = .None
+    if total > shown {
+        hint = .Some("Showing the first $shown of $total elements. Pass selector to narrow it, limit (up to $MAX_INSPECT_LIMIT) for more, or use artboard.tree for the outline.")
+    }
+    InspectOutput {
+        file: me.docs[at].file.clone(),
+        revision: page.revision.clone(),
+        viewport: page.viewport,
+        title: page.title(),
+        hit,
+        elements: elements.slice(0, shown),
+        total,
+        truncated: total > shown,
+        hint,
+        overflows: doc.diagnose_overflows(page),
+        net_failures: page.net_failures(),
+    }
+}
+
+fn DocWorker.tree(mut me: DocWorker, asked: Page, max_depth: Option<u64>) -> TreeOutput needs { sk.Lib, std.sys.Fs } fails { ServerError } {
+    let at = me.load(asked.path, asked.viewport)?
+    let page = me.docs[at].page
+    TreeOutput {
+        file: me.docs[at].file.clone(),
+        revision: page.revision.clone(),
+        viewport: page.viewport,
+        tree: doc.artboard_tree(page, max_depth),
+        overflows: doc.diagnose_overflows(page).len(),
+        net_failures: page.net_failures().len(),
+    }
+}
+
+fn DocWorker.patch(mut me: DocWorker, asked: Page, patch: src.StylePatch, expected: Option<str>, guard: watcher.SelfWriteGuard) -> PatchOutput
+needs { sk.Lib, std.sys.Fs, std.sys.Clock } fails { ServerError } {
+    let file = canonical_file(asked.path)?
+    let html = read_html(file)?
+    let current = doc.content_revision(html)
+    if expected is .Some(said) && !same_ignoring_case(said, current) {
+        let details = Obj.new()
+        details.text("revision", current)
+        details.text("expected", said)
+        fail ServerError.conflict("${name_of(file)} changed since revision ${short(said)}: it is now at ${short(current)}. Inspect it again and retry.", details)
+    }
+    let result = match move (try src.apply_patch(html, patch)) {
+        .Ok(done) => done
+        .Err(why) => fail ServerError.from_patch(why)
+    }
+    let deleted = patch.delete == .Some(true)
+    let revision: str = current.clone()
+    if result.changed {
+        guard.mark_self_write(file, std.bytes.of_str(result.html))
+        revision = match move (try src.write_atomic(file, result.html)) {
+            .Ok(written) => written
+            .Err(why) => fail ServerError.from_patch(why)
+        }
+        me.shots.retain { shot => shot.key.file != file }
+        if !deleted { me.retext(file, asked.viewport, patch, current, result, revision) }
+    }
+    let element: Option<model.ElementHit> = .None
+    if !deleted {
+        let at = me.load(file, asked.viewport)?
+        let page = me.docs[at].page
+        if patch.selector is .Some(selector) { element = doc.find_element_by_selector(page, selector) }
+        if element.is_none() && page.source_map.find_by_byte_span(result.new_span) is .Some(source) {
+            element = doc.find_element_by_selector(page, source.selector)
+        }
+    }
+    PatchOutput {
+        file,
+        changed: result.changed,
+        revision,
+        previous_revision: current,
+        old_span: result.old_span,
+        new_span: result.new_span,
+        line: src.SourceMap.line_of_offset(result.html, result.new_span.start),
+        deleted: deleted && result.changed,
+        element,
+    }
+}
+
+/// After a patch of nothing but text, changes the text of the cached page in place: the next
+/// read need not parse and style it again.
+fn DocWorker.retext(mut me: DocWorker, file: str, viewport: [u32; 2], patch: src.StylePatch, before: str, result: src.PatchResult, revision: str) needs { sk.Lib } {
+    if patch.styles.is_some() || patch.nudge.is_some() || patch.resize.is_some() || patch.visible.is_some() { return }
+    let .Some(text) = patch.text else { return }
+    let .Some(at) = me.position(file, viewport) else { return }
+    if me.docs[at].page.revision != before { return }
+    let selector: Option<str> = patch.selector.clone()
+    if selector.is_none() && patch.byte_span is .Some(span) && me.docs[at].page.source_map.find_by_byte_span(span) is .Some(source) {
+        selector = .Some(source.selector.clone())
+    }
+    if selector is .Some(target) {
+        let _ = me.docs[at].page.update_text_in_place(mut me.cache.engine, target, text, result.html.clone(), .Some(revision.clone()), true)
+    }
+}
+
+fn DocWorker.shot(mut me: DocWorker, asked: Page, selector: Option<str>, scale: f32) -> ShotOutput
+needs { sk.Lib, std.sys.Fs, std.sys.Clock } fails { ServerError } {
+    if !(scale >= MIN_SHOT_SCALE && scale <= MAX_SHOT_SCALE) {
+        fail ServerError.bad_request("scale must be between 0.1 and 4")
+    }
+    let at = me.load(asked.path, asked.viewport)?
+    let page = me.docs[at].page
+    let crop: Option<model.Rect> = .None
+    if selector is .Some(wanted) {
+        let .Some(element) = doc.find_element_by_selector(page, wanted) else {
+            fail ServerError.not_found("No element matches `$wanted` in ${name_of(asked.path)}")
+        }
+        crop = crop_rect(element.rect, page.viewport)
+        if crop.is_none() {
+            fail ServerError.bad_request("`$wanted` has no visible box inside the ${page.viewport[0]}x${page.viewport[1]} viewport")
+        }
+    }
+    let key = ShotKey { file: me.docs[at].file.clone(), viewport: page.viewport, scale, crop, revision: page.revision.clone() }
+    let started = std.sys.Clock.now()
+    me.clock += 1
+    let found: Option<u64> = .None
+    for i in 0..me.shots.len() { if me.shots[i].key == key { found = .Some(i) } }
+    let cached = found.is_some()
+    let which: u64 = 0
+    if found is .Some(i) {
+        which = i
+        me.shots[i].last_used = me.clock
+    } else {
+        let drawn: Result<render.ShotResult, render.RenderError> = try render.render_artboard_png(mut me.cache, me.docs[at].page, scale, crop)
+        let picture = match move drawn {
+            .Ok(shot) => shot
+            .Err(why) => fail ServerError.internal("Rendering ${name_of(asked.path)} failed: $why")
+        }
+        me.keep_shot(CachedShot {
+            key: key.clone(),
+            png_base64: std.enc.base64_str(picture.png, .Standard),
+            width: picture.width,
+            height: picture.height,
+            overflows: doc.diagnose_overflows(me.docs[at].page),
+            net_failures: me.docs[at].page.net_failures(),
+            last_used: me.clock,
+        })
+        which = me.shots.len() - 1
+    }
+    let shot = me.shots[which]
+    ShotOutput {
+        png_base64: shot.png_base64.clone(),
+        width: shot.width,
+        height: shot.height,
+        revision: key.revision,
+        scale,
+        viewport: key.viewport,
+        crop,
+        selector: selector.clone(),
+        render_ms: ms_since(started),
+        overflows: shot.overflows.clone(),
+        net_failures: shot.net_failures.clone(),
+        cached,
+    }
+}
+
+priv fn ms_since(started: u64) -> f64 needs { std.sys.Clock } { (std.sys.Clock.now() - started).to_f64() / 1_000_000.0 }
+
+fn DocWorker.export_pdf(mut me: DocWorker, pages: Vec<Page>, out_path: str, compression: pdf.PdfCompression) -> PdfOutput
+needs { sk.Lib, std.sys.Fs, std.sys.Clock } fails { ServerError } {
+    if pages.is_empty() { fail ServerError.bad_request("There are no artboards to export") }
+    let taken: Vec<CachedDoc> = []
+    let kept: Vec<bool> = []
+    let failed: Option<ServerError> = .None
+    for asked in pages {
+        let one: Result<(), ServerError> = try me.take_page(asked, mut taken, mut kept)
+        if one is .Err(why) {
+            failed = .Some(why.clone())
+            break
+        }
+    }
+    let started = std.sys.Clock.now()
+    let sheets: Vec<doc.ArtboardDoc> = []
+    let homes: Vec<(str, [u32; 2])> = []
+    Vec.drain_with(move taken, { move t =>
+        let CachedDoc { file, viewport, page, last_used: _ } = move t
+        homes.push((file, viewport))
+        sheets.push(move page)
+    })
+    let count: u64 = 0
+    if failed.is_none() {
+        let written: Result<u64, render.RenderError> = try render.export_deck_pdf_with(mut me.cache, sheets, out_path, compression)
+        match move written {
+            .Ok(n) => count = n
+            .Err(why) => failed = .Some(ServerError.internal("Exporting $out_path failed: $why"))
+        }
+    }
+    let render_ms = ms_since(started)
+    me.clock += 1
+    let i: u64 = 0
+    Vec.drain_with(move sheets, { move page =>
+        if kept[i] {
+            me.docs.push(CachedDoc { file: homes[i].0.clone(), viewport: homes[i].1, page: move page, last_used: me.clock })
+        } else {
+            page.free()
+        }
+        i += 1
+    })
+    if failed is .Some(why) { fail why }
+    let bytes: u64 = match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(out_path))) {
+        .Ok(st) => st.len
+        .Err(_) => 0
+    }
+    PdfOutput { path: out_path.clone(), pages: count, bytes, compression, render_ms }
+}
+
+/// Moves the page out of the cache, refreshed first; a page asked for twice gets a copy of its
+/// own, which is not `kept`.
+fn DocWorker.take_page(mut me: DocWorker, asked: Page, mut taken: Vec<CachedDoc>, mut kept: Vec<bool>)
+needs { sk.Lib, std.sys.Fs } fails { ServerError } {
+    let at = me.load(asked.path, asked.viewport)?
+    let file: str = me.docs[at].file.clone()
+    let again = false
+    for i in 0..taken.len() { if taken[i].file == file && taken[i].viewport == asked.viewport { again = true } }
+    if move me.docs.try_remove(at) is .Some(found) {
+        taken.push(move found)
+        kept.push(!again)
+    }
+}
+
+// ----- helpers --------------------------------------------------------------------------
+
+priv fn canonical_file(path: str) -> str needs { std.sys.Fs } fails { ServerError } {
+    let found: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(path)
+    let file = match move found {
+        .Ok(real) => real
+        .Err(why) => {
+            if why.kind is .NotFound { fail ServerError.not_found("No artboard file at $path") }
+            fail ServerError.internal("Cannot open $path: ${io_text(why)}")
+        }
+    }
+    if !is_file(file) { fail ServerError.bad_request("$path is not a file") }
+    file
+}
+
+priv fn read_html(path: str) -> str needs { std.sys.Fs } fails { ServerError } {
+    let read: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read_os(std.path.OsPath.from_str(path))
+    match move read {
+        .Ok(bytes) => {
+            let .Some(text) = text_of(move bytes) else { fail ServerError.from_html(.NotUtf8(path.clone())) }
+            text
+        }
+        .Err(why) => fail ServerError.from_html(.Io { path: path.clone(), source: why })
+    }
+}
+
+priv fn text_of(move bytes: Vec<u8>) -> Option<str> { try std.text.from_utf8(bytes) }
+
+priv fn matching_spans(page: doc.ArtboardDoc, selector: str) -> Vec<model.ByteSpan> {
+    let spans: Vec<model.ByteSpan> = []
+    for i in page.source_map.select_all(selector) { spans.push(page.source_map.elements[i].byte_span) }
+    if spans.is_empty() && doc.find_element_by_selector(page, selector) is .Some(found) { spans.push(found.byte_span) }
+    spans
+}
+
+/// Every laid out element matching `selector`, in document order.
+priv fn select(page: doc.ArtboardDoc, selector: str) -> Vec<model.ElementHit> {
+    let wanted = matching_spans(page, selector)
+    if wanted.is_empty() { return [] }
+    let found = doc.inspect_elements(page)
+    found.retain { el => wanted.contains(el.byte_span) }
+    if found.is_empty() && doc.find_element_by_selector(page, selector) is .Some(one) { found.push(one) }
+    found
+}
+
+/// The element box clipped to the viewport and snapped out to whole CSS pixels.
+priv fn crop_rect(rect: model.Rect, viewport: [u32; 2]) -> Option<model.Rect> {
+    if !std.f64.is_finite(rect.x) || !std.f64.is_finite(rect.y) { return .None }
+    let x0 = std.f64.floor(std.f64.max(rect.x, 0.0))
+    let y0 = std.f64.floor(std.f64.max(rect.y, 0.0))
+    let x1 = std.f64.ceil(std.f64.min(rect.right(), viewport[0].to_f64()))
+    let y1 = std.f64.ceil(std.f64.min(rect.bottom(), viewport[1].to_f64()))
+    if x1 > x0 && y1 > y0 { .Some(model.Rect.new(x0, y0, x1 - x0, y1 - y0)) } else { .None }
+}
+
+/// The last part of a path, or all of it without one.
+priv fn name_of(path: str) -> str { file_name(path) ?? path.clone() }
+
+/// The first twelve characters of a revision.
+priv fn short(revision: str) -> str {
+    if revision.len() > 12 && revision.is_char_boundary(12) { revision[..12].clone() } else { revision.clone() }
+}
+
+test "a crop is clipped and snapped" {
+    assert crop_rect(model.Rect.new(-10.5, 20.2, 100.0, 2000.0), [1920, 1080]) == .Some(model.Rect.new(0.0, 20.0, 90.0, 1060.0))
+    assert crop_rect(model.Rect.new(2000.0, 0.0, 10.0, 10.0), [1920, 1080]).is_none()
+    assert crop_rect(model.Rect.new(10.0, 10.0, 0.0, 10.0), [1920, 1080]).is_none()
+}
+
+test "a revision is shortened" {
+    assert short("0123456789abcdef") == "0123456789ab"
+    assert short("abc") == "abc"
+}

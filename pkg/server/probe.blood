@@ -1,0 +1,154 @@
+/// What a file says about itself: a page's title and viewport, an image's size.
+namespace server
+
+/// A page's title and viewport as its own markup gives them.
+priv struct Probe {
+    revision: str
+    title: Option<str>
+    viewport: Option<[u32; 2]>
+}
+
+/// `<title>` text, entities decoded, whitespace collapsed.
+priv fn html_title(html: str) -> Option<str> {
+    let open = find_ascii_ci(html, 0, "<title")?
+    let start = find_byte(html, '>', open)? + 1
+    let end = find_ascii_ci(html, start, "</title")?
+    let title = std.text.join(words(src.decode_entities(html[start..end])), " ")
+    if title.is_empty() { .None } else { .Some(title) }
+}
+
+/// The parts of `s` between whitespace.
+priv fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for word in s.split_whitespace() { out.push(word.clone()) }
+    out
+}
+
+/// `<meta name="canvas-viewport" content="1920x1080">`.
+priv fn meta_viewport(html: str) -> Option<[u32; 2]> {
+    let at = find_ascii_ci(html, 0, "canvas-viewport")?
+    let end = find_byte(html, '>', at)?
+    let tag: str = html[at..end].clone()
+    let from = find_ascii_ci(tag, 0, "content=")? + 8
+    while from < tag.len() && (tag.byte(from) == '"' || tag.byte(from) == '\'') { from += 1 }
+    let to = from
+    while to < tag.len() && tag.byte(to) != '"' && tag.byte(to) != '\'' { to += 1 }
+    let value: str = tag[from..to].clone()
+    let cut: Option<(u64, u64)> = .None
+    for mark in ["x", "X", "×"] {
+        if index_of(value, mark) is .Some(i) { if cut.is_none() || i < (cut ?? (0, 0)).0 { cut = .Some((i, mark.len())) } }
+    }
+    let (gap, width) = cut?
+    let w = side(value[..gap])?
+    let h = side(value[gap + width..])?
+    .Some([w, h])
+}
+
+priv fn side(text: str) -> Option<u32> {
+    let n = parse_whole(text.trim())?
+    if n >= 1 && n <= 16_384 { .Some(n.to_u32()) } else { .None }
+}
+
+priv fn be(bytes: [u8], at: u64, len: u64) -> Option<u32> {
+    if at + len > bytes.len() { return .None }
+    let out: u32 = 0
+    for i in at..at + len { out = (out << 8) | bytes[i].to_u32() }
+    .Some(out)
+}
+
+priv fn le(bytes: [u8], at: u64, len: u64) -> Option<u32> {
+    if at + len > bytes.len() { return .None }
+    let out: u32 = 0
+    for i in 0..len { out = (out << 8) | bytes[at + len - 1 - i].to_u32() }
+    .Some(out)
+}
+
+/// Pixel size of a PNG, GIF, JPEG, WebP or SVG image.
+priv fn image_size(bytes: [u8]) -> Option<[u32; 2]> {
+    let size = raw_image_size(bytes)?
+    if size[0] > 0 && size[1] > 0 { .Some(size) } else { .None }
+}
+
+priv fn raw_image_size(bytes: [u8]) -> Option<[u32; 2]> {
+    if be(bytes, 0, 4) == .Some(0x89504e47) && be(bytes, 4, 4) == .Some(0x0d0a1a0a) { return .Some([be(bytes, 16, 4)?, be(bytes, 20, 4)?]) }
+    if starts_with_bytes(bytes, "GIF8") { return .Some([le(bytes, 6, 2)?, le(bytes, 8, 2)?]) }
+    if be(bytes, 0, 2) == .Some(0xffd8) { return jpeg_size(bytes) }
+    if starts_with_bytes(bytes, "RIFF") && be(bytes, 8, 4) == .Some(0x57454250) {
+        return match be(bytes, 12, 4)? {
+            0x56503820 => .Some([le(bytes, 26, 2)? & 0x3fff, le(bytes, 28, 2)? & 0x3fff])
+            0x5650384c => {
+                let bits = le(bytes, 21, 4)?
+                .Some([(bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1])
+            }
+            0x56503858 => .Some([le(bytes, 24, 3)? + 1, le(bytes, 27, 3)? + 1])
+            _ => .None
+        }
+    }
+    let head = std.bytes.Bytes.new()
+    head.push_bytes(bytes[..std.num.min(bytes.len(), 4096)])
+    let text: Option<str> = try head.to_str()
+    svg_size(text?)
+}
+
+/// The size in the first start-of-frame segment.
+priv fn jpeg_size(bytes: [u8]) -> Option<[u32; 2]> {
+    let i: u64 = 2
+    loop {
+        while be(bytes, i, 1)? != 0xff { i += 1 }
+        while be(bytes, i, 1)? == 0xff { i += 1 }
+        let marker = be(bytes, i, 1)?
+        if marker >= 0xc0 && marker <= 0xcf && marker != 0xc4 && marker != 0xc8 && marker != 0xcc {
+            return .Some([be(bytes, i + 6, 2)?, be(bytes, i + 4, 2)?])
+        }
+        i += 1 + be(bytes, i + 1, 2)?.to_u64()
+    }
+}
+
+priv fn svg_size(text: str) -> Option<[u32; 2]> {
+    let start = find_ascii_ci(text, 0, "<svg")?
+    let end = find_byte(text, '>', start)?
+    let tag: str = text[start..end].clone()
+    if svg_length(tag, "width") is .Some(w) && svg_length(tag, "height") is .Some(h) { return .Some([rounded(w), rounded(h)]) }
+    let sides: Vec<f64> = []
+    for part in words(svg_attr(tag, "viewBox")?.replace(",", " ")) { if parse_float(part) is .Some(n) { sides.push(n) } }
+    if sides.len() == 4 && sides[2] > 0.0 && sides[3] > 0.0 { .Some([rounded(sides[2]), rounded(sides[3])]) } else { .None }
+}
+
+priv fn svg_attr(tag: str, name: str) -> Option<str> {
+    let at = find_ascii_ci(tag, 0, " $name=")? + name.len() + 2
+    if at >= tag.len() || !tag.is_char_boundary(at + 1) { return .None }
+    let end = find_byte(tag, tag.byte(at), at + 1)?
+    .Some(tag[at + 1..end].clone())
+}
+
+priv fn svg_length(tag: str, name: str) -> Option<f64> {
+    let text: str = svg_attr(tag, name)?.trim().clone()
+    while text.ends_with("px") { text = text[..text.len() - 2].clone() }
+    let n = parse_float(text)?
+    if n > 0.0 { .Some(n) } else { .None }
+}
+
+priv fn rounded(x: f64) -> u32 {
+    let whole = std.f64.round(x)
+    if whole >= 4_294_967_295.0 { std.u32.MAX } else { whole.to_u32() }
+}
+
+test "titles and meta viewports" {
+    let html = "<html><HEAD><Title>  Hello &amp;\n world </title><meta name=\"canvas-viewport\" content=\"390x844\"></head></html>"
+    assert html_title(html) == .Some("Hello & world")
+    assert meta_viewport(html) == .Some([390, 844])
+    assert html_title("<p>no title</p>").is_none()
+    assert meta_viewport("<meta name=viewport content=width=device-width>").is_none()
+}
+
+test "image sizes" {
+    let png: Vec<u8> = [0x89, 0x50, 0x4e, 0x47, 13, 10, 0x1a, 10, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 3, 0, 0, 0, 2]
+    assert image_size(png) == .Some([3, 2])
+    let gif: Vec<u8> = [0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 10, 0, 5, 0]
+    assert image_size(gif) == .Some([10, 5])
+    let jpeg: Vec<u8> = [0xff, 0xd8, 0xff, 0xe0, 0, 4, 0, 0, 0xff, 0xc0, 0, 0x11, 8, 0, 9, 0, 7, 3]
+    assert image_size(jpeg) == .Some([7, 9])
+    assert image_size(std.bytes.of_str("<?xml version=\"1.0\"?><svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 640 480\"></svg>")) == .Some([640, 480])
+    assert image_size(std.bytes.of_str("<svg width=\"120px\" height=\"30\" xmlns=\"http://www.w3.org/2000/svg\"/>")) == .Some([120, 30])
+    assert image_size(std.bytes.of_str("nope")).is_none()
+}

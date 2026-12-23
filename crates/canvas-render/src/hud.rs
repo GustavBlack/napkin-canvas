@@ -383,31 +383,54 @@ pub(crate) fn draw_panel(canvas: &Canvas, theme: &Theme, r: SkRect, radius: f32)
     canvas.draw_rrect(rr, &stroke(c4(theme.hud_border), 1.0));
 }
 
-/// The logo mark, `size` px square, with its top left corner at `(x, y)`: an N and a full
-/// stop in red marker on a paper napkin. The app icon (`packaging/macos/icon.svg`) is the
-/// same drawing.
+/// The logo mark, `size` px square, with its top left corner at `(x, y)`: a paper napkin with
+/// one corner folded up and a single stroke of red marker on it. The app icon
+/// (`packaging/macos/icon.svg`) is the same drawing.
 pub(crate) fn draw_logo(canvas: &Canvas, theme: &Theme, x: f32, y: f32, size: f32) {
     let k = size / 18.0;
-    let paper = Color4f::new(0.953, 0.937, 0.902, 1.0);
+    let paper = Color4f::new(0.957, 0.941, 0.906, 1.0);
+    let underside = Color4f::new(1.0, 0.992, 0.969, 1.0);
     let marker = Color4f::new(0.933, 0.263, 0.149, 1.0);
-    let napkin = RRect::new_rect_xy(SkRect::from_xywh(x, y, size, size), 4.2 * k, 4.2 * k);
-    canvas.draw_rrect(napkin, &fill(paper));
+    let at = |px: f32, py: f32| (x + px * k, y + py * k);
+    // The napkin, with its bottom right corner gone: that corner is the fold.
+    let mut napkin = PathBuilder::new();
+    napkin
+        .move_to(at(4.06, 0.0))
+        .line_to(at(13.94, 0.0))
+        .quad_to(at(18.0, 0.0), at(18.0, 4.06))
+        .line_to(at(18.0, 11.53))
+        .line_to(at(11.53, 18.0))
+        .line_to(at(4.06, 18.0))
+        .quad_to(at(0.0, 18.0), at(0.0, 13.94))
+        .line_to(at(0.0, 4.06))
+        .quad_to(at(0.0, 0.0), at(4.06, 0.0))
+        .close();
+    let napkin = napkin.detach();
+    canvas.draw_path(&napkin, &fill(paper));
+    let edge = Color4f::new(0.0, 0.0, 0.0, 0.14);
     if !is_dark(theme) {
         // Paper on a pale toolbar needs an edge.
-        let edge = Color4f::new(0.0, 0.0, 0.0, 0.14);
-        canvas.draw_rrect(napkin, &stroke(edge, 1.0));
+        canvas.draw_path(&napkin, &stroke(edge, 1.0));
     }
-    let at = |px: f32, py: f32| (x + px * k, y + py * k);
-    let mut n = PathBuilder::new();
-    n.move_to(at(4.3, 13.3))
-        .line_to(at(4.3, 4.8))
-        .line_to(at(11.5, 13.3))
-        .line_to(at(11.5, 4.7));
-    let mut pen = stroke(marker, 2.0 * k);
+    let mut fold = PathBuilder::new();
+    fold.move_to(at(18.0, 11.53))
+        .line_to(at(11.53, 18.0))
+        .line_to(at(11.66, 14.2))
+        .quad_to(at(11.8, 11.8), at(14.24, 11.66))
+        .close();
+    let fold = fold.detach();
+    canvas.draw_path(&fold, &fill(underside));
+    canvas.draw_path(&fold, &stroke(edge, 0.5 * k.min(2.0)));
+    let mut mark = PathBuilder::new();
+    mark.move_to(at(2.57, 9.25))
+        .cubic_to(at(3.48, 4.21), at(5.55, 4.21), at(6.24, 7.88))
+        .cubic_to(at(6.70, 10.17), at(8.07, 10.17), at(8.53, 7.42))
+        .cubic_to(at(8.99, 4.66), at(10.59, 4.66), at(11.05, 7.65))
+        .cubic_to(at(11.40, 9.71), at(12.66, 9.94), at(14.04, 6.27));
+    let mut pen = stroke(marker, 1.7 * k);
     pen.set_stroke_cap(Cap::Round);
     pen.set_stroke_join(Join::Round);
-    canvas.draw_path(&n.detach(), &pen);
-    canvas.draw_circle(at(14.2, 13.2), 1.2 * k, &fill(marker));
+    canvas.draw_path(&mark.detach(), &pen);
 }
 
 /// A keyboard shortcut as macOS writes it (`⌘O`), or spelled out when the UI font has no

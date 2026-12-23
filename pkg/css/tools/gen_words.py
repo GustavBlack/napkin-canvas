@@ -121,7 +121,7 @@ grid-row-start grid-column-start grid-row-end grid-column-end table-layout
 background-color background-image background-position-x background-position-y background-size background-repeat background-origin background-clip background-attachment background-blend-mode
 mask-image mask-position-x mask-position-y mask-size mask-repeat mask-origin mask-clip mask-mode mask-composite
 box-shadow outline-width outline-style outline-color outline-offset opacity mix-blend-mode isolation
-filter backdrop-filter translate rotate scale transform transform-origin clip-path will-change contain
+filter backdrop-filter translate rotate scale transform transform-origin clip-path will-change contain content-visibility contain-intrinsic-width contain-intrinsic-height
 text-decoration-line text-decoration-style text-decoration-color text-decoration-thickness
 object-fit object-position content counter-reset counter-increment counter-set
 -webkit-box-orient -webkit-box-align -webkit-box-pack
@@ -137,7 +137,7 @@ all font font-variant margin padding border border-top border-right border-botto
 border-inline border-block border-inline-start border-inline-end border-inline-width border-inline-style border-inline-color border-block-width border-block-style border-block-color
 margin-inline margin-block padding-inline padding-block inset inset-inline inset-block
 overflow container flex flex-flow gap place-items place-content place-self grid grid-template grid-area grid-row grid-column
-background background-position mask mask-position list-style text-decoration outline white-space text-wrap -webkit-text-stroke marker border-image animation
+background background-position mask mask-position list-style text-decoration outline white-space text-wrap -webkit-text-stroke marker border-image animation contain-intrinsic-size
 """.split()
 
 # Other spellings of a longhand or shorthand.
@@ -151,6 +151,8 @@ ALIAS = dict(l.split() for l in """
 -webkit-animation-fill-mode animation-fill-mode
 -webkit-animation-play-state animation-play-state
 -webkit-animation-timing-function animation-timing-function
+contain-intrinsic-inline-size contain-intrinsic-width
+contain-intrinsic-block-size contain-intrinsic-height
 inline-size width
 block-size height
 min-inline-size min-width
@@ -232,7 +234,7 @@ line-clamp -webkit-line-clamp
 IGNORED = """
 align-tracks alignment-baseline animation-composition animation-range app-region backface-visibility -webkit-backface-visibility
 border-image-outset border-image-repeat border-image-slice border-image-source border-image-width break-after break-before break-inside buffered-rendering caret-color caret-shape clip color-interpolation color-rendering column-count column-fill column-rule column-rule-color column-rule-style column-rule-width column-span column-width columns
-contain-intrinsic-block-size contain-intrinsic-height contain-intrinsic-inline-size contain-intrinsic-size contain-intrinsic-width content-visibility corner-shape cursor empty-cells field-sizing font-palette font-size-adjust font-synthesis font-synthesis-weight font-synthesis-style font-synthesis-small-caps font-variant-emoji forced-color-adjust
+corner-shape cursor empty-cells field-sizing font-palette font-size-adjust font-synthesis font-synthesis-weight font-synthesis-style font-synthesis-small-caps font-variant-emoji forced-color-adjust
 hanging-punctuation hyphenate-character hyphenate-limit-chars hyphens image-orientation initial-letter interactivity interpolate-size line-break mask-border mask-type math-depth math-shift math-style object-view-box offset offset-anchor offset-distance offset-path offset-position offset-rotate orphans
 overflow-anchor overflow-clip-margin overscroll-behavior overscroll-behavior-x overscroll-behavior-y page page-break-after page-break-before page-break-inside perspective perspective-origin position-anchor position-area position-try print-color-adjust -webkit-print-color-adjust resize ruby-align ruby-position
 scroll-behavior scroll-margin scroll-margin-top scroll-margin-right scroll-margin-bottom scroll-margin-left scroll-padding scroll-padding-top scroll-padding-right scroll-padding-bottom scroll-padding-left scroll-snap-align scroll-snap-stop scroll-snap-type scroll-timeline scrollbar-color scrollbar-gutter scrollbar-width shape-image-threshold shape-margin shape-outside shape-rendering speak

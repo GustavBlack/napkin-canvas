@@ -48,7 +48,7 @@ You already run a coding agent (Claude Code, Codex, OpenCode, Cursor, T3 Code or
 
 A design tool such as Paper is built around a designer's hands, with agents as helpers. Napkin Canvas is the reverse: the agents are the hands and you are the eye. If you draw designs yourself, a design tool will suit you better.
 
-It is an early release. Today the app needs an Apple Silicon Mac and a Rust toolchain to build it; there is nothing to download yet. [Limits](#limits) lists what it cannot do.
+It is an early release. Today the app needs an Apple Silicon Mac, and you build it yourself; there is nothing to download yet. [Limits](#limits) lists what it cannot do.
 
 ## How you work with it
 
@@ -60,7 +60,7 @@ Several agents can share one board. Each has a named cursor, and a claim on a sl
 
 ## Fast, because agents make a lot
 
-Agents produce many artboards and look at their work after every change, so the canvas has to stay quick with a full board. Most agent canvases run on a browser engine (Paper Desktop is Electron, so Chromium), and every artboard is a live browser document. Napkin Canvas lays out the same HTML and CSS with [Blitz](https://github.com/DioxusLabs/blitz) (`stylo`, `taffy`, `parley`, `usvg`) and draws it with Skia on Metal. It is one 35 MB binary with no Chromium and no V8 in the process.
+Agents produce many artboards and look at their work after every change, so the canvas has to stay quick with a full board. Most agent canvases run on a browser engine (Paper Desktop is Electron, so Chromium), and every artboard is a live browser document. Napkin Canvas has an HTML and CSS engine of its own, written in [Blood](https://blood-lang.org), and draws with Skia on Metal. It is one 26 MB binary with no Chromium and no V8 in the process.
 
 | On the same slides | Napkin Canvas | Chromium |
 |---|---:|---:|
@@ -105,12 +105,16 @@ A frame costs the same with 200 slides on the board as with 20, and an agent tha
 
 ## Quickstart
 
-Requirements: macOS on Apple Silicon (the window uses Metal) and Rust **1.96+**. Every headless command (`serve`, `mcp`, `shot`, `pdf`, `inspect`, `patch`, `api`, `bench`) also runs on Linux.
+Requirements: macOS on Apple Silicon (the window uses Metal), the Xcode command line tools, and [Blood](https://blood-lang.org) **0.0.19**. Every headless command (`serve`, `mcp`, `shot`, `pdf`, `inspect`, `patch`, `api`, `bench`) also runs on Linux.
 
 ```bash
-# Build once (the first build fetches Skia and takes a few minutes).
-cargo build --release
-export PATH="$PWD/target/release:$PATH"        # or: cargo install --path crates/canvas-cli
+# Get Blood, once.
+curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+sh install.sh --version 0.0.19
+
+# Build (about a minute; the first build also downloads Skia, 20 MB).
+scripts/build.sh
+export PATH="$PWD/target/release:$PATH"
 
 # Open the example deck on the canvas (it embeds the agent server at http://127.0.0.1:4318).
 napkin open examples/demo-deck
@@ -348,7 +352,7 @@ Do step 4 after every visual change, before you say you are done. Step 3 returns
 - **Long answers are cut, and say so.** `artboard_inspect` on a whole artboard returns the first 40 elements without their computed styles (ask with a `selector`, or `styles: true`, to get them), and `fonts_list` the first 60 families (the board's own first). When an answer is cut it has `truncated: true`, the `total`, and a `hint`. Pass `selector`, `query` or `limit` to get what you need, or `artboard_tree` for the outline of a page. `artboard_shot` with `scale: 0.5` is enough for a first look at a whole slide.
 - **No JavaScript runs.** A chart has to be inline SVG or an image you generate first.
 - **Nothing is fetched from the web during render.** A Google Fonts `<link>` or a remote image shows up in `netFailures` and does not draw. Use `font_install` for fonts and save images next to the file.
-- **It is not Chrome.** Flexbox, grid, custom properties, gradients, shadows, masks, filters and 2D transforms work. 3D transforms, `position: sticky`, subgrid, CSS counters and CSS rules that style SVG content do not. Look at the screenshot and do not assume.
+- **It is not Chrome.** Everything common in a design works, 3D transforms, `position: sticky`, subgrid, counters and CSS on SVG included, but the engine is young: [Limits](#limits) says what it lacks. Look at the screenshot and do not assume.
 - **One file per save, then look.** Write an artboard, check that its card is there, look at it, then start the next. If a card is not there a few seconds after the save, do not save again: read `board_get` and report what you see.
 - **Use one name.** Pass the same `agent` name on every call. It labels your cursor and your claims, and it is how the person tags you (`@Codex`, `@Opencode`). Over MCP you get a name without asking: the bridge takes it from your client. `@agent` means any agent: the first to pick the note up holds it.
 - **Claim before you edit a shared board, release after.** A claim held by someone else fails and names the holder. Never edit a file another agent has claimed.
@@ -534,27 +538,26 @@ docker compose up -d --build
 ## Limits
 
 - **No JavaScript.** Artboards are rendered, never executed. Charts and anything else a script would draw have to be inline SVG or an image.
-- **It is not a browser.** Layout and paint come from [Blitz](https://blitz.is/status/css), which is still in beta. Flexbox, grid, custom properties, gradients, shadows, masks, filters and 2D transforms work. 3D transforms, `position: sticky`, subgrid, CSS counters and CSS styling of SVG do not yet. If a design has to match Chrome pixel for pixel, check it in Chrome.
+- **It is not a browser.** The engine is our own and young. It is judged against Chrome with the reference tests of [Web Platform Tests](https://web-platform-tests.org): of the 18,184 static tests for CSS, SVG and HTML rendering that Chrome passes, it passes 13,412 (74%). What designs are made of is in there: flexbox, grid with subgrid, tables, floats, `position: sticky`, container queries, custom properties, gradients, shadows, masks, filters, blending, 2D and 3D transforms, counters and CSS on SVG. Vertical writing, multi-column layout and ruby are not there yet. If a design has to match Chrome pixel for pixel, check it in Chrome.
 - **The native app is macOS on Apple Silicon only.** Linux and Windows get the headless commands and the Web UI.
-- **No installer yet.** You build it from source with Rust, and it assumes you already run a coding agent.
+- **No installer yet.** You build it from source, and it assumes you already run a coding agent.
 - **Version 0.1.** The HTTP API, the MCP tool names and `board.json` can still change.
 
 ---
 
 ## Architecture
 
-| Crate | Responsibility |
-|---|---|
-| [`canvas-model`](crates/canvas-model) | Pure-Rust board model with no GUI dependencies: cards, edges, areas, element pins, presence, claims, mentions. Atomic `board.json` store, auto-placement, card codes (`1A`, `1B`), camera math, lane-routed wires, undo history. |
-| [`canvas-html`](crates/canvas-html) | Lossless source-mapped HTML. `SourceMap` maps every element, text run and `style` attribute to exact UTF-8 byte spans and lines. `ArtboardDoc` wraps a Blitz document with a synchronous `file://` loader. Also native hit-testing and inspection, surgical patch mutators with atomic writes, and the inline text editor. |
-| [`canvas-render`](crates/canvas-render) | Skia painting: the per-artboard `SkPicture` and mip-raster cache, the full infinite-canvas scene (grid, cards, wires, edit overlays, agent cursors and claims, minimap, HUD), PNG screenshots and vector-text PDF export. |
-| [`canvas-watch`](crates/canvas-watch) | Debounced `notify` watcher with self-write suppression, natural-order artboard discovery, viewport hints and invalidation of shared CSS and asset dependencies. |
-| [`canvas-server`](crates/canvas-server) | Local Axum HTTP + SSE server. A dedicated document worker keeps artboards hot. Also the presence hub, claims, mentions, sequenced event ring with long-polls, and workspace mirroring. |
-| [`canvas-mcp`](crates/canvas-mcp) | Small stdio MCP server (JSON-RPC 2.0): strict JSON Schemas, PNG image content, progress keepalives for long-polls. |
-| [`canvas-app`](crates/canvas-app) | The native macOS app: `winit` + Metal + Skia Ganesh at 120 fps, trackpad gestures, Artboard Edit mode, and an embedded server and watcher. |
-| [`canvas-cli`](crates/canvas-cli) | The `napkin` binary. |
+Everything is written in Blood, in `pkg/`, except two thin wrappers: `sk` over Skia and HarfBuzz, and `mac` over AppKit and Metal.
 
-How a frame is drawn: each artboard is laid out once by Blitz (stylo → taffy → parley) and recorded into a resolution-independent `SkPicture` in CSS pixels. When zoomed out, mipmapped rasters of that picture are blitted instead. A frame is a camera transform plus picture and image draws, so its cost depends on the number of visible cards, not on DOM size. A file change re-records only the artboards that depend on it. See [ARCHITECTURE.md](ARCHITECTURE.md) for the design principles and ownership rules.
+| Packages | Responsibility |
+|---|---|
+| [`model`](pkg/model), [`src`](pkg/src) | The board as data (cards, edges, areas, claims, mentions, card codes, wires, undo, the atomic `board.json`), and one HTML file as bytes (every element and text run mapped to its exact span, the surgical patches, the inline text editor). |
+| [`dom`](pkg/dom), [`css`](pkg/css), [`txt`](pkg/txt), [`layout`](pkg/layout), [`vg`](pkg/vg), [`paint`](pkg/paint), [`doc`](pkg/doc) | The engine: HTML5 parser, cascade, text shaping and line breaking, boxes, SVG, drawing. `doc` puts them together for one artboard and answers inspect and hit tests. |
+| [`render`](pkg/render), [`pdf`](pkg/pdf) | The picture and texture caches, PNG and PDF export, and the interface: board, tool bars, panels, home screen. |
+| [`watcher`](pkg/watcher), [`web`](pkg/web), [`server`](pkg/server), [`mcp`](pkg/mcp) | The file watcher, HTTP and SSE, every operation agents call, and the stdio MCP bridge. |
+| [`app`](pkg/app), [`napkin`](pkg/napkin) | The native macOS app, and the `napkin` binary with its commands. |
+
+How a frame is drawn: each artboard is laid out once and recorded into a resolution-independent `SkPicture` in CSS pixels. When zoomed out, mipmapped rasters of that picture are blitted instead. A frame is a camera transform plus picture and image draws, so its cost depends on the number of visible cards, not on DOM size. A file change re-records only the artboards that depend on it. See [ARCHITECTURE.md](ARCHITECTURE.md) for the design principles and ownership rules.
 
 ---
 
@@ -563,14 +566,14 @@ How a frame is drawn: each artboard is laid out once by Blitz (stylo → taffy �
 `napkin bench` measures the engine in-process on a real deck. It tiles the deck's slides in memory to simulate a 20- or 50-slide deck:
 
 ```bash
-cargo build --release
+scripts/build.sh
 ./target/release/napkin bench                                  # examples/demo-deck tiled to 20 slides
 ./target/release/napkin bench --deck path/to/deck --slides 50 --json
 ```
 
 | # | Metric | How it is measured |
 |---|---|---|
-| 1 | Cold load per slide | parse + stylo + taffy + parley, mean / p50 / p95; the first slide (font database and style-system setup) is reported separately |
+| 1 | Cold load per slide | parse, styles, layout and text, mean / p50 / p95; the first slide (which also reads the fonts) is reported separately |
 | 2 | Display-list compile | `SkPicture` recording per slide |
 | 3 | Hot reload | surgical text patch → re-parse + re-layout → new `SkPicture` (watcher debounce excluded) |
 | 4 | Pan/zoom frame time | `draw_canvas_scene` on an offscreen Apple Silicon Metal GPU surface (1440×900, per-frame `flush_submit_and_sync_cpu`) |
@@ -592,7 +595,7 @@ Measured on an Apple M2 Pro (32 GB, macOS 26.5.1), release build (one `35 MB` bi
 | Single-slide hot reload (median) | **1.42 ms** | 17.6 ms | **12.4× faster** |
 | 20-slide vector PDF (process median) | **334 ms** | 4,283 ms | **12.8× faster** |
 | 20-slide vector PDF size | **973 KB** | 6,200 KB | **6.4× smaller** |
-| Cold load / slide (parse+stylo+taffy+parley p50) | **1.16 ms** | — | — |
+| Cold load / slide (p50) | **1.16 ms** | — | — |
 | Native DOM hit-test (p50) | **19.0 µs** | — | — |
 | Peak memory — 20 slides | **106 MB** | 742 MB | **7.0× less RAM** |
 | Peak memory — 50 slides | **158 MB** | 795 MB | **5.0× less RAM** |
@@ -603,14 +606,14 @@ Two things to know before quoting these. Chromium's pan/zoom figure is the time 
 
 Photographs are the exception. A decoded image is held at full resolution for as long as a slide uses it, once per process however many slides share it, so a deck of 4K photos costs what its unique photos decode to: 23 such slides hold about 1.7 GB in the app.
 
-Run benchmarks only on release builds: a debug `napkin bench` prints a warning, and its numbers are not representative.
+Run benchmarks only on release builds: the numbers of a development build are not representative.
 
 ### Napkin Canvas vs Chromium
 
 [`scripts/bench_vs_chromium.py`](scripts/bench_vs_chromium.py) runs both engines on the same generated slide decks. It compares a cold `napkin shot` with a Chromium launch → screenshot, `napkin pdf` with Chromium `page.pdf`, and `napkin bench` with live Chromium iframes for warm PNG, hot reload, pan/zoom and memory. It needs Node or Bun, and Playwright in `./node_modules`. Chromium is the engine inside Electron canvases such as Paper Desktop. The script measures that engine, not Paper itself, and it prints its own caveats with the results; read them before quoting a number.
 
 ```bash
-cargo build --release -p canvas-cli
+scripts/build.sh
 npm install playwright && npx playwright install chromium
 python3 scripts/bench_vs_chromium.py --json /tmp/bench_vs_chromium.json
 ```
@@ -620,21 +623,22 @@ python3 scripts/bench_vs_chromium.py --json /tmp/bench_vs_chromium.json
 ## Development
 
 ```bash
-export PATH="$HOME/.cargo/bin:$PATH"
-cargo fmt --check && cargo check --workspace && cargo test --workspace
+export PATH="$HOME/.blood/bin:$PATH"
+blood check && scripts/test.sh        # scripts/test.sh NAME runs one package
 ```
 
-- Keep crate boundaries strict: `canvas-model` must stay free of GUI, Skia and Blitz dependencies.
-- Never weaken lossless write-back. Editing text or an inline style must not reformat unrelated HTML. The `canvas-html` tests and `napkin patch` enforce one-line diffs.
+- Keep package boundaries strict: `model` must stay free of drawing, engine and foreign code.
+- Never weaken lossless write-back. Editing text or an inline style must not reformat unrelated HTML. The `src` tests and `napkin patch` enforce one-line diffs.
+- After a change to the engine, `tools/wpt.py` runs the reference tests of Web Platform Tests, and `tools/chrome_ref.py` draws one file in Chrome for comparison.
 - Headless smoke tests:
 
   ```bash
-  cargo run -p canvas-cli -- shot examples/demo-deck/01-cover.html -o /tmp/cover.png
-  cargo run -p canvas-cli -- pdf examples/demo-deck -o /tmp/demo-deck.pdf
-  cargo run -p canvas-cli -- inspect examples/demo-deck/02-overview.html
+  target/release/napkin shot examples/demo-deck/01-cover.html -o /tmp/cover.png
+  target/release/napkin pdf examples/demo-deck -o /tmp/demo-deck.pdf
+  target/release/napkin inspect examples/demo-deck/02-overview.html
   ```
 
-Logs go to stderr. Set `NAPKIN_LOG` (or `RUST_LOG`) to raise the level, for example `NAPKIN_LOG=debug napkin serve .`.
+Logs go to stderr. Set `NAPKIN_LOG` to raise the level, for example `NAPKIN_LOG=debug napkin serve .`.
 
 ## Contributing
 
@@ -642,4 +646,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Report security problems privately, as d
 
 ## License
 
-[MIT](LICENSE). Dependencies keep their own licences; the CSS engine (Stylo) is MPL-2.0 and Skia is BSD-3-Clause.
+[MIT](LICENSE). Dependencies keep their own licences; Skia is BSD-3-Clause and HarfBuzz has the Old MIT licence.

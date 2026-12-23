@@ -5,7 +5,7 @@ description: Optional native macOS infinite HTML/CSS/SVG canvas with fast screen
 
 # Napkin Canvas
 
-`napkin-canvas` renders plain `.html`, `.css`, and `.svg` files as live artboards on a native GPU-accelerated infinite canvas (pure Rust + Skia + Blitz — no Electron, Chromium, or JS runtime).
+`napkin-canvas` renders plain `.html`, `.css`, and `.svg` files as live artboards on a native GPU-accelerated infinite canvas (its own HTML and CSS engine on Skia: no Electron, Chromium, or JS runtime).
 
 Use it for **any** visual artifact: UI screens, landing pages, slides and decks, posters, social cards, architecture diagrams, brand sheets, side-by-side design explorations, or print-ready vector PDFs.
 
@@ -73,7 +73,7 @@ Always inspect what actually rendered rather than guessing from HTML alone.
 ## Typography
 
 - `fonts_list` — lists locally installed system fonts and cached font families with their available weights and styles.
-- `font_install` — downloads and caches any Google Font (including Cyrillic and multi-script subsets) locally into `.canvas-data/fonts/` and returns a ready-to-paste `<link>` tag so fonts render offline in Blitz and embed cleanly in vector PDF export.
+- `font_install` — downloads and caches any Google Font (including Cyrillic and multi-script subsets) locally into `.canvas-data/fonts/` and returns a ready-to-paste `<link>` tag so fonts render offline and embed cleanly in vector PDF export.
 
 ---
 
@@ -131,9 +131,9 @@ napkin api OP --fields                                   # What OP's JSON body t
 
 ---
 
-## Blitz Rendering Notes
+## Rendering Notes
 
-Artboards render through Blitz (`stylo` CSS, `taffy` layout, `parley` text, `usvg` SVG, Skia painting):
+Artboards render in Napkin Canvas's own HTML, CSS and SVG engine, which aims at what Chrome draws:
 
 - **No JavaScript runs.** Render static HTML/CSS/SVG. If you need data-driven charts, diagrams, or procedural graphics, generate the SVG/HTML/PNG with Python, Node, or another tool and include it locally.
 - **`http(s)://` URLs are blocked during render.** Keep CSS, images, and fonts local (download assets to disk, inline SVGs, or use `font_install`). Blocked URLs appear in `artboard_inspect` → `netFailures`.

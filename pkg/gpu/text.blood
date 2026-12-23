@@ -19,6 +19,8 @@ struct Style {
     m: [u32; 4]
     flags: u32
     gray: u32
+    /// Width and miter of the pen, and how it is.
+    pen: [u32; 3]
 }
 @derive(Copy)
 struct Cut {
@@ -58,15 +60,29 @@ fn gray_of(c: gfx.Color) -> u32 {
     let k = (unit(s) * 255.0).round().to_u32() >> 5
     (k << 5) | (k << 2) | (k >> 1)
 }
+/// The colour that stands for all of a paint, as Skia has it: the mean of a gradient, middle gray for an image.
+priv fn light_of(p: gfx.Paint) -> gfx.Color {
+    match p.shader {
+        .None => p.color
+        .Gradient(b) => {
+            let c = gfx.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+            let n = std.num.max(b.view().stops.colors.len(), 1).to_f32()
+            for q in b.view().stops.colors { c = gfx.Color { r: c.r + q.r / n, g: c.g + q.g / n, b: c.b + q.b / n, a: 1.0 } }
+            c
+        }
+        _ => gfx.rgb(0x7f807f)
+    }
+}
 priv fn to_linear(v0: f32) -> f32 {
     let v = unit(v0)
     if v <= 0.04045 { v / 12.92 } else { std.f32.pow((v + 0.055) / 1.055, 2.4) }
 }
-priv fn style_of(f: gfx.Font, m: gfx.Matrix, gray: u32) -> Style {
+priv fn style_of(f: gfx.Font, m: gfx.Matrix, p: gfx.Paint, gray: u32) -> Style {
     let flags = f.edging | (f.hinting << 2) | (f.subpixel << 4) | (f.linear << 5) | (f.embolden << 6) | (f.baseline_snap << 7) | (f.no_curve << 8)
     Style {
         face: f.face.id, size: f.size.to_bits(), scale_x: f.scale_x.to_bits(), skew_x: f.skew_x.to_bits(),
         m: [m.sx.to_bits(), m.ky.to_bits(), m.kx.to_bits(), m.sy.to_bits()], flags: flags.to_u32(), gray,
+        pen: if p.style == gfx.FILL { [0, 0, 0] } else { [p.width.to_bits(), p.miter.to_bits(), (p.style | (p.cap << 2) | (p.join << 4)).to_u32()] },
     }
 }
 
@@ -79,13 +95,24 @@ fn Gpu.text(mut g: Gpu, r: gfx.RunOp, ids: [u16], at: [gfx.Point], p: gfx.Paint,
     // Too small to be anything
     if em < 0.05 { return true }
     if !is_plain(p) { return false }
-    if em > MOST_EM || p.style != gfx.FILL || !(p.shader is .None) || p.aa == 0 { return g.outlines(r, ids, at, p, now) }
+    let dashed = p.dash_on > 0.0 || !p.dash.is_none()
+    if em > MOST_EM || p.aa == 0 || (p.style != gfx.FILL && (dashed || !(p.width > 0.0))) { return g.outlines(r, ids, at, p, now) }
     let color = premultiplied(p.color)
     if color[3] <= 0.0 { return true }
+    let inked = !(p.shader is .None)
+    let ink = Ink { kind: BY_COLOR, color }
+    if inked {
+        // Letters are read as masks then, and there is one page of masks at a time
+        if g.l.clip_pages[now.clip.to_u64()] != NO_PAGE { return g.outlines(r, ids, at, p, now) }
+        let .Some(k) = g.ink(p, m) else { return false }
+        ink = k
+    }
     let packed: u32 = 0
     for i in 0..4 { packed |= (color[i] * 255.0 + 0.5).to_u32() << (i * 8).to_u32() }
-    let gray = gray_of(p.color)
-    let style = style_of(r.font, m, gray)
+    let gray = gray_of(light_of(p))
+    let style = style_of(r.font, m, p, gray)
+    let v = gray.to_f32() / 255.0
+    let pen = gfx.Paint { color: gfx.Color { r: v, g: v, b: v, a: 1.0 }, style: p.style, width: p.width, miter: p.miter, cap: p.cap, join: p.join, ..gfx.Paint.fill(gfx.BLACK) }
     let number: u32 = 0
     if g.letters.styles.get_view(style) is .Some(n) { number = n.to_owned() } else {
         if g.letters.styles.len() >= MOST_STYLES { g.letters.styles.clear() }
@@ -110,7 +137,7 @@ fn Gpu.text(mut g: Gpu, r: gfx.RunOp, ids: [u16], at: [gfx.Point], p: gfx.Paint,
         let key = number.to_u64() << 20 | ids[i].to_u64() << 4 | (part.0 << 2 | part.1).to_u64()
         let cut = Cut { page: NOWHERE, from: 0, size: 0, left: 0, top: 0 }
         if g.letters.cuts.get_view(key) is .Some(c) { cut = c.to_owned() } else {
-            cut = g.cut(Cpu.glyph(r.font, ids[i], [m.sx, m.ky, m.kx, m.sy], part, gray))
+            cut = g.cut(Cpu.glyph(r.font, ids[i], [m.sx, m.ky, m.kx, m.sy], part, pen))
             if g.l.lost { return true }
             g.letters.cuts.insert(key, cut)
         }
@@ -125,6 +152,12 @@ fn Gpu.text(mut g: Gpu, r: gfx.RunOp, ids: [u16], at: [gfx.Point], p: gfx.Paint,
         let .Some(k) = g.letters.page(cut.page) else { continue }
         let (raw, colored) = (g.letters.pages[k].raw, g.letters.pages[k].colored)
         g.letters.pages[k].used = g.tick
+        if inked && !colored {
+            let to = gfx.IRect { l: left.to_i32(), t: top.to_i32(), r: (left + w).to_i32(), b: (top + h).to_i32() }
+            let shift = [(cut.from & 65535).to_f32() - left, (cut.from >> 16).to_f32() - top]
+            g.put_mask(Filled { r: to, page: LETTERS | cut.page, shift, kind: MASKED }, ink, now)
+            continue
+        }
         g.l.glyphs.push(Glyph { at: [left, top], size: cut.size, from: cut.from, color: packed, clip: now.clip, kind: if colored { 1 } else { 0 } })
         let n = g.l.glyphs.len() - 1
         g.l.took(GLYPHS, n, if colored { 0 } else { raw }, if colored { raw } else { 0 }, now.clip, NO_PAGE)
@@ -132,6 +165,8 @@ fn Gpu.text(mut g: Gpu, r: gfx.RunOp, ids: [u16], at: [gfx.Point], p: gfx.Paint,
     // A run with letters that no page takes is all paths
     !large
 }
+/// The texture of a page.
+fn Letters.texture(l: Letters, id: u32) -> u64 { if l.page(id) is .Some(k) { l.pages[k].raw } else { 0 } }
 priv fn Letters.page(l: Letters, id: u32) -> Option<u64> {
     for k in 0..l.pages.len() { if l.pages[k].id == id { return .Some(k) } }
     .None
@@ -166,8 +201,8 @@ priv fn Gpu.cut(mut g: Gpu, s: Strike) -> Cut needs { Metal } {
         return none
     }
     let id = g.letters.next_page
-    // The two highest numbers mean something else
-    g.letters.next_page = if id > 4000000000 { 0 } else { id + 1 }
+    // Higher numbers mean something else
+    g.letters.next_page = if id > 2000000000 { 0 } else { id + 1 }
     g.letters.pages.push(GlyphPage { id, raw, colored: s.colored, room: Shelves { w: GLYPH_SIDE, h: GLYPH_SIDE }, used: g.tick })
     let k = g.letters.pages.len() - 1
     let .Some(at) = g.letters.pages[k].room.place(w, h) else { return none }

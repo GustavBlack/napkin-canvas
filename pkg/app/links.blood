@@ -1,0 +1,62 @@
+/// What an open board shares with the tasks that work for it.
+namespace app
+
+/// How long to wait for an event before waiting again.
+priv const HOUR_MS: u64 = 3_600_000
+
+/// Counted handles, one set for the board view and one for whoever runs the tasks.
+pub struct Links {
+    pub saver: std.sync.Shared<Saver>
+    /// Paints artboard textures away from the thread that draws.
+    pub pool: std.sync.Shared<render.RasterPool>
+    /// What the server had to say, for the main thread.
+    pub heard: std.sync.Shared<std.sync.Channel<model.BoardEvent>>
+}
+
+pub fn Links.new() -> Links {
+    Links {
+        saver: std.sync.Shared.new(Saver.new()), pool: std.sync.Shared.new(render.RasterPool.new()),
+        heard: std.sync.Shared.new(std.sync.Channel.unbounded<model.BoardEvent>()),
+    }
+}
+
+pub fn Links.share(l: Links) -> Links { Links { saver: l.saver.share(), pool: l.pool.share(), heard: l.heard.share() } }
+
+pub fn Links.release(move l: Links) needs { sk.Lib } {
+    let Links { saver, pool, heard } = move l
+    std.sync.Shared.release_with(move saver, { move s => s.release() })
+    std.sync.Shared.release_with(move pool, { move p => p.release() })
+    std.sync.Shared.release_with(move heard, { move c => std.sync.Channel.release(move c) })
+}
+
+priv fn save_edits(l: Links, state: server.AppState, project: str, workspace: str, home: str)
+    needs { mac.Waker, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+{
+    std.sync.Shared.with(l.saver, { s => s.run(state, project, workspace, home, || mac.wake()) })
+}
+
+priv fn paint_artboards(l: Links) needs { mac.Waker, sk.Lib } { std.sync.Shared.with(l.pool, { p => p.work(|| mac.wake()) }) }
+
+/// Passes on the project's live events until one is heard after `heard` is closed. Missed events are
+/// made up for with the board and the agents as they are now.
+priv fn hear_events(l: Links, state: server.AppState, project: str, events: server.Subscription)
+    needs { mac.Waker, std.sys.Clock, std.sys.Fs }
+{
+    loop {
+        let news: Vec<model.BoardEvent> = []
+        match events.next(HOUR_MS) {
+            .Event(e) => news.push(e.event.clone())
+            .Lagged => {
+                if (try state.store.get(project)) is .Ok(board) { news.push(.Board { project: project.clone(), areas: model.areas(board), board }) }
+                let hub = state.collab.hub(project)
+                news.push(hub.presence_event())
+                hub.release()
+            }
+            .Quiet => continue
+        }
+        for event in news {
+            if std.sync.Shared.with(l.heard, { c => c.send(event.clone()).is_err() }) { return }
+        }
+        mac.wake()
+    }
+}

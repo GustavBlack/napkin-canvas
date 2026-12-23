@@ -4,9 +4,9 @@
 
 Your agents write slides, landing pages, screens and brand boards as plain HTML files. Napkin Canvas lays every one of them out on one board, repaints each the moment its file is saved, and gives you the tools to steer the work: point at an element and tag an agent, fix a word or nudge a box yourself, scribble a note next to a slide.
 
-![Napkin Canvas in 55 seconds: the home screen, connecting an agent, a new board, the agent's files landing, a pinned note, an edit by hand, a PDF, and four speed comparisons](docs/demo.gif)
+https://github.com/user-attachments/assets/ee520c3b-8c3b-4321-8a9a-51d27f8f57fb
 
-<sub>[Watch it with sound](docs/napkin-canvas.mp4) (55 s). The window in the film is one recording of the app with Claude Opus 5.6 as the agent: it joins a new board and writes the six files in [`examples/tideline`](examples/tideline) (shown at about 4× speed), then answers a note pinned to a headline (its 3.5 s wait is shown at 1.5×). The four comparisons are from [Benchmarks](#benchmarks): they are measured against Chromium, the engine Paper Desktop runs on, not against Paper itself.</sub>
+<sub>55 s, 1080p, with sound ([the file](docs/napkin-canvas.mp4)). The window in the film is one recording of the app with Claude Opus 5.6 as the agent: it joins a new board and writes the six files in [`examples/tideline`](examples/tideline) (shown at about 4× speed), then answers a note pinned to a headline (its 3.5 s wait is shown at 1.5×). The four comparisons are from [Benchmarks](#benchmarks): they are measured against Chromium, the engine Paper Desktop runs on, not against Paper itself.</sub>
 
 ## Samples
 

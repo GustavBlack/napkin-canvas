@@ -1,0 +1,212 @@
+/// The substitution lookups.
+namespace ot
+
+@overflow(wrap)
+priv fn renew(mut e: Eng, g: u32, guess: u16, ligature: bool, component: bool) {
+    let i = e.b.cur()
+    e.b.digest.add(g)
+    let p = i.props | SUBSTITUTED
+    if ligature { p = (p | LIGATED) & ~MULTIPLIED }
+    if component { p |= MULTIPLIED }
+    if e.classes {
+        p = (p & PRESERVED) | (if g.to_u64() < e.props.len() { e.props[g.to_u64()] } else { 0 })
+    } else if guess != 0 {
+        p = (p & PRESERVED) | guess
+    }
+    e.b.info[e.b.idx].props = p
+}
+
+@overflow(wrap)
+priv fn apply_single(x: Cx, mut e: Eng, s: Sub) -> bool {
+    let g = e.b.cur().id
+    let i = covered(x.t, s.cov, g)
+    if i == NONE { return false }
+    if (s.kind & 15) == 1 {
+        g = (g + r16(x.t, s.at + 4)) & 0xffff
+    } else {
+        if i >= r16(x.t, s.at + 4) { return false }
+        g = r16(x.t, s.at + 6 + i.to_u64() * 2)
+    }
+    renew(mut e, g, 0, false, false)
+    e.b.replace_glyph(g)
+    true
+}
+
+@overflow(wrap)
+priv fn apply_multiple(x: Cx, mut e: Eng, s: Sub) -> bool {
+    let i = covered(x.t, s.cov, e.b.cur().id)
+    if i == NONE { return false }
+    let q = if i < r16(x.t, s.at + 4) { o16(x.t, s.at, s.at + 6 + i.to_u64() * 2) } else { NIL }
+    let n = r16l(x.t, q)
+    if n == 1 {
+        let g = r16(x.t, q + 2)
+        renew(mut e, g, 0, false, false)
+        e.b.replace_glyph(g)
+        return true
+    }
+    if n == 0 { e.b.delete_glyph(); return true }
+    let cur = e.b.cur()
+    let guess: u16 = if (cur.props & LIGATURE) != 0 { BASE_GLYPH } else { 0 }
+    let id = lig_id(cur)
+    for k in 0..n {
+        if !e.b.ok { break }
+        if id == 0 { e.b.info[e.b.idx].lig = mark_lig(0, k.to_u32()) }
+        let g = r16(x.t, q + 2 + k * 2)
+        renew(mut e, g, guess, false, true)
+        e.b.output_glyph(g)
+    }
+    e.b.idx += 1
+    true
+}
+
+@overflow(wrap)
+priv fn apply_alternate(x: Cx, mut e: Eng, s: Sub) -> bool {
+    let cur = e.b.cur()
+    let i = covered(x.t, s.cov, cur.id)
+    if i == NONE || i >= r16(x.t, s.at + 4) { return false }
+    let q = o16(x.t, s.at, s.at + 6 + i.to_u64() * 2)
+    let n = r16(x.t, q)
+    if n == 0 { return false }
+    let alt = (e.lookup_mask & cur.mask) >> e.lookup_mask.trailing_zeros()
+    if alt == 255 && e.random {
+        e.b.unsafe_to_break(0, e.b.len)
+        e.b.random = e.b.random * 48271 % 2147483647
+        alt = (e.b.random % n.to_u64()).to_u32() + 1
+    }
+    if alt > n || alt == 0 { return false }
+    let g = r16(x.t, q + alt.to_u64() * 2)
+    renew(mut e, g, 0, false, false)
+    e.b.replace_glyph(g)
+    true
+}
+
+fn Buffer.new_lig_id(mut b: Buffer) -> u8 {
+    b.serial = b.serial.wrapping_add(1)
+    if (b.serial & 7) == 0 { b.serial = b.serial.wrapping_add(1) }
+    b.serial & 7
+}
+
+@overflow(wrap)
+priv fn ligate(mut e: Eng, n: u64, end: u64, g: u32, comps: u32) {
+    let lv = e.level
+    e.b.merge_clusters(e.b.idx, end)
+    let first = e.b.info[e.at[lv].to_u64()]
+    let base_lig = (first.props & BASE_GLYPH) != 0
+    let mark_lig_kind = is_mark(first)
+    for i in 1..n {
+        if !is_mark(e.b.info[e.at[lv + i].to_u64()]) { base_lig = false; mark_lig_kind = false; break }
+    }
+    let real = !base_lig && !mark_lig_kind
+    let id = if real { e.b.new_lig_id() } else { 0u8 }
+    let cur = e.b.cur()
+    let last_id = lig_id(cur)
+    let last_n = lig_comps(cur)
+    let so_far = last_n
+    if real {
+        cur.lig = (id << 5) | 0x10 | (comps & 15).to_u8()
+        if general(cur) == GC_MN { cur.uni = set_general(cur.uni, GC_LO) }
+        e.b.info[e.b.idx] = cur
+    }
+    renew(mut e, g, if real { LIGATURE } else { 0 }, true, false)
+    e.b.replace_glyph(g)
+    for i in 1..n {
+        let place = e.at[lv + i].to_u64()
+        while e.b.idx < place && e.b.ok {
+            if real {
+                let c = lig_comp(e.b.cur()).to_u32()
+                if c == 0 { c = last_n }
+                e.b.info[e.b.idx].lig = mark_lig(id, so_far - last_n + std.num.min(c, last_n))
+            }
+            e.b.next()
+        }
+        if e.b.idx >= e.b.len { return }
+        let c = e.b.cur()
+        last_id = lig_id(c)
+        last_n = lig_comps_in_ligation(c)
+        so_far += last_n
+        e.b.idx += 1
+    }
+    if !mark_lig_kind && last_id != 0 {
+        let i = e.b.idx
+        while i < e.b.len {
+            let c = e.b.info[i]
+            if lig_id(c) != last_id { break }
+            let k = lig_comp(c).to_u32()
+            if k == 0 { break }
+            e.b.info[i].lig = mark_lig(id, so_far - last_n + std.num.min(k, last_n))
+            i += 1
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn apply_ligature(x: Cx, mut e: Eng, l: u64) -> bool {
+    let n = r16l(x.t, l + 2)
+    if n == 0 { return false }
+    let g = r16(x.t, l)
+    if n == 1 {
+        renew(mut e, g, 0, false, false)
+        e.b.replace_glyph(g)
+        return true
+    }
+    if n > MAX_CONTEXT { return false }
+    let end: u64 = 0
+    let comps: u32 = 0
+    if !match_input(x, mut e, n, l + 4, M_GLYPH, 0, mut end, mut comps) {
+        e.b.unsafe_to_concat(e.b.idx, end)
+        return false
+    }
+    ligate(mut e, n, end, g, comps)
+    true
+}
+
+@overflow(wrap)
+priv fn apply_ligatures(x: Cx, mut e: Eng, s: Sub) -> bool {
+    let k = covered(x.t, s.cov, e.b.cur().id)
+    if k == NONE || k >= r16(x.t, s.at + 4) { return false }
+    let set = o16(x.t, s.at, s.at + 6 + k.to_u64() * 2)
+    let n = r16l(x.t, set)
+    let second = NONE
+    let stop: u64 = 0
+    if n > 1 {
+        let it = e.iter(true, e.b.idx, M_ANY, 0, NIL)
+        if it.next(x, e) {
+            let a = e.b.info[it.idx]
+            if may_skip(x, e.mark_cov, it, a) == SKIP_NO { second = a.id; stop = it.idx + 1 }
+        }
+    }
+    let concat = false
+    for i in 0..n {
+        let l = o16(x.t, set, set + 2 + i * 2)
+        if l >= x.t.len() { continue }
+        if second != NONE && r16(x.t, l + 2) > 1 && r16(x.t, l + 4) != second { concat = true; continue }
+        if apply_ligature(x, mut e, l) {
+            if concat { e.b.unsafe_to_concat(e.b.idx, stop) }
+            return true
+        }
+    }
+    if concat { e.b.unsafe_to_concat(e.b.idx, stop) }
+    false
+}
+
+@overflow(wrap)
+priv fn apply_reverse(x: Cx, mut e: Eng, s: Sub) -> bool {
+    let i = covered(x.t, s.cov, e.b.cur().id)
+    if i == NONE || e.nesting != MAX_NESTING { return false }
+    let back_n = r16l(x.t, s.at + 4)
+    let l = s.at + 6 + back_n * 2
+    let ahead_n = r16l(x.t, l)
+    let q = l + 2 + ahead_n * 2
+    if i >= r16(x.t, q) { return false }
+    let start: u64 = 0
+    let end: u64 = 0
+    if match_back(x, e, back_n, s.at + 6, M_COVERAGE, s.at, mut start) && match_ahead(x, e, ahead_n, l + 2, M_COVERAGE, s.at, e.b.idx + 1, mut end) {
+        e.b.unsafe_to_break_out(start, end)
+        let g = r16(x.t, q + 2 + i.to_u64() * 2)
+        renew(mut e, g, 0, false, false)
+        e.b.info[e.b.idx].id = g
+        return true
+    }
+    e.b.unsafe_to_concat_out(start, end)
+    false
+}

@@ -1,0 +1,165 @@
+/// A place in a variable font's design space.
+namespace ot
+
+pub struct Instance {
+    /// One per axis, in 1/16384.
+    coords: Vec<i32>
+    /// One per axis, as the font's designers count them.
+    design: Vec<f32>
+    /// Away from the default of some axis.
+    varied: bool
+    priv gdef: Vec<f32>
+    priv hvar: Vec<f32>
+    priv vvar: Vec<f32>
+    priv mvar: Vec<f32>
+    priv cff: Vec<f32>
+    /// Regions shared by `gvar`: how much each counts here.
+    priv gvar: Vec<f32>
+    priv stamp: u64
+}
+
+@derive(Copy, Show)
+pub struct Axis { tag: u32, min: f32, def: f32, max: f32, hidden: bool, name: u32 }
+
+@overflow(wrap)
+priv fn fixed(d: [u8], at: u64) -> f32 { i32_at(d, at).to_f32() / 65536.0 }
+
+@overflow(wrap)
+priv fn axis_count(d: [u8]) -> u64 { if r16(d, 0) != 1 { 0 } else { std.num.min(r16l(d, 8), d.len() / 20) } }
+@overflow(wrap)
+priv fn axis_at(d: [u8], i: u64) -> Axis {
+    let p = r16l(d, 4) + i * 20
+    let def = fixed(d, p + 8)
+    Axis {
+        tag: r32(d, p), min: std.num.min(def, fixed(d, p + 4)), def, max: std.num.max(def, fixed(d, p + 12)),
+        hidden: (r16(d, p + 16) & 1) != 0, name: r16(d, p + 18),
+    }
+}
+pub fn Face.axes(f: Face) -> Vec<Axis> {
+    let d = f.t(T_FVAR)
+    let out: Vec<Axis> = []
+    for i in 0..axis_count(d) { out.push(axis_at(d, i)) }
+    out
+}
+/// How many named positions the font lists.
+pub fn Face.named_count(f: Face) -> u32 { if axis_count(f.t(T_FVAR)) == 0 { 0 } else { r16(f.t(T_FVAR), 12) } }
+/// The name id of a named position and its place on every axis.
+@overflow(wrap)
+pub fn Face.named(f: Face, i: u32) -> Option<(u32, Vec<f32>)> {
+    let d = f.t(T_FVAR)
+    let n = axis_count(d)
+    let p = r16l(d, 4) + r16l(d, 8) * 20 + i.to_u64() * r16l(d, 14)
+    if i >= f.named_count() || p + 4 + n * 4 > d.len() { return .None }
+    let at: Vec<f32> = []
+    for k in 0..n { at.push(fixed(d, p + 4 + k * 4)) }
+    .Some((r16(d, p), at))
+}
+
+/// The font as it is without any axis moved.
+pub fn Face.default_instance(f: Face) -> Instance { f.instance([]) }
+/// The font with axes moved: pairs of an axis tag and a value.
+pub fn Face.instance(f: Face, settings: [(u32, f32)]) -> Instance {
+    let d = f.t(T_FVAR)
+    let design: Vec<f32> = []
+    for i in 0..axis_count(d) {
+        let a = axis_at(d, i)
+        let v = a.def
+        for s in settings { if s.0 == a.tag { v = s.1 } }
+        design.push(v)
+    }
+    f.instance_at(move design)
+}
+/// The font at a value for every axis, in the font's own order.
+@overflow(wrap)
+pub fn Face.instance_at(f: Face, move design: Vec<f32>) -> Instance {
+    let d = f.t(T_FVAR)
+    let coords: Vec<i32> = []
+    for i in 0..axis_count(d) {
+        let a = axis_at(d, i)
+        let v = if i < design.len() { design[i] } else { a.def }
+        if v != v { v = a.def }
+        if v < a.min { v = a.min }
+        if v > a.max { v = a.max }
+        let n = if v == a.def { 0.0 } else if v < a.def { (v - a.def) / (a.def - a.min) } else { (v - a.def) / (a.max - a.def) }
+        coords.push((n * 65536.0).round().to_i32())
+    }
+    warp(f.t(T_AVAR), mut coords)
+    let varied = false
+    let stamp: u64 = 0xcbf2_9ce4_8422_2325
+    for i in 0..coords.len() {
+        coords[i] = (coords[i] + 2) >> 2
+        if coords[i] != 0 { varied = true }
+        stamp = (stamp ^ coords[i].to_u32().to_u64()) * 0x100_0000_01b3
+    }
+    let out = Instance { coords, design, varied, gdef: [], hvar: [], vvar: [], mvar: [], cff: [], gvar: [], stamp }
+    if varied {
+        let c = out.coords.view_of()
+        out.gdef = region_scalars(f.t(T_GDEF), f.gdef.store, c)
+        out.hvar = region_scalars(f.t(T_HVAR), o32(f.t(T_HVAR), 0, 4), c)
+        out.vvar = region_scalars(f.t(T_VVAR), o32(f.t(T_VVAR), 0, 4), c)
+        if f.cff.two { out.cff = region_scalars(f.t(T_CFF2), f.cff.store, c) }
+        out.gvar = shared_scalars(f.t(T_GVAR), c)
+        out.mvar = region_scalars(f.t(T_MVAR), o16(f.t(T_MVAR), 0, 10), c)
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn warp_one(d: [u8], at: u64, value: f32) -> f32 {
+    let n = r16l(d, at)
+    let p = at + 2
+    if n == 0 { return value }
+    if n == 1 { return value - warp_at(d, p) + warp_at(d, p + 2) }
+    let start: u64 = 0
+    let end = n
+    if warp_at(d, p) == -1.0 && warp_at(d, p + 2) == -1.0 && warp_at(d, p + 4) == -1.0 { start = 1 }
+    let z = p + n * 4
+    if warp_at(d, z - 4) == 1.0 && warp_at(d, z - 2) == 1.0 && warp_at(d, z - 8) == 1.0 { end -= 1 }
+    let i = start
+    while i < end && value != warp_at(d, p + i * 4) { i += 1 }
+    if i < end {
+        let j = i
+        while j + 1 < end && value == warp_at(d, p + j * 4 + 4) { j += 1 }
+        let a = warp_at(d, p + i * 4 + 2)
+        let b = warp_at(d, p + j * 4 + 2)
+        if i == j { return a }
+        if i + 2 == j { return warp_at(d, p + i * 4 + 6) }
+        if value < 0.0 { return b }
+        if value > 0.0 { return a }
+        return if a.abs() < b.abs() { a } else { b }
+    }
+    i = start
+    while i < end && value >= warp_at(d, p + i * 4) { i += 1 }
+    if i == start { return value - warp_at(d, p + start * 4) + warp_at(d, p + start * 4 + 2) }
+    if i == end { return value - warp_at(d, p + end * 4 - 4) + warp_at(d, p + end * 4 - 2) }
+    let f0 = warp_at(d, p + i * 4 - 4)
+    let t0 = warp_at(d, p + i * 4 - 2)
+    let f1 = warp_at(d, p + i * 4)
+    let t1 = warp_at(d, p + i * 4 + 2)
+    t0 + ((t1 - t0) * (value - f0)) / (f1 - f0)
+}
+priv fn warp_at(d: [u8], at: u64) -> f32 { f2dot14(i16_at(d, at)) }
+
+/// Applies `avar`, both versions, to coordinates in 1/65536.
+@overflow(wrap)
+priv fn warp(d: [u8], mut coords: Vec<i32>) {
+    let version = r16(d, 0)
+    if version == 0 { return }
+    let n = r16l(d, 6)
+    let at: u64 = 8
+    for i in 0..n {
+        if i < coords.len() { coords[i] = (warp_one(d, at, coords[i].to_f32() / 65536.0) * 65536.0).round().to_i32() }
+        at += 2 + r16l(d, at) * 4
+    }
+    if version < 2 { return }
+    let map = o32(d, 0, at)
+    let store = o32(d, 0, at + 4)
+    let low: Vec<i32> = []
+    for i in 0..coords.len() { low.push((coords[i].to_f32() / 4.0).round().to_i32()) }
+    let scalars = region_scalars(d, store, low.view_of())
+    for i in 0..coords.len() {
+        let delta = store_delta(d, store, scalars.view_of(), map_index(d, map, i.to_u32())) * 4.0
+        delta = std.num.max(-131072.0f32, std.num.min(131072.0f32, delta))
+        coords[i] = std.num.max(-65536, std.num.min(65536, coords[i] + delta.round().to_i32()))
+    }
+}

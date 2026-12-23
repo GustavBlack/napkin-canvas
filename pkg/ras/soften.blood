@@ -1,0 +1,235 @@
+/// The blur of pictures, `gfx.Filter.blur`: SkBlurEngine's Raster8888BlurAlgorithm. One side after the
+/// other; under two pixels by a true Gaussian in floats, else by three boxes, eight lines at a time.
+namespace ras
+
+/// No blur at all.
+priv fn no_sigma(s: f32) -> bool { s <= 0.03 }
+priv fn sigma_reach(s: f32) -> i32 { if no_sigma(s) { 0 } else { ceil_int(3.0 * s) } }
+/// Skia's rasterizer blurs no wider than this and makes the picture smaller instead.
+const WIDEST: f32 = 135.0
+
+/// A window of numbers for one side.
+priv struct SidePlan {
+    gauss: Vec<f32>
+    box: BoxPlan
+    /// How far it reaches.
+    border: i32
+    half: u32 = 0
+}
+priv fn side_plan(s: f32) -> SidePlan {
+    if s >= 2.0 {
+        let window = imax(1, floor_int(s * 3.0 * std.f32.sqrt(2.0 * PI32) / 4.0 + 0.5))
+        let odd = window & 1 == 1
+        let w = window.to_i64()
+        let d = if odd { w * w * w } else { w * w * w + w * w }
+        let b = BoxPlan {
+            n: (window - 1).to_u64(), last: if odd { window - 1 } else { window }.to_u64(),
+            border: if odd { 3 * ((window - 1) / 2) } else { 3 * (window / 2) - 1 }, weight: std.f64.round(1.0 / d.to_f64() * 4294967296.0).to_u32(),
+        }
+        return SidePlan { gauss: [], box: b, border: b.border, half: ((d + 1) >> 1).to_u32() }
+    }
+    let r = sigma_reach(s)
+    let g: Vec<f32> = []
+    let k = 1.0 / (2.0 * s * s)
+    let sum: f32 = 0.0
+    for i in 0..(2 * r + 1) {
+        let x = (i - r).to_f32()
+        let v = std.f64.exp((-(x * x * k)).to_f64()).to_f32()
+        g.push(v)
+        sum += v
+    }
+    let scale = 1.0 / sum
+    for v in mut g { v = v * scale }
+    SidePlan { gauss: move g, box: BoxPlan { n: 0, last: 0, border: 0, weight: 0 }, border: r }
+}
+/// Lines of pixels side by side: `at` the first pixel of the first, `step` along and `next` across.
+@derive(Copy)
+priv struct Weft {
+    at: u64
+    step: u64
+    next: u64
+}
+@derive(Copy)
+priv struct Four {
+    r: simd<u32, 8>
+    g: simd<u32, 8>
+    b: simd<u32, 8>
+    a: simd<u32, 8>
+}
+@inline(always)
+priv fn four(x: u32) -> Four { Four { r: usplat(x), g: usplat(x), b: usplat(x), a: usplat(x) } }
+@inline(always)
+@overflow(wrap)
+priv fn plus4(x: Four, y: Four) -> Four { Four { r: x.r + y.r, g: x.g + y.g, b: x.b + y.b, a: x.a + y.a } }
+@inline(always)
+@overflow(wrap)
+priv fn minus4(x: Four, y: Four) -> Four { Four { r: x.r - y.r, g: x.g - y.g, b: x.b - y.b, a: x.a - y.a } }
+/// One pixel of each of eight lines, or of as many as there are.
+@inline(always)
+@overflow(wrap)
+priv fn pick_across(px: [u32], at: u64, next: u64, many: u64) -> simd<u32, 8> {
+    if next == 1 && many == 8 { return std.simd.u32x8.load_slice(px, at) }
+    if many == 8 {
+        return std.simd.u32x8.from_array([px[at], px[at + next], px[at + 2 * next], px[at + 3 * next], px[at + 4 * next], px[at + 5 * next], px[at + 6 * next], px[at + 7 * next]])
+    }
+    let q: [u32; 8] = [0; 8]
+    for j in 0..many { q[j] = px[at + j * next] }
+    std.simd.u32x8.from_array(q)
+}
+@inline(always)
+@overflow(wrap)
+priv fn put_across(v: simd<u32, 8>, mut px: [u32], at: u64, next: u64, many: u64) {
+    if next == 1 && many == 8 { return std.simd.u32x8.store_slice(v, mut px, at) }
+    let q = std.simd.u32x8.to_array(v)
+    for j in 0..many { px[at + j * next] = q[j] }
+}
+/// The upper half of a product of 64 bits.
+@inline(always)
+@overflow(wrap)
+priv fn high_mul(v: simd<u32, 8>, k: u32) -> simd<u32, 8> {
+    let q = std.simd.u32x8.to_array(v)
+    let o: [u32; 8] = [0; 8]
+    for i in 0..8u64 { o[i] = (q[i].to_u64() * k.to_u64() >> 32).to_u32() }
+    std.simd.u32x8.from_array(o)
+}
+/// `n` pixels of some lines, the first of which lies `lead` pixels before the first of the `m` that come
+/// out. What lies before and after is nothing.
+@overflow(wrap)
+priv fn box_weft(src: [u32], a: Weft, n: i32, lead: i32, mut dst: [u32], b: Weft, m: i32, many: u64, p: SidePlan, mut ring: Vec<Four>) {
+    let e0 = p.box.n
+    let e1 = 2 * p.box.n
+    let e2 = e1 + p.box.last
+    let zero = four(0)
+    while ring.len() < e2 { ring.push(zero) }
+    let r = ring.slice_mut(0, e2)
+    for i in 0..e2 { r[i] = zero }
+    let c0: u64 = 0
+    let c1 = e0
+    let c2 = e1
+    let s0 = zero
+    let s1 = zero
+    let s2 = four(p.half)
+    let k = p.box.weight
+    let low = usplat(255)
+    let from = -lead - p.border
+    for i in from..m {
+        let j = i - from
+        let v = zero
+        if j < n {
+            let q = pick_across(src, a.at + j.to_u64() * a.step, a.next, many)
+            v = Four { r: q & low, g: q >> usplat(8) & low, b: q >> usplat(16) & low, a: q >> usplat(24) }
+        }
+        s0 = plus4(s0, v)
+        s1 = plus4(s1, s0)
+        s2 = plus4(s2, s1)
+        if i >= 0 {
+            put_across(high_mul(s2.r, k) | high_mul(s2.g, k) << usplat(8) | high_mul(s2.b, k) << usplat(16) | high_mul(s2.a, k) << usplat(24), mut dst, b.at + i.to_u64() * b.step, b.next, many)
+        }
+        s2 = minus4(s2, r[c2])
+        r[c2] = s1
+        c2 = if c2 + 1 < e2 { c2 + 1 } else { e1 }
+        s1 = minus4(s1, r[c1])
+        r[c1] = s0
+        c1 = if c1 + 1 < e1 { c1 + 1 } else { e0 }
+        s0 = minus4(s0, r[c0])
+        r[c0] = v
+        c0 = if c0 + 1 < e0 { c0 + 1 } else { 0 }
+    }
+}
+/// The same with a Gaussian.
+@overflow(wrap)
+priv fn gauss_weft(src: [u32], a: Weft, n: i32, lead: i32, mut dst: [u32], b: Weft, m: i32, many: u64, p: SidePlan) {
+    let g = p.gauss.view_of()
+    let w = g.len().to_i32()
+    for i in 0..m {
+        let r = wsplat(0.0)
+        let gg = r
+        let bb = r
+        let aa = r
+        let from = i + lead - p.border
+        for k in imax(0, -from)..imin(w, n - from) {
+            let q = pick_across(src, a.at + (from + k).to_u64() * a.step, a.next, many)
+            let f = wsplat(g[k.to_u64()])
+            let u = wsplat(1.0 / 255.0)
+            r = r + wbyte(q, 0) * u * f
+            gg = gg + wbyte(q, 8) * u * f
+            bb = bb + wbyte(q, 16) * u * f
+            aa = aa + wbyte(q, 24) * u * f
+        }
+        put_across(wtop(r) | wtop(gg) << usplat(8) | wtop(bb) << usplat(16) | wtop(aa) << usplat(24), mut dst, b.at + i.to_u64() * b.step, b.next, many)
+    }
+}
+@inline(always)
+priv fn wtop(v: simd<f32, 8>) -> simd<u32, 8> { wtrunc(wmin(wmax(v * wsplat(255.0) + wsplat(0.5), wsplat(0.0)), wsplat(255.0))) }
+priv fn soft_lines(src: [u32], a: Weft, n: i32, lead: i32, mut dst: [u32], b: Weft, m: i32, lines: i32, p: SidePlan) {
+    let ring: Vec<Four> = []
+    let i: u64 = 0
+    let all = imax(lines, 0).to_u64()
+    while i < all {
+        let many = std.num.min(8u64, all - i)
+        let x = Weft { at: a.at + i * a.next, ..a }
+        let y = Weft { at: b.at + i * b.next, ..b }
+        if p.gauss.len() == 0 { box_weft(src, x, n, lead, mut dst, y, m, many, p, mut ring) } else { gauss_weft(src, x, n, lead, mut dst, y, m, many, p) }
+        i += many
+    }
+}
+/// The part `part` of a picture blurred, seen in `out`, whose places count from the part's corner. The
+/// picture that comes back is taller than `out`, which begins at row `up` of it.
+priv fn soften(mut f: Fx, img: gfx.Image, part: gfx.IRect, sigma: gfx.Point, out: gfx.IRect) -> (gfx.Image, i32) {
+    let w = part.width()
+    let h = part.height()
+    let across = !no_sigma(sigma.x)
+    let down = !no_sigma(sigma.y)
+    let up = if across { sigma_reach(sigma.y) } else { 0 }
+    let d = out.outset(0, up)
+    let o = take_bitmap(mut f.tool.spare, d.width(), d.height())
+    let stride = o.w.to_u64()
+    let from = img.w.to_u64()
+    {
+        let px = f.st.images[img.id.to_u64() - 1].px.view_of()
+        let at = part.t.to_u64() * from + part.l.to_u64()
+        if across {
+            // Only rows that there are, the others stay clear
+            let t = imax(0, d.t)
+            let b = imin(h, d.b)
+            let p = side_plan(sigma.x)
+            if t < b { soft_lines(px, Weft { at: at + t.to_u64() * from, step: 1, next: from }, w, d.l, mut o.px, Weft { at: (t - d.t).to_u64() * stride, step: 1, next: stride }, o.w, b - t, p) }
+        } else if down {
+            let l = imax(0, d.l)
+            let r = imin(w, d.r)
+            let p = side_plan(sigma.y)
+            if l < r { soft_lines(px, Weft { at: at + l.to_u64(), step: from, next: 1 }, h, d.t, mut o.px, Weft { at: (l - d.l).to_u64(), step: stride, next: 1 }, o.h, r - l, p) }
+        }
+    }
+    if across && down {
+        let e = take_bitmap(mut f.tool.spare, o.w, out.height())
+        soft_lines(o.px, Weft { at: 0, step: stride, next: 1 }, o.h, up, mut e.px, Weft { at: 0, step: stride, next: 1 }, e.h, o.w, side_plan(sigma.y))
+        give_back(mut f.tool.spare, mut o.px)
+        // Skia blurs in place, below rows that are left over; nobody looks at them
+        o = move e
+        up = 0
+    }
+    let made = o.h
+    let px: Vec<u32> = []
+    std.mem.swap(mut px, mut o.px)
+    (f.st.image_of(o.w, made, PREMULTIPLIED, move px), up)
+}
+/// FilterResult::Builder::blur
+priv fn softened(mut f: Fx, t: Task, s: Shot, sigma: gfx.Point) -> Shot {
+    let rx = ceil_int(3.0 * sigma.x - ROUND_EPS)
+    let ry = ceil_int(3.0 * sigma.y - ROUND_EPS)
+    let .Some(out) = t.want.intersect(s.area.outset(rx, ry)) else { return Shot {} }
+    let k = pt(if sigma.x > WIDEST { WIDEST / sigma.x } else { 1.0 }, if sigma.y > WIDEST { WIDEST / sigma.y } else { 1.0 })
+    let low = rescaled(mut f, Task { want: out.outset(rx, ry), ..t }, s, k)
+    if no_shot(low) { return low }
+    let q = pt(fmin(sigma.x * (1.0 / low.m.sx), WIDEST), fmin(sigma.y * (1.0 / low.m.sy), WIDEST))
+    let most = size_box(low.part).outset(ceil_int(3.0 * q.x - ROUND_EPS), ceil_int(3.0 * q.y - ROUND_EPS))
+    let .Some(see) = most.intersect(unmap_box(low.m, out) ?? gfx.NO_IRECT) else { return Shot {} }
+    let to = see.outset(1, 1)
+    let (img, up) = soften(mut f, low.img, low.part, q, to)
+    let o = shaved(f.st, shot_at(img, gfx.IRect { l: 0, t: up, r: to.width(), b: up + to.height() }, to.l, to.t, E_UNKNOWN))
+    o.m = low.m.concat(o.m)
+    let all = map_box(o.m, size_box(o.part))
+    o.area = t.want.intersect(all) ?? gfx.NO_IRECT
+    o
+}

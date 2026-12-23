@@ -52,9 +52,25 @@ priv const T_SVG: u64 = 39
 @derive(Copy)
 struct Advances { at: u64, len: u64, long: u64, bearings: u64, default: u32 }
 
-/// A font read from bytes. It never changes, so one can serve any number of `Shaper`s.
+/// A font file mapped into memory, for `Face.from_file`. It stays mapped as long as the program
+/// runs; every face of the file can share it.
+@derive(Copy)
+pub struct File { priv raw: u64 }
+pub fn File.of(move map: std.ReadMap) -> Option<File> {
+    match std.hot.try_box_new_shared<std.ReadMap>(move map) {
+        .Ok(raw) => .Some(File { raw }),
+        .Err(map) => { let _ = try std.ReadMap.close(move map); .None },
+    }
+}
+
+/// A font. It never changes, so one can serve any number of `Shaper`s.
 pub struct Face {
+    /// The whole font, or with `file` only what shaping reads of it.
     priv data: Vec<u8>
+    /// The mapped file with the outlines and pictures, 0 when `data` has everything.
+    priv file: u64
+    /// Where the font starts in that file.
+    priv home: u64
     /// Offset and length of the tables of `TAGS`, in that order.
     priv at: [u64; 80]
     priv dir: u64
@@ -90,7 +106,6 @@ priv fn is_sfnt(m: u32) -> bool { m == 0x00010000 || m == 0x4f54544f || m == 0x7
 priv const BULK: u64 = 0xfd87c000c0
 
 /// Opens font `face` of a TrueType, OpenType, collection, WOFF or Mac suitcase (`.dfont`) file.
-@overflow(wrap)
 pub fn Face.from_bytes(move bytes: Vec<u8>, face: u32) -> Option<Face> {
     let data = bytes
     let index = face
@@ -103,21 +118,68 @@ pub fn Face.from_bytes(move bytes: Vec<u8>, face: u32) -> Option<Face> {
         let (from, n) = resource_font(data.view_of(), index)
         if n == 0 { return .None }
         data = data[from..from + n].to_vec()
-        magic = r32(data.view_of(), 0)
         index = 0
     }
-    let dir: u64 = 0
-    if magic == 0x74746366 {
-        if index >= r32(data.view_of(), 8) { return .None }
-        dir = r32l(data.view_of(), 12 + index.to_u64() * 4)
-        if !is_sfnt(r32(data.view_of(), dir)) { return .None }
-    } else if !is_sfnt(magic) || index != 0 {
-        return .None
+    let dir = match font_at(data.view_of(), index) { .Some(v) => v, .None => return .None }
+    let l = find_tables(data.view_of(), dir)
+    if l.n == 0 { return .None }
+    let cff = if (l.at[T_CFF * 2 + 1]) != 0 { data[l.at[T_CFF * 2]..l.at[T_CFF * 2] + l.at[T_CFF * 2 + 1]] } else { data[0..0] }
+    let c = open_cff(cff, font_glyphs(data.view_of(), l), false)
+    .Some(finish(move data, 0, dir, dir, l, move c))
+}
+/// Opens font `face` of a mapped file. Only the tables shaping needs are copied; outlines and
+/// pictures are read from the file as they are asked for.
+pub fn Face.from_file(file: File, face: u32) -> Option<Face> {
+    std.hot.with_box<std.ReadMap, Option<Face>>(file.raw, |m: std.ReadMap| -> Option<Face> { from_map(m.view_of(), file.raw, face) })
+}
+priv fn from_map(d: [u8], file: u64, face: u32) -> Option<Face> {
+    let magic = r32(d, 0)
+    if magic == 0x774f4646 || magic == 0x100 { return Face.from_bytes(d.to_vec(), face) }
+    let home = match font_at(d, face) { .Some(v) => v, .None => return .None }
+    let l = find_tables(d, home)
+    if l.n == 0 { return .None }
+    let c = open_cff(d[l.at[T_CFF * 2]..l.at[T_CFF * 2] + l.at[T_CFF * 2 + 1]], font_glyphs(d, l), false)
+    let out: Vec<u8> = []
+    put_bytes(mut out, d[home..home + 12 + l.n * 16])
+    for i in 0..l.n {
+        let e = 12 + i * 16
+        let t = r32(d, home + e)
+        let from = r32l(d, home + e + 8)
+        let k: u64 = 0
+        while k < 40 && TAGS[k] != t { k += 1 }
+        if k < 40 && (FAR >> k & 1) != 0 { set32(mut out, e + 12, 0); continue }
+        let size = if from < d.len() { std.num.min(r32l(d, home + e + 12), d.len() - from) } else { 0 }
+        if k == 40 && size > 16384 { set32(mut out, e + 12, 0); continue }
+        let at = out.len()
+        put_bytes(mut out, d[from..from + size])
+        while (out.len() & 3) != 0 { out.push(0) }
+        set32(mut out, e + 8, at.to_u32())
+        set32(mut out, e + 12, size.to_u32())
+        if k < 40 && l.at[k * 2] == from { l.at[k * 2] = at }
     }
-    let n = r16l(data.view_of(), dir + 4)
+    .Some(finish(move out, file, home, 0, l, move c))
+}
+
+/// Tables that stay in a mapped file: `gvar`, `glyf`, `CFF `, `sbix`, `CBDT`, `SVG `.
+priv const FAR: u64 = 1 << 22 | 1 << 23 | 1 << 25 | 1 << 36 | 1 << 37 | 1 << 39
+
+/// Where the table directory of a font starts.
+priv fn font_at(d: [u8], index: u32) -> Option<u64> {
+    let magic = r32(d, 0)
+    if magic == 0x74746366 {
+        if index >= r32(d, 8) { return .None }
+        let dir = r32l(d, 12 + index.to_u64() * 4)
+        return if is_sfnt(r32(d, dir)) { .Some(dir) } else { .None }
+    }
+    if is_sfnt(magic) && index == 0 { .Some(0) } else { .None }
+}
+/// Where the tables lie, how many there are, and a number that tells this font from others.
+struct Layout { at: [u64; 80], n: u64, stamp: u64 }
+@overflow(wrap)
+priv fn find_tables(d: [u8], dir: u64) -> Layout {
+    let n = r16l(d, dir + 4)
     let at: [u64; 80] = [0; 80]
-    let stamp: u64 = 0xcbf2_9ce4_8422_2325 ^ data.len()
-    let d = data.view_of()
+    let stamp: u64 = 0xcbf2_9ce4_8422_2325 ^ d.len()
     for i in 0..n {
         let e = dir + 12 + i * 16
         if e + 16 > d.len() { n = i; break }
@@ -133,11 +195,15 @@ pub fn Face.from_bytes(move bytes: Vec<u8>, face: u32) -> Option<Face> {
             }
         }
     }
-    if n == 0 { return .None }
     // Two files can have the same directory, so what a `Shaper` keeps things from goes in too. Outlines and pictures do not.
     for i in 0..40u64 { if (BULK >> i & 1) == 0 && at[i * 2 + 1] != 0 { stamp = std.hash.xxh64(d[at[i * 2]..at[i * 2] + at[i * 2 + 1]], stamp) } }
+    Layout { at, n, stamp }
+}
+priv fn font_glyphs(d: [u8], l: Layout) -> u32 { if l.at[T_MAXP * 2 + 1] < 6 { 0 } else { r16(d, l.at[T_MAXP * 2] + 4) } }
+
+priv fn finish(move data: Vec<u8>, file: u64, home: u64, dir: u64, l: Layout, move cff: Cff) -> Face {
     let f = Face {
-        data, at, dir, ntables: n, stamp, glyph_count: 0, units_per_em: 1000, cmap: NO_CMAP,
+        data, file, home, at: l.at, dir, ntables: l.n, stamp: l.stamp, glyph_count: 0, units_per_em: 1000, cmap: NO_CMAP,
         h: Advances { at: 0, len: 0, long: 0, bearings: 0, default: 0 }, v: Advances { at: 0, len: 0, long: 0, bearings: 0, default: 0 },
         gdef: Gdef { classes: NIL, mark_classes: NIL, sets: NIL, store: NIL }, cff: Cff.none(),
     }
@@ -150,12 +216,12 @@ pub fn Face.from_bytes(move bytes: Vec<u8>, face: u32) -> Option<Face> {
     f.v = find_advances(f.t(T_VHEA), f.t(T_VMTX), f.glyph_count, f.units_per_em)
     f.gdef = find_gdef(f.t(T_GDEF))
     if f.has(T_CFF2) { f.cff = open_cff(f.t(T_CFF2), f.glyph_count, true) }
-    if !f.cff.valid && f.has(T_CFF) { f.cff = open_cff(f.t(T_CFF), f.glyph_count, false) }
+    if !f.cff.valid && f.has(T_CFF) { f.cff = move cff }
     if gdef_blocked(f.at[T_GDEF * 2 + 1], f.at[T_GSUB * 2 + 1], f.at[T_GPOS * 2 + 1]) {
         f.at[T_GDEF * 2 + 1] = 0
         f.gdef = Gdef { classes: NIL, mark_classes: NIL, sets: NIL, store: NIL }
     }
-    .Some(f)
+    f
 }
 
 /// Where the `sfnt` resource number `index` of a Mac resource file lies, and its length.
@@ -214,18 +280,29 @@ priv fn put16(mut out: Vec<u8>, v: u32) { out.push((v >> 8).to_u8()); out.push(v
 @overflow(wrap)
 priv fn set32(mut out: Vec<u8>, at: u64, v: u32) { for i in 0..4u64 { out[at + i] = (v >> (24 - i.to_u32() * 8)).to_u8() } }
 
-/// Table number `i` of `TAGS`; empty when the font has none.
+/// A table of `FAR`; `all` is the mapped file, or `data` without one.
+@inline(always)
+fn Face.bulk(f: Face, all: [u8], i: u64) -> [u8] { all[f.at[i * 2]..f.at[i * 2] + f.at[i * 2 + 1]] }
+/// Table number `i` of `TAGS`, but none of `FAR`; empty when the font has none.
 @inline(always)
 fn Face.t(f: Face, i: u64) -> [u8] { f.data.view_of()[f.at[i * 2]..f.at[i * 2] + f.at[i * 2 + 1]] }
 @inline(always)
 fn Face.has(f: Face, i: u64) -> bool { f.at[i * 2 + 1] != 0 }
 
-/// The bytes of a table, empty when the font has none.
-@overflow(wrap)
+/// A copy of a table wherever it is, empty when the font has none.
+pub fn Face.table_copy(f: Face, tag: u32) -> Vec<u8> {
+    if f.file == 0 { return f.table(tag).to_vec() }
+    std.hot.with_box<std.ReadMap, Vec<u8>>(f.file, |m: std.ReadMap| -> Vec<u8> { table_in(m.view_of(), f.home, f.ntables, tag).to_vec() })
+}
+/// The bytes of a table, empty when the font has none. In a face from a mapped file the large ones
+/// (outlines, pictures) are not here; `table_copy` has them.
 pub fn Face.table(f: Face, tag: u32) -> [u8] {
-    let d = f.data.view_of()
-    for i in 0..f.ntables {
-        let e = f.dir + 12 + i * 16
+    table_in(f.data.view_of(), f.dir, f.ntables, tag)
+}
+@overflow(wrap)
+priv fn table_in(d: [u8], dir: u64, n: u64, tag: u32) -> [u8] {
+    for i in 0..n {
+        let e = dir + 12 + i * 16
         if r32(d, e) == tag { return cut(d, r32l(d, e + 8), r32l(d, e + 12)) }
     }
     d[0..0]

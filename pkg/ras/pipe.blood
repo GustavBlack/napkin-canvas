@@ -31,6 +31,10 @@ const S_FADE: u8 = 13
 const S_COLOR: u8 = 14
 const S_RADIUS: u8 = 15
 const S_ANGLE: u8 = 16
+/// Images: pixel on pixel, the nearest pixel, between four.
+const S_LOAD: u8 = 17
+const S_NEAR: u8 = 18
+const S_SMOOTH: u8 = 19
 // Stages in floats only
 const S_FLOATS: u8 = 32
 const S_WILD_COLOR: u8 = 32
@@ -57,6 +61,31 @@ const S_ADD: u8 = 52
 const S_UNSWAP: u8 = 53
 const S_DITHER: u8 = 54
 const S_CONE: u8 = 55
+const S_NEAR_TILED: u8 = 56
+const S_SMOOTH_WIDE: u8 = 57
+const S_SMOOTH_TILED: u8 = 58
+const S_CUBIC: u8 = 59
+const S_CUBIC_TILED: u8 = 60
+const S_MIP_SAVE: u8 = 61
+const S_MIP_NEXT: u8 = 62
+const S_MIP_MIX: u8 = 63
+const S_GAMUT: u8 = 64
+const S_UNIT: u8 = 65
+/// Colour filters.
+const S_MATRIX5: u8 = 66
+const S_TABLE: u8 = 67
+const S_LUMA: u8 = 68
+/// A blend mode with one colour, and with the colour put by; again for what integers cannot do.
+const S_DYE: u8 = 20
+const S_PARK: u8 = 21
+const S_MEET: u8 = 22
+const S_DYE_WILD: u8 = 69
+const S_MEET_WILD: u8 = 70
+/// The place kept, and one so far from it.
+const S_HOLD: u8 = 71
+const S_GO: u8 = 72
+const S_FRAME: u8 = 73
+const S_ARITH: u8 = 74
 
 const BLOCK: u64 = 64
 
@@ -73,6 +102,15 @@ priv struct Wide {
     /// Which pixels a tile lets see, and which a cone reaches.
     keep: [simd<bool, 8>; 8]
     cone: [simd<bool, 8>; 8]
+    /// The place, and the larger level's colour, while the smaller one is read.
+    x: [simd<f32, 8>; 8]
+    y: [simd<f32, 8>; 8]
+    mr: [simd<f32, 8>; 8]
+    mg: [simd<f32, 8>; 8]
+    mb: [simd<f32, 8>; 8]
+    ma: [simd<f32, 8>; 8]
+    /// Whatever effects put by: 0 to 3 places, 4 to 7 the parked colour, the rest as they like.
+    hold: [[simd<f32, 8>; 8]; 16]
 }
 /// Integers from 0 to 255, and the place in floats.
 priv struct Thin {
@@ -87,13 +125,21 @@ priv struct Thin {
     db: [simd<u16, 16>; 4]
     da: [simd<u16, 16>; 4]
     keep: [simd<u16, 16>; 4]
+    hold: [[simd<u16, 16>; 4]; 4]
 }
 /// Stages and their numbers.
 priv struct Code {
     ops: Vec<Stage>
     k: Vec<f32>
+    /// The images it reads: a sampler's `n` has the number of its own from bit 8 up.
+    levels: Vec<Level>
 }
-priv fn new_code() -> Code { Code { ops: [], k: [] } }
+priv fn new_code() -> Code { Code { ops: [], k: [], levels: [] } }
+priv fn clear_code(mut c: Code) {
+    c.ops.clear()
+    c.k.clear()
+    c.levels.clear()
+}
 priv struct Pipe {
     code: Code
     low: bool
@@ -102,6 +148,8 @@ priv struct Pipe {
     /// Pixels that need no pipeline: one colour that takes the place of what is there.
     plain: bool
     plain_px: u32
+    /// The sprite.
+    up: Level
     w: Wide
     t: Thin
 }
@@ -109,9 +157,9 @@ priv fn new_pipe() -> Pipe {
     let f: [simd<f32, 8>; 8] = [wsplat(0.0); 8]
     let u: [simd<u16, 16>; 4] = [tsplat(0); 4]
     Pipe {
-        code: new_code(), low: false, blend: 3, dither: false, plain: false, plain_px: 0,
-        w: Wide { r: f, g: f, b: f, a: f, dr: f, dg: f, db: f, da: f, keep: [f[0] < f[0]; 8], cone: [f[0] < f[0]; 8] },
-        t: Thin { x: f, y: f, r: u, g: u, b: u, a: u, dr: u, dg: u, db: u, da: u, keep: u },
+        code: new_code(), low: false, blend: 3, dither: false, plain: false, plain_px: 0, up: Level {},
+        w: Wide { r: f, g: f, b: f, a: f, dr: f, dg: f, db: f, da: f, keep: [f[0] < f[0]; 8], cone: [f[0] < f[0]; 8], x: f, y: f, mr: f, mg: f, mb: f, ma: f, hold: [f; 16] },
+        t: Thin { x: f, y: f, r: u, g: u, b: u, a: u, dr: u, dg: u, db: u, da: u, keep: u, hold: [u; 4] },
     }
 }
 priv fn put_stage(mut p: Code, op: u8, k: [f32]) {
@@ -119,7 +167,7 @@ priv fn put_stage(mut p: Code, op: u8, k: [f32]) {
     for x in k { p.k.push(x) }
 }
 /// SkRasterPipeline::appendMatrix
-priv fn put_matrix(mut p: Code, m: Matrix) {
+priv fn put_matrix(mut p: Code, m: gfx.Matrix) {
     if m.is_identity() { return }
     if m.is_translate() { put_stage(mut p, S_MOVE, [m.tx, m.ty]) } else if m.is_scale_translate() {
         put_stage(mut p, S_SCALE, [m.sx, m.sy, m.tx, m.ty])
@@ -128,8 +176,10 @@ priv fn put_matrix(mut p: Code, m: Matrix) {
 /// All of `c` after what is there.
 priv fn put_code(mut p: Code, c: Code) {
     let from = p.k.len().to_u32()
-    for s in c.ops { p.ops.push(Stage { op: s.op, at: s.at + from, n: s.n }) }
+    let level = p.levels.len().to_u32() << 8
+    for s in c.ops { p.ops.push(Stage { op: s.op, at: s.at + from, n: if is_sampler(s.op) { s.n + level } else { s.n } }) }
     for x in c.k { p.k.push(x) }
+    for l in c.levels { p.levels.push(l) }
 }
 /// Blend modes that integers are good enough for.
 priv fn blends_low(mode: i32) -> bool { !(mode == 18 || mode == 19 || mode == 21 || mode >= 25) }
@@ -436,6 +486,122 @@ priv fn wide_stage(mut w: Wide, s: Stage, all: [f32], x: i32, y: i32, m: u64) {
         S_NEGATE => for i in 0..m { w.r[i] = -w.r[i] }
         S_ADD => for i in 0..m { w.r[i] = w.r[i] + wsplat(k[0]) }
         S_UNSWAP => for i in 0..m { w.r[i] = wsplat(1.0) - w.r[i] }
+        S_MIP_SAVE => for i in 0..m {
+            w.x[i] = w.r[i]
+            w.y[i] = w.g[i]
+        }
+        S_MIP_NEXT => for i in 0..m {
+            w.mr[i] = w.r[i]
+            w.mg[i] = w.g[i]
+            w.mb[i] = w.b[i]
+            w.ma[i] = w.a[i]
+            w.r[i] = w.x[i] * wsplat(k[0])
+            w.g[i] = w.y[i] * wsplat(k[1])
+        }
+        S_MIP_MIX => for i in 0..m {
+            let c = wsplat(k[0])
+            w.r[i] = wmad(w.r[i] - w.mr[i], c, w.mr[i])
+            w.g[i] = wmad(w.g[i] - w.mg[i], c, w.mg[i])
+            w.b[i] = wmad(w.b[i] - w.mb[i], c, w.mb[i])
+            w.a[i] = wmad(w.a[i] - w.ma[i], c, w.ma[i])
+        }
+        S_GAMUT => for i in 0..m {
+            let z = wsplat(0.0)
+            let a = wunit(w.a[i])
+            w.a[i] = a
+            w.r[i] = wmin(wmax(w.r[i], z), a)
+            w.g[i] = wmin(wmax(w.g[i], z), a)
+            w.b[i] = wmin(wmax(w.b[i], z), a)
+        }
+        S_DYE | S_DYE_WILD => {
+            for i in 0..m {
+                w.dr[i] = w.r[i]
+                w.dg[i] = w.g[i]
+                w.db[i] = w.b[i]
+                w.da[i] = w.a[i]
+                w.r[i] = wsplat(k[0])
+                w.g[i] = wsplat(k[1])
+                w.b[i] = wsplat(k[2])
+                w.a[i] = wsplat(k[3])
+            }
+            wide_blend(mut w, m, k[4].to_i32())
+        }
+        S_PARK => {
+            w.hold[4] = w.r
+            w.hold[5] = w.g
+            w.hold[6] = w.b
+            w.hold[7] = w.a
+        }
+        S_MEET | S_MEET_WILD => {
+            w.dr = w.hold[4]
+            w.dg = w.hold[5]
+            w.db = w.hold[6]
+            w.da = w.hold[7]
+            wide_blend(mut w, m, k[0].to_i32())
+        }
+        S_HOLD => {
+            w.hold[s.n.to_u64()] = w.r
+            w.hold[s.n.to_u64() + 1] = w.g
+        }
+        S_GO => {
+            let from = s.n.to_u64()
+            for i in 0..m {
+                w.r[i] = w.hold[from][i] + wsplat(k[0])
+                w.g[i] = w.hold[from + 1][i] + wsplat(k[1])
+            }
+        }
+        // sk_decal
+        S_FRAME => for i in 0..m {
+            let x = w.hold[2][i]
+            let y = w.hold[3][i]
+            let half = wsplat(0.5)
+            let l = wunit((wsplat(k[0]) - x) * wsplat(-1.0) + half)
+            let t = wunit((wsplat(k[1]) - y) * wsplat(-1.0) + half)
+            let r = wunit(wsplat(k[2]) - x + half)
+            let b = wunit(wsplat(k[3]) - y + half)
+            let f = l * t * r * b
+            w.r[i] = f * w.r[i]
+            w.g[i] = f * w.g[i]
+            w.b[i] = f * w.b[i]
+            w.a[i] = f * w.a[i]
+        }
+        // sk_arithmetic_blend, over the parked colour
+        S_ARITH => for i in 0..m {
+            let a = warith(w.a[i], w.hold[7][i], k)
+            let top = wmax(a, wsplat(k[4]))
+            w.r[i] = wmin(warith(w.r[i], w.hold[4][i], k), top)
+            w.g[i] = wmin(warith(w.g[i], w.hold[5][i], k), top)
+            w.b[i] = wmin(warith(w.b[i], w.hold[6][i], k), top)
+            w.a[i] = a
+        }
+        S_MATRIX5 => for i in 0..m {
+            let r = w.r[i]
+            let g = w.g[i]
+            let b = w.b[i]
+            let a = w.a[i]
+            w.r[i] = wrow5(r, g, b, a, k[0..5])
+            w.g[i] = wrow5(r, g, b, a, k[5..10])
+            w.b[i] = wrow5(r, g, b, a, k[10..15])
+            w.a[i] = wrow5(r, g, b, a, k[15..20])
+        }
+        S_TABLE => for i in 0..m {
+            w.r[i] = wlook(w.r[i], k[0..256])
+            w.g[i] = wlook(w.g[i], k[256..512])
+            w.b[i] = wlook(w.b[i], k[512..768])
+            w.a[i] = wlook(w.a[i], k[768..1024])
+        }
+        S_LUMA => for i in 0..m {
+            w.a[i] = wunit(wmad(wsplat(0.2126), w.r[i], wmad(wsplat(0.7152), w.g[i], wsplat(0.0722) * w.b[i])))
+            w.r[i] = wsplat(0.0)
+            w.g[i] = wsplat(0.0)
+            w.b[i] = wsplat(0.0)
+        }
+        S_UNIT => for i in 0..m {
+            w.r[i] = wunit(w.r[i])
+            w.g[i] = wunit(w.g[i])
+            w.b[i] = wunit(w.b[i])
+            w.a[i] = wunit(w.a[i])
+        }
         S_DITHER => for i in 0..m {
             let d = wsplat(1.0 / 255.0)
             let e = wdither(x + 8 * i.to_i32(), y)
@@ -840,6 +1006,32 @@ priv fn thin_stage(mut t: Thin, s: Stage, all: [f32], x: i32, y: i32, m: u64) {
             t.b[i] = t255(t.b[i] * t.a[i])
         }
         S_FADE => thin_scale(mut t, m, k[0], [])
+        S_DYE => {
+            t.dr = t.r
+            t.dg = t.g
+            t.db = t.b
+            t.da = t.a
+            for i in 0..m {
+                t.r[i] = tsplat((k[0] * 255.0 + 0.5).to_u16())
+                t.g[i] = tsplat((k[1] * 255.0 + 0.5).to_u16())
+                t.b[i] = tsplat((k[2] * 255.0 + 0.5).to_u16())
+                t.a[i] = tsplat((k[3] * 255.0 + 0.5).to_u16())
+            }
+            thin_blend(mut t, m, k[4].to_i32())
+        }
+        S_PARK => {
+            t.hold[0] = t.r
+            t.hold[1] = t.g
+            t.hold[2] = t.b
+            t.hold[3] = t.a
+        }
+        S_MEET => {
+            t.dr = t.hold[0]
+            t.dg = t.hold[1]
+            t.db = t.hold[2]
+            t.da = t.hold[3]
+            thin_blend(mut t, m, k[0].to_i32())
+        }
         S_COLOR => for i in 0..m {
             t.r[i] = tsplat((k[0] * 255.0 + 0.5).to_u16())
             t.g[i] = tsplat((k[1] * 255.0 + 0.5).to_u16())
@@ -989,21 +1181,27 @@ priv fn thin_lerp(mut t: Thin, m: u64, one: f32, cov: [u8]) {
 
 /// One row of pixels: all of each when `one` is 1 and `cov` is empty, else as much as `one` or `cov`,
 /// a byte per pixel, say.
-priv fn pipe_row(mut p: Pipe, mut row: [u32], x: i32, y: i32, one: f32, cov: [u8]) {
+priv fn pipe_row(mut p: Pipe, st: Store, mut row: [u32], x: i32, y: i32, one: f32, cov: [u8]) {
     let whole = one == 1.0 && cov.len() == 0
     let at: u64 = 0
     while at < row.len() {
         let e = std.num.min(at + BLOCK, row.len())
         let c = if cov.len() > 0 { cov[at..e] } else { cov }
-        if p.low { thin_block(mut p, mut row[at..e], x + at.to_i32(), y, whole, one, c) } else {
-            wide_block(mut p, mut row[at..e], x + at.to_i32(), y, whole, one, c)
+        if p.low { thin_block(mut p, st, mut row[at..e], x + at.to_i32(), y, whole, one, c) } else {
+            wide_block(mut p, st, mut row[at..e], x + at.to_i32(), y, whole, one, c)
         }
         at = e
     }
 }
-priv fn thin_block(mut p: Pipe, mut row: [u32], x: i32, y: i32, whole: bool, one: f32, cov: [u8]) {
+priv fn thin_block(mut p: Pipe, st: Store, mut row: [u32], x: i32, y: i32, whole: bool, one: f32, cov: [u8]) {
     let m = std.num.min((row.len() + 15) >> 4, 4)
-    for i in 0..p.code.ops.len() { thin_stage(mut p.t, p.code.ops[i], p.code.k, x, y, m) }
+    for i in 0..p.code.ops.len() {
+        let s = p.code.ops[i]
+        if is_sampler(s.op) {
+            let l = if s.op == S_LOAD { p.up } else { p.code.levels[(s.n >> 8).to_u64()] }
+            thin_sample(mut p.t, s, level_px(st, l), l, x, y, m)
+        } else { thin_stage(mut p.t, s, p.code.k, x, y, m) }
+    }
     if whole && p.blend == 1 { return thin_store(p.t, mut row, m) }
     let early = !whole && scales_first(p.blend)
     if early { thin_scale(mut p.t, m, one, cov) }
@@ -1012,9 +1210,26 @@ priv fn thin_block(mut p: Pipe, mut row: [u32], x: i32, y: i32, whole: bool, one
     if !whole && !early { thin_lerp(mut p.t, m, one, cov) }
     thin_store(p.t, mut row, m)
 }
-priv fn wide_block(mut p: Pipe, mut row: [u32], x: i32, y: i32, whole: bool, one: f32, cov: [u8]) {
+@inline(always)
+priv fn warith(s: simd<f32, 8>, d: simd<f32, 8>, k: [f32]) -> simd<f32, 8> { wunit(wsplat(k[0]) * s * d + wsplat(k[1]) * s + wsplat(k[2]) * d + wsplat(k[3])) }
+@inline(always)
+priv fn wrow5(r: simd<f32, 8>, g: simd<f32, 8>, b: simd<f32, 8>, a: simd<f32, 8>, k: [f32]) -> simd<f32, 8> {
+    wmad(r, wsplat(k[0]), wmad(g, wsplat(k[1]), wmad(b, wsplat(k[2]), wmad(a, wsplat(k[3]), wsplat(k[4])))))
+}
+@inline(always)
+priv fn wlook(v: simd<f32, 8>, t: [f32]) -> simd<f32, 8> {
+    let i = std.simd.u32x8.to_array(wround(wunit(v) * wsplat(255.0)))
+    std.simd.f32x8.from_array([t[i[0]], t[i[1]], t[i[2]], t[i[3]], t[i[4]], t[i[5]], t[i[6]], t[i[7]]])
+}
+priv fn wide_block(mut p: Pipe, st: Store, mut row: [u32], x: i32, y: i32, whole: bool, one: f32, cov: [u8]) {
     let m = std.num.min((row.len() + 7) >> 3, 8)
-    for i in 0..p.code.ops.len() { wide_stage(mut p.w, p.code.ops[i], p.code.k, x, y, m) }
+    for i in 0..p.code.ops.len() {
+        let s = p.code.ops[i]
+        if is_sampler(s.op) {
+            let l = if s.op == S_LOAD { p.up } else { p.code.levels[(s.n >> 8).to_u64()] }
+            wide_sample(mut p.w, s, level_px(st, l), l, x, y, m)
+        } else { wide_stage(mut p.w, s, p.code.k, x, y, m) }
+    }
     for i in 0..m {
         p.w.r[i] = wunit(p.w.r[i])
         p.w.g[i] = wunit(p.w.g[i])
@@ -1032,7 +1247,7 @@ priv fn wide_block(mut p: Pipe, mut row: [u32], x: i32, y: i32, whole: bool, one
 }
 
 /// Runs stages over a list of colours, in floats.
-priv fn run_colors(mut c: Vec<Color>, code: Code) {
+priv fn run_colors(mut c: Vec<gfx.Color>, code: Code) {
     let p = new_pipe()
     let at: u64 = 0
     while at < c.len() {
@@ -1050,7 +1265,7 @@ priv fn run_colors(mut c: Vec<Color>, code: Code) {
         p.w.a[0] = std.simd.f32x8.from_array(v[3])
         for s in code.ops { wide_stage(mut p.w, s, code.k, 0, 0, 1) }
         v = [std.simd.f32x8.to_array(p.w.r[0]), std.simd.f32x8.to_array(p.w.g[0]), std.simd.f32x8.to_array(p.w.b[0]), std.simd.f32x8.to_array(p.w.a[0])]
-        for i in 0..n { c[at + i] = Color { r: v[0][i], g: v[1][i], b: v[2][i], a: v[3][i] } }
+        for i in 0..n { c[at + i] = gfx.Color { r: v[0][i], g: v[1][i], b: v[2][i], a: v[3][i] } }
         at += n
     }
 }

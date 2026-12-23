@@ -1,0 +1,303 @@
+/// Whole pages, from HTML to pixels, against Chrome.
+///
+/// Every `fixtures/NAME.html` is compared with `NAME.png` (`tools/chrome_ref.py NAME.html -W 200
+/// -H 200 --png NAME.png`). `PAINT_ONLY` limits the run to names that contain it, and `PAINT_OUT`, a
+/// directory, receives contact sheets: ours, Chrome's and the difference times four.
+///
+/// `PAINT_SHOT=page.html:1920:1080:out.png` draws any page, and `PAINT_TIME=page.html:1920:1080`
+/// times the recording of one.
+namespace paint
+
+priv const SIDE: i32 = 200
+/// Chrome's window is never narrower than this.
+priv const VIEW: f32 = 500.0
+
+priv struct Doc {
+    t: dom.Tree
+    s: css.Styles
+    l: layout.Layout
+    fonts: txt.Fonts
+    assets: vg.Assets
+    w: f32
+    h: f32
+}
+
+priv fn path_of(url: str) -> str { if url.starts_with("file://") { url[7..].clone() } else { url.clone() } }
+
+priv fn add_asset(mut a: vg.Assets, url: str) needs { sk.Lib, std.sys.Fs } {
+    if a.find(url).is_some() || url.starts_with("#") || url.is_empty() { return }
+    let bytes: Vec<u8> = (std.sys.Fs.read(path_of(url)) ?? [])
+    if url.starts_with("data:") {
+        let comma = url.find(",") ?? url.len() - 1
+        bytes = (std.enc.base64_decode_vec(url[comma + 1..], .Standard) ?? [])
+    }
+    if bytes.is_empty() { return }
+    if url.ends_with(".svg") || url.starts_with("data:image/svg") {
+        let .Some(d) = vg.open(bytes, url) else { return }
+        let z = vg.doc_size(d)
+        a.add(vg.Asset { url: url.clone(), image: sk.NO_IMAGE, svg: .Some(d), w: z.w, h: z.h, ratio: z.ratio })
+        return
+    }
+    let i = sk.Image.from_encoded(bytes)
+    if i.is_none() { return }
+    let w = i.width().to_f32()
+    let h = i.height().to_f32()
+    a.add(vg.Asset { url: url.clone(), image: i, w, h, ratio: w / h })
+}
+
+priv fn add_layers(mut a: vg.Assets, layers: Vec<css.Layer>) needs { sk.Lib, std.sys.Fs } {
+    for l in layers {
+        if l.image is .Url(u) { add_asset(mut a, u) }
+    }
+}
+
+priv fn open_page(path: str, w: f32, h: f32) -> Doc needs { sk.Lib, std.sys.Fs } fails { std.sys.IoError } {
+    let html = std.text.from_utf8_lossy(std.sys.Fs.read(path)?)
+    // A relative path keeps a made-up host, so that `..` and `/` resolve.
+    let base = "file://${if path.starts_with("/") { "" } else { "./" }}$path"
+    let t = dom.parse(html)
+    let sheets: Vec<css.Sheet> = []
+    for i in 0..t.nodes.len() {
+        let id = i.to_u32()
+        if t.nodes[i].kind != .Element { continue }
+        if t.nodes[i].tag == "style" && t.nodes[i].ns == .Html {
+            sheets.push(css.Sheet { text: t.text_content(id), base: base.clone(), media: (t.attr(id, "media") ?? "").to_owned() })
+        }
+        if t.nodes[i].tag == "link" && (t.attr(id, "rel") ?? "") == "stylesheet" {
+            let url = absolute(base, (t.attr(id, "href") ?? "").to_owned())
+            let text = std.text.from_utf8_lossy((std.sys.Fs.read(path_of(url)) ?? []))
+            sheets.push(css.Sheet { text, base: url, media: (t.attr(id, "media") ?? "").to_owned() })
+        }
+    }
+    let input = css.Input { sheets, env: css.Env { width: w, height: h }, base: base.clone() }
+    let s = css.compute(t, input)
+    let fonts = txt.Fonts.new()
+    for f in s.fonts {
+        for src in f.sources {
+            if src is .Url { url, .. } {
+                let bytes = (std.sys.Fs.read(path_of(url)) ?? [])
+                if bytes.is_empty() { continue }
+                let face = sk.Face.from_bytes(bytes, 0)
+                if face.is_none() { continue }
+                fonts.add_web(face, f.clone())
+                break
+            }
+        }
+    }
+    if !s.wants.is_empty() {
+        for k in s.wants { input.units.push(fonts.units(k)) }
+        s = css.compute(t, input)
+    }
+    let assets = vg.Assets { base: base.clone() }
+    assets.index(t)
+    for st in s.all {
+        add_layers(mut assets, st.backgrounds)
+        add_layers(mut assets, st.masks)
+        if st.text.list_image is .Url(u) { add_asset(mut assets, u) }
+        if st.content is .Some(items) {
+            for i in items {
+                if i is .Image(p) && p is .Url(u) { add_asset(mut assets, u) }
+            }
+        }
+    }
+    let natural: Vec<layout.Natural> = []
+    for i in 0..t.nodes.len() {
+        let id = i.to_u32()
+        if t.nodes[i].kind != .Element { continue }
+        if t.nodes[i].tag == "img" {
+            let url = absolute(base, (t.attr(id, "src") ?? "").to_owned())
+            add_asset(mut assets, url)
+            if assets.find(url) is .Some(a) { natural.push(layout.Natural { node: id, w: a.w, h: a.h, ratio: a.ratio }) }
+        }
+        if t.nodes[i].tag == "svg" && s.entry(id).style != css.NONE {
+            let z = vg.natural(t, s, id)
+            natural.push(layout.Natural { node: id, w: z.w, h: z.h, ratio: z.ratio })
+        }
+    }
+    let l = layout.compute(t, s, mut fonts, natural, w, h)
+    Doc { t, s, l, fonts, assets, w, h }
+}
+
+fn Doc.paint(mut d: Doc, c: sk.Canvas, pdf: bool) needs { sk.Lib } {
+    draw(c, d.t, d.s, d.l, mut d.fonts, d.assets, Options { width: d.w, height: d.h, pdf })
+}
+
+priv fn page_dir() -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let here = std.sys.Env.var("PAINT_FIXTURES") ?? "pkg/paint/fixtures"
+    if std.sys.Fs.exists(here)? { here } else { "fixtures" }
+}
+
+/// Mean difference per channel of 0 to 255, and the percentage of pixels off by more than 16.
+@derive(Copy, Show)
+priv struct Off {
+    mean: f32
+    far: f32
+}
+
+priv fn compare(a: Vec<u8>, b: Vec<u8>) -> Off {
+    if a.len() != b.len() || a.is_empty() { return Off { mean: 255.0, far: 100.0 } }
+    let sum: u64 = 0
+    let far: u64 = 0
+    let n = a.len() / 4
+    for i in 0..n {
+        let most: i32 = 0
+        for k in 0u64..3 {
+            let d = std.i32.abs(a[i * 4 + k].to_i32() - b[i * 4 + k].to_i32())
+            sum += d.to_u64()
+            if d > most { most = d }
+        }
+        if most > 16 { far += 1 }
+    }
+    Off { mean: sum.to_f32() / (n * 3).to_f32(), far: far.to_f32() * 100.0 / n.to_f32() }
+}
+
+priv struct Pair {
+    name: str
+    ours: Vec<u8>
+    theirs: Vec<u8>
+    off: Off
+}
+
+priv fn put_pixels(c: sk.Canvas, px: Vec<u8>, x: f32, y: f32) needs { sk.Lib } {
+    let i = sk.Image.from_rgba(SIDE, SIDE, false, px)
+    if i.is_none() { return }
+    let r = sk.Rect { x: 0.0, y: 0.0, w: 200.0, h: 200.0 }
+    c.draw_image(i, r, sk.Rect { x, y, ..r }, sk.NEAREST, sk.Paint.alpha(1.0))
+    i.free()
+}
+
+priv fn write_sheet(path: str, shots: Vec<Pair>, from: u64, to: u64) needs { sk.Lib, std.sys.Fs } fails { std.sys.IoError } {
+    let s = sk.Surface.raster(3 * 616, ((to - from).to_i32() + 2) / 3 * 220, 0.0, 0.0)
+    defer s.free()
+    let c = s.canvas()
+    c.clear(sk.rgb(0x666666))
+    let font = sk.Font { face: sk.Face.find("Helvetica", 400, 5, 0), size: 13.0 }
+    for i in from..to {
+        let x = ((i - from) % 3 * 616).to_f32()
+        let y = ((i - from) / 3 * 220).to_f32()
+        let diff: Vec<u8> = Vec.zeroed_u8(shots[i].ours.len())
+        for k in 0..diff.len() {
+            let b: i32 = if shots[i].theirs.len() == diff.len() { shots[i].theirs[k].to_i32() } else { 0 }
+            let off = std.num.min(255i32, std.i32.abs(shots[i].ours[k].to_i32() - b) * 4)
+            diff[k] = if k % 4 == 3 { 255 } else { (255 - off).to_u8() }
+        }
+        c.draw_str("${shots[i].name}  ${shots[i].off.mean}  ${shots[i].off.far}%", x + 4.0, y + 14.0, font, sk.Paint.fill(sk.WHITE))
+        put_pixels(c, shots[i].ours, x + 2.0, y + 18.0)
+        put_pixels(c, shots[i].theirs, x + 206.0, y + 18.0)
+        put_pixels(c, diff, x + 410.0, y + 18.0)
+    }
+    let img = s.snapshot()
+    defer img.free()
+    if img.png(6, false) is .Some(bytes) { std.sys.Fs.write_atomic(path, bytes)? }
+}
+
+test "pages look as they do in Chrome" {
+    provide { std.sys.Host, sk.Lib } {
+        let dir = page_dir()?
+        let only = std.sys.Env.var("PAINT_ONLY") ?? ""
+        let names: Vec<str> = []
+        for e in std.sys.Fs.list(dir)? {
+            if e.name.ends_with(".html") && e.name.contains(only) { names.push(e.name[0..e.name.len() - 5].clone()) }
+        }
+        names.sort()
+        let shots: Vec<Pair> = []
+        let bad: Vec<str> = []
+        let report = ""
+        for name in names {
+            let d = open_page("$dir/$name.html", VIEW, 200.0)?
+            let before = sk.live_pool()
+            let s = sk.Surface.raster(SIDE, SIDE, 0.0, 0.0)
+            s.canvas().clear(sk.WHITE)
+            d.paint(s.canvas(), false)
+            let ours = s.pixels(0, 0, SIDE, SIDE)
+            s.free()
+            if sk.live_pool() != before { bad.push("$name leaks") }
+            let theirs = sk.Image.from_encoded(std.sys.Fs.read("$dir/$name.png")?)
+            let want = theirs.pixels(0, 0, SIDE, SIDE)
+            theirs.free()
+            let off = compare(ours, want)
+            let most = limit(name)
+            if off.mean > most.mean || off.far > most.far { bad.push("$name ${off.mean} ${off.far}%") }
+            report.push("$name\t${off.mean}\t${off.far}\n")
+            shots.push(Pair { name: name.clone(), ours, theirs: want, off })
+        }
+        if std.sys.Env.var("PAINT_OUT") is .Some(to) {
+            std.sys.Fs.write_atomic("$to/report.tsv", report)?
+            let from: u64 = 0
+            while from < shots.len() {
+                write_sheet("$to/sheet${from / 15}.png", shots, from, std.num.min(from + 15, shots.len()))?
+                from += 15
+            }
+        }
+        assert bad == []
+    }
+}
+
+/// What is known to differ. Everything else is held to 1.0 and 1 %.
+priv fn limit(name: str) -> Off {
+    match name {
+        _ => Off { mean: 1.0, far: 1.0 }
+    }
+}
+
+test "a page to a file" {
+    provide { std.sys.Host, sk.Lib } {
+        if std.sys.Env.var("PAINT_SHOT") is .Some(what) {
+            for one in what.split(",") {
+                let a: Vec<str> = one.split(":")
+                let w = std.num.parse_f64(a[1]) ?? 0.0
+                let h = std.num.parse_f64(a[2]) ?? 0.0
+                let d = open_page(a[0], w.to_f32(), h.to_f32())?
+                let s = sk.Surface.raster(w.to_i32(), h.to_i32(), 0.0, 0.0)
+                s.canvas().clear(sk.WHITE)
+                d.paint(s.canvas(), false)
+                let img = s.snapshot()
+                s.free()
+                if img.png(6, false) is .Some(bytes) { std.sys.Fs.write_atomic(a[3], bytes)? }
+                img.free()
+            }
+        }
+        assert true
+    }
+}
+
+test "a page's recording time" {
+    provide { std.sys.Host, sk.Lib } {
+        if std.sys.Env.var("PAINT_TIME") is .Some(what) {
+            let a: Vec<str> = what.split(":")
+            let w = std.num.parse_f64(a[1]) ?? 0.0
+            let h = std.num.parse_f64(a[2]) ?? 0.0
+            let d = open_page(a[0], w.to_f32(), h.to_f32())?
+            let took: Vec<u64> = []
+            for _ in 0..300 {
+                let from = std.sys.Clock.now()
+                let rec = sk.Recorder.new()
+                d.paint(rec.begin(0.0, 0.0, d.w, d.h), false)
+                let pic = rec.finish()
+                took.push(std.sys.Clock.now() - from)
+                pic.free()
+            }
+            took.sort()
+            std.sys.Stdio.println("recording ${a[0]}: best ${took[0]} ns, median ${took[150]} ns, ${d.l.boxes.len()} boxes")
+        }
+        assert true
+    }
+}
+
+test "a page to a PDF" {
+    provide { std.sys.Host, sk.Lib } {
+        if std.sys.Env.var("PAINT_PDF") is .Some(what) {
+            for one in what.split(",") {
+                let a: Vec<str> = one.split(":")
+                let w = std.num.parse_f64(a[1]) ?? 0.0
+                let h = std.num.parse_f64(a[2]) ?? 0.0
+                let d = open_page(a[0], w.to_f32(), h.to_f32())?
+                let pdf = sk.Pdf.new("test", "napkin", 144.0, 90)
+                d.paint(pdf.page(d.w, d.h), true)
+                pdf.end_page()
+                std.sys.Fs.write_atomic(a[3], pdf.finish())?
+            }
+        }
+        assert true
+    }
+}

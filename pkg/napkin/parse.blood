@@ -1,0 +1,649 @@
+/// Reads arguments against the table in `spec.blood`, with the order of checks and the messages of
+/// clap 4.6: arguments, then the environment, then defaults, then conflicts, then what is missing.
+namespace napkin
+
+@derive(Copy, Eq, Show)
+pub enum StopKind {
+    Help
+    Version
+    /// Nothing was typed: the help page is the error.
+    Nothing
+    InvalidUtf8
+    InvalidValue
+    ValueValidation
+    TooManyValues
+    UnknownArgument
+    InvalidCommand
+    Conflict
+    Missing
+}
+
+/// Why the command line leads to no command: a page that was asked for, or an error.
+pub struct Stop {
+    kind: StopKind
+    /// What to print, coloured.
+    text: str
+}
+
+pub fn Stop.exit_code(s: Stop) -> u8 { if s.kind is .Help | .Version { 0 } else { 2 } }
+
+struct Entry {
+    id: str
+    /// Typed or from the environment, as opposed to a default.
+    given: bool
+    values: Vec<str> = []
+}
+
+/// The arguments of one command, in the order they were settled.
+pub struct Matches {
+    entries: Vec<Entry> = []
+}
+
+fn Matches.at(m: Matches, id: str) -> Option<u64> {
+    for i in 0..m.entries.len() {
+        if m.entries[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether `id` was typed or came from the environment.
+pub fn Matches.given(m: Matches, id: str) -> bool {
+    if m.at(id) is .Some(i) { m.entries[i].given } else { false }
+}
+
+pub fn Matches.value(m: Matches, id: str) -> Option<str> {
+    if m.at(id) is .Some(i) { m.entries[i].values.get_cloned(0) } else { .None }
+}
+
+pub fn Matches.values(m: Matches, id: str) -> Vec<str> {
+    if m.at(id) is .Some(i) { m.entries[i].values.clone() } else { [] }
+}
+
+pub fn Matches.flag(m: Matches, id: str) -> bool { (m.value(id) ?? "") == "true" }
+
+fn Matches.all_given(m: Matches) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in m.entries {
+        if e.given { out.push(e.id.clone()) }
+    }
+    out
+}
+
+fn Matches.start(mut m: Matches, id: str, given: bool) {
+    if m.at(id) is .Some(i) {
+        m.entries[i].given = given
+    } else {
+        m.entries.push(Entry { id: id.clone(), given })
+    }
+}
+
+/// Records that `a` is there, and with it the groups it belongs to.
+fn Matches.enter(mut m: Matches, c: Command, a: Arg, given: bool) {
+    m.start(a.id, given)
+    if !given { return }
+    for g in c.groups {
+        if g.args.contains(a.id) { m.start(g.id, true) }
+    }
+}
+
+struct Pending {
+    id: str
+    values: Vec<str>
+}
+
+enum After {
+    Settled
+    /// The next argument is a value of this option.
+    Wants(str)
+    /// It only looks like a flag.
+    Value
+}
+
+struct Parser {
+    matches: Matches = Matches {}
+    pending: Option<Pending> = .None
+    /// Arguments that were not UTF-8, as their lossy texts.
+    broken: Vec<str>
+}
+
+/// A command with its arguments.
+pub struct Chosen {
+    name: str
+    matches: Matches
+}
+
+/// Reads the arguments after the program's own name. `broken` lists the ones that were not UTF-8.
+pub fn parse(root: Command, args: Vec<str>, broken: Vec<str>) -> Chosen needs { std.sys.Env } fails { Stop } {
+    let trailing = false
+    for i in 0..args.len() {
+        let text = args[i].clone()
+        if trailing { fail not_a_command(root, text, true) }
+        if text == "help" { fail help_command_page(root, args, i + 1) }
+        if root.command(text) is .Some(c) {
+            let rest: Vec<str> = args.slice(i + 1, args.len())
+            return Chosen { name: c.name.clone(), matches: read(c, rest, broken)? }
+        }
+        if text == "--" {
+            trailing = true
+            continue
+        }
+        let p = Parser { broken: broken.clone() }
+        if text.starts_with("--") {
+            let rest: Vec<str> = args.slice(i + 1, args.len())
+            let _ = p.long(root, text, rest)?
+        } else if text.starts_with("-") && text.len() > 1 {
+            let _ = p.short(root, text)?
+        } else {
+            fail not_a_command(root, text, false)
+        }
+    }
+    fail Stop { kind: .Nothing, text: help(root, false) }
+}
+
+fn not_a_command(root: Command, text: str, trailing: bool) -> Stop {
+    let bad = painted(YELLOW, text)
+    if trailing && root.command(text) is .Some(_) {
+        let tip = "subcommand '${painted(GREEN, text)}' exists; to use it, remove the '${painted(YELLOW, "--")}' before it"
+        return Stop {
+            kind: .UnknownArgument,
+            text: complaint(root, "unexpected argument '$bad' found", [tip], plain_usage(root)),
+        }
+    }
+    let names: Vec<str> = []
+    for c in root.commands { names.push(c.name.clone()) }
+    let near = similar(text, names)
+    let tips: Vec<str> = []
+    if !near.is_empty() {
+        let shown: Vec<str> = []
+        for name in near { shown.push("'${painted(GREEN, name)}'") }
+        let lead = if near.len() == 1 { "a similar subcommand exists" } else { "some similar subcommands exist" }
+        tips.push("$lead: ${std.text.join(shown, ", ")}")
+    }
+    Stop { kind: .InvalidCommand, text: complaint(root, "unrecognized subcommand '$bad'", tips, plain_usage(root)) }
+}
+
+/// `napkin help [COMMAND]...`.
+fn help_command_page(root: Command, args: Vec<str>, from: u64) -> Stop needs { std.sys.Env } {
+    if from >= args.len() { return Stop { kind: .Help, text: help(root, true) } }
+    let unknown = "unrecognized subcommand"
+    if root.command(args[from]) is .Some(c) {
+        if from + 1 >= args.len() { return Stop { kind: .Help, text: help(c, true) } }
+        let bad = painted(YELLOW, args[from + 1])
+        return Stop { kind: .InvalidCommand, text: complaint(c, "$unknown '$bad'", [], plain_usage(c)) }
+    }
+    let bad = painted(YELLOW, args[from])
+    Stop { kind: .InvalidCommand, text: complaint(root, "$unknown '$bad'", [], plain_usage(root)) }
+}
+
+/// The arguments of one command.
+fn read(c: Command, args: Vec<str>, broken: Vec<str>) -> Matches needs { std.sys.Env } fails { Stop } {
+    let p = Parser { broken: broken.clone() }
+    let positionals: Vec<str> = []
+    for a in c.args {
+        if a.positional() { positionals.push(a.id.clone()) }
+    }
+    let wants: Option<str> = .None
+    let trailing = false
+    let next_positional: u64 = 0
+    for i in 0..args.len() {
+        let text = args[i].clone()
+        if !trailing {
+            let takes_hyphens = option_allows(c, wants, { a => a.hyphens })
+            if text == "--" {
+                if !takes_hyphens {
+                    trailing = true
+                    continue
+                }
+            } else if text.starts_with("--") && !takes_hyphens {
+                let rest: Vec<str> = args.slice(i + 1, args.len())
+                wants = if p.long(c, text, rest)? is .Wants(id) { .Some(id) } else { .None }
+                continue
+            } else if text.starts_with("-") && text.len() > 1 && !takes_hyphens {
+                let negative = looks_like_number(text[1..].clone()) && option_allows(c, wants, { a => a.negatives })
+                if !negative {
+                    wants = if p.short(c, text)? is .Wants(id) { .Some(id) } else { .None }
+                    continue
+                }
+            }
+            if wants is .Some(id) {
+                p.hold(id, text)
+                wants = .None
+                continue
+            }
+        }
+        if next_positional >= positionals.len() {
+            p.settle_quietly(c)
+            fail unknown_argument(c, text, [], plain_usage(c))
+        }
+        let id = positionals[next_positional].clone()
+        let many = false
+        if c.arg(id) is .Some(a) { many = a.action is .Many }
+        if !many || !p.is_pending(id) { p.settle(c)? }
+        p.hold(id, text)
+        if !many { next_positional += 1 }
+    }
+    p.settle(c)?
+    p.fill_from_environment(c)?
+    for a in c.args {
+        if p.matches.at(a.id) is .Some(_) { continue }
+        if a.action is .Flag {
+            p.store(c, a, ["false"], false)?
+        } else if a.default is .Some(value) {
+            p.store(c, a, [value.clone()], false)?
+        }
+    }
+    check_conflicts(c, p.matches)?
+    check_missing(c, p.matches)?
+    std.mem.replace(mut p.matches, Matches {})
+}
+
+fn option_allows(c: Command, wants: Option<str>, holds: Arg -> bool) -> bool {
+    if wants is .Some(id) {
+        if c.arg(id) is .Some(a) { return holds(a) }
+    }
+    false
+}
+
+/// Whether what follows a `-` reads as a number: digits, one point after a digit, one exponent.
+fn looks_like_number(s: str) -> bool {
+    let dot = false
+    let exponent: Option<u64> = .None
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= '0' && b <= '9' { continue }
+        if b == '.' && !dot && exponent is .None && i > 0 {
+            dot = true
+        } else if (b == 'e' || b == 'E') && exponent is .None && i > 0 {
+            exponent = .Some(i)
+        } else {
+            return false
+        }
+    }
+    if exponent is .Some(at) { at + 1 != s.len() } else { true }
+}
+
+fn unknown_argument(c: Command, text: str, tips: Vec<str>, usage: str) -> Stop {
+    Stop {
+        kind: .UnknownArgument,
+        text: complaint(c, "unexpected argument '${painted(YELLOW, text)}' found", tips, usage),
+    }
+}
+
+fn as_a_value(text: str) -> str {
+    "to pass '${painted(YELLOW, text)}' as a value, use '${painted(GREEN, "-- $text")}'"
+}
+
+fn Parser.is_pending(p: Parser, id: str) -> bool {
+    if p.pending is .Some(held) { held.id == id } else { false }
+}
+
+fn Parser.hold(mut p: Parser, id: str, value: str) {
+    let values: Vec<str> = []
+    if p.pending is .Some(held) {
+        if held.id == id { values = held.values.clone() }
+    }
+    values.push(value.clone())
+    p.pending = .Some(Pending { id: id.clone(), values: move values })
+}
+
+fn Parser.settle(mut p: Parser, c: Command) fails { Stop } {
+    let held = std.mem.replace(mut p.pending, .None)
+    if held is .Some(waiting) {
+        if c.arg(waiting.id) is .Some(a) { p.store_typed(c, a, waiting.values)? }
+    }
+}
+
+/// Before another error is reported: whatever is wrong with the value in hand is not.
+fn Parser.settle_quietly(mut p: Parser, c: Command) {
+    try { p.settle(c)? } catch { Stop { .. } => {} }
+}
+
+/// `--name` or `--name=value`.
+fn Parser.long(mut p: Parser, c: Command, text: str, rest: Vec<str>) -> After needs { std.sys.Env } fails { Stop } {
+    let name = text[2..].clone()
+    let value: Option<str> = .None
+    if (try name.find("=")).ok() is .Some(at) {
+        value = .Some(name[at + 1..].clone())
+        name = name[0..at].clone()
+    }
+    for a in c.args {
+        if a.positional() || a.long != name { continue }
+        if a.takes_value() { return p.option_value(c, a, value)? }
+        if value is .Some(extra) {
+            let required = always_required(c)
+            let used: Vec<str> = []
+            for id in p.matches.all_given() {
+                if !required.contains(id) || c.arg(id) is .None { used.push(id.clone()) }
+            }
+            used.push(a.id.clone())
+            p.settle_quietly(c)
+            let message = "unexpected value '${painted(YELLOW, extra)}' for '${painted(BOLD, a.shown())}' found; no more were expected"
+            fail Stop { kind: .TooManyValues, text: complaint(c, message, [], titled_usage(c, required, used)) }
+        }
+        p.name_flag(c, a, true)?
+        return .Settled
+    }
+    p.settle_quietly(c)
+    fail p.unknown_long(c, name, rest)
+}
+
+fn long_names(c: Command) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in c.args {
+        if !a.positional() { out.push(a.long.clone()) }
+    }
+    out
+}
+
+fn Parser.unknown_long(mut p: Parser, c: Command, name: str, rest: Vec<str>) -> Stop {
+    let tips: Vec<str> = []
+    let near = similar(name, long_names(c))
+    if near.get_view(near.len().wrapping_sub(1)) is .Some(best) {
+        for a in c.args {
+            if a.long == best { p.matches.enter(c, a, true) }
+        }
+        tips.push("a similar argument exists: '${painted(GREEN, "--$best")}'")
+    } else {
+        // The flag may belong to a command named further on.
+        let found: Option<(u64, str)> = .None
+        for sub in c.commands {
+            let theirs = similar(name, long_names(sub))
+            if theirs.get_view(theirs.len().wrapping_sub(1)) is .Some(best) {
+                for i in 0..rest.len() {
+                    if rest[i] != sub.name { continue }
+                    let sooner = if found is .Some(other) { i < other.0 } else { true }
+                    if sooner { found = .Some((i, "${sub.name} --$best")) }
+                    break
+                }
+            }
+        }
+        if found is .Some(other) {
+            tips.push("'${painted(GREEN, other.1)}' exists")
+        } else if c.has_positionals() {
+            tips.push(as_a_value("--$name"))
+        }
+    }
+    let used: Vec<str> = []
+    for id in p.matches.all_given() {
+        if c.arg(id) is .Some(_) { used.push(id.clone()) }
+    }
+    unknown_argument(c, "--$name", tips, titled_usage(c, always_required(c), used))
+}
+
+/// One or more letters after a dash: `-o file`, `-ofile`, `-o=file`.
+fn Parser.short(mut p: Parser, c: Command, text: str) -> After needs { std.sys.Env } fails { Stop } {
+    let letter: u32 = 0
+    for ch in text[1..].clone().chars() {
+        let code: u32 = ch
+        letter = code
+        break
+    }
+    for a in c.args {
+        if a.short == 0 || a.short != letter { continue }
+        if !a.takes_value() {
+            p.name_flag(c, a, false)?
+            return .Settled
+        }
+        let attached = text[2..].clone()
+        if attached.starts_with("=") { return p.option_value(c, a, .Some(attached[1..].clone()))? }
+        return p.option_value(c, a, if attached.is_empty() { .None } else { .Some(attached) })?
+    }
+    p.settle_quietly(c)
+    let shown = "-${char_str(letter)}"
+    let tips: Vec<str> = if c.has_positionals() { [as_a_value(shown)] } else { [] }
+    fail unknown_argument(c, shown, tips, plain_usage(c))
+}
+
+fn Parser.option_value(mut p: Parser, c: Command, a: Arg, attached: Option<str>) -> After
+    fails { Stop }
+{
+    p.settle(c)?
+    if attached is .Some(value) {
+        p.store_typed(c, a, [value.clone()])?
+        return .Settled
+    }
+    p.pending = .Some(Pending { id: a.id.clone(), values: [] })
+    .Wants(a.id.clone())
+}
+
+/// A flag without a value.
+fn Parser.name_flag(mut p: Parser, c: Command, a: Arg, long: bool) needs { std.sys.Env } fails { Stop } {
+    p.settle(c)?
+    if a.action is .Help { fail Stop { kind: .Help, text: help(c, long) } }
+    if a.action is .Version {
+        let name = c.path.replace(" ", "-")
+        fail Stop { kind: .Version, text: "$name $VERSION\n" }
+    }
+    p.store_typed(c, a, [])?
+}
+
+/// Stores what was typed for `a`.
+fn Parser.store_typed(mut p: Parser, c: Command, a: Arg, values: Vec<str>) fails { Stop } {
+    if values.is_empty() && a.action is .One | .Many { fail no_value(c, a) }
+    if a.action is .Flag {
+        p.store(c, a, ["true"], true)?
+    } else if values.is_empty() {
+        p.store(c, a, [a.missing.clone()], true)?
+    } else {
+        p.store(c, a, values, true)?
+    }
+}
+
+fn no_value(c: Command, a: Arg) -> Stop {
+    let message = "a value is required for '${painted(YELLOW, a.shown())}' but none was supplied"
+    Stop { kind: .InvalidValue, text: complaint(c, message, [], "") }
+}
+
+fn Parser.store(mut p: Parser, c: Command, a: Arg, values: Vec<str>, given: bool) fails { Stop } {
+    if !(a.action is .Many) && p.matches.at(a.id) is .Some(i) {
+        let _ = try p.matches.entries.remove(i)
+        let message = "the argument '${painted(YELLOW, a.shown())}' cannot be used multiple times"
+        fail Stop { kind: .Conflict, text: complaint(c, message, [], plain_usage(c)) }
+    }
+    p.matches.enter(c, a, given)
+    for value in values {
+        let parts: Vec<str> = if a.commas { value.split(",") } else { [value.clone()] }
+        for part in parts {
+            p.check(c, a, part)?
+            if p.matches.at(a.id) is .Some(i) { p.matches.entries[i].values.push(part.clone()) }
+        }
+    }
+}
+
+fn Parser.check(p: Parser, c: Command, a: Arg, value: str) fails { Stop } {
+    if a.action is .Flag {
+        if value == "true" || value == "false" { return }
+        if value.is_empty() {
+            let text = "a value is required for '${painted(YELLOW, a.shown())}' but none was supplied"
+            fail Stop { kind: .InvalidValue, text: complaint(c, "$text${flag_values()}", [], "") }
+        }
+        let near = similar(value, ["true", "false"])
+        let tips: Vec<str> = []
+        if near.get_view(near.len().wrapping_sub(1)) is .Some(best) {
+            tips.push("a similar value exists: '${painted(GREEN, best)}'")
+        }
+        let message = "invalid value '${painted(YELLOW, value)}' for '${painted(BOLD, a.shown())}'${flag_values()}"
+        fail Stop { kind: .InvalidValue, text: complaint(c, message, tips, "") }
+    }
+    if a.check is .Path {
+        if value.is_empty() { fail no_value(c, a) }
+        return
+    }
+    if p.broken.any({ b => b.ends_with(value) }) {
+        let message = "invalid UTF-8 was detected in one or more arguments"
+        fail Stop { kind: .InvalidUtf8, text: complaint(c, message, [], plain_usage(c)) }
+    }
+    if wrong_with(a.check, value) is .Some(reason) {
+        let message = "invalid value '${painted(YELLOW, value)}' for '${painted(BOLD, a.shown())}': $reason"
+        fail Stop { kind: .ValueValidation, text: complaint(c, message, [], "") }
+    }
+}
+
+fn flag_values() -> str { "\n  [possible values: ${painted(GREEN, "true")}, ${painted(GREEN, "false")}]" }
+
+/// The value of an environment variable, with bytes that are not UTF-8 replaced.
+fn env_text(name: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_bytes(name) is .Some(bytes) {
+        .Some(std.text.from_utf8_lossy(bytes.view_of()))
+    } else {
+        .None
+    }
+}
+
+fn Parser.fill_from_environment(mut p: Parser, c: Command) needs { std.sys.Env } fails { Stop } {
+    for a in c.args {
+        if a.env.is_empty() || p.matches.at(a.id) is .Some(_) { continue }
+        if env_text(a.env) is .Some(value) {
+            if std.sys.Env.var(a.env) is .None { p.broken.push(value.clone()) }
+            p.store(c, a, [value], true)?
+        }
+    }
+}
+
+/// The arguments in the way of `id`, whichever of the two says so.
+fn in_the_way(c: Command, given: Vec<str>, id: str) -> Vec<str> {
+    let own: Vec<str> = if c.arg(id) is .Some(a) { a.conflicts.clone() } else { [] }
+    let out: Vec<str> = []
+    for other in given {
+        if other == id { continue }
+        let theirs: Vec<str> = if c.arg(other) is .Some(a) { a.conflicts.clone() } else { [] }
+        if own.contains(other) || theirs.contains(id) { add_new(mut out, other) }
+    }
+    out
+}
+
+fn check_conflicts(c: Command, m: Matches) fails { Stop } {
+    let given = m.all_given()
+    for id in given {
+        if c.arg(id) is .Some(a) {
+            let others = in_the_way(c, given, id)
+            if others.is_empty() { continue }
+            let kept: Vec<str> = []
+            for used in given {
+                if c.arg(used) is .Some(_) && !others.contains(used) { kept.push(used.clone()) }
+            }
+            let named: Vec<str> = []
+            for used in kept {
+                if c.arg(used) is .Some(b) {
+                    for wanted in b.alongside {
+                        if !kept.contains(wanted) && !others.contains(wanted) { named.push(wanted.clone()) }
+                    }
+                }
+            }
+            named.append_cloned(kept)
+            let message = "the argument '${painted(YELLOW, a.shown())}' cannot be used with"
+            if others.len() == 1 {
+                if c.arg(others[0]) is .Some(b) { message.push(" '${painted(YELLOW, b.shown())}'") }
+            } else {
+                message.push(":")
+                for other in others {
+                    if c.arg(other) is .Some(b) { message.push("\n  ${painted(YELLOW, b.shown())}") }
+                }
+            }
+            let line = titled_usage(c, always_required(c), named)
+            fail Stop { kind: .Conflict, text: complaint(c, message, [], line) }
+        }
+    }
+}
+
+fn check_missing(c: Command, m: Matches) fails { Stop } {
+    let given = m.all_given()
+    let required = always_required(c)
+    for id in given {
+        for wanted in unrolled(c, id) { add_new(mut required, wanted) }
+    }
+    let missing: Vec<str> = []
+    for id in required {
+        if given.contains(id) { continue }
+        if c.arg(id) is .Some(_) && !in_the_way(c, given, id).is_empty() { continue }
+        missing.push(id.clone())
+    }
+    if missing.is_empty() { return }
+
+    let groups: Vec<str> = []
+    let grouped: Vec<str> = []
+    let options: Vec<str> = []
+    let positionals: Vec<str> = []
+    let all = with_unrolled(c, required, missing)
+    for id in all {
+        if c.group(id) is .Some(g) {
+            if g.args.any({ member => given.contains(member) }) { continue }
+            add_new(mut groups, group_shown(c, g))
+            for member in g.args { grouped.push(member.clone()) }
+        }
+    }
+    for id in all {
+        if grouped.contains(id) || given.contains(id) { continue }
+        if c.arg(id) is .Some(a) {
+            if a.positional() { add_new(mut positionals, suffix(a, true)) } else { add_new(mut options, a.shown()) }
+        }
+    }
+    let message = "the following required arguments were not provided:"
+    for list in [options, groups, positionals] {
+        for name in list { message.push("\n  ${painted(GREEN, name)}") }
+    }
+    let used: Vec<str> = []
+    for id in given {
+        if c.arg(id) is .Some(_) { used.push(id.clone()) }
+    }
+    used.append_cloned(missing)
+    fail Stop { kind: .Missing, text: complaint(c, message, [], titled_usage(c, required, used)) }
+}
+
+/// The names that are close to `text`, the closest last.
+fn similar(text: str, names: Vec<str>) -> Vec<str> {
+    let scores: Vec<f64> = []
+    let out: Vec<str> = []
+    for name in names {
+        let score = jaro(text, name)
+        if !(score > 0.7) { continue }
+        let at: u64 = 0
+        while at < scores.len() && scores[at] <= score { at += 1 }
+        scores.insert(at, score) ?? ()
+        out.insert(at, name.clone()) ?? ()
+    }
+    out
+}
+
+fn chars_of(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in s.chars() {
+        let code: u32 = c
+        out.push(code)
+    }
+    out
+}
+
+/// Jaro similarity, from 0 to 1.
+fn jaro(left: str, right: str) -> f64 {
+    let a = chars_of(left)
+    let b = chars_of(right)
+    if a.is_empty() && b.is_empty() { return 1.0 }
+    if a.is_empty() || b.is_empty() { return 0.0 }
+    let half = std.num.max(a.len(), b.len()) / 2
+    let reach: u64 = if half > 0 { half - 1 } else { 0 }
+    let taken: Vec<bool> = []
+    for _ in 0..b.len() { taken.push(false) }
+    let from_a: Vec<u32> = []
+    for i in 0..a.len() {
+        let low: u64 = if i > reach { i - reach } else { 0 }
+        for j in low..std.num.max(low, std.num.min(b.len(), i + reach + 1)) {
+            if a[i] == b[j] && !taken[j] {
+                taken[j] = true
+                from_a.push(a[i])
+                break
+            }
+        }
+    }
+    if from_a.is_empty() { return 0.0 }
+    let swapped: u64 = 0
+    let k: u64 = 0
+    for j in 0..b.len() {
+        if !taken[j] { continue }
+        if from_a[k] != b[j] { swapped += 1 }
+        k += 1
+    }
+    let matches = from_a.len().to_f64()
+    let moved = (swapped / 2).to_f64()
+    (matches / a.len().to_f64() + matches / b.len().to_f64() + (matches - moved) / matches) / 3.0
+}

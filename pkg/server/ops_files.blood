@@ -1,0 +1,216 @@
+/// Operations on fonts, projects and the files of a project's folder.
+namespace server
+
+/// Font families `fonts.list` returns without a limit. A Mac has several hundred; the ones
+/// installed for this board come first, so they are never the ones cut.
+priv const DEFAULT_FONTS_LIMIT: u64 = 60
+priv const MAX_FONTS_LIMIT: u64 = 2000
+/// Largest file read or written through `file.read` / `file.write` (20 MB).
+priv const MAX_FILE_BYTES: u64 = 20_971_520
+
+priv fn fonts_list(ctx: Ctx, input: Input, live: () -> bool) -> str needs { std.sys.Fs } fails { ServerError } {
+    let source = lower(filled(input.text("source")) ?? "all")
+    if source != "all" && source != "system" && source != "cached" { fail ServerError.bad_request("Unknown font source `$source`: use all, system or cached") }
+    let dir = fonts_dir(ctx.state.config.data_dir)
+    let root = root_of(ctx)?
+    let listed = ctx.state.worker.fonts(dir, input.text("query"), live)?
+    let chosen: Vec<doc.FontFamilyInfo> = []
+    for wanted in ["cached", "system"] { for font in listed { if font.source == wanted && (source == "all" || source == wanted) { chosen.push(font.clone()) } } }
+    let total = chosen.len()
+    let shown = std.num.min(std.num.clamp(input.whole("limit") ?? DEFAULT_FONTS_LIMIT, 1, MAX_FONTS_LIMIT), total)
+    let fonts: Vec<str> = []
+    for font in chosen.slice(0, shown) {
+        let o = Obj.new()
+        o.text("family", font.family)
+        o.raw("weights", weights_json(font.weights))
+        o.raw("styles", texts_json(font.styles))
+        o.text("source", font.source)
+        if font.css_path is .Some(css) {
+            if relative_to(css, root) is .Some(rel) { o.text("cssRelPath", rel) }
+            o.text("cssPath", css)
+        }
+        fonts.push(o.finish())
+    }
+    let out = Obj.new()
+    out.raw("fonts", json_array(fonts))
+    out.count("total", total)
+    out.flag("truncated", total > shown)
+    out.text("fontsDir", dir)
+    if total > shown {
+        out.text("hint", "Showing $shown of $total families, cached ones first. Pass query to look for a family by name, or limit (up to $MAX_FONTS_LIMIT) for more.")
+    }
+    out.finish()
+}
+
+priv fn font_install(ctx: Ctx, input: Input) -> str needs { OpServices } fails { ServerError } {
+    let root: Option<str> = (try ctx.state.project_root(ctx.project)).ok()
+    let weights: Vec<u32> = Input.part<Vec<u32>>(input, "weights") ?? []
+    let font = install_google_font(ctx.state.config.data_dir, root, input.text("family") ?? "", weights, input.flag("italic") ?? false)?
+    font.obj().finish()
+}
+
+priv fn projects_list(ctx: Ctx) -> str needs { std.sys.Fs } fails { ServerError } {
+    let default_project: str = ctx.state.config.default_project.clone()
+    let names: Vec<str> = [default_project.clone()]
+    let folder = join_path(ctx.state.store.root(), "projects")
+    for name in names_in(folder) {
+        if is_folder(join_path(folder, name)) && (try model.safe_name(name)).is_ok() && !names.contains(name) { names.push(name.clone()) }
+    }
+    names.sort()
+    let listed: Vec<str> = []
+    for name in names {
+        let board = ctx.state.board(name)?
+        let artboards: u64 = 0
+        for card in board.cards { if card.kind is .Artboard { artboards += 1 } }
+        let o = Obj.new()
+        o.text("name", name)
+        o.flag("isDefault", name == default_project)
+        o.count("cardCount", board.cards.len())
+        o.count("artboardCount", artboards)
+        listed.push(o.finish())
+    }
+    let out = Obj.new()
+    out.raw("projects", json_array(listed))
+    out.finish()
+}
+
+priv fn projects_create(ctx: Ctx, input: Input) -> str needs { OpServices } fails { ServerError } {
+    let raw: str = (input.text("name") ?? "").trim().clone()
+    if raw.len() > 64 { fail ServerError.bad_request("name must be at most 64 characters") }
+    let name = checked_name(raw)?
+    let dir = project_dir(ctx.state.store, name)?
+    let existed = is_folder(dir) && is_file(join_path(dir, "board.json"))
+    if !existed {
+        std.sys.Fs.make_dir_all(dir) catch { e => fail ServerError.from_model(.Io(e)) }
+        let board = ctx.state.board(name)?
+        let saved: Result<(), model.ModelError> = try ctx.state.store.save(name, board)
+        from_board(move saved)?
+    }
+    let out = Obj.new()
+    out.flag("ok", true)
+    out.text("name", name)
+    out.flag("created", !existed)
+    out.finish()
+}
+
+// ----- files ----------------------------------------------------------------------------
+
+/// Why a project's own bookkeeping files are off limits; nothing for any other path.
+priv fn forbidden(rel: str, for_write: bool) -> Option<str> {
+    let parts = path_parts(rel)
+    let internal = parts[0] == ".canvas-data"
+    let is_board = parts[parts.len() - 1] == "board.json"
+    if for_write {
+        if internal { return .Some("Writing inside .canvas-data/ is not allowed") }
+        if is_board && parts.len() == 1 { return .Some("Writing board.json directly is not allowed") }
+        return .None
+    }
+    if is_board { return .Some("Reading board.json directly is not allowed") }
+    if internal && (parts.len() < 2 || parts[1] != "fonts") { return .Some("Reading internal .canvas-data/ files is not allowed") }
+    .None
+}
+
+/// A file inside a project's folder.
+priv struct ProjectFile { path: str, rel: str }
+
+priv fn project_file(root: Root, raw: str, for_write: bool) -> ProjectFile needs { std.sys.Fs } fails { ServerError } {
+    let said: str = raw.trim().clone()
+    let shown = debug_str(said)
+    if said.is_empty() { fail ServerError.bad_request("path must not be empty") }
+    if said.contains("\u{0}") || said.contains("\\") { fail ServerError.bad_request("Invalid path $shown") }
+    if has_parent_step(said) { fail ServerError.bad_request("Path $shown must not contain `..`") }
+    let below: str = said.clone()
+    if said.starts_with("/") {
+        let inside = strip_base(said, root.real)
+        if inside.is_none() { inside = strip_base(said, root.path) }
+        let .Some(part) = inside else { fail ServerError.bad_request("Path $shown must be inside the project folder ${root.real}") }
+        below = part
+    }
+    let parts: Vec<str> = []
+    for part in path_parts(below) { if part != "." { parts.push(part.clone()) } }
+    if parts.is_empty() { fail ServerError.bad_request("path must point to a file") }
+    let rel = std.text.join(parts, "/")
+    if forbidden(rel, for_write) is .Some(why) { fail ServerError.bad_request("$why: $shown") }
+    let path = join_path(root.real, rel)
+    check_inside(path, root, "Path $shown escapes the project folder")?
+    if is_folder(path) { fail ServerError.bad_request("$path is a directory") }
+    ProjectFile { path, rel }
+}
+
+/// Whether `encoding` asks for base64; UTF-8 text is the default.
+priv fn wants_base64(said: Option<str>) -> bool fails { ServerError } {
+    let .Some(raw) = filled(said) else { return false }
+    match lower(raw) {
+        "utf8" => false
+        "base64" => true
+        _ => fail ServerError.bad_request("Unknown encoding `$raw`: use utf8 or base64")
+    }
+}
+
+priv fn file_read(ctx: Ctx, input: Input) -> str needs { std.sys.Fs } fails { ServerError } {
+    let base64 = wants_base64(input.text("encoding"))?
+    let file = project_file(root_of(ctx)?, input.text("path") ?? "", false)?
+    let size: u64 = match move (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file.path))) {
+        .Ok(st) => {
+            if !(st.kind is .File) { fail ServerError.bad_request("${file.rel} is not a file") }
+            st.len
+        }
+        .Err(why) => {
+            if why.kind is .NotFound { fail ServerError.not_found("No file at ${file.rel}") }
+            fail ServerError.internal("Cannot stat ${file.rel}: ${io_text(why)}")
+        }
+    }
+    if size > MAX_FILE_BYTES { fail ServerError.bad_request("${file.rel} exceeds the 20 MB limit") }
+    let bytes = std.sys.Fs.read_os(std.path.OsPath.from_str(file.path)) catch {
+        e => {
+            if e.kind is .NotFound { fail ServerError.not_found("No file at ${file.rel}") }
+            fail ServerError.internal("Cannot read ${file.rel}: ${io_text(e)}")
+        }
+    }
+    if bytes.len() > MAX_FILE_BYTES { fail ServerError.bad_request("${file.rel} exceeds the 20 MB limit") }
+    let out = Obj.new()
+    out.text("path", file.rel)
+    out.text("encoding", if base64 { "base64" } else { "utf8" })
+    out.count("bytes", bytes.len())
+    out.text("revision", web.sha256_hex(bytes))
+    if base64 {
+        out.raw("content", "\"${std.enc.base64_str(bytes, .Standard)}\"")
+    } else {
+        let .Some(text) = text_of(move bytes) else { fail ServerError.bad_request("${file.rel} is not valid UTF-8; pass encoding:\"base64\"") }
+        out.text("content", text)
+    }
+    out.finish()
+}
+
+priv fn file_write(ctx: Ctx, input: Input) -> str needs { OpServices } fails { ServerError } {
+    let content = input.text("content") ?? ""
+    let bytes: Vec<u8> = []
+    if wants_base64(input.text("encoding"))? {
+        match move decode_base64(content) {
+            .Ok(decoded) => bytes = decoded
+            .Err(why) => fail ServerError.bad_request("Invalid base64 content: $why")
+        }
+    } else {
+        bytes.append_copy(std.bytes.of_str(content))
+    }
+    if bytes.len() > MAX_FILE_BYTES { fail ServerError.bad_request("Content exceeds the 20 MB limit") }
+    let root = root_of(ctx)?
+    let said = input.text("path") ?? ""
+    let file = project_file(root, said, true)?
+    let folder = parent_path(file.path) ?? ""
+    make_folder(folder)?
+    if !is_below(resolve_or_fail(folder)?, root.real) { fail ServerError.bad_request("Path ${debug_str(said)} escapes the project folder") }
+    ctx.state.guard.mark_self_write(file.path, bytes)
+    std.sys.Fs.write_durable(file.path, bytes, .Stable) catch {
+        e => fail ServerError.internal("Cannot write ${file.path}: ${io_text(e)}")
+    }
+    let revision = web.sha256_hex(bytes)
+    let written = resolved_or_same(file.path)
+    ctx.state.worker.invalidate(written)
+    if is_html(written) { ctx.state.artboard_written(written, revision) }
+    let out = Obj.new()
+    out.text("path", file.rel)
+    out.count("bytes", bytes.len())
+    out.text("revision", revision)
+    out.finish()
+}

@@ -1,0 +1,313 @@
+/// Operations about the people and agents on a board: selection, presence, claims, mentions and
+/// waiting.
+namespace server
+
+/// Default and longest `mention.wait` / `events.wait` call, in seconds.
+pub const DEFAULT_WAIT_SECONDS: u64 = 50
+pub const MAX_WAIT_SECONDS: u64 = 240
+/// Default claim lease, in seconds.
+pub const DEFAULT_CLAIM_TTL_SECONDS: u64 = 300
+
+priv fn selection_get(ctx: Ctx, input: Input, live: () -> bool) -> str needs { OpServices } fails { ServerError } {
+    let selection = ctx.hub.selection()
+    let board = board_of(ctx)?
+    let cards: Vec<model.Card> = []
+    for id in selection.card_ids { if board.card(id) is .Some(card) { cards.push(card.to_owned()) } }
+    let active: Option<model.Card> = .None
+    if selection.active_artboard_id is .Some(id) { if board.card(id) is .Some(card) { active = .Some(card.to_owned()) } }
+    let out = Obj.new()
+    out.put("selection", selection)
+    out.put("cards", cards)
+    out.put("activeArtboard", active)
+    out.put("element", selection.element)
+    if !(input.flag("shot") ?? false) { return out.finish() }
+
+    let target: Option<model.Card> = .None
+    let selector: Option<str> = .None
+    let scale = input.real("scale")
+    if selection.element is .Some(pin) {
+        if board.card(pin.artboard_id) is .Some(card) { target = .Some(card.to_owned()) }
+        selector = .Some(pin.selector.clone())
+    } else {
+        target = active
+        for card in cards { if target.is_none() && card.kind is .Artboard { target = .Some(card.clone()) } }
+    }
+    let shot: Result<Obj, ServerError> = try {
+        let .Some(card) = target else {
+            fail ServerError.not_found("Nothing with a picture is selected: the person has no artboard or element selected")
+        }
+        let source = source_of(card)?
+        let shown: f64 = scale ?? (if selector.is_some() { 1.0 } else { 0.5 })
+        let picture = ctx.state.worker.shot(source.page, selector, shown.to_f32(), live)?
+        let o = about(source.card)
+        o.text_or_null("selector", selector)
+        o.merge(picture.obj())
+        o
+    }
+    match shot {
+        .Ok(o) => out.raw("shot", o.finish())
+        .Err(why) => {
+            out.raw("shot", "null")
+            out.text("shotError", why.message)
+        }
+    }
+    out.finish()
+}
+
+priv fn selection_set(ctx: Ctx, input: Input) -> str needs { std.sys.Clock } {
+    let wanted = model.HumanSelection.default()
+    wanted.card_ids = input.texts("cardIds") ?? []
+    wanted.active_artboard_id = input.text("activeArtboardId")
+    wanted.element = Input.part<model.ElementPin>(input, "element")
+    let out = Obj.new()
+    out.put("selection", ctx.hub.set_selection(wanted))
+    out.finish()
+}
+
+priv fn agents_list(ctx: Ctx) -> str needs { std.sys.Clock } {
+    let (agents, claims) = ctx.hub.agents_and_claims()
+    let out = Obj.new()
+    out.put("agents", agents)
+    out.put("claims", claims)
+    out.put("messages", ctx.hub.recent_messages(20))
+    out.finish()
+}
+
+priv fn agent_join(ctx: Ctx, input: Input) -> str needs { std.sys.Clock } fails { ServerError } {
+    let agent = require_agent(ctx)?
+    let me = ctx.hub.join(agent, Input.part<model.AgentStatus>(input, "status") ?? .Idle, input.text("note"))
+    let (agents, claims) = ctx.hub.agents_and_claims()
+    let others: Vec<model.AgentPresence> = []
+    for a in agents { if !same_ignoring_case(a.name, me.name) { others.push(a.clone()) } }
+    let out = Obj.new()
+    out.put("agent", me)
+    out.put("agents", others)
+    out.put("claims", claims)
+    out.finish()
+}
+
+priv fn point_of(input: Input) -> Option<(f64, f64)> fails { ServerError } {
+    let (x, y) = (input.real("x"), input.real("y"))
+    if x.is_none() && y.is_none() { return .None }
+    if x is .Some(px) && y is .Some(py) && std.f64.is_finite(px) && std.f64.is_finite(py) { return .Some((px, py)) }
+    fail ServerError.bad_request("Give both x and y (finite numbers)")
+}
+
+priv fn agent_cursor(ctx: Ctx, input: Input, live: () -> bool) -> str needs { std.sys.Fs, std.sys.Clock } fails { ServerError } {
+    let agent = require_agent(ctx)?
+    let to = CursorMove { selector: input.text("selector"), status: Input.part<model.AgentStatus>(input, "status"), note: input.text("note") }
+    if point_of(input)? is .Some(p) { to.cursor = .Some(model.Point.new(p.0, p.1)) }
+    if input.text("cardId") is .Some(id) {
+        let card = card_named(board_of(ctx)?, id)?
+        if to.cursor.is_none() { to.cursor = .Some(centre_on(ctx, card, to.selector, live)) }
+        to.card_id = .Some(card.id.clone())
+    }
+    let out = Obj.new()
+    out.put("agent", ctx.hub.move_cursor(agent, to))
+    out.finish()
+}
+
+/// The middle of the card, or of the element `selector` as the card shows it.
+priv fn centre_on(ctx: Ctx, card: model.Card, selector: Option<str>, live: () -> bool) -> model.Point needs { std.sys.Fs } {
+    let middle = card.rect().center()
+    let .Some(wanted) = selector else { return middle }
+    let found: Result<Option<model.Point>, ServerError> = try {
+        let page = source_of(card)?.page
+        let at: Option<model.Point> = .None
+        if ctx.state.worker.element(page, wanted, live)? is .Some(element) {
+            let c = element.rect.center()
+            let sx = card.w / std.num.max(page.viewport[0], 1).to_f64()
+            let sy = card.h / std.num.max(page.viewport[1], 1).to_f64()
+            at = .Some(model.Point.new(card.x + c.x * sx, card.y + c.y * sy))
+        }
+        at
+    }
+    match found {
+        .Ok(at) => at ?? middle
+        .Err(_) => middle
+    }
+}
+
+/// A claim target: a card (id or code) or an area (id or name) as its id; anything else (a shared
+/// file such as `tokens.css`) as written.
+priv fn claim_target(board: model.Board, said: str) -> str {
+    let raw: str = said.trim().clone()
+    if (try board.find_card(raw)) is .Ok(card) { return card.id.clone() }
+    if (try board.find_area(raw)) is .Ok(area) { return area.id.clone() }
+    raw
+}
+
+priv fn agent_claim(ctx: Ctx, input: Input) -> str needs { std.sys.Fs, std.sys.Clock } fails { ServerError } {
+    let agent = require_agent(ctx)?
+    let said = input.text("targetId") ?? ""
+    if said.trim().is_empty() { fail ServerError.bad_request("targetId must not be empty") }
+    let board = board_of(ctx)?
+    let target = claim_target(board, said)
+    let ttl_ms = std.num.clamp(input.whole("ttlSeconds") ?? DEFAULT_CLAIM_TTL_SECONDS, 10, 3600) * 1000
+    let claimed: Result<model.Claim, model.ModelError> = try ctx.hub.claim(target, agent, input.text("note"), ttl_ms)
+    match claimed {
+        .Ok(claim) => {
+            let card = board.card(target)
+            if card is .Some(on) { focus(ctx, on, .None) }
+            let (_, claims) = ctx.hub.agents_and_claims()
+            let out = Obj.new()
+            out.put("claim", claim)
+            out.put("claims", claims)
+            // Said out loud, so a mistyped code is not taken for a card.
+            if card.is_none() {
+                out.text("warning", "No card or area is called $target, so the name itself is claimed. To claim a card, use a code or id from board.get.")
+            }
+            out.finish()
+        }
+        .Err(why) => {
+            if why is .ClaimHeld { .. } { fail claim_refusal(ctx, board, target) }
+            fail ServerError.from_model(why)
+        }
+    }
+}
+
+priv fn claim_refusal(ctx: Ctx, board: model.Board, target: str) -> ServerError needs { std.sys.Clock } {
+    let now = model.now_ms()
+    let label: str = target.clone()
+    if board.card(target) is .Some(card) { label = (card.code ?? card.title ?? card.id).clone() }
+    let who = ""
+    let left: u64 = 0
+    let holder = ctx.hub.claim_on(target)
+    if holder is .Some(h) {
+        who = h.agent.clone()
+        left = (h.expires_at_ms.saturating_sub(now) + 999) / 1000
+        if h.note is .Some(note) { return held(holder, "$label is claimed by $who for another ${left}s ($note)") }
+    }
+    held(holder, "$label is claimed by $who for another ${left}s")
+}
+
+priv fn held(holder: Option<model.Claim>, what: str) -> ServerError {
+    let details = Obj.new()
+    details.put("holder", holder)
+    ServerError.conflict("$what: pick other work or agent_broadcast to coordinate", details)
+}
+
+/// What to tell an agent that edits a card someone else claimed.
+priv fn claim_warning(ctx: Ctx, card: model.Card) -> Option<str> needs { std.sys.Clock } {
+    let claim = ctx.hub.claim_on(card.id)?
+    if ctx.agent is .Some(agent) { if same_ignoring_case(agent, claim.agent) { return .None } }
+    let note: str = if claim.note is .Some(said) { " ($said)" } else { "" }
+    .Some("${card.code ?? card.id} is claimed by ${claim.agent}$note: coordinate before editing it further")
+}
+
+priv fn agent_release(ctx: Ctx, input: Input) -> str needs { std.sys.Fs, std.sys.Clock } fails { ServerError } {
+    let agent = require_agent(ctx)?
+    let released: u64 = 0
+    if filled(input.text("targetId")) is .Some(raw) {
+        if ctx.hub.release_claim(claim_target(board_of(ctx)?, raw), agent) { released = 1 }
+    } else {
+        released = ctx.hub.release_claims(agent)
+    }
+    let (_, claims) = ctx.hub.agents_and_claims()
+    let out = Obj.new()
+    out.count("released", released)
+    out.put("claims", claims)
+    out.finish()
+}
+
+priv fn agent_broadcast(ctx: Ctx, input: Input) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ServerError } {
+    let agent = require_agent(ctx)?
+    let .Some(text) = filled(input.text("text")) else { fail ServerError.bad_request("text must not be empty") }
+    let chars: u64 = 0
+    for _ in text.chars() { chars += 1 }
+    if chars > 1000 { fail ServerError.bad_request("text must be at most 1000 characters") }
+    let card_id: Option<str> = .None
+    if input.text("cardId") is .Some(id) { card_id = .Some(card_named(board_of(ctx)?, id)?.id) }
+    let out = Obj.new()
+    out.put("message", ctx.hub.broadcast_message(agent, text, card_id))
+    out.finish()
+}
+
+// ----- mentions and waits ---------------------------------------------------------------
+
+priv fn mentions(ctx: Ctx, input: Input) -> str needs { OpServices } fails { ServerError } {
+    let all = input.flag("all") ?? false
+    let found: Vec<model.Mention> = []
+    if !all && ctx.agent is .Some(agent) {
+        found = claim_mentions(ctx, agent)?
+    } else {
+        found = model.extract_mentions(board_of(ctx)?, ctx.agent, all)
+    }
+    let out = Obj.new()
+    out.put("mentions", found)
+    out.finish()
+}
+
+priv fn claim_mentions(ctx: Ctx, agent: str) -> Vec<model.Mention> needs { OpServices } fails { ServerError } {
+    let found: Result<Vec<model.Mention>, model.ModelError> = try ctx.state.store.claim_mentions(ctx.project, agent)
+    from_board(move found)?
+}
+
+priv fn mention_reply(ctx: Ctx, input: Input) -> str needs { OpServices } fails { ServerError } {
+    let agent = require_agent(ctx)?
+    let text = input.text("text") ?? ""
+    if text.trim().is_empty() { fail ServerError.bad_request("text must not be empty") }
+    let reply: Result<model.Card, model.ModelError> = try ctx.state.store.reply_mention(ctx.project, input.text("cardId") ?? "", text, agent)
+    let card = from_board(move reply)?
+    focus(ctx, card, .None)
+    to_json(card)
+}
+
+priv fn mention_done(ctx: Ctx, input: Input) -> str needs { OpServices } fails { ServerError } {
+    let agent = require_agent(ctx)?
+    let done: Result<model.Card, model.ModelError> = try ctx.state.store.mark_answered(ctx.project, input.text("cardId") ?? "", agent)
+    let card = from_board(move done)?
+    focus(ctx, card, .None)
+    to_json(card)
+}
+
+priv fn wait_ms(input: Input) -> u64 { std.num.min(input.whole("seconds") ?? DEFAULT_WAIT_SECONDS, MAX_WAIT_SECONDS) * 1000 }
+
+priv fn mentions_answer(found: Vec<model.Mention>, timed_out: bool) -> str {
+    let out = Obj.new()
+    out.put("mentions", found)
+    out.flag("timedOut", timed_out)
+    out.finish()
+}
+
+/// Claims the agent's open mentions right away when there are any, else waits for a board save
+/// that makes one. Once the caller is gone nothing is claimed for it any more.
+priv fn mention_wait(ctx: Ctx, input: Input, live: () -> bool) -> str needs { OpServices } fails { ServerError } {
+    let agent = require_agent(ctx)?
+    let deadline = std.sys.Clock.now() + wait_ms(input) * 1_000_000
+    // Hung before the first look, so a mention written in between is not missed.
+    let bell = ctx.hub.bell()
+    defer Bell.close(move bell)
+    let seen = ctx.hub.seq()
+    loop {
+        if !live() { return mentions_answer([], true) }
+        let found = claim_mentions(ctx, agent)?
+        if !found.is_empty() {
+            ctx.hub.set_status(agent, .Idle)
+            let board: Option<model.Board> = try ctx.state.store.get(ctx.project)
+            if board is .Some(b) { if b.card(found[0].card_id) is .Some(card) { focus(ctx, card, .None) } }
+            return mentions_answer(found, false)
+        }
+        // Only a board save can make a mention.
+        loop {
+            let saved = ctx.hub.last_save()
+            if saved > seen {
+                seen = saved
+                break
+            }
+            let now = std.sys.Clock.now()
+            if now >= deadline || ctx.state.is_shutting_down() || !live() { return mentions_answer([], true) }
+            bell.wait(std.num.min(deadline - now, WAIT_SLICE_NS))
+        }
+    }
+}
+
+priv fn events_wait(ctx: Ctx, input: Input, live: () -> bool) -> str needs { std.sys.Clock } fails { ServerError } {
+    let types = input.texts("types") ?? []
+    let known: Vec<str> = []
+    for t in EVENT_TYPES { known.push(t.clone()) }
+    for t in types { if !known.contains(t) { fail ServerError.bad_request("Unknown event type `$t`: use ${std.text.join(known, ", ")}") } }
+    let heard = ctx.hub.wait_events(input.whole("since"), types, wait_ms(input)) { => !ctx.state.is_shutting_down() && live() }
+    let out = heard ?? EventWaitOutput { events: [], next: ctx.hub.seq(), timed_out: true }
+    out.json()
+}

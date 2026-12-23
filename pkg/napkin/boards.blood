@@ -1,0 +1,136 @@
+/// `napkin boards`, and what the other commands do with the list of boards.
+namespace napkin
+
+/// How many folders down `napkin boards --scan` looks.
+const SCAN_DEPTH: u64 = 8
+
+/// The board on the list that `name` means: a bare name (no folders in it) matching one board's
+/// folder name, whatever the case. `.None` when no board has that name.
+fn board_named(known: Vec<model.BoardRecord>, name: str) -> Option<model.BoardRecord>
+    needs { std.sys.Env, std.sys.Fs, Sys }
+    fails { Failure }
+{
+    if name.starts_with("/") { return .None }
+    let parts: Vec<str> = []
+    for part in name.split("/") {
+        // A `.` in the middle of a path stands for nothing.
+        if !part.is_empty() && (part != "." || parts.is_empty()) { parts.push(part.clone()) }
+    }
+    if parts.len() != 1 || parts[0] == "." || parts[0] == ".." { return .None }
+    let wanted = std.text.lower(parts[0])
+    let found: Vec<model.BoardRecord> = []
+    for board in known {
+        if std.text.lower(board.name()) == wanted && is_a(board.folder, .Dir) { found.push(board.clone()) }
+    }
+    if found.len() <= 1 { return found.get_cloned(0) }
+    let message = "${found.len()} boards are called $name; open one by its folder:"
+    for board in found { message.push("\n  napkin open ${quoted(model.display_path(board.folder))}") }
+    fail failure(message)
+}
+
+fn board_json(board: model.BoardSummary) -> std.json.Value {
+    jobject([
+        ("name", jstr(board.name)),
+        ("folder", jstr(board.record.folder)),
+        ("dataDir", jstr(board.record.data_dir)),
+        ("project", jstr(board.record.project)),
+        ("projects", jstrings(board.projects)),
+        ("exists", jbool(board.exists)),
+        ("artboards", jint(board.artboards)),
+        ("cards", jint(board.cards)),
+        ("openedMs", jint(board.record.opened_ms)),
+        ("opens", jint(board.record.opens.to_u64())),
+        ("changedMs", if board.changed_ms is .Some(ms) { jint(ms) } else { .Null }),
+    ])
+}
+
+/// What `napkin boards` prints: each board's name, what is in it and when it was opened, with its
+/// folder on the line below.
+fn boards_report(boards: Vec<model.BoardSummary>, list_file: str, now_ms: u64) -> str needs { std.sys.Env } {
+    if boards.is_empty() {
+        return "No boards yet.\n\nOpen a folder of .html artboards:  napkin open <folder>\nFind boards you already have:      napkin boards --scan\n"
+    }
+    let out = "${boards.len()} board${plural(boards.len())}, most recently opened first\n"
+    let width: u64 = 0
+    for b in boards { width = std.num.max(width, char_count(b.name)) }
+    width = std.num.min(width, 40)
+    let gone = false
+    for b in boards {
+        out.push("\n  ${padded(b.name, width)}   ${b.detail(now_ms)}\n")
+        out.push("  ${model.display_path(b.record.folder)}\n")
+        if b.record.has_custom_data_dir() { out.push("  data in ${model.display_path(b.record.data_dir)}\n") }
+        if b.projects.len() > 1 { out.push("  projects: ${std.text.join(b.projects, ", ")}\n") }
+        if !b.exists { gone = true }
+    }
+    out.push("\nOpen one:   napkin open <folder>   (or by name: napkin open ${quoted(boards[0].name)})\n")
+    if gone { out.push("Tidy up:    napkin boards --prune   (drops the ones whose folder is gone)\n") }
+    out.push("This list:  ${model.display_path(list_file)}\n")
+    out
+}
+
+/// What was asked to be done to the list, in words.
+fn change_boards(list: model.BoardList, args: BoardsArgs) -> Vec<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, Sys }
+    fails { Failure, std.sys.IoError }
+{
+    let done: Vec<str> = []
+    if args.forget is .Some(folder) {
+        // The folder may be gone, so it cannot be made canonical: try it both ways.
+        let as_given = absolute(folder)
+        let whole = (try canonical(folder)).ok() ?? as_given.clone()
+        if !list.forget(whole)? && !list.forget(as_given)? { fail failure("$folder is not on the list") }
+        done.push("Took ${model.display_path(as_given)} off the list. The folder was not touched.")
+    }
+    if args.prune {
+        let gone = list.forget_missing()?.len()
+        done.push(if gone == 0 {
+            "Every board's folder is still there."
+        } else if gone == 1 {
+            "Took 1 board whose folder is gone off the list."
+        } else {
+            "Took $gone boards whose folders are gone off the list."
+        })
+    }
+    if args.scan is .Some(place) {
+        let root = if place == "~" {
+            model.home_dir() ?? fail failure("there is no home folder to look in; pass a folder to --scan")
+        } else {
+            existing_dir(place)?
+        }
+        let found = model.find_boards(root, SCAN_DEPTH)
+        let fresh: u64 = 0
+        for folder in found {
+            // The list holds folders the way the system names them, as `napkin open` does.
+            let named = (try canonical(folder)).ok() ?? folder.clone()
+            if list.add_found(named)? { fresh += 1 }
+        }
+        done.push("Found ${found.len()} board${plural(found.len())} under ${model.display_path(root)} ($fresh new).")
+    }
+    done
+}
+
+fn run_boards(args: BoardsArgs)
+    needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Clock, Sys }
+    fails { Failure }
+{
+    let list = model.BoardList.for_user()
+        ?? fail failure("there is no home folder to keep the list of boards in; set NAPKIN_HOME")
+    let done = try { change_boards(list, args)? } catch {
+        std.sys.IoError { kind, path } =>
+            fail failure("cannot write ${list.file()}: ${reason(std.sys.IoError { kind, path })}")
+        e => fail e
+    }
+    // On stderr, so `--json` stays pure JSON.
+    for line in done { note(line) }
+    if !done.is_empty() && !args.json { note("") }
+
+    let boards: Vec<model.BoardSummary> = []
+    for record in list.records() { boards.push(model.summarize(record)) }
+    if args.json {
+        let shown: Vec<std.json.Value> = []
+        for board in boards { shown.push(board_json(board)) }
+        print_json(jobject([("file", jstr(list.file())), ("boards", jlist(shown))]))
+    } else {
+        print(boards_report(boards, list.file(), (std.time.wall_ns() / 1_000_000).to_u64()))
+    }
+}

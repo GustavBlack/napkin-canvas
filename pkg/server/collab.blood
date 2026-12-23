@@ -1,0 +1,617 @@
+/// Real-time collaboration: presence, the sequenced event ring, live listeners and the bells that
+/// wake long polls, one [[server.ProjectHub]] per project.
+///
+/// The ring keeps every `artboard_reloaded` and `broadcast` event (up to
+/// `EVENT_RING_CAPACITY`) but only the newest `board`, `presence` and `selection` snapshot: a
+/// waiter that missed three board saves only needs the current board.
+namespace server
+
+/// Events kept for `events.wait` and `Last-Event-ID` replay.
+pub const EVENT_RING_CAPACITY: u64 = 1024
+/// Events queued for one live listener before it counts as lagging.
+pub const BROADCAST_CAPACITY: u64 = 1024
+/// Agents not seen for this long are dropped (with their claims).
+pub const IDLE_AGENT_MS: u64 = 600_000
+/// Event types a waiter can filter on.
+pub const EVENT_TYPES: [str; 5] = ["board", "artboard_reloaded", "presence", "selection", "broadcast"]
+
+/// An event and its position in the project's sequence.
+pub struct SequencedEvent {
+    pub seq: u64
+    pub event: model.BoardEvent
+}
+
+/// The `type` tag of an event as it appears on the wire.
+pub fn event_type(event: model.BoardEvent) -> str {
+    match event {
+        .Board { .. } => "board"
+        .ArtboardReloaded { .. } => "artboard_reloaded"
+        .Presence { .. } => "presence"
+        .Selection { .. } => "selection"
+        .Broadcast { .. } => "broadcast"
+        .Ping { .. } => "ping"
+    }
+}
+
+/// An event as JSON with its sequence number: `{"seq":7,"type":"presence",...}`.
+pub fn event_json(seq: u64, event: model.BoardEvent) -> str {
+    let out = members(to_json(event))
+    out.count("seq", seq)
+    out.finish()
+}
+
+/// What `events.wait` answers.
+pub struct EventWaitOutput {
+    /// Each event as JSON.
+    pub events: Vec<str>
+    /// Pass as `since` on the next call.
+    pub next: u64
+    pub timed_out: bool
+}
+
+fn EventWaitOutput.json(o: EventWaitOutput) -> str {
+    let out = Obj.new()
+    out.raw("events", json_array(o.events))
+    out.count("next", o.next)
+    out.flag("timedOut", o.timed_out)
+    out.finish()
+}
+
+priv struct Listener {
+    id: u64
+    sink: std.sync.Sink<SequencedEvent>
+    lagged: bool
+}
+
+priv struct Ringer {
+    id: u64
+    sink: std.sync.Sink<u8>
+}
+
+priv struct HubState {
+    presence: model.PresenceHub
+    ring: Vec<SequencedEvent>
+    seq: u64
+    last_id: u64
+    listeners: Vec<Listener>
+    ringers: Vec<Ringer>
+}
+
+/// Presence and events of one project. A handle: every one ends in [[server.ProjectHub.release]].
+pub struct ProjectHub {
+    pub project: str
+    priv state: std.sync.Shared<std.sync.Mutex<HubState>>
+}
+
+pub fn ProjectHub.new(project: str) -> ProjectHub {
+    let state = HubState {
+        presence: model.PresenceHub.new(),
+        ring: [],
+        seq: 0,
+        last_id: 0,
+        listeners: Vec.new_linear<Listener>(),
+        ringers: Vec.new_linear<Ringer>(),
+    }
+    ProjectHub { project: project.clone(), state: std.sync.Shared.new_mutex(move state) }
+}
+
+/// Another handle on the same hub.
+pub fn ProjectHub.share(h: ProjectHub) -> ProjectHub {
+    ProjectHub { project: h.project.clone(), state: h.state.share() }
+}
+
+pub fn ProjectHub.release(move h: ProjectHub) {
+    let ProjectHub { project: _, state } = move h
+    std.sync.Shared.release_mutex_with(move state) { move s => drop_hub(move s) }
+}
+
+priv fn drop_hub(move s: HubState) {
+    let HubState { presence: _, ring: _, seq: _, last_id: _, listeners, ringers } = move s
+    Vec.drain_with(move listeners, { move l => drop_listener(move l) })
+    Vec.drain_with(move ringers, { move r => drop_ringer(move r) })
+}
+
+priv fn drop_listener(move l: Listener) {
+    let Listener { id: _, sink, lagged: _ } = move l
+    std.sync.Sink.release(move sink)
+}
+
+priv fn drop_ringer(move r: Ringer) {
+    let Ringer { id: _, sink } = move r
+    std.sync.Sink.release(move sink)
+}
+
+/// Whether a newer event of the same kind makes `old` irrelevant to late readers.
+priv fn supersedes(new: model.BoardEvent, old: model.BoardEvent) -> bool {
+    (new is .Board { .. } && old is .Board { .. })
+        || (new is .Presence { .. } && old is .Presence { .. })
+        || (new is .Selection { .. } && old is .Selection { .. })
+}
+
+/// Sends `event` to every listener and rings every bell. The hub's lock is held, so listeners
+/// see events in sequence order.
+priv fn announce(mut s: HubState, seq: u64, event: model.BoardEvent) {
+    for i in 0..s.listeners.len() {
+        match s.listeners[i].sink.try_send(SequencedEvent { seq, event: event.clone() }) {
+            .Ok(_) => {}
+            .Err(why) => if why is .Full { .. } { s.listeners[i].lagged = true }
+        }
+    }
+    for i in 0..s.ringers.len() {
+        // A bell already ringing need not ring twice.
+        let _ = s.ringers[i].sink.try_send(1)
+    }
+}
+
+priv fn record(mut s: HubState, event: model.BoardEvent) -> u64 {
+    s.seq += 1
+    s.ring.retain { old => !supersedes(event, old.event) }
+    if s.ring.len() >= EVENT_RING_CAPACITY { let _ = s.ring.try_remove(0) }
+    s.ring.push(SequencedEvent { seq: s.seq, event: event.clone() })
+    announce(mut s, s.seq, event)
+    s.seq
+}
+
+/// Sequences `event`, records it, sends it to every listener and wakes every waiter. `ping`
+/// events go to listeners only and get sequence 0.
+pub fn ProjectHub.publish(h: ProjectHub, event: model.BoardEvent) -> u64 {
+    std.sync.Shared.with_mutex(h.state) { mut s =>
+        if event is .Ping { .. } {
+            announce(mut s, 0, event)
+            0
+        } else {
+            record(mut s, event)
+        }
+    }
+}
+
+/// The sequence number of the newest event (0 before the first).
+pub fn ProjectHub.seq(h: ProjectHub) -> u64 { std.sync.Shared.with_mutex(h.state) { mut s => s.seq } }
+
+/// The sequence number of the newest board save (0 before the first).
+fn ProjectHub.last_save(h: ProjectHub) -> u64 {
+    std.sync.Shared.with_mutex(h.state) { mut s =>
+        let seq: u64 = 0
+        for item in s.ring { if item.event is .Board { .. } { seq = item.seq } }
+        seq
+    }
+}
+
+/// Wakes every waiter without an event, so it looks whether it should give up.
+fn ProjectHub.ring_all(h: ProjectHub) {
+    std.sync.Shared.with_mutex(h.state) { mut s => for i in 0..s.ringers.len() { let _ = s.ringers[i].sink.try_send(1) } }
+}
+
+priv fn matches_types(event: model.BoardEvent, types: Vec<str>) -> bool { types.is_empty() || types.contains(event_type(event)) }
+
+/// Ring events after `since` whose type is in `types` (all when empty), and the sequence number
+/// to resume from. A `since` from before a restart (larger than the current one) replays the ring.
+pub fn ProjectHub.events_since(h: ProjectHub, since: u64, types: Vec<str>) -> (Vec<SequencedEvent>, u64) {
+    std.sync.Shared.with_mutex(h.state) { mut s =>
+        let from: u64 = if since > s.seq { 0 } else { since }
+        let out: Vec<SequencedEvent> = []
+        for item in s.ring {
+            if item.seq > from && matches_types(item.event, types) { out.push(item.clone()) }
+        }
+        (out, s.seq)
+    }
+}
+
+/// What other agents can see: everything but when the agents were last seen.
+priv struct Outlook {
+    now: u64
+    agents: Vec<model.AgentPresence>
+    claims: Vec<model.Claim>
+}
+
+priv fn outlook(p: model.PresenceHub, now: u64) -> Outlook {
+    let agents = p.agents()
+    for i in 0..agents.len() { agents[i].last_seen_ms = 0 }
+    Outlook { now, agents, claims: p.claims(now) }
+}
+
+/// Publishes a `presence` event when what others can see is no longer as in `before`.
+priv fn tell_if_changed(mut s: HubState, project: str, before: Outlook) {
+    let after = outlook(s.presence, before.now)
+    if after.agents != before.agents || after.claims != before.claims {
+        let _ = record(mut s, s.presence.presence_event(project, before.now))
+    }
+}
+
+/// Notes that `agent` is here. `status` is what it is doing now; without one, an agent that
+/// waited for a tag goes idle unless `keeps_waiting`.
+pub fn ProjectHub.touch(h: ProjectHub, agent: str, status: Option<model.AgentStatus>, keeps_waiting: bool) needs { std.sys.Clock } {
+    let now = model.now_ms()
+    std.sync.Shared.with_mutex(h.state) { mut s =>
+        let before = outlook(s.presence, now)
+        let at = s.presence.upsert(agent, now)
+        if status is .Some(doing) {
+            s.presence.roster[at].status = doing
+        } else if s.presence.roster[at].status is .WaitingForTag && !keeps_waiting {
+            s.presence.roster[at].status = .Idle
+        }
+        tell_if_changed(mut s, h.project, before)
+    }
+}
+
+pub fn ProjectHub.set_status(h: ProjectHub, agent: str, status: model.AgentStatus) needs { std.sys.Clock } {
+    h.touch(agent, .Some(status), false)
+}
+
+/// Puts the agent's cursor at `cursor`, on the card `card_id` (and `selector` inside it).
+pub fn ProjectHub.focus(h: ProjectHub, agent: str, card_id: str, selector: Option<str>, cursor: model.Point) needs { std.sys.Clock } {
+    let now = model.now_ms()
+    std.sync.Shared.with_mutex(h.state) { mut s =>
+        let before = outlook(s.presence, now)
+        let at = s.presence.upsert(agent, now)
+        s.presence.roster[at].card_id = .Some(card_id.clone())
+        s.presence.roster[at].element_selector = selector.clone()
+        s.presence.roster[at].cursor = .Some(cursor)
+        tell_if_changed(mut s, h.project, before)
+    }
+}
+
+/// Says the agent is here, with `status` and, when given, a new note.
+pub fn ProjectHub.join(h: ProjectHub, agent: str, status: model.AgentStatus, note: Option<str>) -> model.AgentPresence needs { std.sys.Clock } {
+    let now = model.now_ms()
+    std.sync.Shared.with_mutex(h.state) { mut s =>
+        let before = outlook(s.presence, now)
+        let at = s.presence.upsert(agent, now)
+        s.presence.roster[at].status = status
+        if note.is_some() { s.presence.roster[at].note = note.clone() }
+        tell_if_changed(mut s, h.project, before)
+        s.presence.roster[at].clone()
+    }
+}
+
+/// What `agent.cursor` changes; nothing stays as it was.
+pub struct CursorMove {
+    pub cursor: Option<model.Point> = .None
+    pub card_id: Option<str> = .None
+    pub selector: Option<str> = .None
+    pub status: Option<model.AgentStatus> = .None
+    pub note: Option<str> = .None
+}
+
+pub fn ProjectHub.move_cursor(h: ProjectHub, agent: str, to: CursorMove) -> model.AgentPresence needs { std.sys.Clock } {
+    let now = model.now_ms()
+    std.sync.Shared.with_mutex(h.state) { mut s =>
+        let before = outlook(s.presence, now)
+        let at = s.presence.upsert(agent, now)
+        let me = s.presence.roster[at].clone()
+        if to.cursor.is_some() { me.cursor = to.cursor }
+        if to.card_id.is_some() {
+            // A note said about one card does not follow the agent onto the next.
+            if me.card_id.is_some() && me.card_id != to.card_id && to.note.is_none() { me.note = .None }
+            me.card_id = to.card_id.clone()
+            me.element_selector = to.selector.clone()
+        }
+        if to.status is .Some(status) { me.status = status }
+        if to.note.is_some() { me.note = to.note.clone() }
+        s.presence.roster[at] = me.clone()
+        tell_if_changed(mut s, h.project, before)
+        me
+    }
+}
+
+pub fn ProjectHub.claim(h: ProjectHub, target_id: str, agent: str, note: Option<str>, ttl_ms: u64) -> model.Claim
+needs { std.sys.Clock } fails { model.ModelError } {
+    let now = model.now_ms()
+    let claimed: Result<model.Claim, model.ModelError> = std.sync.Shared.with_mutex(h.state) { mut s =>
+        let before = outlook(s.presence, now)
+        let outcome: Result<model.Claim, model.ModelError> = try s.presence.claim(target_id, agent, note, ttl_ms, now)
+        tell_if_changed(mut s, h.project, before)
+        outcome
+    }
+    match move claimed {
+        .Ok(claim) => claim
+        .Err(e) => fail e
+    }
+}
+
+/// The live claim on `target_id`.
+pub fn ProjectHub.claim_on(h: ProjectHub, target_id: str) -> Option<model.Claim> needs { std.sys.Clock } {
+    let now = model.now_ms()
+    std.sync.Shared.with_mutex(h.state) { mut s =>
+        match s.presence.claim_on(target_id, now) {
+            .Some(claim) => .Some(claim.to_owned())
+            .None => .None
+        }
+    }
+}
+
+/// Gives up the agent's claim on `target_id`; false when it had none.
+pub fn ProjectHub.release_claim(h: ProjectHub, target_id: str, agent: str) -> bool needs { std.sys.Clock } {
+    let now = model.now_ms()
+    std.sync.Shared.with_mutex(h.state) { mut s =>
+        let before = outlook(s.presence, now)
+        let released = s.presence.release(target_id, agent)
+        tell_if_changed(mut s, h.project, before)
+        released
+    }
+}
+
+/// Gives up everything the agent claimed; how many claims that was.
+pub fn ProjectHub.release_claims(h: ProjectHub, agent: str) -> u64 needs { std.sys.Clock } {
+    let now = model.now_ms()
+    std.sync.Shared.with_mutex(h.state) { mut s =>
+        let before = outlook(s.presence, now)
+        let released = s.presence.release_all(agent)
+        tell_if_changed(mut s, h.project, before)
+        released
+    }
+}
+
+/// The `presence` snapshot.
+pub fn ProjectHub.presence_event(h: ProjectHub) -> model.BoardEvent needs { std.sys.Clock } {
+    let now = model.now_ms()
+    std.sync.Shared.with_mutex(h.state) { mut s => s.presence.presence_event(h.project, now) }
+}
+
+/// Every agent and every live claim.
+pub fn ProjectHub.agents_and_claims(h: ProjectHub) -> (Vec<model.AgentPresence>, Vec<model.Claim>) needs { std.sys.Clock } {
+    let now = model.now_ms()
+    std.sync.Shared.with_mutex(h.state) { mut s => (s.presence.agents(), s.presence.claims(now)) }
+}
+
+/// The person's current selection.
+pub fn ProjectHub.selection(h: ProjectHub) -> model.HumanSelection {
+    std.sync.Shared.with_mutex(h.state) { mut s => s.presence.selection().to_owned() }
+}
+
+/// Stores the selection, stamped now, and publishes a `selection` event.
+pub fn ProjectHub.set_selection(h: ProjectHub, selection: model.HumanSelection) -> model.HumanSelection needs { std.sys.Clock } {
+    let stamped = selection.clone()
+    stamped.updated_at_ms = model.now_ms()
+    std.sync.Shared.with_mutex(h.state) { mut s =>
+        s.presence.set_selection(stamped)
+        let _ = record(mut s, .Selection { project: h.project.clone(), selection: stamped.clone() })
+    }
+    stamped
+}
+
+/// Posts to the feed and publishes a `broadcast` event.
+pub fn ProjectHub.broadcast_message(h: ProjectHub, agent: str, text: str, card_id: Option<str>) -> model.AgentMessage needs { std.sys.Clock, std.sys.Random } {
+    let now = model.now_ms()
+    std.sync.Shared.with_mutex(h.state) { mut s =>
+        let _ = s.presence.upsert(agent, now)
+        let message = s.presence.broadcast(agent, text, card_id, now)
+        let _ = record(mut s, .Broadcast { project: h.project.clone(), message: message.clone() })
+        message
+    }
+}
+
+/// The newest `limit` feed messages, oldest first.
+pub fn ProjectHub.recent_messages(h: ProjectHub, limit: u64) -> Vec<model.AgentMessage> {
+    let all = std.sync.Shared.with_mutex(h.state) { mut s => s.presence.messages() }
+    all.slice(all.len().saturating_sub(limit), all.len())
+}
+
+/// Drops expired claims and idle agents; publishes `presence` when anything went.
+pub fn ProjectHub.maintain(h: ProjectHub, now: u64, idle_ms: u64) -> bool {
+    std.sync.Shared.with_mutex(h.state) { mut s =>
+        let expired = s.presence.prune_expired(now)
+        let idle = s.presence.prune_idle(now, idle_ms)
+        let gone = !expired.is_empty() || !idle.is_empty()
+        if gone { let _ = record(mut s, s.presence.presence_event(h.project, now)) }
+        gone
+    }
+}
+
+// ----- listening ------------------------------------------------------------------------
+
+/// Live events of one project from the moment of [[server.ProjectHub.subscribe]]. Ends in
+/// [[server.Subscription.close]].
+pub struct Subscription {
+    priv id: u64
+    priv events: std.sync.Channel<SequencedEvent>
+    priv hub: ProjectHub
+}
+
+pub enum Heard {
+    Event(SequencedEvent)
+    /// Events were missed: read the current board instead.
+    Lagged
+    /// Nothing within the time given.
+    Quiet
+}
+
+pub fn ProjectHub.subscribe(h: ProjectHub) -> Subscription {
+    let events: std.sync.Channel<SequencedEvent> = std.sync.Channel.new(BROADCAST_CAPACITY)
+    let sink = events.sink()
+    let id = std.sync.Shared.with_mutex(h.state) { mut s => add_listener(mut s, move sink) }
+    Subscription { id, events: move events, hub: h.share() }
+}
+
+priv fn add_listener(mut s: HubState, move sink: std.sync.Sink<SequencedEvent>) -> u64 {
+    s.last_id += 1
+    s.listeners.push_linear(Listener { id: s.last_id, sink: move sink, lagged: false })
+    s.last_id
+}
+
+/// The next event, waiting up to `timeout_ms` (0 only looks, for a thread that must not block).
+pub fn Subscription.next(s: Subscription, timeout_ms: u64) -> Heard {
+    if s.events.try_recv() is .Ok(event) { return .Event(event) }
+    let lagged = std.sync.Shared.with_mutex(s.hub.state) { mut state => take_lag(mut state, s.id) }
+    if lagged { return .Lagged }
+    if timeout_ms == 0 { return .Quiet }
+    match s.events.recv_timeout(timeout_ms * 1_000_000) {
+        .Ok(event) => .Event(event)
+        .Err(_) => .Quiet
+    }
+}
+
+priv fn take_lag(mut s: HubState, id: u64) -> bool {
+    for i in 0..s.listeners.len() {
+        if s.listeners[i].id == id {
+            let lagged = s.listeners[i].lagged
+            s.listeners[i].lagged = false
+            return lagged
+        }
+    }
+    false
+}
+
+pub fn Subscription.close(move s: Subscription) {
+    let Subscription { id, events, hub } = move s
+    std.sync.Shared.with_mutex(hub.state) { mut state =>
+        if state.listeners.find_index({ l => l.id == id }) is .Some(at) {
+            if move state.listeners.try_remove(at) is .Some(gone) { drop_listener(move gone) }
+        }
+    }
+    std.sync.Channel.release(move events)
+    hub.release()
+}
+
+/// Rings whenever anything is published. Ends in [[server.Bell.close]].
+struct Bell {
+    id: u64
+    rings: std.sync.Channel<u8>
+    hub: ProjectHub
+}
+
+fn ProjectHub.bell(h: ProjectHub) -> Bell {
+    let rings: std.sync.Channel<u8> = std.sync.Channel.new(1)
+    let sink = rings.sink()
+    let id = std.sync.Shared.with_mutex(h.state) { mut s => add_ringer(mut s, move sink) }
+    Bell { id, rings: move rings, hub: h.share() }
+}
+
+priv fn add_ringer(mut s: HubState, move sink: std.sync.Sink<u8>) -> u64 {
+    s.last_id += 1
+    s.ringers.push_linear(Ringer { id: s.last_id, sink: move sink })
+    s.last_id
+}
+
+fn Bell.wait(b: Bell, ns: u64) { let _ = b.rings.recv_timeout(ns) }
+
+fn Bell.close(move b: Bell) {
+    let Bell { id, rings, hub } = move b
+    std.sync.Shared.with_mutex(hub.state) { mut state =>
+        if state.ringers.find_index({ r => r.id == id }) is .Some(at) {
+            if move state.ringers.try_remove(at) is .Some(gone) { drop_ringer(move gone) }
+        }
+    }
+    std.sync.Channel.release(move rings)
+    hub.release()
+}
+
+/// How often a wait looks whether its caller is still there.
+priv const WAIT_SLICE_NS: u64 = 250_000_000
+
+/// Returns as soon as an event newer than `since` (default: now) whose type is in `types` exists,
+/// or after `timeout_ms` with `timed_out: true`. Nothing when `live` turns false first.
+pub fn ProjectHub.wait_events(h: ProjectHub, since: Option<u64>, types: Vec<str>, timeout_ms: u64, live: () -> bool) -> Option<EventWaitOutput>
+needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000
+    // Hung before the first look, so nothing published in between is missed.
+    let bell = h.bell()
+    defer Bell.close(move bell)
+    let from: u64 = since ?? h.seq()
+    loop {
+        let late = std.sys.Clock.now() >= deadline
+        let (events, next) = h.events_since(from, types)
+        if !events.is_empty() || late {
+            let shown: Vec<str> = []
+            for e in events { shown.push(event_json(e.seq, e.event)) }
+            return .Some(EventWaitOutput { events: shown, next, timed_out: events.is_empty() })
+        }
+        from = next
+        if !live() { return .None }
+        bell.wait(std.num.min(deadline.saturating_sub(std.sys.Clock.now()), WAIT_SLICE_NS))
+    }
+}
+
+// ----- every project --------------------------------------------------------------------
+
+priv struct HubTable { hubs: Vec<ProjectHub> }
+
+/// Every project's hub, created on first use. A handle: every one ends in
+/// [[server.CollabState.release]].
+pub struct CollabState { priv table: std.sync.Shared<std.sync.Mutex<HubTable>> }
+
+pub fn CollabState.new() -> CollabState {
+    CollabState { table: std.sync.Shared.new_mutex(HubTable { hubs: Vec.new_linear<ProjectHub>() }) }
+}
+
+pub fn CollabState.share(c: CollabState) -> CollabState { CollabState { table: c.table.share() } }
+
+pub fn CollabState.release(move c: CollabState) {
+    let CollabState { table } = move c
+    std.sync.Shared.release_mutex_with(move table) { move t => drop_table(move t) }
+}
+
+priv fn drop_table(move t: HubTable) {
+    let HubTable { hubs } = move t
+    Vec.drain_with(move hubs, { move h => ProjectHub.release(move h) })
+}
+
+/// The project's hub, created when missing.
+pub fn CollabState.hub(c: CollabState, project: str) -> ProjectHub {
+    std.sync.Shared.with_mutex(c.table) { mut t => hub_in(mut t, project) }
+}
+
+priv fn hub_in(mut t: HubTable, project: str) -> ProjectHub {
+    for i in 0..t.hubs.len() { if t.hubs[i].project == project { return t.hubs[i].share() } }
+    let hub = ProjectHub.new(project)
+    let handle = hub.share()
+    t.hubs.push_linear(move hub)
+    handle
+}
+
+/// The names of the projects with a hub.
+pub fn CollabState.projects(c: CollabState) -> Vec<str> {
+    std.sync.Shared.with_mutex(c.table) { mut t =>
+        let names: Vec<str> = []
+        for i in 0..t.hubs.len() { names.push(t.hubs[i].project.clone()) }
+        names
+    }
+}
+
+/// Publishes `event` on the project's hub; returns its sequence number.
+pub fn CollabState.publish(c: CollabState, project: str, event: model.BoardEvent) -> u64 {
+    let hub = c.hub(project)
+    defer ProjectHub.release(move hub)
+    hub.publish(event)
+}
+
+priv fn board_event(project: str, board: model.Board) -> model.BoardEvent {
+    .Board { project: project.clone(), board: board.clone(), areas: model.areas(board) }
+}
+
+/// Publishes a `board` event (cards, edges and computed areas).
+pub fn CollabState.publish_board(c: CollabState, project: str, board: model.Board) -> u64 {
+    c.publish(project, board_event(project, board))
+}
+
+/// Live events of one project.
+pub fn CollabState.subscribe(c: CollabState, project: str) -> Subscription {
+    let hub = c.hub(project)
+    defer ProjectHub.release(move hub)
+    hub.subscribe()
+}
+
+/// Drops expired claims and idle agents in every project.
+pub fn CollabState.maintain(c: CollabState, idle_ms: u64) needs { std.sys.Clock } {
+    let now = model.now_ms()
+    for project in c.projects() {
+        let hub = c.hub(project)
+        defer ProjectHub.release(move hub)
+        let _ = hub.maintain(now, idle_ms)
+    }
+}
+
+/// Wakes every waiter of every project.
+fn CollabState.ring_all(c: CollabState) {
+    for project in c.projects() {
+        let hub = c.hub(project)
+        defer ProjectHub.release(move hub)
+        hub.ring_all()
+    }
+}
+
+/// Publishes every board save of a `model.Store`. Whoever writes to a server's store provides
+/// it: `provide { server.StoreEvents(state.collab) } { state.store.transact(..) }`.
+pub layer StoreEvents(collab: CollabState): model.StoreListener {
+    fn saved(project: str, board: model.Board) { let _ = collab.publish_board(project, board) }
+}

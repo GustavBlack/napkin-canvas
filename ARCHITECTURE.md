@@ -15,7 +15,7 @@ A native 120fps Rust + Metal/Skia infinite HTML/CSS/SVG design canvas built for 
   - `Card` (`Artboard`, `Image`, `Note`, `Idea`, `Shape`, `Ink`, `Text`, `Area`), `Edge`, `Board`, `AreaInfo`, `ElementPin`, `AgentPresence`, `Claim`, `HumanSelection`, `Mention`, `BoardEvent`.
   - Board algorithms:
     - Atomic `board.json` persistence (`Store`)
-    - The list of boards this machine has opened and where each is saved (`boards`: `~/.napkin/boards.json`, read by `napkin boards` and the app's board menu)
+    - The list of boards this machine has opened and where each is saved (`boards`: `~/.napkin/boards.json`, read by `napkin boards`, the app's home screen and its board menu)
     - Non-overlapping auto-placement (`placement`), Area auto-grow + neighbor push (`room`), `beside`, sheet grouping, card codes (`1A`, `1B`, `2A`)
     - `@agent` / `@Name` mention extraction, single-claim locking, `mention.reply`, `mention.done`, `about` linking + element-pin metadata
     - Camera math (`Camera`, `to_world`, `zoom_at`, `fit`, `nudged`, `widened`, `intersects`, `bounds`), orthogonal lane-routed `wire` & `arrow` geometry, undo/redo history stack
@@ -44,6 +44,9 @@ A native 120fps Rust + Metal/Skia infinite HTML/CSS/SVG design canvas built for 
   - Operations: `board.get`, `card.add`, `card.update`, `card.delete`, `connect`, `disconnect`, `board.restore`, `show`, `draw`, `mentions`, `mention.reply`, `mention.done`, `mention.wait`, `artboard.list`, `artboard.open`, `artboard.inspect`, `artboard.patch`, `artboard.shot`, `export.pdf`, `selection.get`, `selection.set`, `agent.join`, `agent.cursor`, `agent.claim`, `agent.release`, `agent.broadcast`, `agents.list`, `events.wait`.
 - `crates/canvas-mcp`: Zero-bloat Rust stdio MCP server (JSON-RPC 2.0 over stdin/stdout) exposing all operations as snake_case MCP tools with JSON schemas, base64 PNG image content for `artboard_shot` / `selection_get`, and progress keepalives for `mention_wait` / `events_wait`.
 - `crates/canvas-app`: Native macOS 120fps Metal application (`winit` + direct `skia_safe::gpu::DirectContext` Metal backend + embedded `canvas-server` + `canvas-watch`).
+  - `shell`: the event loop and the one window, lent to the home screen or to a board. A board left for the home screen keeps running, server included, until another takes its place
+  - `home`: the home screen (list, filter, selection, New board dialog). Its `Loader` thread is the only thing that touches boards' folders, so a slow disk or a macOS permission prompt never blocks a frame. Painted by `canvas_render::home`
+  - `previews`: one PNG per board in `~/.napkin/previews`, remade when an artboard or any file it loads changes. Nothing is written into boards' folders
   - Full trackpad 2-finger pan + pinch-to-zoom + Cmd+scroll zoom-at-cursor
   - Board tools: Select (`V`), Hand (`H`), Area (`A`), Note (`N`), Idea (`I`), Connect (`C`), Pen (`P`), Shape (`S`), Fit (`Shift+1`), Fit Selection (`Shift+2`), 100% (`Shift+0`), Undo (`Cmd+Z`), Redo (`Cmd+Shift+Z`), Export PDF (`Cmd+E`), Theme toggle (`Cmd+Shift+L`)
   - Artboard Edit mode: double-click an HTML artboard (or press `Enter`) to inspect/select DOM elements, drag to nudge, resize via handles, double-click text for live inline Parley editing (Latin + Cyrillic IME), press `Cmd+Shift+C` to copy `file:line`, press `M` to drop an element-pinned `@agent` note!

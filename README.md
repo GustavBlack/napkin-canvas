@@ -113,6 +113,9 @@ export PATH="$PWD/target/release:$PATH"        # or: cargo install --path crates
 napkin open examples/demo-deck
 napkin open examples/tideline                  # a mixed set: brand board, landing page, phone screens, slide, social card
 
+# Or start on the home screen, with every board you have opened.
+napkin open
+
 # Headless: screenshot one slide, or crop to one element at 2x.
 napkin shot examples/demo-deck/01-cover.html -o /tmp/cover.png
 napkin shot examples/demo-deck/01-cover.html --selector .hero-title --scale 2 -o /tmp/title.png
@@ -151,6 +154,20 @@ revision 5f0ca581f713 -> 925ecf4ac472
 
 Both are pictured under [Samples](#samples).
 
+### The Mac app
+
+`scripts/build-app.sh` builds `Napkin Canvas.app`, so you can start from the Dock and not from a terminal:
+
+```bash
+scripts/build-app.sh                                   # a release build, then target/Napkin Canvas.app
+cp -R "target/Napkin Canvas.app" /Applications/        # if you want to keep it there
+open "/Applications/Napkin Canvas.app"
+```
+
+It opens on the home screen: your boards as cards, and on the first run an example deck and the commands that connect Claude Code or Codex. Drop a folder on its Dock icon, or use **Open With** in Finder, to open that folder as a board.
+
+The app is the same `napkin` binary with an icon. It is signed for the Mac it was built on and not notarized, so it is not something to send to other people: macOS will refuse to open a downloaded copy.
+
 ### Writing artboards
 
 An artboard is a normal HTML file laid out at a fixed viewport: a 1920×1080 slide by default. Declare another size with `<meta name="canvas-viewport" content="1080x1350">`, or with a fixed `width`/`height` on the root element in CSS. Link shared stylesheets, fonts and images by relative path (`./tokens.css`, `./assets/logo.svg`). Editing a shared stylesheet reloads every artboard that uses it.
@@ -165,7 +182,7 @@ One binary covers everything. `napkin <command> --help` lists every flag.
 
 | Command | What it does |
 |---|---|
-| `napkin open [DIR]` | Opens a folder of artboards in the native app and embeds the collaboration server. `DIR` can also be the name of a board on `napkin boards`. Flags: `--project`, `--host`, `--port` (default `4318`), `--data-dir` (default `<DIR>/.canvas-data`), `--light` / `--dark`. |
+| `napkin open [DIR]` | Opens a folder of artboards in the native app and embeds the collaboration server. Without `DIR` it opens the home screen, which lists your boards (`napkin open .` opens the current folder). `DIR` can also be the name of a board on `napkin boards`. Flags: `--project`, `--host`, `--port` (default `4318`), `--data-dir` (default `<DIR>/.canvas-data`), `--light` / `--dark`. |
 | `napkin serve [DIR]` | Runs the headless collaboration server (HTTP + SSE), watching `DIR` if given, and prints the URL and MCP setup lines. Takes the same `--project`, `--host`, `--port` and `--data-dir`. |
 | `napkin boards` | Lists the boards you have opened, the most recent first, with the folder each one is saved in. `--scan [DIR]` finds boards already on disk (your home folder by default), `--forget FOLDER` and `--prune` take boards off the list without touching their folders, `--json`. |
 | `napkin mcp` | Stdio MCP bridge to a running server. `--url` (env `NAPKIN_URL`), `--agent` (env `NAPKIN_AGENT`). Stdout carries only JSON-RPC; logs go to stderr. |
@@ -207,7 +224,8 @@ A board is saved where its artboards are: the folder you opened holds the `.html
 
 Napkin remembers every folder you open, so you do not have to:
 
-- **In the app**, click the board's name at the top left. The menu shows the folder this board is saved in, with **Show in Finder** and **Copy path**, and lists your other boards. Clicking one opens it in a window of its own.
+- **On the home screen**, which is what the app and `napkin open` start with, every board is a card with a picture of its first artboards, its folder, and when you last opened it. Click one or press `Enter` to open it, move with the arrow keys, type to filter by name. **New board…** makes a folder in `~/Napkin` (or where you choose) and opens it; **Open folder…** opens one you already have. The `⋯` on a card has **Open in a new window** (also `Cmd`+click), **Show in Finder**, **Copy path** and **Remove from the list**, which never deletes files. A board whose folder has been moved or deleted stays on the list, marked as gone, until you remove it.
+- **On a board**, `Cmd+O` goes back to the home screen. The board and its agent server stay open behind it until you open another board; `Esc` returns to it. Or click the board's name at the top left: the menu has **All boards**, the folder this board is saved in, and your other boards. Clicking one there opens it in a window of its own.
 - **In a terminal**, `napkin boards` prints the same list, and `napkin open NAME` opens a board by its folder's name from anywhere.
 
 ```text
@@ -221,9 +239,9 @@ $ napkin boards
   ~/work/roadmap
 ```
 
-Boards made before the list existed are found with `napkin boards --scan`. The list is one small file, `~/.napkin/boards.json` (`NAPKIN_HOME` moves it), and it only points at folders: taking a board off it never deletes anything.
+Boards made before the list existed are found with `napkin boards --scan`. The list is one small file, `~/.napkin/boards.json` (`NAPKIN_HOME` moves it), and it only points at folders: taking a board off it never deletes anything. The pictures on the home screen are kept next to it, in `~/.napkin/previews`.
 
-A window opened from the menu runs its own agent server on a free port (the first window keeps `4318`). The menu shows the address under the folder, for pointing an agent at that board.
+Boards opened one after another in the same window share its port, so a connected agent works on whichever board is open. Another window runs its own agent server on a free port (the first one keeps `4318`). The menu under the board's name shows the address, for pointing an agent at that board.
 
 ### Navigation
 

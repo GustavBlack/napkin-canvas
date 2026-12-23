@@ -104,7 +104,7 @@ When working on a shared board with a person or other agents:
 Every core operation works directly from the shell via the `napkin` binary:
 
 ```bash
-napkin open [DIR]                                        # Native app + embedded HTTP/SSE server
+napkin open DIR                                          # Native app + embedded HTTP/SSE server (no DIR: home screen)
 napkin serve [DIR]                                       # Headless server for scripts/MCP
 napkin boards [--json] [--scan [DIR]]                    # Boards opened on this machine and their folders
 napkin shot FILE [-o out.png] [--selector CSS] [--scale 2]

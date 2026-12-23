@@ -5,8 +5,8 @@ import pathlib, sys, unicodedata
 ranges = []
 for c in range(sys.maxunicode + 1):
     k = unicodedata.category(chr(c))
-    # Dashes, connectors and opening brackets only count before the letter.
-    kind = 0 if k[0] != "P" else 1 if k in ("Ps", "Pd", "Pc") else 2
+    # Dashes and opening brackets only count before the letter.
+    kind = 0 if k[0] != "P" else 1 if k in ("Ps", "Pd") else 2
     if not kind:
         continue
     if ranges and ranges[-1][1] == c - 1 and ranges[-1][2] == kind:

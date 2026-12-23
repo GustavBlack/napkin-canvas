@@ -1,0 +1,204 @@
+/// What the CPU draws for the graphics card: blurs, and operations that have no shape there. Each is
+/// kept as a texture for as long as frames ask for it.
+namespace gpu
+
+/// A blurred rounded rect, filled or drawn with a pen. It is the same along each edge and in each
+/// corner whatever its size, so one small one is stretched to all.
+@derive(Copy, Eq)
+struct Soft {
+    /// In 16ths of a px.
+    sigma: i32
+    radii: [i32; 4]
+    /// Of the pen, in quarters of a px; 0 for a filled one.
+    thick: i32
+    /// Only for one too small to stretch.
+    w: i32
+    h: i32
+}
+struct Blur { of: Soft, t: Texture, pad: i32, corner: i32 }
+const MOST_BLURS: u64 = 64
+
+/// False when it has to be drawn another way.
+fn Gpu.blurred(mut g: Gpu, outer: Round, inner: Round, p: gfx.Paint, now: Now) -> bool needs { Metal, Cpu } {
+    if p.blend != gfx.SRC_OVER || !p.filter.is_none() || !p.color_filter.is_none() || !(p.shader is .None) { return false }
+    let .Some(k) = even_scale(now.m) else { return false }
+    if outer.r.is_empty() { return true }
+    let sigma = p.blur * k
+    if !(sigma > 0.0 && sigma < 200.0) { return false }
+    let thick = if p.style == gfx.STROKE { outer.r.width() - inner.r.width() } else { 0.0 }
+    if thick > 0.0 && inner.r.is_empty() { thick = 0.0 }
+    let most: f32 = 0.0
+    let s = Soft { sigma: std.num.max((sigma * 16.0).round().to_i32(), 1), radii: [0; 4], thick: (thick * 2.0).round().to_i32(), w: 0, h: 0 }
+    if thick > 0.0 && s.thick == 0 { s.thick = 1 }
+    for i in 0..4 {
+        s.radii[i] = outer.radii[i].round().to_i32()
+        most = std.f32.max(most, outer.radii[i])
+    }
+    if most > 1024.0 || thick > 1024.0 { return false }
+    let pad = std.f32.max((sigma * 3.0).ceil(), 1.0).to_i32()
+    let corner = pad * 2 + std.f32.max(most, thick * 0.5).ceil().to_i32()
+    let small = outer.r.width() < (corner * 2 - pad * 2).to_f32() || outer.r.height() < (corner * 2 - pad * 2).to_f32()
+    if small {
+        s.w = std.num.max(outer.r.width().round().to_i32(), 1)
+        s.h = std.num.max(outer.r.height().round().to_i32(), 1)
+        if s.w > 2048 || s.h > 2048 { return false }
+    }
+    let at: Option<u64> = .None
+    for i in 0..g.blurs.len() { if g.blurs[i].of == s { at = .Some(i) } }
+    if at is .None {
+        let inside = corner * 2 + 2 - pad * 2
+        let (w, h) = if small { (s.w, s.h) } else { (inside, inside) }
+        let c = gfx.Canvas.new(gfx.Rect.xywh(0.0, 0.0, (w + pad * 2).to_f32(), (h + pad * 2).to_f32()))
+        let line = s.thick.to_f32() * 0.125
+        let q = gfx.rrect(pad.to_f32() + line, pad.to_f32() + line, w.to_f32() - line * 2.0, h.to_f32() - line * 2.0, 0.0)
+        for i in 0..4 {
+            let r = std.f32.max(s.radii[i].to_f32() - line, 0.0)
+            q[4 + 2 * i] = r
+            q[5 + 2 * i] = r
+        }
+        let how = if s.thick > 0 { gfx.Paint.stroke(gfx.BLACK, line * 2.0) } else { gfx.Paint.fill(gfx.BLACK) }
+        how.blur = s.sigma.to_f32() / 16.0
+        c.draw_rrect(q, how)
+        let .Some(t) = g.drawn_by_cpu(c.finish(), gfx.IDENTITY, w + pad * 2, h + pad * 2) else { return false }
+        if g.blurs.len() >= MOST_BLURS {
+            for b in g.blurs { mac.Metal.free(b.t.raw) }
+            g.blurs.clear()
+        }
+        g.blurs.push(Blur { of: s, t, pad, corner })
+        at = .Some(g.blurs.len() - 1)
+    }
+    let i = at ?? 0
+    let (t, far) = (g.blurs[i].t, g.blurs[i].t.w - corner)
+    let still = Now { m: gfx.IDENTITY, ..now }
+    let dst = outer.r.outset(pad.to_f32(), pad.to_f32())
+    let tint = premultiplied(p.color)
+    if small {
+        let all = gfx.Rect.xywh(0.0, 0.0, t.w.to_f32(), t.h.to_f32())
+        return g.stretch(t, all, dst, all.outset(-0.5, -0.5), gfx.LINEAR, CENTERS, .Some(tint), 1.0, still)
+    }
+    g.nine(t, [corner, corner, far, far], dst, .Some(tint), 1.0, still)
+    true
+}
+
+/// A texture with a picture the CPU drew.
+fn Gpu.drawn_by_cpu(mut g: Gpu, p: gfx.Picture, m: gfx.Matrix, w: i32, h: i32) -> Option<Texture> needs { Metal, Cpu } {
+    if w <= 0 || h <= 0 || w > g.most || h > g.most { return .None }
+    let bytes = Cpu.draw(p, m, w, h)
+    if bytes.is_empty() { return .None }
+    let raw = mac.Metal.new_texture(g.device, mac.PX_COLOR, w.to_u32(), h.to_u32(), 0, 0)
+    if raw == 0 { return .None }
+    let _ = mac.Metal.write_texture(raw, 0, 0, w.to_u32(), h.to_u32(), bytes)
+    .Some(Texture { raw, w, h, real_w: w, real_h: h })
+}
+
+/// A picture as the CPU drew it.
+struct Kept {
+    p: gfx.Picture
+    m: gfx.Matrix
+    t: Texture
+    used: u64
+}
+const MOST_KEPT: u64 = 64
+/// Frames one is kept that no frame asks for.
+const KEPT_FOR: u64 = 30
+
+/// Draws `p` with the matrix `m`, of which the px in `r` matter.
+fn Gpu.by_cpu(mut g: Gpu, p: gfx.Picture, m0: gfx.Matrix, r: gfx.IRect, now: Now) needs { Metal, Cpu } {
+    let (w, h) = (r.width(), r.height())
+    let m = m0.post_translate(-r.l.to_f32(), -r.t.to_f32())
+    let at: Option<u64> = .None
+    for i in 0..g.kept.len() {
+        if g.kept[i].t.w == w && g.kept[i].t.h == h && g.kept[i].m == m && g.kept[i].p == p { at = .Some(i) }
+    }
+    g.by_hand.ops += 1
+    if at is .None {
+        g.by_hand.new += 1
+        let .Some(t) = g.drawn_by_cpu(p, m, w, h) else { return }
+        if g.kept.len() >= MOST_KEPT {
+            let old: u64 = 0
+            for i in 1..g.kept.len() { if g.kept[i].used < g.kept[old].used { old = i } }
+            g.forget(old)
+        }
+        g.kept.push(Kept { p: p.clone(), m, t, used: g.tick })
+        at = .Some(g.kept.len() - 1)
+    }
+    let i = at ?? 0
+    g.kept[i].used = g.tick
+    let all = gfx.Rect.xywh(0.0, 0.0, w.to_f32(), h.to_f32())
+    let _ = g.stretch(g.kept[i].t, all, r.to_rect(), all, gfx.NEAREST, CENTERS, .None, 1.0, Now { m: gfx.IDENTITY, ..now })
+}
+/// The GPU keeps the texture until frames under way are done with it.
+fn Gpu.forget(mut g: Gpu, i: u64) needs { Metal } {
+    mac.Metal.free(g.kept[i].t.raw)
+    let _ = g.kept.try_remove(i)
+}
+
+/// Some operations of a picture, as one of their own.
+fn part_of(p: gfx.Picture, from: u64, to: u64) -> gfx.Picture {
+    let o = gfx.Picture { ops: [], reach: p.reach[from..to].to_vec(), bounds: p.bounds }
+    for i in from..to {
+        let op: gfx.Op = match p.ops[i] {
+            .Save { end } => .Save { end: end - from.to_u32() }
+            .Layer { layer, end } => {
+                let l = p.layers[layer.to_u64()]
+                o.layers.push(gfx.LayerOp { paint: paint_in(mut o, p, l.paint), bounds: l.bounds, backdrop: l.backdrop.clone() })
+                .Layer { layer: o.layers.len().to_u32() - 1, end: end - from.to_u32() }
+            }
+            .Concat9(k) => {
+                o.matrices.push(p.matrices[k.to_u64()])
+                .Concat9(o.matrices.len().to_u32() - 1)
+            }
+            .ClipRRect { rrect, out } => .ClipRRect { rrect: rrect_in(mut o, p, rrect), out }
+            .ClipPath { path, out, aa } => .ClipPath { path: path_in(mut o, p, path), out, aa }
+            .Paint(k) => .Paint(paint_in(mut o, p, k))
+            .Rect { r, paint } => .Rect { r, paint: paint_in(mut o, p, paint) }
+            .RRect { rrect, paint } => .RRect { rrect: rrect_in(mut o, p, rrect), paint: paint_in(mut o, p, paint) }
+            .Between { outer, paint } => {
+                let k = rrect_in(mut o, p, outer)
+                let _ = rrect_in(mut o, p, outer + 1)
+                .Between { outer: k, paint: paint_in(mut o, p, paint) }
+            }
+            .Oval { r, paint } => .Oval { r, paint: paint_in(mut o, p, paint) }
+            .Line { a, b, paint } => .Line { a, b, paint: paint_in(mut o, p, paint) }
+            .Points { from: f, to: t, paint } => {
+                let k = o.at.len().to_u32()
+                for q in p.at[f.to_u64()..t.to_u64()] { o.at.push(q) }
+                .Points { from: k, to: k + t - f, paint: paint_in(mut o, p, paint) }
+            }
+            .Path { path, paint } => .Path { path: path_in(mut o, p, path), paint: paint_in(mut o, p, paint) }
+            .Image { image, paint } => {
+                o.images.push(p.images[image.to_u64()])
+                .Image { image: o.images.len().to_u32() - 1, paint: paint_in(mut o, p, paint) }
+            }
+            .Glyphs { run, paint } => {
+                let r = p.runs[run.to_u64()]
+                let (k, a) = (o.ids.len().to_u32(), o.at.len().to_u32())
+                for q in p.run_ids(r) { o.ids.push(q) }
+                for q in p.run_at(r) { o.at.push(q) }
+                o.runs.push(gfx.RunOp { from: k, to: k + r.to - r.from, at: a, text_from: 0, text_to: 0, begins: 0, ..r })
+                .Glyphs { run: o.runs.len().to_u32() - 1, paint: paint_in(mut o, p, paint) }
+            }
+            .Picture(k) => {
+                o.pictures.push(p.pictures[k.to_u64()].clone())
+                .Picture(o.pictures.len().to_u32() - 1)
+            }
+            // Nothing to see; it only keeps its place
+            .Link(_) => .Concat(gfx.IDENTITY)
+            other => other
+        }
+        o.ops.push(op)
+    }
+    o
+}
+priv fn paint_in(mut o: gfx.Picture, p: gfx.Picture, k: u32) -> u32 {
+    o.paints.push(p.paints[k.to_u64()].clone())
+    o.paints.len().to_u32() - 1
+}
+priv fn path_in(mut o: gfx.Picture, p: gfx.Picture, k: u32) -> u32 {
+    o.paths.push(p.paths[k.to_u64()].clone())
+    o.paths.len().to_u32() - 1
+}
+priv fn rrect_in(mut o: gfx.Picture, p: gfx.Picture, k: u32) -> u32 {
+    o.rrects.push(p.rrects[k.to_u64()])
+    o.rrects.len().to_u32() - 1
+}

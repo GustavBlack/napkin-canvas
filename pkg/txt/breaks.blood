@@ -1,0 +1,206 @@
+/// Where lines may break. Chrome has its own table for ASCII, close to what browsers did before
+/// UAX 14, and asks ICU about everything else; so do we.
+namespace txt
+
+/// A line may break before this byte.
+priv const B_SOFT: u8 = 1
+/// A grapheme cluster starts here.
+priv const B_CLUSTER: u8 = 2
+/// Breaking here shows a hyphen.
+priv const B_HYPHEN: u8 = 4
+/// The byte is a space or a tab.
+priv const B_SPACE: u8 = 8
+
+/// Per byte of the text, with one entry more for its end.
+pub struct Marks {
+    flags: Vec<u8> = []
+    /// Empty when everything runs left to right.
+    levels: Vec<u8> = []
+    /// Script tags; empty for ASCII.
+    scripts: Vec<u32> = []
+}
+
+/// Rows of the table for the character before, from `!` to `~`.
+priv const AFTER_HYPHEN: [u8; 94] = b"0110111101101001111111111001110111111111111111111111111111110111111111111111111111111111111101"
+priv const AFTER_QUESTION: [u8; 94] = b"0011110101101001111111111001110111111111111111111111111111110111111111111111111111111111111101"
+/// `word-break: break-all` after a letter, a digit and most else.
+priv const AFTER_ANY: [u8; 94] = b"0011010101101001111111111001110111111111111111111111111111110111111111111111111111111111111101"
+
+@inline
+priv fn opens(c: u32) -> bool { c == '(' || c == '<' || c == '[' || c == '{' }
+@inline
+priv fn is_alnum(c: u32) -> bool { (c >= '0' && c <= '9') || ((c | 32) >= 'a' && (c | 32) <= 'z') }
+
+/// Whether a line may break between `p` and `c`, two printable ASCII characters; `pp` is before.
+priv fn ascii_break(pp: u32, p: u32, c: u32) -> bool {
+    if is_alnum(p) { return false }
+    if p == '-' {
+        // A minus sign stays with its number.
+        if c >= '0' && c <= '9' { return is_alnum(pp) }
+        return AFTER_HYPHEN[c - 33] == '1'
+    }
+    if p == '?' { return AFTER_QUESTION[c - 33] == '1' }
+    if !opens(c) { return false }
+    match p {
+        '!' | '"' | '#' | '%' | '&' | ')' | '*' | '+' | ',' | '.' | ':' | ';' | '=' | '>' | '\\' | ']' | '|' | '}' | '~' => true
+        _ => false
+    }
+}
+priv fn ascii_break_all(p: u32, c: u32) -> bool {
+    let any = AFTER_ANY[c - 33] == '1'
+    match p {
+        '\'' | '(' | '[' | '{' => false
+        '"' => opens(c)
+        '$' => c == '%'
+        '\\' => c == '%' || opens(c)
+        ',' | '.' | ':' | ';' => any && c != '$' && c != '\\'
+        '!' | '%' => any || c == '%'
+        '-' => AFTER_HYPHEN[c - 33] == '1'
+        '?' => AFTER_QUESTION[c - 33] == '1'
+        _ => any
+    }
+}
+
+/// Breaks, clusters, levels and scripts of a paragraph.
+priv fn mark(mut m: Marks, text: str, wide: bool, bidi: bool, rtl: bool) needs { sk.Lib } {
+    let b: [u8] = text
+    let n = b.len()
+    if n == 0 {
+        m.flags.push(B_SOFT | B_CLUSTER)
+        return
+    }
+    if !wide && !bidi {
+        mark_ascii(mut m, b)
+        return
+    }
+    let a = sk.analyze(text, rtl)
+    if bidi {
+        let any: u8 = 0
+        for l in a.levels { any = any | l }
+        if any != 0 { m.levels = a.levels.clone() }
+    }
+    m.scripts = a.scripts.clone()
+    m.flags.reserve(n + 1)
+    let pp: u32 = 0
+    let p: u32 = 0
+    let i: u64 = 0
+    let next_cluster: u64 = 0
+    while i < n {
+        let d = decode(b, i)
+        let c = d.0
+        let f: u8 = 0
+        if i == next_cluster {
+            f = B_CLUSTER
+            next_cluster = std.text.next_grapheme(text, i)
+        }
+        if c == ' ' || c == '\t' {
+            f = f | B_SPACE
+        } else if p == ' ' || p == '\t' {
+            f = f | B_SOFT
+        } else if p == 0xfffc || c == 0xfffc {
+            if p != 0 { f = f | B_SOFT }
+        } else if p > 32 && p < 127 && c > 32 && c < 127 {
+            if ascii_break(pp, p, c) { f = f | B_SOFT }
+        } else if p != 0 && p != 0xa0 && c != 0xa0 && a.flags[i] & sk.FLAG_SOFT_BREAK_BEFORE != 0 {
+            f = f | B_SOFT
+            if p == 0xad { f = f | B_HYPHEN }
+        }
+        m.flags.push(f)
+        for _ in 1..d.1 { m.flags.push(0) }
+        i += d.1
+        // Bidi controls are transparent: the space before one still ends a word.
+        if c < 0x2066 || c > 0x2069 {
+            pp = p
+            p = c
+        }
+    }
+    m.flags.push(B_SOFT | B_CLUSTER)
+}
+
+/// ASCII, with U+FFFC for atoms and U+200B from `<wbr>`.
+priv fn mark_ascii(mut m: Marks, b: [u8]) {
+    let n = b.len()
+    m.flags.reserve(n + 1)
+    let pp: u32 = 0
+    let p: u32 = 0
+    let i: u64 = 0
+    while i < n {
+        let x = b[i]
+        if x < 128 {
+            let c = x.to_u32()
+            let f = B_CLUSTER
+            if c == ' ' || c == '\t' {
+                f = f | B_SPACE
+            } else if p == ' ' || p == '\t' || p >= 128 {
+                f = f | B_SOFT
+            } else if p > 32 && c > 32 && c < 127 && p < 127 && !is_alnum(p) && ascii_break(pp, p, c) {
+                f = f | B_SOFT
+            }
+            m.flags.push(f)
+            pp = p
+            p = c
+            i += 1
+        } else {
+            let atom = x == 0xef
+            m.flags.push(if atom && p != 0 { B_CLUSTER | B_SOFT } else if p == ' ' { B_CLUSTER | B_SOFT } else { B_CLUSTER })
+            m.flags.push(0)
+            m.flags.push(0)
+            pp = p
+            p = 0xfffc
+            i += 3
+        }
+    }
+    m.flags.push(B_SOFT | B_CLUSTER)
+}
+
+/// Applies `word-break` to the text of an item.
+priv fn mark_word_break(mut m: Marks, text: str, from: u64, to: u64, how: css.WordBreak) needs { sk.Lib } {
+    if from >= to { return }
+    let b: [u8] = text
+    if how is .KeepAll {
+        let p: u32 = if from > 0 { decode(b, std.text.char_start_before(text, from)).0 } else { 0 }
+        let i = from
+        while i < to {
+            let d = decode(b, i)
+            if m.flags[i] & B_SOFT != 0 && (p >= 128 || d.0 >= 128) && stays(p) && (stays(d.0) || opens_wide(d.0)) {
+                m.flags[i] = m.flags[i] & (255 - B_SOFT)
+            }
+            p = d.0
+            i += d.1
+        }
+        return
+    }
+    // Break-all makes letters and digits ideographs. ICU sees the text with that done.
+    let shadow: str = ""
+    let starts: Vec<u32> = []
+    let plain = true
+    let i = from
+    while i < to {
+        let d = decode(b, i)
+        if m.flags[i] & B_CLUSTER != 0 {
+            starts.push(shadow.len().to_u32())
+            starts.push(i.to_u32())
+        }
+        if d.0 >= 128 { plain = false }
+        if is_word(d.0) && d.0 != '_' && !is_mark(d.0) { shadow.push("\u{4e2d}") } else { shadow.push(std.text.from_scalar(d.0)) }
+        i += d.1
+    }
+    let flags: Vec<u32> = if plain { [] } else { sk.analyze(shadow, false).flags }
+    let p: u32 = 0
+    for k in 0..starts.len() / 2 {
+        let at = starts[k * 2 + 1].to_u64()
+        let c = decode(b, at).0
+        if p != 0 && c != ' ' && p != ' ' {
+            let yes = if p < 127 && c < 127 && p > 32 && c > 32 { ascii_break_all(p, c) } else { !plain && flags[starts[k * 2].to_u64()] & sk.FLAG_SOFT_BREAK_BEFORE != 0 }
+            if yes { m.flags[at] = m.flags[at] | B_SOFT }
+        }
+        p = c
+    }
+}
+priv fn stays(c: u32) -> bool { c != 0xfffc && is_word(c) && !(c >= 0xe00 && c < 0xf00) && !(c >= 0x1000 && c < 0x10a0) && !(c >= 0x1780 && c < 0x1800) }
+priv fn opens_wide(c: u32) -> bool {
+    match c {
+        0x3008 | 0x300a | 0x300c | 0x300e | 0x3010 | 0x3014 | 0x3016 | 0x3018 | 0x301a | 0xff08 | 0xff3b | 0xff5b | 0xff5f | 0xff62 => true
+        _ => false
+    }
+}

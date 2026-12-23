@@ -1,0 +1,268 @@
+/// Everything about a paragraph that does not depend on its width.
+namespace txt
+
+/// A face at a size, as an item uses it.
+@derive(Copy)
+pub struct Used {
+    inst: u32
+    face: sk.Face
+    /// `font-size`, and what glyphs are drawn at after `size-adjust`.
+    em: f32
+    size: f32
+    skew: f32
+    bold: bool
+    ascent: f32
+    descent: f32
+    /// `line-height: normal`
+    line: f32
+}
+
+@derive(Copy)
+pub struct AtomBox {
+    id: u32
+    w: f32
+    h: f32
+    baseline: f32
+}
+
+/// A short text that is not in the source: a hyphen or the ellipsis.
+pub struct Extra {
+    look: u32
+    used: u32
+    glyphs: Vec<Glyph>
+    width: f32
+}
+
+priv fn same_shaping(a: Look, b: Look) -> bool {
+    a.features == b.features && a.size == b.size && a.letter == b.letter && a.word == b.word
+}
+
+priv fn use_inst(mut p: Prepared, mut f: Fonts, inst: u32, size: f32) -> u32 needs { sk.Lib } {
+    for i in 0..p.used.len() { if p.used[i].inst == inst && p.used[i].em == size { return i.to_u32() } }
+    let h = heights(mut f, inst, size)
+    let i = if inst == NONE { Inst { face: sk.NO_FACE } } else { f.cache.insts[inst.to_u64()] }
+    p.used.push(Used { inst, face: i.face, em: size, size: size * i.scale, skew: i.skew, bold: i.bold, ascent: h.ascent, descent: h.descent, line: h.ascent + h.descent + round_px(h.gap) })
+    (p.used.len() - 1).to_u32()
+}
+
+/// The paragraph's index of a style.
+priv fn local_look(mut p: Prepared, mut f: Fonts, s: css.Styles, style: u32) -> u32 needs { sk.Lib } {
+    for i in 0..p.styles.len() { if p.styles[i] == style { return i.to_u32() } }
+    let k = look_of(mut f, s.all[style.to_u64()].text)
+    p.styles.push(style)
+    p.looks.push(f.looks.looks[k.to_u64()])
+    (p.styles.len() - 1).to_u32()
+}
+
+/// `vertical-align` keeps glyphs from joining across the edge of an inline box, as its edges do.
+priv fn joins(p: Prepared, s: css.Styles, it: Item) -> bool {
+    let b = p.boxes[it.parent.to_u64()]
+    let edge = if (it.kind is .Open) != b.rtl { b.left } else { b.right }
+    edge == 0.0 && s.all[it.style.to_u64()].valign is .Baseline
+}
+
+priv fn build(mut p: Prepared, mut f: Fonts, s: css.Styles) needs { sk.Lib } {
+    if f.shapes.glyphs > 400_000 { f.shapes = ShapeCache {} }
+    if f.looks.looks.len() > 4096 { forget_styles(mut f) }
+    let root = local_look(mut p, mut f, s, p.style)
+    let look_at: Vec<u32> = Vec.with_capacity(p.pieces.len())
+    let last_style = p.style
+    let last = root
+    for i in 0..p.pieces.len() {
+        let style = match p.pieces[i] {
+            .Text { style, .. } => style
+            .Open { style, .. } => style
+            .Atom { style, .. } => style
+            .Break { style, .. } => style
+            _ => p.style
+        }
+        if style != last_style {
+            last = local_look(mut p, mut f, s, style)
+            last_style = style
+        }
+        look_at.push(last)
+    }
+    let c = Collector {}
+    collect(mut c, p.pieces, p.looks, look_at, s, root)
+    p.text = c.out.to_str() ?? ""
+    p.spans = std.mem.take(mut c.spans)
+    p.boxes = std.mem.take(mut c.boxes)
+    let rtl = p.looks[root.to_u64()].rtl
+    mark(mut p.marks, p.text, c.wide, c.bidi, rtl)
+    for it in c.items {
+        if it.kind is .Text && !(p.looks[it.look.to_u64()].word_break is .Normal | .BreakWord) {
+            mark_word_break(mut p.marks, p.text, it.start.to_u64(), it.end.to_u64(), p.looks[it.look.to_u64()].word_break)
+        }
+    }
+    p.items = itemize(mut f, c.items, p.looks, p.text, p.marks)
+    for i in 0..p.items.len() {
+        let it = p.items[i]
+        if it.kind is .Text {
+            p.items[i].inst = use_inst(mut p, mut f, it.inst, p.looks[it.look.to_u64()].size)
+        } else if it.kind is .Atom {
+            if p.pieces[it.piece.to_u64()] is .Atom { id, w, h, baseline, .. } {
+                p.items[i].inst = p.atoms.len().to_u32()
+                p.atoms.push(AtomBox { id, w, h, baseline })
+            }
+        }
+    }
+    shape_all(mut p, mut f, s)
+    let root_look = p.looks[root.to_u64()]
+    if root_look.inst != NONE {
+        let dots = if has_char(mut f, root_look.inst, 0x2026) { "\u{2026}" } else { "..." }
+        p.ellipsis.push(extra(mut p, mut f, s, root, dots))
+        if c.wide && p.text.contains("\u{ad}") {
+            for k in 0..p.looks.len() {
+                let l = p.looks[k]
+                if l.inst == NONE { continue }
+                let t = if has_char(mut f, l.inst, 0x2010) { "\u{2010}" } else { "-" }
+                p.hyphens.push(extra(mut p, mut f, s, k.to_u32(), t))
+            }
+        }
+    }
+}
+
+priv fn extra(mut p: Prepared, mut f: Fonts, s: css.Styles, look: u32, t: str) -> Extra needs { sk.Lib } {
+    let l = p.looks[look.to_u64()]
+    let k = shape(mut f, l.inst, l, t, 0, t.len(), S_COMMON, s.all[p.styles[look.to_u64()].to_u64()].text.lang, false)
+    let used = use_inst(mut p, mut f, l.inst, l.size)
+    let out = Extra { look, used, glyphs: [], width: 0.0 }
+    for g in f.shapes.list[k.to_u64()].glyphs {
+        out.glyphs.push(Glyph { byte: 0, id: g.id.to_u16(), dx: g.dx, dy: g.dy, ax: g.ax })
+        out.width += g.ax
+    }
+    out
+}
+
+priv fn shape_all(mut p: Prepared, mut f: Fonts, s: css.Styles) needs { sk.Lib } {
+    let n = p.text.len()
+    p.x.reserve(n + 1)
+    p.glyph_at.reserve(n + 1)
+    p.glyphs.reserve(n)
+    let ascii = S_COMMON
+    if p.marks.scripts.is_empty() {
+        let b: [u8] = p.text
+        for c in b { if is_alnum(c.to_u32()) && c > '9' { ascii = S_LATN } }
+    }
+    let pos: f64 = 0.0
+    let i: u64 = 0
+    while i < p.items.len() {
+        let it = p.items[i]
+        if !(it.kind is .Text) {
+            for _ in it.start..it.end {
+                p.x.push(pos)
+                p.glyph_at.push(p.glyphs.len().to_u32())
+            }
+            i += 1
+            continue
+        }
+        let look = p.looks[it.look.to_u64()]
+        let script = if p.marks.scripts.is_empty() { ascii } else { p.marks.scripts[it.start.to_u64()] }
+        // Neighbours that shape alike are shaped together.
+        let end = it.end
+        let j = i + 1
+        let next = i + 1
+        while j < p.items.len() {
+            let o = p.items[j]
+            if o.kind is .Open | .Close {
+                if !joins(p, s, o) { break }
+            } else if o.kind is .Text {
+                if o.inst != it.inst || o.level != it.level || !same_shaping(p.looks[o.look.to_u64()], look) { break }
+                if !p.marks.scripts.is_empty() && p.marks.scripts[o.start.to_u64()] != script { break }
+                end = o.end
+                next = j + 1
+            } else {
+                break
+            }
+            j += 1
+        }
+        i = next
+        let inst = p.used[it.inst.to_u64()].inst
+        if inst == NONE {
+            for _ in it.start..end {
+                p.x.push(pos)
+                p.glyph_at.push(p.glyphs.len().to_u32())
+            }
+            continue
+        }
+        let k = shape(mut f, inst, look, p.text, it.start.to_u64(), end.to_u64(), script, s.all[it.style.to_u64()].text.lang, it.level & 1 == 1)
+        for x in f.shapes.list[k.to_u64()].ends { p.ends.push(Fix { byte: x.byte + it.start, dx: x.dx }) }
+        for x in f.shapes.list[k.to_u64()].starts { p.starts.push(Fix { byte: x.byte + it.start, dx: x.dx }) }
+        pos = pour(mut p, f.shapes.list[k.to_u64()].glyphs, it.start, end, look, pos)
+    }
+    p.x.push(pos)
+    p.glyph_at.push(p.glyphs.len().to_u32())
+}
+
+/// Copies shaped glyphs in, spaced, and notes where every character begins.
+priv fn pour(mut p: Prepared, glyphs: Vec<sk.Glyph>, start: u32, end: u32, look: Look, from: f64) -> f64 {
+    let pos = from
+    let n = glyphs.len()
+    let spaced = look.letter != 0.0 || look.word != 0.0
+    let g: u64 = 0
+    // Bytes before the first cluster cannot happen; a run with no glyphs at all can.
+    if n == 0 {
+        for _ in start..end {
+            p.x.push(pos)
+            p.glyph_at.push(p.glyphs.len().to_u32())
+        }
+        return pos
+    }
+    while g < n {
+        let byte = start + glyphs[g].cluster
+        let first = p.glyphs.len().to_u32()
+        let wide: f32 = 0.0
+        let h = g
+        while h < n && glyphs[h].cluster == glyphs[g].cluster {
+            let x = glyphs[h]
+            p.glyphs.push(Glyph { byte, id: x.id.to_u16(), dx: x.dx, dy: x.dy, ax: x.ax })
+            wide += x.ax
+            h += 1
+        }
+        let stop = if h < n { start + glyphs[h].cluster } else { end }
+        if spaced && p.marks.flags[stop.to_u64()] & B_CLUSTER != 0 {
+            let c = decode(p.text, byte.to_u64()).0
+            let more: f32 = 0.0
+            if !is_ignorable(c) { more = look.letter }
+            if c == ' ' || c == 0xa0 { more += look.word }
+            wide += more
+            p.glyphs[p.glyphs.len() - 1].ax += more
+        }
+        p.x.push(pos)
+        p.glyph_at.push(first)
+        if stop > byte + 1 {
+            let parts: u32 = 1
+            for b in byte + 1..stop { if p.marks.flags[b.to_u64()] & B_CLUSTER != 0 { parts += 1 } }
+            let k: u32 = 0
+            for b in byte + 1..stop {
+                if p.marks.flags[b.to_u64()] & B_CLUSTER != 0 { k += 1 }
+                p.x.push(pos + wide.to_f64() * k.to_f64() / parts.to_f64())
+                p.glyph_at.push(p.glyphs.len().to_u32())
+            }
+        }
+        pos += wide.to_f64()
+        g = h
+    }
+    pos
+}
+
+/// Byte of the piece's own text that byte `at` of the string comes from.
+priv fn source_of(p: Prepared, at: u32) -> u32 {
+    let lo: u64 = 0
+    let hi = p.spans.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if p.spans[mid].out <= at { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return 0 }
+    p.spans[lo - 1].src + (at - p.spans[lo - 1].out)
+}
+/// Where the source character that ends before byte `end` of the string ends.
+priv fn source_end(p: Prepared, piece: u32, end: u32) -> u32 {
+    if end == 0 { return 0 }
+    let at = source_of(p, std.text.char_start_before(p.text, end.to_u64()).to_u32())
+    if p.pieces[piece.to_u64()] is .Text { text, .. } {
+        if at.to_u64() < text.len() && text.is_char_boundary(at.to_u64()) { return at + decode(text, at.to_u64()).1.to_u32() }
+    }
+    at
+}

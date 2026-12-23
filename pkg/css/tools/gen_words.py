@@ -49,7 +49,8 @@ ease ease-in ease-out ease-in-out step-start step-end cubic-bezier steps running
 pixelated crisp-edges -webkit-optimize-contrast optimizespeed optimizequality smooth high-quality
 open-quote close-quote no-open-quote no-close-quote
 currentcolor transparent light dark only
-url src var env attr counter counters symbols string type raw-string
+features-opentype features-aat color-colrv0 color-colrv1 color-sbix color-cbdt palettes
+url src var env attr if else sibling-index sibling-count counter counters symbols string type raw-string
 linear-gradient radial-gradient conic-gradient repeating-linear-gradient repeating-radial-gradient repeating-conic-gradient
 -webkit-linear-gradient -webkit-radial-gradient -webkit-repeating-linear-gradient -webkit-repeating-radial-gradient -webkit-gradient linear radial color-stop
 image-set -webkit-image-set image cross-fade element

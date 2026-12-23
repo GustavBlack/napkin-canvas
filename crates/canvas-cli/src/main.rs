@@ -2285,6 +2285,43 @@ mod tests {
         assert_eq!(command_line(mcp.clone(), Some(bundled)), mcp);
     }
 
+    /// The value after `key` in the app's property list.
+    fn plist_string<'a>(plist: &'a str, key: &str) -> Option<&'a str> {
+        let (_, rest) = plist.split_once(&format!("<key>{key}</key>"))?;
+        let (value, _) = rest.split_once("</string>")?;
+        Some(value.trim_start().strip_prefix("<string>")?)
+    }
+
+    #[test]
+    fn the_app_s_property_list_matches_the_program_and_the_script() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let read = |file: &str| std::fs::read_to_string(root.join(file)).unwrap();
+        let plist = read("packaging/macos/Info.plist");
+        let script = read("scripts/build-app.sh");
+        let value = |key: &str| plist_string(&plist, key).unwrap_or_else(|| panic!("no {key}"));
+
+        // The program recognises that it runs inside this bundle, under this name.
+        let name = value("CFBundleName");
+        let program = value("CFBundleExecutable");
+        assert!(script.contains(&format!("name=\"{name}\"")));
+        assert!(script.contains(&format!("$app/Contents/MacOS/{program}")));
+        let exe = format!("/Applications/{name}.app/Contents/MacOS/{program}");
+        assert!(in_app_bundle(Path::new(&exe)));
+
+        let icon = value("CFBundleIconFile");
+        assert!(script.contains(&format!("Contents/Resources/{icon}.icns")));
+        let id = value("CFBundleIdentifier");
+        assert!(id.split('.').count() >= 3);
+        assert!(
+            id.chars()
+                .all(|c| c.is_ascii_alphanumeric() || ".-".contains(c))
+        );
+        for key in ["CFBundleVersion", "CFBundleShortVersionString"] {
+            assert_eq!(value(key), "@VERSION@", "the script fills it in");
+        }
+        assert!(plist.contains("<string>public.folder</string>"));
+    }
+
     fn listed(folder: &str, opens: u32) -> BoardRecord {
         BoardRecord {
             folder: PathBuf::from(folder),

@@ -922,6 +922,11 @@ static void bmac_start_app(NSString *name, uint32_t flags) {
     CFRunLoopSourceContext context = {.perform = bmac_wake_perform};
     g_wake_source = CFRunLoopSourceCreate(NULL, 0, &context);
     CFRunLoopAddSource(g_main_loop, g_wake_source, kCFRunLoopCommonModes);
+    // Agents work through the server in this process while the window is behind others. Without this,
+    // App Nap gives a process nobody sees almost no time on a busy Mac. The Mac may still go to sleep.
+    static id<NSObject> awake;
+    awake = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
+                                                         reason:@"Serving the board to agents"];
     [NSApp finishLaunching];
     [NSAppleEventManager.sharedAppleEventManager setEventHandler:g_app_delegate
                                                      andSelector:@selector(quitAsked:reply:)

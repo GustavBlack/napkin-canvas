@@ -1,0 +1,132 @@
+/// Puts the person's edits on disk, away from the thread that draws.
+namespace app
+
+/// How long to wait before trying a refused save again.
+priv const SAVE_RETRY_NS: u64 = 5000000000
+
+/// The board as the person has it, and the board it was made from.
+priv struct BoardSave {
+    base: model.Board
+    local: model.Board
+}
+
+priv enum SaveJob {
+    /// Merge the person's board into the one on disk.
+    Board(BoardSave)
+    /// The app rewrote an artboard's source: record its revision on the cards showing it, and tell
+    /// agents.
+    ArtboardWritten { path: str, revision: str }
+}
+
+/// The queue of edits to save. `run` works through it on a task of its own; ends in `release`.
+pub struct Saver {
+    priv jobs: std.sync.Channel<SaveJob>
+    /// Why the board is not on disk right now; `None` once the last save went through.
+    priv refused: std.sync.Mutex<Option<str>>
+    priv done: std.sync.Latch
+}
+
+pub fn Saver.new() -> Saver {
+    Saver { jobs: std.sync.Channel.unbounded<SaveJob>(), refused: std.sync.Mutex.new<Option<str>>(.None), done: std.sync.Latch.new(1) }
+}
+
+pub fn Saver.release(move s: Saver) {
+    let Saver { jobs, refused, done: _ } = move s
+    std.sync.Channel.release(move jobs)
+    let _ = std.sync.Mutex.into_inner(move refused)
+}
+
+/// Queues `local` to be saved; false when the saver has stopped.
+pub fn Saver.save(s: Saver, base: model.Board, local: model.Board) -> bool {
+    s.jobs.send(.Board(BoardSave { base: base.clone(), local: local.clone() })).is_ok()
+}
+
+/// Queues word that the app wrote an artboard's source.
+pub fn Saver.wrote(s: Saver, path: str, revision: str) -> bool {
+    s.jobs.send(.ArtboardWritten { path: path.clone(), revision: revision.clone() }).is_ok()
+}
+
+/// Why the last save was refused, until one goes through.
+pub fn Saver.error(s: Saver) -> Option<str> { std.sync.Mutex.with(s.refused) { mut why => why.clone() } }
+
+/// Takes no more edits and waits until those queued are on disk, for `limit` at most. False when they
+/// were still being written then.
+pub fn Saver.finish(s: Saver, limit: std.time.Duration) -> bool {
+    s.jobs.close()
+    s.done.wait_timeout(limit)
+}
+
+/// Saves what is queued until `finish`. `notify` is called when saving begins to fail and when it
+/// works again.
+pub fn Saver.run(s: Saver, state: server.AppState, project: str, workspace: str, home: str, notify: || -> ())
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+{
+    defer s.done.count_down()
+    provide { model.StoreListener = server.StoreEvents(state.collab) } {
+        // A refused save is kept and tried again, so an edit made while the disk refused us is
+        // there when access comes back.
+        let unsaved: Option<BoardSave> = .None
+        let open = true
+        while open {
+            let written: Vec<(str, str)> = []
+            let next = if unsaved.is_some() { s.jobs.recv_timeout(SAVE_RETRY_NS) } else { s.jobs.recv_timeout(std.u64.MAX) }
+            if next is .Err(why) && why is .Closed { open = false }
+            while next is .Ok(job) {
+                match job {
+                    // Edits in quick succession are one save: from the oldest base to the newest
+                    // board, which holds everything the others did.
+                    .Board(save) => {
+                        let base = if unsaved is .Some(older) { older.base.clone() } else { save.base.clone() }
+                        unsaved = .Some(BoardSave { base, local: save.local.clone() })
+                    }
+                    .ArtboardWritten { path, revision } => written.push((path.clone(), revision.clone()))
+                }
+                next = s.jobs.recv_timeout(0)
+            }
+            if unsaved is .Some(save) {
+                let failure = (try persist_board(state, project, save.base, save.local)).err()
+                let why: Option<str> = if failure is .Some(e) { .Some("$e") } else { .None }
+                if why.is_none() { unsaved = .None }
+                let changed = std.sync.Mutex.with(s.refused) { mut before =>
+                    let differs = before != why
+                    before = why.clone()
+                    differs
+                }
+                if changed { notify() }
+            }
+            for (path, revision) in written { announce_write(state, project, workspace, home, path, revision) }
+        }
+    }
+}
+
+priv fn persist_board(state: server.AppState, project: str, base: model.Board, local: model.Board)
+    needs { std.sys.Clock, std.sys.Fs, model.StoreListener } fails { model.ModelError }
+{
+    state.store.transact(project, { mut disk => disk = merge_board(base, local, disk) })?
+}
+
+priv fn announce_write(state: server.AppState, project: str, workspace: str, home: str, path: str, revision: str)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, model.StoreListener }
+{
+    let shown: Vec<(str, str)> = []
+    let recorded = try {
+        state.store.transact(project, { mut board =>
+            for i in 0..board.cards.len() {
+                if !(board.cards[i].kind is .Artboard) { continue }
+                let raw = board.cards[i].html_path.clone() ?? ""
+                if resolve_source_path(raw, workspace, home) != .Some(path.clone()) { continue }
+                board.cards[i].revision = .Some(revision.clone())
+                shown.push((board.cards[i].id.clone(), raw))
+            }
+        })?
+    }
+    if recorded is .Err(why) {
+        warn("cannot record the revision of $path: $why")
+        return
+    }
+    for (card_id, html_path) in shown {
+        let _ = state.collab.publish(project, .ArtboardReloaded {
+            project: project.clone(), card_id: card_id.clone(), html_path: html_path.clone(), revision: revision.clone(),
+        })
+    }
+}

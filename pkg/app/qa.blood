@@ -1,0 +1,221 @@
+/// A local socket for testing the window without a mouse, opened only when `NAPKIN_QA_SOCK` names
+/// where. Each connection takes one JSON command and answers with the state of the screen in front
+/// (`"screen"` is `"board"` or `"home"`) after the frame that shows it.
+namespace app
+
+/// One command. Which fields count depends on `op`.
+@derive(std.Json)
+pub struct QaCommand {
+    op: str = ""
+    x: Option<f64> = .None
+    y: Option<f64> = .None
+    x1: f64 = 0.0
+    y1: f64 = 0.0
+    x2: f64 = 0.0
+    y2: f64 = 0.0
+    dx: f64 = 0.0
+    dy: f64 = 0.0
+    steps: u64 = 10
+    zoom: bool = false
+    primary: bool = false
+    shift: bool = false
+    alt: bool = false
+    id: str = ""
+    key: str = ""
+    text: str = ""
+    path: str = ""
+    card_id: str = ""
+    selector: str = ""
+}
+
+fn QaCommand.at(q: QaCommand) -> model.Point { model.Point.new(q.x ?? 0.0, q.y ?? 0.0) }
+
+/// Between the task that listens and the main thread, which answers one command at a time.
+pub struct Qa {
+    path: str
+    asked: std.sync.Channel<QaCommand>
+    answers: std.sync.Channel<str>
+}
+
+pub fn Qa.new(path: str) -> Qa { Qa { path: path.clone(), asked: std.sync.Channel.unbounded<QaCommand>(), answers: std.sync.Channel.unbounded<str>() } }
+
+pub fn Qa.release(move q: Qa) {
+    let Qa { asked, answers, path: _ } = move q
+    std.sync.Channel.release(move asked)
+    std.sync.Channel.release(move answers)
+}
+
+/// Ends `listen`.
+pub fn Qa.close(q: Qa) needs { std.sys.Net, std.sys.Unix } {
+    if q.path.is_empty() { return }
+    q.asked.close()
+    q.answers.close()
+    // The listener waits for a connection: this is the last one.
+    if (try std.sys.Unix.connect(q.path)) is .Ok(last) { std.sys.Net.close(move last) ?? () }
+}
+
+/// Listens until `close`. Nothing to do without a path.
+pub fn Qa.listen(q: Qa) needs { mac.Waker, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Unix } {
+    if q.path.is_empty() { return }
+    std.sys.Fs.remove(q.path) ?? ()
+    let listener = std.sys.Unix.listen(q.path, 8) catch { why => return warn("NAPKIN_QA_SOCK: ${io_text(why)}") }
+    while !q.asked.is_closed() {
+        match move (try std.sys.Unix.accept(listener)) {
+            .Ok(peer) => {
+                q.serve(peer)
+                std.sys.Net.close(move peer) ?? ()
+            }
+            .Err(_) => break
+        }
+    }
+    std.sys.Net.close(move listener) ?? ()
+    std.sys.Fs.remove(q.path) ?? ()
+}
+
+priv fn Qa.serve(q: Qa, peer: std.os.Fd) needs { mac.Waker, std.sys.Net } {
+    let line = std.bytes.Bytes.with_capacity(256)
+    while line.is_empty() || line.byte(line.len() - 1) != '\n' {
+        let got = std.sys.Net.recv_upto(peer, mut line, 65536) catch { _ => return }
+        if got == 0 { break }
+    }
+    if line.is_empty() { return }
+    let answer = ""
+    try {
+        let command = std.json.decode_bytes<QaCommand>(line.view_of())?
+        if q.asked.send(move command).is_ok() { mac.wake() }
+        answer = q.answers.recv() catch { _ => refusal("app closed") }
+    } catch { why => answer = refusal("bad json: $why") }
+    answer.push("\n")
+    std.sys.Net.send(peer, std.bytes.of_str(answer)) ?? ()
+}
+
+@derive(std.Json)
+priv struct Refusal {
+    ok: bool = false
+    error: str
+    available: Vec<str> = []
+}
+
+priv fn refusal(why: str) -> str { std.json.encode(Refusal { error: why.clone() }) }
+
+@derive(std.Json)
+priv struct QaBox { id: str, x: f64, y: f64, w: f64, h: f64 }
+
+priv fn boxes(targets: [render.HudHitTarget]) -> Vec<QaBox> {
+    let out: Vec<QaBox> = []
+    for t in targets { out.push(QaBox { id: t.id.clone(), x: t.rect.x, y: t.rect.y, w: t.rect.w, h: t.rect.h }) }
+    out
+}
+
+/// The middle of the topmost control `id`, or the refusal that lists what there is.
+priv fn control_at(targets: [render.HudHitTarget], id: str) -> Result<model.Point, str> {
+    let found: Option<model.Point> = .None
+    let names: Vec<str> = []
+    for t in targets {
+        names.push(t.id.clone())
+        if t.id == id { found = .Some(model.Point.new(t.rect.x + t.rect.w / 2.0, t.rect.y + t.rect.h / 2.0)) }
+    }
+    if found is .Some(at) { .Ok(at) } else { .Err(std.json.encode(Refusal { error: "hud target not found: $id", available: names })) }
+}
+
+/// The key a command names, as `KeyboardInput` would report it, and what it types.
+priv fn qa_key(name: str) -> (mac.Key, mac.PhysicalKey, Option<str>) {
+    match name {
+        "Enter" => (.Named(.Enter), .Code(.Enter), .None)
+        "Escape" => (.Named(.Escape), .Code(.Escape), .None)
+        "Backspace" => (.Named(.Backspace), .Code(.Backspace), .None)
+        "Delete" => (.Named(.Delete), .Code(.Delete), .None)
+        "ArrowLeft" => (.Named(.ArrowLeft), .Code(.ArrowLeft), .None)
+        "ArrowRight" => (.Named(.ArrowRight), .Code(.ArrowRight), .None)
+        "ArrowUp" => (.Named(.ArrowUp), .Code(.ArrowUp), .None)
+        "ArrowDown" => (.Named(.ArrowDown), .Code(.ArrowDown), .None)
+        "KeyA" => (.Character("a"), .Code(.KeyA), .None)
+        "KeyZ" => (.Character("z"), .Code(.KeyZ), .None)
+        _ => (.Character(name.clone()), .Code(.KeyA), .Some(name.clone()))
+    }
+}
+
+// ---- the home screen's side
+
+@derive(std.Json)
+priv struct QaBoard { name: str, folder: str, detail: Option<str>, exists: Option<bool>, picture: str }
+
+@derive(std.Json)
+priv struct QaDialog { name: str, place: str, problem: Option<str> }
+
+@derive(std.Json)
+priv struct QaHome {
+    ok: bool = true
+    screen: str = "home"
+    window_id: u64
+    viewport: Vec<f64>
+    scale_factor: f64
+    theme: str
+    boards: Vec<QaBoard>
+    total: u64
+    filter: str
+    selected: Option<u64>
+    scroll: f64
+    menu: Option<u64>
+    dialog: Option<QaDialog>
+    behind: Option<str>
+    connect: Vec<str>
+    picking: bool
+    toast: Option<str>
+    hud_targets: Vec<QaBox>
+}
+
+/// Carries out a command the way the mouse and keys would, and answers with the state after it.
+pub fn Home.on_qa(mut h: Home, mut frames: Frames, mut ui: render.Ui, q: QaCommand) -> str needs { AppServices } {
+    h.on_wake()
+    match q.op {
+        "state" | "redraw" => {}
+        "move" => h.on_pointer_moved(q.at())
+        "click" => h.qa_click(mut ui, q.at())
+        "wheel" => h.on_wheel(q.dy)
+        "click_hud" => {
+            h.redraw(mut frames, mut ui)
+            match control_at(h.targets, q.id) {
+                .Ok(at) => h.qa_click(mut ui, at)
+                .Err(refused) => return refused
+            }
+        }
+        "shortcut" | "editor_key" => {
+            let (key, _, text) = qa_key(q.key)
+            h.on_key(mut ui, key, std.text.lower(q.key), text, q.primary, q.shift, q.alt)
+        }
+        "ime_commit" => h.edit(mut ui, { mut e => e.insert_text(q.text) })
+        "open_folder" => h.open_folder(q.path)
+        _ => return refusal("unknown op on the home screen: ${q.op}")
+    }
+    h.redraw(mut frames, mut ui)
+    std.json.encode(h.qa_state())
+}
+
+fn Home.qa_click(mut h: Home, mut ui: render.Ui, at: model.Point) needs { AppServices } {
+    h.on_pointer_pressed(at)
+    h.on_pointer_released(mut ui, at)
+}
+
+fn Home.qa_state(h: Home) -> QaHome needs { mac.Sys, std.sys.Clock } {
+    let boards: Vec<QaBoard> = []
+    for i in h.shelf.visible() {
+        let e = h.shelf.entries[i]
+        boards.push(QaBoard {
+            name: e.name.clone(), folder: e.record.folder.clone(),
+            detail: if e.summary is .Some(s) { .Some(s.detail(model.now_ms())) } else { .None },
+            exists: if e.summary is .Some(s) { .Some(s.exists) } else { .None },
+            picture: match e.picture { .Waiting => "waiting", .Blank => "blank", .Ready(_) => "ready" },
+        })
+    }
+    let connect: Vec<str> = []
+    for c in h.connect { connect.push(c.command.clone()) }
+    let (w, height) = viewport()
+    QaHome {
+        window_id: mac.window_id(), viewport: [w, height], scale_factor: mac.scale_factor(), theme: if h.theme.is_dark() { "dark" } else { "light" },
+        boards, total: h.shelf.entries.len(), filter: h.filter.display_text(), selected: h.shelf.selected_index(), scroll: h.scroll, menu: h.menu,
+        dialog: if h.dialog is .Some(d) { .Some(QaDialog { name: d.name.display_text(), place: d.place.clone(), problem: d.problem.clone() }) } else { .None },
+        behind: if h.behind is .Some(b) { .Some(b.folder.clone()) } else { .None },
+        connect, picking: h.picking.is_some(), toast: if h.toast is .Some(t) { .Some(t.text.clone()) } else { .None }, hud_targets: boxes(h.targets),
+    }
+}

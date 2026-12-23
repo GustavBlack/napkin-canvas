@@ -1,0 +1,404 @@
+/// The board's pointer, keys, buttons and menus.
+namespace app
+
+/// The toolbar's name for an interaction tool.
+priv fn active_tool(tool: ToolMode) -> render.ActiveTool {
+    match tool {
+        .Select => .Select
+        .Hand => .Hand
+        .Area => .Area
+        .Note => .Note
+        .Idea => .Idea
+        .Text => .Text
+        .Connect => .Connect
+        .Pen => .Pen
+        .Marker => .Marker
+        .Eraser => .Eraser
+        .Shape => .Shape
+    }
+}
+
+/// The interaction tool a toolbar button picks up.
+priv fn tool_mode(tool: render.ActiveTool) -> ToolMode {
+    match tool {
+        .Select => .Select
+        .Hand => .Hand
+        .Area => .Area
+        .Note => .Note
+        .Idea => .Idea
+        .Text => .Text
+        .Connect => .Connect
+        .Pen => .Pen
+        .Marker => .Marker
+        .Eraser => .Eraser
+        .Shape => .Shape
+    }
+}
+
+priv fn cursor_icon(hint: CursorHint) -> mac.CursorIcon {
+    match hint {
+        .Default => .Default
+        .Pointer => .Pointer
+        .Grab => .Grab
+        .Grabbing => .Grabbing
+        .Crosshair => .Crosshair
+        .Text => .Text
+        .Move => .Move
+        .Resize(handle) => match handle {
+            .TopLeft | .BottomRight => .NwseResize
+            .TopRight | .BottomLeft => .NeswResize
+            .Top | .Bottom => .NsResize
+            .Left | .Right => .EwResize
+        }
+    }
+}
+
+pub fn BoardView.on_event(mut v: BoardView, mut ui: render.Ui, event: mac.Event) needs { AppServices } {
+    match event {
+        .SurfaceResized { .. } | .ScaleFactorChanged { .. } => mac.request_redraw()
+        .PointerMoved { x, y } => v.on_pointer_moved(mut ui, model.Point.new(x, y))
+        .PointerLeft { .. } => {
+            v.it.hovered_element = .None
+            mac.request_redraw()
+        }
+        .PointerButton { state, button, x, y, .. } => {
+            let at = model.Point.new(x, y)
+            let down = state == .Pressed
+            if button == .Left {
+                if down { v.on_pointer_pressed(mut ui, at) } else { v.on_pointer_released(mut ui, at) }
+            } else if button == .Middle {
+                v.on_middle_button(mut ui, at, down)
+            }
+        }
+        .MouseWheel { delta, .. } => {
+            let (dx, dy) = match delta {
+                .LineDelta(x, y) => (x * LINE_SCROLL_POINTS, y * LINE_SCROLL_POINTS)
+                .PointDelta(x, y) => (x, y)
+            }
+            v.it.on_wheel(dx, dy, v.cursor, v.modifiers.meta || v.modifiers.control)
+            v.camera_moved_ns = .Some(mac.now_ns())
+            mac.request_redraw()
+        }
+        .PinchGesture { delta, .. } => {
+            v.it.on_pinch(delta, v.cursor)
+            v.camera_moved_ns = .Some(mac.now_ns())
+            mac.request_redraw()
+        }
+        .ModifiersChanged(held) => {
+            v.set_modifiers(held)
+            v.update_cursor()
+        }
+        .KeyboardInput(key) => v.on_key(mut ui, key)
+        .Ime(.Preedit(text, _)) => {
+            v.edit(mut ui, { mut e => e.set_preedit(if text.is_empty() { .None } else { .Some(text.clone()) }) })
+            mac.request_redraw()
+        }
+        .Ime(.Commit(text)) => v.type_text(mut ui, text)
+        // Coming back from System Settings, access may have been given back.
+        .Focused(true) => v.retry_failed_loads()
+        .Focused(false) => {
+            v.set_modifiers(mac.ModifiersState.from_bits(0))
+            v.it.space_held = false
+            v.hud_press = false
+            v.minimap_drag = false
+        }
+        _ => {}
+    }
+}
+
+// ---- pointer
+
+fn BoardView.on_pointer_moved(mut v: BoardView, mut ui: render.Ui, at: model.Point) needs { AppServices } {
+    v.cursor = at
+    if v.minimap_drag { return v.center_on_minimap(at) }
+    if v.hud_press { return }
+    let before = v.before()
+    let camera = v.it.camera
+    let hovered = v.it.hovered_card.clone()
+    let dragging = v.it.drag.is_some()
+    let cmds = v.it.on_pointer_move(at, mut v.board)
+    let moved = v.it.camera != camera
+    if moved { v.camera_moved_ns = .Some(mac.now_ns()) }
+    // Nothing is hit-tested while the camera moves, so that gestures stay smooth.
+    if v.is_fast_camera(mac.now_ns()) { cmds.retain { cmd => !(cmd is .InspectArtboardHover { .. }) } }
+    if !cmds.is_empty() { return v.execute(mut ui, cmds, before) }
+    if moved || dragging || v.it.drag.is_some() || v.it.hovered_card != hovered { mac.request_redraw() }
+    v.update_cursor()
+}
+
+fn BoardView.on_pointer_pressed(mut v: BoardView, mut ui: render.Ui, at: model.Point) needs { AppServices } {
+    v.cursor = at
+    if v.it.drag.is_none() && render.hud_hit_test(v.targets, at) is .Some(target) {
+        let id = target.id.clone()
+        v.hud_press = true
+        return v.on_hud_click(mut ui, id, at)
+    }
+    let _ = v.close_menus()
+    v.pointer_down(mut ui, at)
+}
+
+fn BoardView.pointer_down(mut v: BoardView, mut ui: render.Ui, at: model.Point) needs { AppServices } {
+    let before = v.before()
+    let cmds = v.it.on_pointer_down(at, mut v.board, mut v.history)
+    v.follow(mut ui, cmds, before)
+}
+
+fn BoardView.pointer_up(mut v: BoardView, mut ui: render.Ui, at: model.Point) needs { AppServices } {
+    let before = v.before()
+    let cmds = v.it.on_pointer_up(at, mut v.board, mut v.history)
+    v.follow(mut ui, cmds, before)
+}
+
+fn BoardView.on_pointer_released(mut v: BoardView, mut ui: render.Ui, at: model.Point) needs { AppServices } {
+    v.cursor = at
+    if v.hud_press {
+        v.hud_press = false
+        v.minimap_drag = false
+        return
+    }
+    v.pointer_up(mut ui, at)
+    v.apply_remote_board(mut ui)
+}
+
+/// Dragging with the middle button pans, like dragging with Space held.
+fn BoardView.on_middle_button(mut v: BoardView, mut ui: render.Ui, at: model.Point, down: bool) needs { AppServices } {
+    if down {
+        v.middle_pan = true
+        v.it.space_held = true
+        let _ = v.close_menus()
+        v.pointer_down(mut ui, at)
+    } else if v.middle_pan {
+        v.middle_pan = false
+        v.pointer_up(mut ui, at)
+        v.it.space_held = false
+    }
+}
+
+fn BoardView.update_cursor(mut v: BoardView) needs { mac.Sys } {
+    let over_hud = v.it.drag.is_none() && render.hud_hit_test(v.targets, v.cursor).is_some()
+    let icon = if over_hud { mac.CursorIcon.Pointer } else { cursor_icon(v.it.cursor_hint()) }
+    if icon == v.cursor_shown { return }
+    mac.set_cursor(icon)
+    v.cursor_shown = icon
+}
+
+fn BoardView.center_on_minimap(mut v: BoardView, at: model.Point) needs { mac.Sys, mac.Waker } {
+    let (w, h) = viewport()
+    let .Some(map) = render.minimap_projection(v.board, v.it.camera, (w.to_f32(), h.to_f32())) else { return }
+    let world = map.to_world(at)
+    v.it.camera.x = w / 2.0 - world.x * v.it.camera.z
+    v.it.camera.y = h / 2.0 - world.y * v.it.camera.z
+    v.it.velocity = model.Point.default()
+    v.camera_moved_ns = .Some(mac.now_ns())
+    mac.request_redraw()
+}
+
+// ---- controls and menus
+
+/// Closes whichever menu is open; whether one was.
+fn BoardView.close_menus(mut v: BoardView) -> bool needs { mac.Sys } {
+    let open = v.pdf_menu || v.menu.is_some()
+    v.pdf_menu = false
+    v.menu = .None
+    if open { mac.request_redraw() }
+    open
+}
+
+fn BoardView.on_hud_click(mut v: BoardView, mut ui: render.Ui, id: str, at: model.Point) needs { AppServices } {
+    mac.request_redraw()
+    let size = viewport()
+    if id != render.HUD_EXPORT_PDF && !id.starts_with(render.HUD_PDF_MENU) { v.pdf_menu = false }
+    if !id.starts_with(render.HUD_BOARDS) { v.menu = .None }
+
+    if id == render.HUD_BOARDS { return v.toggle_menu() }
+    if id == render.HUD_BOARDS_HOME { v.wants_home = true }
+    if id == render.HUD_BOARDS_REVEAL { return v.reveal_folder() }
+    if id == render.HUD_BOARDS_COPY {
+        v.menu = .None
+        return v.put_on_clipboard(v.folder.clone(), "Copied ${v.folder}")
+    }
+    if index_after(id, render.HUD_BOARDS_OPEN_PREFIX) is .Some(row) { return v.open_other_board(row) }
+
+    if id == render.HUD_EXPORT_PDF { return v.execute(mut ui, [.ExportPdf], Before {}) }
+    if id == render.HUD_PDF_SCOPE_ALL { v.pdf_selected_only = false }
+    if id == render.HUD_PDF_SCOPE_SELECTED { v.pdf_selected_only = true }
+    if id == render.HUD_PDF_MODE_ORIGINAL { return v.export_pdf(.Original) }
+    if id == render.HUD_PDF_MODE_LOSSLESS { return v.export_pdf(.Lossless) }
+    if id == render.HUD_PDF_MODE_SHARE { return v.export_pdf(.Share) }
+
+    if id == render.HUD_THEME_TOGGLE { return v.execute(mut ui, [.ToggleTheme], Before {}) }
+    if id == render.HUD_ZOOM_OUT { v.it.zoom_by(1.0 / KEY_ZOOM_STEP, size) }
+    if id == render.HUD_ZOOM_IN { v.it.zoom_by(KEY_ZOOM_STEP, size) }
+    if id == render.HUD_ZOOM_RESET { v.it.reset_zoom(v.board, size) }
+    if id == render.HUD_ZOOM_FIT { v.it.fit_all(v.board, size) }
+    if id == render.HUD_MINIMAP {
+        v.minimap_drag = true
+        v.center_on_minimap(at)
+    }
+    if id == render.HUD_EXIT_EDIT {
+        let before = v.before()
+        let cmds = v.it.exit_artboard_edit()
+        return v.follow(mut ui, cmds, before)
+    }
+    if id.starts_with(render.HUD_INSPECTOR) { return v.on_inspector_click(mut ui, id) }
+    if id == render.HUD_TOAST {
+        v.toast = .None
+        v.dismissed_ms = model.now_ms()
+    }
+    if id.starts_with(render.HUD_AGENT_PREFIX) { return v.focus_agent(id[render.HUD_AGENT_PREFIX.len()..]) }
+    if render.hud_ink_color(id) is .Some(color) {
+        if v.it.tool != .Select { return v.it.set_tool_color(color) }
+        let before = v.before()
+        let cmds = v.it.recolor_selection(color, mut v.board, mut v.history)
+        return v.follow(mut ui, cmds, before)
+    }
+    if render.hud_figure(id) is .Some(figure) { v.it.shape_figure = figure }
+    if render.ActiveTool.from_hit_id(id) is .Some(tool) {
+        let before = v.before()
+        let cmds = v.it.set_tool(tool_mode(tool))
+        v.follow(mut ui, cmds, before)
+    }
+}
+
+fn BoardView.on_inspector_click(mut v: BoardView, mut ui: render.Ui, id: str) needs { AppServices } {
+    if id == render.HUD_INSPECTOR_FONT_SMALLER { return v.step_font(mut ui, false) }
+    if id == render.HUD_INSPECTOR_FONT_LARGER { return v.step_font(mut ui, true) }
+    let .Some(element) = v.it.selected_element.clone() else { return }
+    if id == render.HUD_INSPECTOR_HIDE { return v.execute(mut ui, [.PushUndo, .HideSelectedElement], v.before()) }
+    if id == render.HUD_INSPECTOR_EDIT_TEXT {
+        if v.it.active_artboard_id.clone() is .Some(card_id) && element.editable_text {
+            v.execute(mut ui, [.BeginInlineTextEdit { card_id, element }], Before {})
+        }
+        return
+    }
+    let .Some(pin) = v.it.selected_element_pin(v.board) else { return }
+    if id == render.HUD_INSPECTOR_COPY_LOCATION { return v.execute(mut ui, [.CopyElementRef(pin)], Before {}) }
+    if id == render.HUD_INSPECTOR_PIN_AGENT { v.execute(mut ui, [.PinAgentMention(pin)], Before {}) }
+}
+
+fn BoardView.toggle_menu(mut v: BoardView) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    // Read when it opens, so a board opened a moment ago in another window is there.
+    v.menu = if v.menu.is_some() { .None } else { .Some(load_menu(v.folder, v.server_url, model.BoardList.for_user(), model.now_ms())) }
+}
+
+fn BoardView.reveal_folder(mut v: BoardView) needs { AppServices } {
+    v.menu = .None
+    try { launch(reveal_command(v.folder))? } catch { why => v.show_toast("Could not show the folder: ${io_text(why)}") }
+}
+
+/// Opens the board in this row of the menu in a window of its own.
+fn BoardView.open_other_board(mut v: BoardView, row: u64) needs { AppServices } {
+    let .Some(menu) = v.menu.take() else { return }
+    if row >= menu.others.len() { return }
+    let name = menu.others[row].name()
+    let told = "Opening $name in a new window"
+    try { launch(open_command(std.sys.Process.self_path()?, menu.others[row], v.theme))? } catch { why => told = "Could not open $name: ${io_text(why)}" }
+    v.show_toast(told)
+}
+
+/// A click on an agent's avatar frames the card it is working on.
+fn BoardView.focus_agent(mut v: BoardView, name: str) needs { AppServices } {
+    for i in 0..v.agents.len() {
+        if v.agents[i].name != name { continue }
+        let agent = v.agents[i].clone()
+        if agent.card_id is .Some(id) && v.board.card_index(id).is_some() && v.it.active_artboard_id.is_none() {
+            v.it.selected_cards = [id.clone()]
+            v.it.fit_selection(v.board, viewport())
+            v.publish_selection()
+        }
+        let note = if agent.note is .Some(said) { ": $said" } else { "" }
+        return v.show_toast("$name is ${render.status_label(agent.status)}$note")
+    }
+}
+
+// ---- keyboard
+
+fn BoardView.on_key(mut v: BoardView, mut ui: render.Ui, event: mac.KeyEvent) needs { AppServices } {
+    let pressed = event.state == .Pressed
+    let held = v.modifiers
+    let key = shortcut_key(event.logical_key, event.physical_key)
+    if pressed && held.meta && !held.shift && !held.alt && key == "o" {
+        v.wants_home = true
+        return
+    }
+    if v.is_typing() {
+        if pressed { v.on_editor_key(mut ui, event.logical_key, key, event.text, held.meta, held.shift, held.alt) }
+        return
+    }
+    if event.logical_key == .Character(" ") && !held.meta {
+        if !pressed || !event.repeat {
+            v.it.space_held = pressed
+            v.update_cursor()
+            mac.request_redraw()
+        }
+        return
+    }
+    if !pressed || key.is_empty() || (key == "Escape" && v.close_menus()) { return }
+    v.on_shortcut(mut ui, key, held.meta, held.shift, held.alt)
+}
+
+fn BoardView.on_shortcut(mut v: BoardView, mut ui: render.Ui, key: str, primary: bool, shift: bool, alt: bool) needs { AppServices } {
+    let undo = primary && key == "z" && !shift
+    let redo = primary && ((key == "z" && shift) || key == "y")
+    let jump = (undo || redo) && v.it.active_artboard_id.is_none()
+    if jump && v.step_last(mut ui, undo) { return }
+    let before = v.before()
+    let cmds = v.it.on_shortcut(key, primary, shift, alt, mut v.board, viewport(), mut v.history)
+    // An undo is not a step of its own.
+    if jump { v.execute(mut ui, cmds, Before {}) } else { v.follow(mut ui, cmds, before) }
+}
+
+/// A key while text is being typed. `letter` is the key's Latin letter whatever the layout.
+fn BoardView.on_editor_key(mut v: BoardView, mut ui: render.Ui, key: mac.Key, letter: str, text: Option<str>, primary: bool, shift: bool, alt: bool) needs { AppServices } {
+    mac.request_redraw()
+    let in_card = v.card_editor.is_some()
+    if key is .Named(named) {
+        if named == .Escape { return v.on_shortcut(mut ui, "Escape", primary, shift, alt) }
+        if named == .Enter {
+            // In a note Enter starts a line and Cmd+Enter finishes; in an artboard it is the other
+            // way round, because HTML collapses typed line breaks anyway.
+            if in_card && primary { return v.commit_card_text(mut ui) }
+            if in_card || (shift && !primary) { return v.edit(mut ui, { mut e => e.insert_text("\n") }) }
+            let before = v.before()
+            v.it.set_inline_editing(false)
+            return v.execute(mut ui, [.CommitInlineTextEdit], before)
+        }
+        if in_card && named == .ArrowUp { return v.move_caret_rows(mut ui, -1, shift) }
+        if in_card && named == .ArrowDown { return v.move_caret_rows(mut ui, 1, shift) }
+        if is_edit_key(named) { return v.edit(mut ui, { mut e => edit_text(mut e, named, primary, shift, alt) }) }
+    }
+    if primary { return v.on_editor_shortcut(mut ui, letter, shift) }
+    if v.composing() { return }
+    if typed(text) is .Some(t) { v.edit(mut ui, { mut e => e.insert_text(t) }) }
+}
+
+fn BoardView.composing(v: BoardView) -> bool {
+    if v.card_editor is .Some(open) { return open.editor.preedit.is_some() }
+    if v.manager.inline_editor is .Some(e) { e.preedit.is_some() } else { false }
+}
+
+/// Cmd with a letter while text is being typed.
+fn BoardView.on_editor_shortcut(mut v: BoardView, mut ui: render.Ui, letter: str, shift: bool) needs { mac.Sys, mac.Waker, sk.Lib } {
+    match letter {
+        "a" => v.edit(mut ui, { mut e => e.select_all() })
+        "z" => v.edit(mut ui, { mut e => { let _ = if shift { e.redo() } else { e.undo() } } })
+        "y" => v.edit(mut ui, { mut e => { let _ = e.redo() } })
+        "c" => {
+            let chosen: Option<str> = if v.card_editor is .Some(open) { open.editor.selected_text() } else if v.manager.inline_editor is .Some(e) { e.selected_text() } else { .None }
+            if chosen is .Some(text) && !mac.set_clipboard(text) { v.show_toast("Copy failed: the clipboard is unavailable") }
+        }
+        "x" => {
+            let cut: Option<str> = .None
+            v.edit(mut ui, { mut e => cut = e.cut() })
+            if cut is .Some(text) && !mac.set_clipboard(text) { v.show_toast("Cut failed: the clipboard is unavailable") }
+        }
+        "v" => if mac.clipboard_text() is .Some(text) { v.edit(mut ui, { mut e => e.insert_text(text) }) }
+        _ => {}
+    }
+}
+
+/// Text an input method finished composing.
+fn BoardView.type_text(mut v: BoardView, mut ui: render.Ui, text: str) needs { mac.Sys, sk.Lib } {
+    v.edit(mut ui, { mut e => e.insert_text(text) })
+    mac.request_redraw()
+}

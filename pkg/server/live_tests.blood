@@ -1,0 +1,137 @@
+/// What reaches a caller by itself: file changes, streams, selections, the end of the server.
+namespace server
+
+test "edits made elsewhere reload live" {
+    provide { sk.Lib, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } { assert with_deck(.Reload) == "" }
+}
+
+fn play_reload(h: Harness) needs { PlayServices } fails { Trouble } {
+    let id = h.card("1B", "id")?
+    assert h.ok("artboard.inspect", "", "{'cardId':'1B','selector':'h1'}")?.at("elements.0.text") == "Next steps"
+
+    let edited = page_html("Next", "Edited elsewhere", "Second slide")
+    let revision = doc.content_revision(edited)
+    let wait = "{'types':['artboard_reloaded'],'seconds':10}"
+    let (out, took) = h.asking("events.wait", "", wait, .Write { path: "${h.workspace}/02-next.html", text: edited })?
+    assert took < 5000
+    assert out.at("timedOut") == "false"
+    assert out.at("events.0.card_id") == id
+    assert out.at("events.0.revision") == revision
+    assert h.card("1B", "revision")? == revision
+    assert h.ok("artboard.inspect", "", "{'cardId':'1B','selector':'h1'}")?.at("elements.0.text") == "Edited elsewhere"
+
+    // A shared stylesheet change reloads every artboard using it.
+    let (reload, _) = h.asking("events.wait", "", wait, .Write { path: "${h.workspace}/tokens.css", text: TOKENS.replace("height: 100px", "height: 150px") })?
+    assert reload.at("timedOut") == "false"
+    assert h.ok("artboard.inspect", "", "{'cardId':'1A','selector':'h1'}")?.num("elements.0.rect.h") == 150.0
+
+    // A new file joins the board as a new sheet.
+    write_file("${h.workspace}/03-new.html", page_html("New", "New", "Third"))?
+    assert eventually(5000, { => try h.shows("New") })?
+}
+
+/// Whether an artboard with this title is on the board.
+fn Harness.shows(h: Harness, title: str) -> bool needs { std.sys.Net } fails { Trouble } {
+    let board = h.board()?
+    if board.find("cards", "title", title) is .Some(i) { board.at("cards.$i.kind") == "artboard" } else { false }
+}
+
+test "an event stream: snapshot, live events and replay" {
+    provide { sk.Lib, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } { assert with_deck(.Streams) == "" }
+}
+
+fn play_streams(h: Harness, s: CanvasServer) needs { PlayServices } fails { Trouble } {
+    let sse = h.stream("deck", "")?
+    defer std.sys.Net.close_quiet(move sse)
+    let ear = Ear.new()
+    for part in ["text/event-stream", "event: board", "event: presence", "event: selection"] { ear.must_hear(sse, part)? }
+
+    h.ok("agent.join", "Fable", "{'note':'here'}")?
+    ear.must_hear(sse, "event: presence")?
+    ear.must_hear(sse, "\"name\":\"Fable\"")?
+    h.ok("agent.broadcast", "Fable", "{'text':'hello swarm'}")?
+    ear.must_hear(sse, "event: broadcast")?
+    ear.must_hear(sse, "hello swarm")?
+
+    // The native app reports the person's selection.
+    let cover = h.card("1A", "id")?
+    h.ok("selection.set", "", "{'cardIds':['$cover'],'activeArtboardId':'$cover'}")?
+    ear.must_hear(sse, "event: selection")?
+    ear.must_hear(sse, cover)?
+    h.ok("card.add", "", "{'kind':'note','text':'live'}")?
+    ear.must_hear(sse, "event: board")?
+    ear.must_hear(sse, "\"live\"")?
+
+    // The embedded app can subscribe directly, without HTTP.
+    let direct = s.state.subscribe("deck")
+    defer Subscription.close(move direct)
+    h.ok("agent.broadcast", "Codex", "{'text':'direct'}")?
+    match direct.next(5000) {
+        .Event(one) => must(one.seq > 0 && (one.event is .Presence { .. } || one.event is .Broadcast { .. }), "a presence or a broadcast")?
+        _ => must(false, "an event without HTTP")?
+    }
+
+    // Reconnecting with Last-Event-ID replays what was missed (the broadcasts are kept).
+    let replay = h.stream("deck", "Last-Event-ID: 1\r\n")?
+    defer std.sys.Net.close_quiet(move replay)
+    let replayed = Ear.new()
+    replayed.must_hear(replay, "hello swarm")?
+    replayed.must_hear(replay, "direct")?
+
+    // Another project's stream is separate.
+    let other = h.stream("other", "")?
+    defer std.sys.Net.close_quiet(move other)
+    let others = Ear.new()
+    others.must_hear(other, "event: board")?
+    h.ok("agent.broadcast", "Fable", "{'text':'deck only'}")?
+    must(!others.hears(other, "deck only", 500), "nothing of another project")?
+}
+
+test "selection.get brings shots" {
+    provide { sk.Lib, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } { assert with_deck(.Selection) == "" }
+}
+
+fn play_selection(h: Harness) needs { PlayServices } fails { Trouble } {
+    let cover = h.card("1A", "id")?
+    let empty = h.ok("selection.get", "Fable", "{'shot':true}")?
+    assert empty.at("shot") == "null"
+    assert empty.at("shotError") != "null" && empty.has("shotError")
+
+    h.ok("selection.set", "", "{'cardIds':['$cover'],'activeArtboardId':'$cover'}")?
+    let whole = h.ok("selection.get", "Fable", "{'shot':true}")?
+    assert whole.at("selection.cardIds.0") == cover
+    assert whole.at("cards.0.id") == cover
+    assert whole.at("shot.cardId") == cover
+    assert whole.png_size("shot.pngBase64")? == (960, 540)
+
+    // In artboard edit mode the person selected the heading.
+    let el = h.ok("artboard.inspect", "", "{'cardId':'1A','selector':'h1'}")?
+    h.ok("selection.set", "", "{'cardIds':['$cover'],'activeArtboardId':'$cover','element':{'artboardId':'$cover','file':'${h.workspace}/01-cover.html','selector':'${el.at("elements.0.selector")}','tag':'h1','line':${el.at("elements.0.line")},'byteSpan':${el.at("elements.0.byteSpan")},'rect':${el.at("elements.0.rect")}}}")?
+    let element = h.ok("selection.get", "", "{'shot':true}")?
+    assert element.at("element.tag") == "h1"
+    assert element.num("shot.crop.h") == 100.0
+    assert element.png_size("shot.pngBase64")? == (1920, 100)
+    assert !h.ok("selection.get", "", "{}")?.has("shot")
+}
+
+test "stopping ends streams and long polls" {
+    provide { sk.Lib, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } { assert with_deck(.Shutdown) == "" }
+}
+
+fn play_shutdown(h: Harness, s: CanvasServer) needs { PlayServices } fails { Trouble } {
+    let sse = h.stream("deck", "")?
+    defer std.sys.Net.close_quiet(move sse)
+    let ear = Ear.new()
+    ear.must_hear(sse, "event: board")?
+    let waited: Result<Said, Trouble> = scope {
+        let waiter = fork { ask_beside(h, "events.wait", "", "{'seconds':120}") }
+        pause(200)
+        s.state.stop.stop()
+        std.tasks.Task.join_ok(move waiter)
+    }
+    match move waited {
+        .Ok(out) => must(out.at("timedOut") == "true", "a wait that timed out")?
+        .Err(why) => fail why
+    }
+    must(ear.ends(sse, 5000), "a closed stream")?
+}

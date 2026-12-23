@@ -1,0 +1,313 @@
+/// Carrying out what `CanvasInteraction` asks for: saving, source edits, text editors, undo, export.
+namespace app
+
+/// The deck's PDF in the board's folder.
+priv const EXPORT_NAME: str = "deck-export"
+/// How close (CSS px) a second press in an artboard's text counts with the first.
+priv const INLINE_CLICK_SLOP: f64 = 18.0
+
+fn BoardView.before(v: BoardView) -> Before {
+    Before { element: v.it.selected_element.clone(), artboard: v.it.active_artboard_id.clone(), camera: .Some(v.it.camera) }
+}
+
+/// Carries out what an interaction call returned; `before` is from just before that call.
+fn BoardView.follow(mut v: BoardView, mut ui: render.Ui, cmds: Vec<AppCommand>, before: Before) needs { AppServices } {
+    if before.camera is .Some(camera) && v.it.camera != camera { v.camera_moved_ns = .Some(mac.now_ns()) }
+    if cmds.contains(.SaveBoard) && !cmds.contains(.Undo) && !cmds.contains(.Redo) { v.record_undo(.Board) }
+    v.execute(mut ui, cmds, before)
+}
+
+/// Runs commands, and those they lead to, in order.
+fn BoardView.execute(mut v: BoardView, mut ui: render.Ui, cmds: Vec<AppCommand>, before: Before) needs { AppServices } {
+    let queue: Vec<AppCommand> = cmds.clone()
+    let at: u64 = 0
+    while at < queue.len() {
+        let cmd = queue[at].clone()
+        at += 1
+        v.run_command(mut ui, cmd, before, mut queue)
+    }
+    v.manager.end_undo_group()
+    v.sync_ime()
+    v.update_cursor()
+    mac.request_redraw()
+}
+
+fn BoardView.run_command(mut v: BoardView, mut ui: render.Ui, cmd: AppCommand, before: Before, mut queue: Vec<AppCommand>) needs { AppServices } {
+    match cmd {
+        .SaveBoard => v.save_board()
+        .PushUndo => if v.edited_artboard(before) is .Some(id) { v.manager.begin_undo_group(id) }
+        .Undo => v.step_source(true, mut queue)
+        .Redo => v.step_source(false, mut queue)
+        .EnterArtboardEdit(id) => {
+            v.manager.set_pinned_artboard(.Some(id.clone()))
+            if v.manager.doc_path(id).is_none() { v.dirty = true }
+            v.sync_manager()
+            let _ = v.manager.ensure_doc(id)
+            if v.manager.load_error(id) is .Some(why) { v.show_toast("Cannot open this artboard: $why") }
+        }
+        .ExitArtboardEdit => {
+            if v.manager.inline_editor.is_some() { v.commit_inline(mut queue) }
+            v.manager.set_pinned_artboard(.None)
+        }
+        .InspectArtboardHover { card_id, at } => v.it.hovered_element = v.manager.hit_test(card_id, at)
+        .SelectArtboardElement { card_id, at } => v.select_element(v.manager.hit_test(card_id, at), mut queue)
+        .BeginInlineTextEdit { card_id, element } => {
+            let ok = v.manager.begin_inline_edit(card_id, element)
+            if ok {
+                render.reset_caret_blink(mut ui)
+                v.text_click = .None
+                if v.it.selected_element.is_none() { v.select_element(.Some(element.clone()), mut queue) }
+            }
+            v.it.set_inline_editing(ok)
+            if !ok { v.show_toast("This element has no directly editable text") }
+        }
+        .CommitInlineTextEdit => v.commit_inline(mut queue)
+        .CancelInlineTextEdit => {
+            v.manager.cancel_inline_edit()
+            v.it.set_inline_editing(false)
+        }
+        .BeginCardTextEdit(id) => v.begin_card_text(mut ui, id)
+        .CommitCardTextEdit => v.commit_card_text(mut ui)
+        .CancelCardTextEdit => if v.card_editor.take() is .Some(open) { v.close_card_text(open) }
+        .PlaceCardCaret { at, extend } => v.place_card_caret(mut ui, at, extend)
+        .PlaceInlineCaret { at, extend, .. } => v.place_inline_caret(mut ui, at, extend)
+        .PatchElementNudge { card_id, selector, dx, dy } => v.patch_source(card_id, src.StylePatch { selector: .Some(selector.clone()), nudge: .Some([dx, dy]) })
+        .PatchElementResize { card_id, selector, w, h } => v.patch_source(card_id, src.StylePatch { selector: .Some(selector.clone()), resize: .Some([w, h]) })
+        .PatchElementStyle { card_id, selector, prop, value } => {
+            let styles: Map<str, Option<str>> = Map.new()
+            styles.insert(prop.clone(), .Some(value.clone()))
+            v.patch_source(card_id, src.StylePatch { selector: .Some(selector.clone()), styles: .Some(styles) })
+        }
+        .HideSelectedElement => {
+            let element = if v.it.selected_element.is_some() { v.it.selected_element.clone() } else { before.element.clone() }
+            if v.edited_artboard(before) is .Some(id) && element is .Some(el) {
+                v.patch_source(id, src.StylePatch { selector: .Some(el.selector.clone()), visible: .Some(false) })
+            }
+        }
+        .DeleteSelectedElement => {
+            let element = if before.element.is_some() { before.element.clone() } else { v.it.selected_element.clone() }
+            if v.edited_artboard(before) is .Some(id) && element is .Some(el) {
+                v.patch_source(id, src.StylePatch { selector: .Some(el.selector.clone()), delete: .Some(true) })
+                v.it.hovered_element = .None
+                if v.it.selected_element.is_some() { v.select_element(.None, mut queue) }
+            }
+        }
+        .CopyElementRef(pin) => {
+            let what = "${v.short_path(pin.file)}:${pin.line} (${pin.selector})"
+            v.put_on_clipboard(what, "Copied $what")
+        }
+        .PinAgentMention(pin) => v.pin_agent_note(mut ui, pin)
+        .ExportPdf => {
+            v.pdf_menu = !v.pdf_menu
+            if v.pdf_menu { v.pdf_selected_only = false }
+        }
+        .ToggleTheme => v.theme = v.theme.toggled()
+        .SyncSelectionToServer => v.publish_selection()
+    }
+}
+
+/// The artboard being edited, else the one edited before the interaction call.
+fn BoardView.edited_artboard(v: BoardView, before: Before) -> Option<str> {
+    if v.it.active_artboard_id.is_some() { v.it.active_artboard_id.clone() } else { before.artboard.clone() }
+}
+
+fn BoardView.select_element(mut v: BoardView, hit: Option<model.ElementHit>, mut queue: Vec<AppCommand>) {
+    for cmd in v.it.set_selected_element(hit.clone()) { queue.push(cmd.clone()) }
+}
+
+fn BoardView.put_on_clipboard(mut v: BoardView, text: str, done: str) needs { mac.Sys, mac.Waker } {
+    v.show_toast(if mac.set_clipboard(text) { done.clone() } else { "Copy failed: the clipboard is unavailable" })
+}
+
+// ---- artboard sources
+
+fn BoardView.patch_source(mut v: BoardView, card_id: str, patch: src.StylePatch) needs { AppServices } {
+    let patched = v.manager.apply_patch(card_id, patch) catch { why => return v.show_toast("Edit not applied: $why") }
+    let .Some(done) = patched else { return }
+    let deleted = patch.delete is .Some(true)
+    if !deleted && v.it.selected_element is .Some(selected) && selected.selector == done.element.selector {
+        v.it.selected_element = .Some(done.element.clone())
+    }
+    v.it.hovered_element = .None
+    v.record_undo(.Html(card_id.clone()))
+    v.announce_write(card_id)
+}
+
+fn BoardView.commit_inline(mut v: BoardView, mut queue: Vec<AppCommand>) needs { AppServices } {
+    let committed = try { v.manager.commit_inline_edit()? }
+    v.it.set_inline_editing(false)
+    match committed {
+        .Ok(.Some(done)) => {
+            v.record_undo(.Html(done.card_id.clone()))
+            v.announce_write(done.card_id)
+            v.refresh_selected(done.card_id, mut queue)
+        }
+        .Ok(.None) => {}
+        .Err(why) => v.show_toast("Text edit not saved: $why")
+    }
+}
+
+/// Finds the selected element again after its source changed: it may have moved or gone.
+fn BoardView.refresh_selected(mut v: BoardView, card_id: str, mut queue: Vec<AppCommand>) needs { AppServices } {
+    v.it.hovered_element = .None
+    let .Some(selected) = v.it.selected_element.clone() else { return }
+    let now = v.manager.find_element(card_id, selected.selector)
+    if now.is_some() { v.it.selected_element = now } else { v.select_element(.None, mut queue) }
+}
+
+fn BoardView.place_inline_caret(mut v: BoardView, mut ui: render.Ui, at: model.Point, extend: bool) needs { mac.Waker, sk.Lib } {
+    let clicks = v.count_click(at, INLINE_CLICK_SLOP, extend)
+    if clicks == 3 {
+        let _ = v.manager.edit_inline(mut ui, { mut e => e.select_all() })
+        return
+    }
+    let editing = if v.manager.inline_editor is .Some(e) { e.selector.clone() } else { "" }
+    let element = v.it.selected_element.clone()
+    let styles: Option<view Map<str, str>> = .None
+    if element is .Some(el) && el.selector == editing { styles = .Some(el.styles) }
+    if clicks == 2 {
+        let _ = v.manager.select_inline_word_at(mut ui, at, styles)
+    } else {
+        let _ = v.manager.place_inline_caret(mut ui, at, extend, styles)
+    }
+}
+
+/// `A-` and `A+` in the inspector.
+fn BoardView.step_font(mut v: BoardView, mut ui: render.Ui, larger: bool) needs { AppServices } {
+    let .Some(card_id) = v.it.active_artboard_id.clone() else { return }
+    let .Some(element) = v.it.selected_element.clone() else { return }
+    let now: Option<str> = try element.styles.get("font-size")
+    let value = stepped_font_size(now, larger)
+    let selector = element.selector.clone()
+    element.styles.insert("font-size", value.clone())
+    v.it.selected_element = .Some(element)
+    v.execute(mut ui, [.PushUndo, .PatchElementStyle { card_id, selector, prop: "font-size", value }], Before {})
+}
+
+// ---- undo
+
+fn BoardView.can_step(v: BoardView, id: str, undo: bool) -> bool { if undo { v.manager.can_undo(id) } else { v.manager.can_redo(id) } }
+
+/// The artboard whose source an undo is about: the one being edited, the one selected, or the last
+/// one changed.
+fn BoardView.source_to_step(v: BoardView, undo: bool) -> Option<str> {
+    if v.it.active_artboard_id.is_some() { return v.it.active_artboard_id.clone() }
+    if v.it.selected_cards.len() == 1 && v.can_step(v.it.selected_cards[0], undo) { return .Some(v.it.selected_cards[0].clone()) }
+    let order = if undo { v.undo_origin.clone() } else { v.redo_origin.clone() }
+    let i = order.len()
+    while i > 0 {
+        i -= 1
+        if order[i] is .Html(id) && v.can_step(id, undo) { return .Some(id.clone()) }
+    }
+    .None
+}
+
+fn BoardView.step_source(mut v: BoardView, undo: bool, mut queue: Vec<AppCommand>) needs { AppServices } {
+    if v.source_to_step(undo) is .Some(id) { v.step_source_of(id, undo, mut queue) }
+}
+
+fn BoardView.step_source_of(mut v: BoardView, id: str, undo: bool, mut queue: Vec<AppCommand>) needs { AppServices } {
+    let stepped = try { if undo { v.manager.undo_html(id)? } else { v.manager.redo_html(id)? } } catch { why => return v.show_toast("Undo failed: $why") }
+    if !stepped {
+        if v.it.active_artboard_id.is_some() { v.show_toast(if undo { "Nothing to undo in this artboard" } else { "Nothing to redo in this artboard" }) }
+        return
+    }
+    v.move_origin(.Html(id.clone()), undo)
+    v.it.set_inline_editing(false)
+    v.announce_write(id)
+    if v.it.active_artboard_id == .Some(id.clone()) { v.refresh_selected(id, mut queue) }
+    let verb = if undo { "Undo" } else { "Redo" }
+    let named: Option<str> = .None
+    if v.board.card(id) is .Some(card) { named = if card.code.is_some() { card.code.clone() } else { card.title.clone() } }
+    v.show_toast(if named is .Some(name) { "$verb in $name" } else { verb })
+}
+
+fn BoardView.move_origin(mut v: BoardView, origin: UndoOrigin, undo: bool) {
+    if undo { transfer_origin(mut v.undo_origin, mut v.redo_origin, origin) } else { transfer_origin(mut v.redo_origin, mut v.undo_origin, origin) }
+}
+
+/// Cmd+Z and Cmd+Shift+Z with no artboard open: takes back the last step, whether it was the board or
+/// an artboard's source. Returns whether that was a source, so the board has nothing left to do.
+fn BoardView.step_last(mut v: BoardView, mut ui: render.Ui, undo: bool) -> bool needs { AppServices } {
+    loop {
+        let order = if undo { v.undo_origin.clone() } else { v.redo_origin.clone() }
+        if order.is_empty() { return false }
+        match order[order.len() - 1] {
+            .Html(id) => if v.can_step(id, undo) {
+                let queue: Vec<AppCommand> = []
+                v.step_source_of(id, undo, mut queue)
+                v.execute(mut ui, queue, Before {})
+                return true
+            }
+            .Board => if (if undo { v.history.can_undo() } else { v.history.can_redo() }) {
+                v.move_origin(.Board, undo)
+                return false
+            }
+        }
+        // A step that cannot be taken any more.
+        if undo { v.undo_origin.truncate(order.len() - 1) } else { v.redo_origin.truncate(order.len() - 1) }
+    }
+}
+
+// ---- notes for agents
+
+/// Puts an `@agent` note by the selected element, pinned to it and wired from its artboard, ready to
+/// be typed into. Agents are handed the note once it says something.
+fn BoardView.pin_agent_note(mut v: BoardView, mut ui: render.Ui, pin: model.ElementPin) needs { AppServices } {
+    let before = v.board.clone()
+    let input = model.CardAddInput { kind: .Note, text: .Some("@agent "), pin: .Some(pin.clone()), after: .Some(pin.artboard_id.clone()) }
+    // By the element when there is room on some side of its artboard, else in the column right of
+    // it, as any card that follows another.
+    if v.board.card(pin.artboard_id) is .Some(host) {
+        if model.near_part(v.board, host, element_world_rect(host, pin.rect), model.DEFAULT_CARD_SIZE) is .Some(at) {
+            input.x = .Some(at.x)
+            input.y = .Some(at.y)
+        }
+    }
+    let note = v.board.add_card(input, .None) catch { why => return v.show_toast("Cannot pin a note: $why") }
+    v.history.push(move before)
+    v.record_undo(.Board)
+    v.save_board()
+    // Zoomed in on an element, even the place next to its artboard is usually off screen.
+    let (w, h) = viewport()
+    v.it.camera = model.widened(v.it.camera, w, h, note.rect()) ?? model.nudged(v.it.camera, w, h, note.rect(), 70.0, 110.0, 28.0)
+    v.camera_moved_ns = .Some(mac.now_ns())
+    v.begin_card_text(mut ui, note.id)
+    v.show_toast("Pinned to ${v.short_path(pin.file)}:${pin.line}. Type what to change, then click away.")
+}
+
+// ---- PDF
+
+/// The selected artboards in deck order, or the one being edited.
+fn BoardView.selected_artboards(v: BoardView) -> Vec<str> {
+    let ids: Vec<str> = []
+    for id in deck_order(v.board) {
+        if if v.it.active_artboard_id is .Some(active) { active == id } else { v.it.selected_cards.contains(id) } { ids.push(id.clone()) }
+    }
+    ids
+}
+
+fn BoardView.export_pdf(mut v: BoardView, compression: pdf.PdfCompression) needs { AppServices } {
+    v.pdf_menu = false
+    let ids: Vec<str> = if v.pdf_selected_only { v.selected_artboards() } else { [] }
+    let suffix = match compression {
+        .Original => ""
+        .Lossless => "-lossless"
+        .Share => "-share"
+    }
+    let name = "${if ids.len() == 1 { "slide-export" } else { EXPORT_NAME }}$suffix.pdf"
+    let path = std.path.join(v.folder, name)
+    v.sync_manager()
+    let pages = v.manager.export_deck_pdf(v.board, ids, path, compression) catch { why => return v.show_toast("PDF export failed: $why") }
+    let bytes: u64 = 0
+    if (try std.sys.Fs.stat(path)) is .Ok(info) { bytes = info.len }
+    v.show_toast("Exported $pages ${if pages == 1 { "page" } else { "pages" }} (${compression.label()}, ${byte_size(bytes)}) → $name")
+}
+
+priv fn byte_size(bytes: u64) -> str {
+    let kb = bytes.to_f64() / 1024.0
+    if bytes < 1024 { return "$bytes B" }
+    if bytes < 10 * 1024 { return "${std.text.fmt_f64_fixed(kb, 1)} KB" }
+    if bytes < 1024 * 1024 { return "${std.text.fmt_f64_fixed(kb, 0)} KB" }
+    "${std.text.fmt_f64_fixed(kb / 1024.0, 2)} MB"
+}

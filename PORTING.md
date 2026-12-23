@@ -103,6 +103,11 @@ another way (`enter`, `leave`), `finish` turns every rect to the page (`settle`)
 Code that only uses `Space`, `Out`, `e.st` and `e.boxes` needs nothing for vertical text. `Box.turn` tells
 the painter how lines run.
 
+Columns: cells and `strip` rects are in the frame of `strip_base(k)`, from its corner; `strip_page` and
+`strip_back` turn them to the page and back. A box whose `mode` is not its `outer` is whole in a strip, and
+what is in it goes by its border (`flow` stays `NONE`). `Piece.whole` is the rect of the unbroken box, so that
+pieces beside each other work like pieces below each other. `GapSet`s are in the frame of their container.
+
 ## Blood in practice
 
 - `export PATH="$HOME/.blood/bin:$PATH"`. Read `$BLOOD_SRC/skills/blood/SKILL.md`, then

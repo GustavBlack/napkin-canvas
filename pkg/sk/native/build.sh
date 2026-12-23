@@ -42,7 +42,7 @@ if [ ! -s "$lib/libskia.a" ]; then
   rm -rf "$tmp"
 fi
 
-flags="-std=c++20 -O2 -DNDEBUG -fvisibility=hidden -Wall -DSK_GANESH"
+flags="-std=c++20 -O2 -DNDEBUG -fvisibility=hidden -fno-rtti -Wall -DSK_GANESH"
 [ "$(uname -s)" = Darwin ] && flags="$flags -DSK_METAL -mmacosx-version-min=15.0"
 # shellcheck disable=SC2086
 ${CXX:-clang++} $flags -I"$cache/skia-$skia_tag" -I"$cache/harfbuzz-$hb" -c "$here/nk_skia.cpp" -o "$lib/nk_skia.o"

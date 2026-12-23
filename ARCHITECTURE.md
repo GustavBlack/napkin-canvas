@@ -52,7 +52,7 @@ From the bottom up. A package may use only those above it in this table.
 
 ## How a page is drawn
 
-`dom.parse` makes a tree. `css` computes styles for it, `layout` makes boxes and asks `txt` for the lines of text inside them, and `paint` (with `vg` for SVG) draws the result on a Skia canvas. `doc.ArtboardDoc` holds all of this for one file. `doc.Engine` holds what outlives a file: fonts, decoded images and shaped words. There is one engine per thread, and nothing in it is shared.
+`dom.parse` makes a tree. `css` computes styles for it, `layout` makes boxes and asks `txt` for the lines of text inside them, and `paint` (with `vg` for SVG) draws the result on a Skia canvas. `doc.ArtboardDoc` holds all of this for one file. `doc.Engine` holds what outlives a file: fonts, images and shaped words. JPEGs and large PNGs stay the files they are; Skia unpacks them when they are drawn and keeps a bounded amount of the pixels. There is one engine per thread, and nothing in it is shared.
 
 The specifications are the design, and Chrome is the judge where they leave room. Glyphs are drawn with Chrome's own settings for macOS.
 

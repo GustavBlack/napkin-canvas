@@ -91,6 +91,16 @@ report and do the closest thing that works.
 - Never name a source file `*_test.blood`, `*_tests.blood`, `*_spec.blood` or `tests.blood` unless it
   holds tests: `blood check` reads it, `blood build` leaves it out.
 
+## Writing modes in `layout`
+
+Every algorithm in `pkg/layout` works along lines: `x`, `w`, `fw`, `min_w` run along the lines of the box
+at hand, `y`, `h` across them, whatever the writing mode, and side 0 is the block's start. A property
+of a style is in the frame of `e.nd[id].facing`, so read sizes and edges from `e.st[id]` and
+`e.boxes[id].*_w`, never from `s.all[..].width` and the like. `layout` turns a box whose own lines run
+another way (`enter`, `leave`), `finish` turns every rect to the page (`settle`); see `turn.blood`.
+Code that only uses `Space`, `Out`, `e.st` and `e.boxes` needs nothing for vertical text. `Box.turn` tells
+the painter how lines run.
+
 ## Blood in practice
 
 - `export PATH="$HOME/.blood/bin:$PATH"`. Read `$BLOOD_SRC/skills/blood/SKILL.md`, then

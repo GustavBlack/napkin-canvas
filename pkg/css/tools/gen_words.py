@@ -335,7 +335,12 @@ out.append(f"priv const LONGHANDS: u16 = {n}")
 for p in SHORT:
     ids[p] = n; out.append(f"priv const {code(p)}: u16 = {n}"); n += 1
 out.append(f"priv const P_IGNORED: u16 = {n}")
-table = list(ids.items()) + [(a, ids[b]) for a, b in ALIAS.items()] + [(p, n) for p in uniq(IGNORED) if p not in ids]
+# Names that go by the writing mode carry a bit; the horizontal property is the rest of the code.
+FLOW = 0x8000
+out.append("/// On the code of a property that is named by the direction of lines and blocks: which side or\n/// axis it means has to be worked out, with the rest as the answer for horizontal lines.")
+out.append(f"priv const FLOW: u16 = {FLOW}")
+flows = lambda a: a.startswith(("contain-intrinsic-inline", "contain-intrinsic-block", "overflow-inline", "overflow-block")) or "-block-" in a or a.endswith(("inline-size", "block-size"))
+table = list(ids.items()) + [(a, ids[b] | (FLOW if flows(a) else 0)) for a, b in ALIAS.items()] + [(p, n) for p in uniq(IGNORED) if p not in ids]
 assert len({a for a, _ in table}) == len(table)
 first = ids["fill"]
 own = [(p, 1 << (c - first)) for p, c in ids.items() if first <= c < ids[long[-1][0]] + 1]

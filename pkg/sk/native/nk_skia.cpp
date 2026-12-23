@@ -63,10 +63,22 @@
 #include "include/encode/SkJpegEncoder.h"
 #include "include/encode/SkPngEncoder.h"
 #include "include/pathops/SkPathOps.h"
+#include "include/core/SkRegion.h"
+#include "include/utils/SkNoDrawCanvas.h"
 #include "include/utils/SkParsePath.h"
 #include "src/core/SkAdvancedTypefaceMetrics.h"
+#include "src/core/SkAnnotationKeys.h"
+#include "src/core/SkColorSpacePriv.h"
 #include "src/core/SkDescriptor.h"
+#include "src/core/SkMaskFilterBase.h"
+#include "src/core/SkPathEffectBase.h"
 #include "src/core/SkScalerContext.h"
+#include "src/core/SkTextBlobPriv.h"
+#include "src/shaders/SkImageShader.h"
+#include "src/shaders/SkLocalMatrixShader.h"
+#include "src/shaders/SkPictureShader.h"
+#include "src/shaders/SkShaderBase.h"
+#include "src/shaders/gradients/SkGradientBaseShader.h"
 #include "modules/skunicode/include/SkUnicode.h"
 #include "modules/skunicode/include/SkUnicode_icu.h"
 
@@ -1096,6 +1108,8 @@ NK void nk_pdf_abort(NkPdf* p) {
     p->doc.reset();
     delete p;
 }
+
+#include "nk_tape.inc"
 
 // ---- GPU (Metal)
 

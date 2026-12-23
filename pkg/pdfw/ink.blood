@@ -1,0 +1,626 @@
+/// Shaders: gradients as shadings with exact functions, images and pictures as themselves or as
+/// tiles.
+namespace pdfw
+
+// Kinds of gradient
+priv const G_LINEAR: u8 = 0
+priv const G_RADIAL: u8 = 1
+priv const G_SWEEP: u8 = 2
+
+priv struct Gradient {
+    kind: u8
+    /// Linear: two points. Radial: centre and radius of the last circle, then of the first. Sweep: centre, start and end in degrees.
+    geo: [f32; 6]
+    /// Plain sRGB, not premultiplied, straight lines from one to the next; from 0 to 1.
+    stops: Vec<Stop>
+    tile: i32
+    m: ras.Matrix
+}
+@derive(Copy)
+priv struct Stop { at: f32, color: Color }
+
+priv enum Ink {
+    Gradient(Gradient)
+    Image { image: Image, tile_x: i32, tile_y: i32, sampling: i32, m: ras.Matrix }
+    /// A pattern cell: its form, its size and where it goes.
+    Tiles { form: u32, w: f32, h: f32, m: ras.Matrix }
+}
+
+priv fn ink_of(c: Canvas, s: Shader) -> Option<u64> { if s.at == 0 || s.at.to_u64() > c.shaders.len() { .None } else { .Some(s.at.to_u64() - 1) } }
+priv fn add_ink(mut c: Canvas, move i: Ink) -> Shader {
+    c.shaders.push(i)
+    Shader { at: c.shaders.len().to_u32() }
+}
+
+/// Colour stops, as `sk.Stops`: `positions` is empty for even spacing.
+pub struct Stops {
+    colors: Vec<Color>
+    positions: Vec<f32> = []
+    tile: i32 = 0
+    premultiplied: bool = true
+    space: i32 = 0
+    hue: i32 = 0
+    matrix: ras.Matrix = ras.IDENTITY
+}
+
+pub fn Canvas.linear(mut c: Canvas, x0: f32, y0: f32, x1: f32, y1: f32, s: Stops) -> Shader { gradient(mut c, G_LINEAR, [x0, y0, x1, y1, 0.0, 0.0], s) }
+/// A circle around `cx, cy` with its focus at `fx, fy` (radius `fr`); scale the matrix for an ellipse.
+pub fn Canvas.radial(mut c: Canvas, cx: f32, cy: f32, r: f32, fx: f32, fy: f32, fr: f32, s: Stops) -> Shader {
+    gradient(mut c, G_RADIAL, [cx, cy, r, fx, fy, fr], s)
+}
+/// Degrees clockwise from three o'clock.
+pub fn Canvas.sweep(mut c: Canvas, cx: f32, cy: f32, start: f32, end: f32, s: Stops) -> Shader { gradient(mut c, G_SWEEP, [cx, cy, start, end, 0.0, 0.0], s) }
+/// `m` places the image, one unit per pixel.
+pub fn Canvas.image_shader(mut c: Canvas, i: Image, tile_x: i32, tile_y: i32, sampling: i32, m: ras.Matrix) -> Shader {
+    if picture_of(c, i).is_none() || !m.is_finite() { return NO_SHADER }
+    add_ink(mut c, .Image { image: i, tile_x, tile_y, sampling, m })
+}
+
+priv fn gradient(mut c: Canvas, kind: u8, geo: [f32; 6], s: Stops) -> Shader {
+    for v in geo { if !v.is_finite() { return NO_SHADER } }
+    if s.colors.is_empty() || !s.matrix.is_finite() { return NO_SHADER }
+    add_ink(mut c, .Gradient(Gradient { kind, geo, stops: straight_stops(s), tile: s.tile, m: s.matrix }))
+}
+
+/// The stops with a first one at 0, a last one at 1, and between them enough that straight lines in
+/// sRGB stand for whatever space the colours are mixed in.
+priv fn straight_stops(s: Stops) -> Vec<Stop> {
+    let n = s.colors.len()
+    let given: Vec<Stop> = []
+    let last: f32 = 0.0
+    // Ends that were not given are plain: no way round the hues leads to them.
+    let (early, late) = (false, false)
+    for i in 0..n {
+        let at = if s.positions.len() == n { s.positions[i] } else if n > 1 { i.to_f32() / (n - 1).to_f32() } else { 0.0 }
+        if at != at { at = last }
+        at = std.f32.max(last, std.f32.min(1.0, at))
+        if i == 0 && at > 0.0 { given.push(Stop { at: 0.0, color: s.colors[0] }); early = true }
+        given.push(Stop { at, color: s.colors[i] })
+        last = at
+    }
+    if last < 1.0 { given.push(Stop { at: 1.0, color: s.colors[n - 1] }); late = true }
+    let out: Vec<Stop> = []
+    for i in 0..given.len() {
+        if i + 1 == given.len() || given[i + 1].at <= given[i].at {
+            out.push(given[i])
+            continue
+        }
+        let (a, b) = (given[i], given[i + 1])
+        // The long way round goes through all hues even from a colour to itself.
+        let plain = (i == 0 && early) || (i + 2 == given.len() && late)
+        if same_color(a.color, b.color) && (plain || s.hue == 0 || hue_index(s.space) == 3) {
+            out.push(a)
+            continue
+        }
+        let mix = Mix.new(a.color, b.color, s.space, s.hue, s.premultiplied)
+        // A stop of its own for each end: a colour that fades out keeps its colour to the end.
+        out.push(Stop { at: a.at, color: mix.color(0.0) })
+        if !mix.straight() { for k in 0..4 { bend(mut out, mix, a.at, b.at, k.to_f32() / 4.0, (k + 1).to_f32() / 4.0, 5) } }
+        out.push(Stop { at: b.at, color: mix.color(1.0) })
+    }
+    out
+}
+/// Stops between `s` and `t`, more of them where the colour bends, until straight lines come within half
+/// a step of 8-bit colour, and one at `t` unless that is the end.
+priv fn bend(mut o: Vec<Stop>, m: Mix, from: f32, to: f32, s: f32, t: f32, depth: u32) {
+    let (a, b) = (m.color(s), m.color(t))
+    let close = true
+    for f in [0.25f32, 0.5, 0.75] {
+        let c = m.color(s + (t - s) * f)
+        for (x, y, z) in [(a.r, b.r, c.r), (a.g, b.g, c.g), (a.b, b.b, c.b), (a.a, b.a, c.a)] { if std.f32.abs(x + (y - x) * f - z) > 0.002 { close = false } }
+    }
+    if !close && depth > 0 {
+        let half = (s + t) / 2.0
+        bend(mut o, m, from, to, s, half, depth - 1)
+        bend(mut o, m, from, to, half, t, depth - 1)
+        return
+    }
+    if t < 1.0 { o.push(Stop { at: from + (to - from) * t, color: b }) }
+}
+priv fn same_color(a: Color, b: Color) -> bool { a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a }
+
+// ---- functions
+
+/// A function from 0..1 to the colours of the stops, or to their alpha.
+priv fn stops_function(mut f: File, stops: [Stop], alpha: bool) -> u32 {
+    let o: Vec<u8> = []
+    let bounds: Vec<u8> = []
+    let count: u64 = 0
+    let parts: Vec<u8> = []
+    for i in 1..stops.len() {
+        let (a, b) = (stops[i - 1], stops[i])
+        if b.at <= a.at { continue }
+        if count > 0 {
+            put_places(mut bounds, a.at.to_f64(), 6)
+            bounds.push(' ')
+        }
+        parts.push_str("<</FunctionType 2 /Domain [0 1] /N 1 /C0 [")
+        put_channels(mut parts, a.color, alpha)
+        parts.push_str("] /C1 [")
+        put_channels(mut parts, b.color, alpha)
+        parts.push_str("]>>\n")
+        count += 1
+    }
+    if count == 0 {
+        o.push_str("<</FunctionType 2 /Domain [0 1] /N 1 /C0 [")
+        put_channels(mut o, stops[0].color, alpha)
+        o.push_str("] /C1 [")
+        put_channels(mut o, stops[stops.len() - 1].color, alpha)
+        o.push_str("]>>")
+        return f.shared(o)
+    }
+    if count == 1 { return f.shared(parts) }
+    o.push_str("<</FunctionType 3 /Domain [0 1] /Bounds [")
+    o.append_copy(bounds)
+    o.push_str("] /Encode [")
+    for _ in 0..count { o.push_str("0 1 ") }
+    o.push_str("] /Functions [\n")
+    o.append_copy(parts)
+    o.push_str("]>>")
+    f.shared(o)
+}
+priv fn put_channels(mut o: Vec<u8>, c: Color, alpha: bool) {
+    if alpha { put_places(mut o, std.f32.max(0.0, std.f32.min(1.0, c.a)).to_f64(), 4) } else { put_rgb(mut o, c) }
+}
+/// Repeats a function of 0..1 over `lo..hi`, every other time backwards if it is a mirror.
+priv fn repeated_function(mut f: File, one: u32, lo: i64, hi: i64, mirror: bool) -> u32 {
+    let o: Vec<u8> = []
+    o.push_str("<</FunctionType 3 /Domain [")
+    o.push_i64(lo)
+    o.push(' ')
+    o.push_i64(hi)
+    o.push_str("] /Bounds [")
+    for i in (lo + 1)..hi { o.push_i64(i); o.push(' ') }
+    o.push_str("] /Encode [")
+    for i in lo..hi { o.push_str(if mirror && (i & 1) != 0 { "1 0 " } else { "0 1 " }) }
+    o.push_str("] /Functions [")
+    for _ in lo..hi { ref(mut o, one); o.push(' ') }
+    o.push_str("]>>")
+    f.shared(o)
+}
+
+// ---- shadings
+
+/// Most repeats that are written out; a gradient finer than that is its average colour.
+priv const MAX_REPEATS: f32 = 400.0
+
+/// The shading of a gradient, good for whatever is inside `area`, which is in the gradient's own px.
+priv fn shading(mut f: File, g: Gradient, alpha: bool, area: ras.Rect) -> u32 {
+    let o: Vec<u8> = []
+    if g.kind == G_SWEEP {
+        o.push_str("<</ShadingType 1 /ColorSpace /DeviceRGB /Domain [")
+        for v in [area.l, area.r, area.t, area.b] { factor(mut o, v) }
+        o.push_str("] /Function ")
+        ref(mut o, sweep_function(mut f, g, alpha, area))
+        o.push_str(">>")
+        return f.shared(o)
+    }
+    let one = stops_function(mut f, g.stops, alpha)
+    let (lo, hi) = (0.0f32, 1.0f32)
+    if g.tile == TILE_REPEAT || g.tile == TILE_MIRROR {
+        let (a, b) = reach(g, area)
+        lo = std.f32.floor(a + 0.0001)
+        hi = std.f32.max(lo + 1.0, std.f32.ceil(b - 0.0001))
+        if !(hi - lo <= MAX_REPEATS) {
+            let k = average(g.stops)
+            one = stops_function(mut f, [Stop { at: 0.0, color: k }, Stop { at: 1.0, color: k }], alpha)
+            lo = 0.0
+            hi = 1.0
+        } else if lo != 0.0 || hi != 1.0 {
+            one = repeated_function(mut f, one, lo.to_i64(), hi.to_i64(), g.tile == TILE_MIRROR)
+        }
+    }
+    let q = g.geo
+    o.push_str(if g.kind == G_LINEAR { "<</ShadingType 2" } else { "<</ShadingType 3" })
+    o.push_str(if alpha { " /ColorSpace /DeviceGray /Coords [" } else { " /ColorSpace /DeviceRGB /Coords [" })
+    if g.kind == G_LINEAR {
+        for t in [lo, hi] {
+            factor(mut o, q[0] + (q[2] - q[0]) * t)
+            factor(mut o, q[1] + (q[3] - q[1]) * t)
+        }
+    } else {
+        for t in [lo, hi] {
+            factor(mut o, q[3] + (q[0] - q[3]) * t)
+            factor(mut o, q[4] + (q[1] - q[4]) * t)
+            factor(mut o, std.f32.max(0.0, q[5] + (q[2] - q[5]) * t))
+        }
+    }
+    o.push_str("]")
+    if lo != 0.0 || hi != 1.0 {
+        o.push_str(" /Domain [")
+        o.push_i64(lo.to_i64())
+        o.push(' ')
+        o.push_i64(hi.to_i64())
+        o.push(']')
+    }
+    o.push_str(" /Function ")
+    ref(mut o, one)
+    o.push_str(if g.tile == TILE_DECAL { ">>" } else { " /Extend [true true]>>" })
+    f.shared(o)
+}
+priv fn average(stops: [Stop]) -> Color {
+    let k = Color { a: 0.0, ..BLACK }
+    for i in 1..stops.len() {
+        let (a, b) = (stops[i - 1], stops[i])
+        let w = (b.at - a.at) * 0.5
+        k.r += (a.color.r + b.color.r) * w
+        k.g += (a.color.g + b.color.g) * w
+        k.b += (a.color.b + b.color.b) * w
+        k.a += (a.color.a + b.color.a) * w
+    }
+    k
+}
+/// From where to where the gradient runs inside a rect, 0 to 1 being its own length.
+priv fn reach(g: Gradient, r: ras.Rect) -> (f32, f32) {
+    let q = g.geo
+    let lo: f32 = 3.0e30
+    let hi: f32 = -3.0e30
+    for p in [(r.l, r.t), (r.r, r.t), (r.r, r.b), (r.l, r.b)] {
+        let t: f32 = 0.0
+        if g.kind == G_LINEAR {
+            let (dx, dy) = (q[2] - q[0], q[3] - q[1])
+            t = ((p.0 - q[0]) * dx + (p.1 - q[1]) * dy) / (dx * dx + dy * dy)
+        } else { t = circle_at(q, p.0, p.1) }
+        if t != t { t = 0.0 }
+        lo = std.f32.min(lo, t)
+        hi = std.f32.max(hi, t)
+    }
+    // Circles grow outwards from the first one, which may be anywhere inside.
+    if g.kind == G_RADIAL { lo = if q[2] != q[5] { std.f32.min(0.0, -q[5] / (q[2] - q[5])) } else { std.f32.min(0.0, lo) } }
+    (lo, hi)
+}
+/// Which circle of a radial gradient a point is on, the largest there is.
+priv fn circle_at(q: [f32; 6], x: f32, y: f32) -> f32 {
+    let (cx, cy, dr) = ((q[0] - q[3]).to_f64(), (q[1] - q[4]).to_f64(), (q[2] - q[5]).to_f64())
+    let (px, py, r0) = ((x - q[3]).to_f64(), (y - q[4]).to_f64(), q[5].to_f64())
+    let a = cx * cx + cy * cy - dr * dr
+    let b = px * cx + py * cy + r0 * dr
+    let k = px * px + py * py - r0 * r0
+    if std.f64.abs(a) < 1.0e-9 { return if b == 0.0 { 0.0 } else { (k / (2.0 * b)).to_f32() } }
+    let d = b * b - a * k
+    if d < 0.0 { return 0.0 }
+    let s = d.sqrt()
+    std.f64.max((b + s) / a, (b - s) / a).to_f32()
+}
+
+/// A program that finds the angle of a point and its colour: PDF has no gradient of this kind.
+priv fn sweep_function(mut f: File, g: Gradient, alpha: bool, area: ras.Rect) -> u32 {
+    let o: Vec<u8> = []
+    let q = g.geo
+    o.push('{')
+    put_places(mut o, q[1].to_f64(), 4)
+    o.push_str(" sub exch ")
+    // The angle of nothing at all is an error to some readers, and Quartz loses its way in a test
+    // for it: a centre no pixel is at does without.
+    put_places(mut o, q[0].to_f64() + 0.00001, 5)
+    o.push_str(" sub atan ")
+    let span = q[3] - q[2]
+    if q[2] != 0.0 {
+        put_places(mut o, q[2].to_f64(), 4)
+        o.push_str(" sub ")
+    }
+    put_places(mut o, 1.0 / (if span == 0.0 { 1.0 } else { span }).to_f64(), 9)
+    o.push_str(" mul ")
+    if g.tile == TILE_REPEAT { o.push_str("dup floor sub ") }
+    if g.tile == TILE_MIRROR { o.push_str("2 div dup floor sub 2 mul dup 1 gt {2 exch sub} if ") }
+    let parts: Vec<(Stop, Stop)> = []
+    let s = g.stops.view_of()
+    parts.push((Stop { at: -1.0, color: s[0].color }, Stop { at: 0.0, color: s[0].color }))
+    for i in 1..s.len() { if s[i].at > s[i - 1].at { parts.push((s[i - 1], s[i])) } }
+    parts.push((Stop { at: 1.0, color: s[s.len() - 1].color }, Stop { at: 2.0, color: s[s.len() - 1].color }))
+    choose(mut o, parts, alpha)
+    o.push('}')
+    let d: Vec<u8> = []
+    d.push_str("/FunctionType 4 /Domain [")
+    for v in [area.l, area.r, area.t, area.b] { factor(mut d, v) }
+    d.push_str("] /Range [0 1 0 1 0 1]\n")
+    f.shared_stream(d, o, false)
+}
+priv fn choose(mut o: Vec<u8>, parts: [(Stop, Stop)], alpha: bool) {
+    let n = parts.len()
+    if n > 1 {
+        let mid = n / 2
+        o.push_str("dup ")
+        put_places(mut o, parts[mid].0.at.to_f64(), 6)
+        o.push_str(" lt {")
+        choose(mut o, parts[0..mid], alpha)
+        o.push_str("} {")
+        choose(mut o, parts[mid..n], alpha)
+        o.push_str("} ifelse ")
+        return
+    }
+    let (a, b) = parts[0]
+    let span = b.at - a.at
+    let (p, q) = if alpha { ([a.color.a; 3], [b.color.a; 3]) } else { ([a.color.r, a.color.g, a.color.b], [b.color.r, b.color.g, b.color.b]) }
+    if p[0] == q[0] && p[1] == q[1] && p[2] == q[2] {
+        o.push_str("pop ")
+        for v in p { put_places(mut o, v.to_f64(), 4); o.push(' ') }
+        return
+    }
+    for i in 0..3u64 {
+        let k = (q[i] - p[i]) / span
+        o.push_str(if i < 2 { "dup " } else { "" })
+        put_places(mut o, k.to_f64(), 6)
+        o.push_str(" mul ")
+        put_places(mut o, (p[i] - k * a.at).to_f64(), 6)
+        o.push_str(if i < 2 { " add exch " } else { " add " })
+    }
+}
+
+// ---- filling
+
+priv fn fill_ink(mut c: Canvas, p: ras.Path, at: u64, paint: Paint, box: ras.Rect, seen: ras.Rect) {
+    let shape = Shape { path: .Some(p.transformed(ras.IDENTITY)), text: [], fonts: [] }
+    fill_with(mut c, shape, at, paint, box, seen)
+}
+/// What is to be filled: a path, or text that is already written out.
+priv struct Shape { path: Option<ras.Path>, text: Vec<u8>, fonts: Vec<u32> }
+
+/// Clips to the shape, inside a `q` that is already there.
+priv fn put_shape_clip(mut c: Canvas, s: Shape) {
+    if s.path is .Some(p) {
+        put_path(mut c.top.body, p, c.to_unit.concat(c.m))
+        c.top.body.push_str(if p.even_odd { "W* n\n" } else { "W n\n" })
+        return
+    }
+    c.top.body.push_str("BT\n7 Tr\n")
+    c.top.body.append_copy(s.text)
+    c.top.body.push_str("ET\n")
+    for f in s.fonts { note_resource(mut c.top, R_FONT, f) }
+}
+priv fn note_resource(mut l: Layer, kind: u32, id: u32) { if !l.res.contains(kind << 28 | id) { l.res.push(kind << 28 | id) } }
+
+priv fn fill_with(mut c: Canvas, shape: Shape, at: u64, paint: Paint, box: ras.Rect, seen: ras.Rect) {
+    let kind = match c.shaders[at] { .Gradient(_) => 0u8, .Image { .. } => 1u8, .Tiles { .. } => 2u8 }
+    if kind == 0 { fill_gradient(mut c, shape, at, paint, box, seen) }
+    if kind == 1 { fill_image(mut c, shape, at, paint, box, seen) }
+    if kind == 2 { fill_tiles(mut c, shape, at, paint, box, seen) }
+}
+priv fn fill_gradient(mut c: Canvas, shape: Shape, at: u64, paint: Paint, box: ras.Rect, seen: ras.Rect) {
+    let g = Gradient { kind: 0, geo: [0.0; 6], stops: [], tile: 0, m: ras.IDENTITY }
+    if c.shaders[at] is .Gradient(have) { g = have.clone() } else { return }
+    for i in 0..g.stops.len() { g.stops[i].color = toned(c, g.stops[i].color) }
+    let whole = c.m.concat(g.m)
+    let .Some(back) = whole.invert() else { return }
+    let area = back.map_rect(grown(seen, 1.0))
+    if !area.is_finite() { return }
+    // The same alpha everywhere goes with the paint's.
+    let alpha = g.stops[0].color.a
+    let even = true
+    for s in g.stops { if s.color.a != alpha { even = false } }
+    if even && alpha * paint.color.a <= 0.0 { return }
+    let color = shading(mut c.f, g, false, area)
+    sync_clips(mut c, box)
+    leave_text(mut c.top)
+    if even {
+        set_state(mut c.top, mut c.f, alpha * paint.color.a, paint.blend)
+        c.top.body.push_str("q ")
+        put_shape_clip(mut c, shape)
+        put_matrix(mut c.top.body, c.to_unit.concat(whole))
+        c.top.body.push_str("cm ")
+        put_name(mut c.top, R_SHADING, color)
+        c.top.body.push_str("sh Q\n")
+        note_ink(mut c, box, seen)
+        return
+    }
+    let gray = shading(mut c.f, g, true, area)
+    let form: Vec<u8> = []
+    form.push_str("/Type /XObject\n/Subtype /Form\n/BBox ")
+    put_box(mut form, c, seen)
+    form.push_str("\n/Resources <</Shading <</S")
+    form.push_u64(gray.to_u64())
+    form.push(' ')
+    ref(mut form, gray)
+    form.push_str(">>>>\n/Group <</S /Transparency /I true /CS /DeviceGray>>\n")
+    let place = to_page(c).concat(g.m)
+    let body: Vec<u8> = []
+    put_matrix(mut body, place)
+    body.push_str("cm /S")
+    body.push_u64(gray.to_u64())
+    body.push_str(" sh")
+    let mask = c.f.shared_stream(form, body, false)
+    let dict = mask_dict(mut c.f, mask, true, false)
+    let state = state_object(mut c.f, paint.color.a, paint.blend, dict)
+    c.top.body.push_str("q ")
+    put_shape_clip(mut c, shape)
+    let leave: Vec<u8> = []
+    put_leave(mut leave, c)
+    c.top.body.append_copy(leave)
+    put_name(mut c.top, R_STATE, state)
+    c.top.body.push_str("gs ")
+    put_matrix(mut c.top.body, place)
+    c.top.body.push_str("cm ")
+    put_name(mut c.top, R_SHADING, color)
+    c.top.body.push_str("sh Q\n")
+    if mixes(paint.blend) { c.top.mixes = true }
+    note_ink(mut c, box, seen)
+}
+
+/// Images are repeated one by one up to this many times: it leaves no seams.
+priv const MAX_COPIES: f32 = 64.0
+
+priv fn fill_image(mut c: Canvas, shape: Shape, at: u64, paint: Paint, box: ras.Rect, seen: ras.Rect) {
+    let .Image { image, tile_x, tile_y, m, .. } = c.shaders[at] else { return }
+    let .Some(pic) = picture_of(c, image) else { return }
+    let whole = c.m.concat(m)
+    let .Some(back) = whole.invert() else { return }
+    let area = back.map_rect(seen)
+    if !area.is_finite() || area.is_empty() { return }
+    let (w, h) = (pic.w.to_f32(), pic.h.to_f32())
+    // A single row or column that goes on forever is one that is stretched.
+    if tile_x == TILE_CLAMP && pic.w == 1 {
+        whole = whole.concat(ras.Matrix { sx: area.width(), tx: area.l })
+        area = ras.Rect { l: 0.0, t: area.t, r: 1.0, b: area.b }
+    }
+    if tile_y == TILE_CLAMP && pic.h == 1 {
+        whole = whole.concat(ras.Matrix { sy: area.height(), ty: area.t })
+        area = ras.Rect { l: area.l, t: 0.0, r: area.r, b: 1.0 }
+    }
+    let (x0, x1) = copies(tile_x, area.l, area.r, w)
+    let (y0, y1) = copies(tile_y, area.t, area.b, h)
+    if x1 <= x0 || y1 <= y0 { return }
+    pic = written(mut c, image) ?? pic
+    sync_clips(mut c, box)
+    if (x1 - x0) * (y1 - y0) > MAX_COPIES {
+        // One cell holds the image, or the four ways round a mirror shows it.
+        let (nx, ny) = (if tile_x == TILE_MIRROR { 2.0f32 } else { 1.0f32 }, if tile_y == TILE_MIRROR { 2.0f32 } else { 1.0f32 })
+        let cell: Vec<u8> = []
+        for i in 0..nx.to_u64() {
+            for k in 0..ny.to_u64() {
+                cell.push_str("q ")
+                put_matrix(mut cell, copy_place(i.to_f32(), k.to_f32(), w, h, tile_x, tile_y))
+                cell.push_str("cm /X")
+                cell.push_u64(pic.id.to_u64())
+                cell.push_str(" Do Q\n")
+            }
+        }
+        let d: Vec<u8> = []
+        d.push_str("/Resources <</XObject <</X")
+        d.push_u64(pic.id.to_u64())
+        d.push(' ')
+        ref(mut d, pic.id)
+        d.push_str(">>>>")
+        let id = tile_pattern(mut c.f, w * nx, h * ny, to_page(c).concat(m), d, cell)
+        fill_pattern(mut c, shape, id, paint)
+        note_ink(mut c, box, seen)
+        return
+    }
+    leave_text(mut c.top)
+    set_state(mut c.top, mut c.f, paint.color.a, paint.blend)
+    c.top.body.push_str("q ")
+    put_shape_clip(mut c, shape)
+    put_matrix(mut c.top.body, c.to_unit.concat(whole))
+    c.top.body.push_str("cm\n")
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 {
+            c.top.body.push_str("q ")
+            put_matrix(mut c.top.body, copy_place(x, y, w, h, tile_x, tile_y))
+            c.top.body.push_str("cm ")
+            put_name(mut c.top, R_FORM, pic.id)
+            c.top.body.push_str("Do Q\n")
+            x += 1.0
+        }
+        y += 1.0
+    }
+    c.top.body.push_str("Q\n")
+    note_ink(mut c, box, seen)
+}
+/// Which copies of an image of that size are needed from `a` to `b`.
+priv fn copies(tile: i32, a: f32, b: f32, size: f32) -> (f32, f32) {
+    if tile != TILE_REPEAT && tile != TILE_MIRROR { return if b <= 0.0 || a >= size { (0.0, 0.0) } else { (0.0, 1.0) } }
+    (std.f32.floor(a / size + 0.0001), std.f32.ceil(b / size - 0.0001))
+}
+/// Takes the unit square an image is drawn in to copy `x, y`, one unit per pixel, y downwards.
+priv fn copy_place(x: f32, y: f32, w: f32, h: f32, tile_x: i32, tile_y: i32) -> ras.Matrix {
+    let flip_x = tile_x == TILE_MIRROR && std.f32.rem_euclid(x, 2.0) == 1.0
+    let flip_y = tile_y == TILE_MIRROR && std.f32.rem_euclid(y, 2.0) == 1.0
+    ras.Matrix {
+        sx: if flip_x { -w } else { w }, tx: if flip_x { (x + 1.0) * w } else { x * w },
+        sy: if flip_y { h } else { -h }, ty: if flip_y { y * h } else { (y + 1.0) * h },
+    }
+}
+priv fn tile_pattern(mut f: File, w: f32, h: f32, m: ras.Matrix, resources: [u8], body: [u8]) -> u32 {
+    let d: Vec<u8> = []
+    d.push_str("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1\n/BBox [0 0 ")
+    factor(mut d, w)
+    factor(mut d, h)
+    d.push_str("] /XStep ")
+    factor(mut d, w)
+    d.push_str("/YStep ")
+    factor(mut d, h)
+    d.push_str("/Matrix [")
+    put_matrix(mut d, m)
+    d.push_str("]\n")
+    d.push_bytes(resources)
+    f.shared_stream(d, body, false)
+}
+priv fn fill_pattern(mut c: Canvas, shape: Shape, id: u32, paint: Paint) {
+    set_state(mut c.top, mut c.f, paint.color.a, paint.blend)
+    leave_text(mut c.top)
+    c.top.body.push_str("q ")
+    put_shape_clip(mut c, shape)
+    c.top.body.push_str("/Pattern cs ")
+    put_name(mut c.top, R_PATTERN, id)
+    c.top.body.push_str("scn\n")
+    put_rect(mut c.top.body, c.to_unit.map_rect(ras.Rect { l: 0.0, t: 0.0, r: c.w, b: c.h }))
+    c.top.body.push_str("f Q\n")
+}
+priv fn fill_tiles(mut c: Canvas, shape: Shape, at: u64, paint: Paint, box: ras.Rect, seen: ras.Rect) {
+    let .Tiles { form, w, h, m } = c.shaders[at] else { return }
+    let whole = c.m.concat(m)
+    if whole.invert().is_none() { return }
+    let d: Vec<u8> = []
+    d.push_str("/Resources <</XObject <</X")
+    d.push_u64(form.to_u64())
+    d.push(' ')
+    ref(mut d, form)
+    d.push_str(">>>>")
+    let body: Vec<u8> = []
+    body.push_str("/X")
+    body.push_u64(form.to_u64())
+    body.push_str(" Do")
+    // The cell is a page of its own, y upwards.
+    let id = tile_pattern(mut c.f, w, h, to_page(c).concat(m).concat(ras.Matrix { sy: -1.0, ty: h }), d, body)
+    sync_clips(mut c, box)
+    fill_pattern(mut c, shape, id, paint)
+    note_ink(mut c, box, seen)
+}
+
+/// Starts a picture to repeat, `w` by `h` px; what is drawn until `end_tile` is in it.
+pub fn Canvas.begin_tile(mut c: Canvas, w: f32, h: f32) {
+    let l = new_layer(0, Paint.alpha(1.0))
+    std.mem.swap(mut l, mut c.top)
+    let t = Tile { top: l, below: [], saved: [], m: c.m, clips: [], box: c.box, unit: c.unit, to_unit: c.to_unit, settled: c.settled, w: c.w, h: c.h }
+    std.mem.swap(mut t.below, mut c.below)
+    std.mem.swap(mut t.saved, mut c.saved)
+    std.mem.swap(mut t.clips, mut c.clips)
+    c.w = w
+    c.h = h
+    c.m = ras.IDENTITY
+    c.box = ras.Rect { l: 0.0, t: 0.0, r: w, b: h }
+    c.unit = ras.IDENTITY
+    c.to_unit = ras.IDENTITY
+    c.settled = true
+    c.tiles.push(t)
+}
+/// Ends the picture: `m` places the first copy.
+pub fn Canvas.end_tile(mut c: Canvas, m: ras.Matrix) -> Shader {
+    if c.tiles.is_empty() { return NO_SHADER }
+    c.restore_to(1)
+    let t = std.Vec.pop(mut c.tiles) catch { _ => return NO_SHADER }
+    leave_levels(mut c.top, 0)
+    let l = new_layer(0, Paint.alpha(1.0))
+    std.mem.swap(mut l, mut c.top)
+    let empty = nothing_in(l)
+    let form = if empty { 0 } else { form_of(mut c, l) }
+    let (w, h) = (c.w, c.h)
+    std.mem.swap(mut t.top, mut c.top)
+    std.mem.swap(mut t.below, mut c.below)
+    std.mem.swap(mut t.saved, mut c.saved)
+    std.mem.swap(mut t.clips, mut c.clips)
+    c.w = t.w
+    c.h = t.h
+    c.m = t.m
+    c.box = t.box
+    c.unit = t.unit
+    c.to_unit = t.to_unit
+    c.settled = t.settled
+    if empty || !(w > 0.0 && h > 0.0) || !m.is_finite() { return NO_SHADER }
+    add_ink(mut c, .Tiles { form, w, h, m })
+}
+/// The page, put away while a tile is drawn.
+priv struct Tile {
+    top: Layer
+    below: Vec<Layer>
+    saved: Vec<Saved>
+    m: ras.Matrix
+    clips: Vec<Clip>
+    box: ras.Rect
+    unit: ras.Matrix
+    to_unit: ras.Matrix
+    settled: bool
+    w: f32
+    h: f32
+}

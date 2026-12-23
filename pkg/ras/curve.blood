@@ -1,0 +1,701 @@
+/// Bezier and conic arithmetic of SkGeometry: finding extrema, cutting, evaluating. Written out in
+/// Skia's order of operations, because the scan converter's pixels depend on the last bit.
+namespace ras
+
+priv fn not_monotonic(a: f32, b: f32, c: f32) -> bool {
+    let ab = a - b
+    let bc = b - c
+    if ab < 0.0 { bc = -bc }
+    ab == 0.0 || bc < 0.0
+}
+/// `n / d` when that lies strictly between 0 and 1.
+priv fn unit_divide(n0: f32, d0: f32) -> Option<f32> {
+    let n = n0
+    let d = d0
+    if n < 0.0 {
+        n = -n
+        d = -d
+    }
+    if d == 0.0 || n == 0.0 || n >= d { return .None }
+    let r = n / d
+    if r != r || r == 0.0 { .None } else { .Some(r) }
+}
+/// Roots of A t^2 + B t + C inside (0, 1), ascending.
+priv fn unit_quad_roots(a: f32, b: f32, c: f32) -> ([f32; 2], u64) {
+    let out: [f32; 2] = [0.0, 0.0]
+    if a == 0.0 {
+        if unit_divide(-c, b) is .Some(t) { return ([t, 0.0], 1) }
+        return (out, 0)
+    }
+    let dr = b.to_f64() * b.to_f64() - 4.0 * a.to_f64() * c.to_f64()
+    if dr < 0.0 { return (out, 0) }
+    let r = std.f64.sqrt(dr).to_f32()
+    if !finite(r) { return (out, 0) }
+    let q: f32 = if b < 0.0 { -(b - r) / 2.0 } else { -(b + r) / 2.0 }
+    let n: u64 = 0
+    if unit_divide(q, a) is .Some(t) {
+        out[n] = t
+        n += 1
+    }
+    if unit_divide(c, q) is .Some(t) {
+        out[n] = t
+        n += 1
+    }
+    if n == 2 {
+        if out[0] > out[1] { return ([out[1], out[0]], 2) }
+        if out[0] == out[1] { return (out, 1) }
+    }
+    (out, n)
+}
+
+priv fn quad_at(p: [Point; 3], t: f32) -> Point {
+    let b = pmul(psub(p[1], p[0]), 2.0)
+    let a = padd(psub(p[2], pmul(p[1], 2.0)), p[0])
+    padd(pmul(padd(pmul(a, t), b), t), p[0])
+}
+priv fn quad_tangent(p: [Point; 3], t: f32) -> Point {
+    if (t == 0.0 && p[0] == p[1]) || (t == 1.0 && p[1] == p[2]) { return psub(p[2], p[0]) }
+    let b = psub(p[1], p[0])
+    let a = psub(psub(p[2], p[1]), b)
+    let v = padd(pmul(a, t), b)
+    padd(v, v)
+}
+priv fn chop_quad(p: [Point; 3], t: f32) -> [Point; 5] {
+    let a = plerp(p[0], p[1], t)
+    let b = plerp(p[1], p[2], t)
+    [p[0], a, plerp(a, b, t), b, p[2]]
+}
+priv fn quad_extremum(a: f32, b: f32, c: f32) -> Option<f32> { unit_divide(a - b, a - b - b + c) }
+/// One or two quads that only go one way in y, and how many cuts were made.
+priv fn chop_quad_y(p: [Point; 3]) -> ([Point; 5], u64) {
+    let a = p[0].y
+    let b = p[1].y
+    let c = p[2].y
+    if not_monotonic(a, b, c) {
+        if quad_extremum(a, b, c) is .Some(t) {
+            let d = chop_quad(p, t)
+            d[1].y = d[2].y
+            d[3].y = d[2].y
+            return (d, 1)
+        }
+        b = if fabs(a - b) < fabs(b - c) { a } else { c }
+    }
+    ([p[0], pt(p[1].x, b), p[2], ORIGIN, ORIGIN], 0)
+}
+priv fn chop_quad_x(p: [Point; 3]) -> ([Point; 5], u64) {
+    let a = p[0].x
+    let b = p[1].x
+    let c = p[2].x
+    if not_monotonic(a, b, c) {
+        if quad_extremum(a, b, c) is .Some(t) {
+            let d = chop_quad(p, t)
+            d[1].x = d[2].x
+            d[3].x = d[2].x
+            return (d, 1)
+        }
+        b = if fabs(a - b) < fabs(b - c) { a } else { c }
+    }
+    ([p[0], pt(b, p[1].y), p[2], ORIGIN, ORIGIN], 0)
+}
+priv fn quad_max_curvature(p: [Point; 3]) -> f32 {
+    let ax = p[1].x - p[0].x
+    let ay = p[1].y - p[0].y
+    let bx = p[0].x - p[1].x - p[1].x + p[2].x
+    let by = p[0].y - p[1].y - p[1].y + p[2].y
+    let n = -(ax * bx + ay * by)
+    let d = bx * bx + by * by
+    if d < 0.0 {
+        n = -n
+        d = -d
+    }
+    if n <= 0.0 { return 0.0 }
+    if n >= d { return 1.0 }
+    n / d
+}
+
+priv fn cubic_at(p: [Point; 4], t: f32) -> Point {
+    let a = psub(padd(p[3], pmul(psub(p[1], p[2]), 3.0)), p[0])
+    let b = pmul(padd(psub(p[2], pmul(p[1], 2.0)), p[0]), 3.0)
+    let c = pmul(psub(p[1], p[0]), 3.0)
+    padd(pmul(padd(pmul(padd(pmul(a, t), b), t), c), t), p[0])
+}
+priv fn cubic_derivative(p: [Point; 4], t: f32) -> Point {
+    let a = psub(padd(p[3], pmul(psub(p[1], p[2]), 3.0)), p[0])
+    let b = pmul(padd(psub(p[2], pmul(p[1], 2.0)), p[0]), 2.0)
+    let c = psub(p[1], p[0])
+    padd(pmul(padd(pmul(a, t), b), t), c)
+}
+priv fn cubic_tangent(p: [Point; 4], t: f32) -> Point {
+    if (t == 0.0 && p[0] == p[1]) || (t == 1.0 && p[2] == p[3]) {
+        let v = if t == 0.0 { psub(p[2], p[0]) } else { psub(p[3], p[1]) }
+        if pzero(v) { return psub(p[3], p[0]) }
+        return v
+    }
+    cubic_derivative(p, t)
+}
+/// (b - a) * t + a
+@inline(always)
+priv fn pmix(a: Point, b: Point, t: f32) -> Point { padd(pmul(psub(b, a), t), a) }
+priv fn chop_cubic(p: [Point; 4], t: f32) -> [Point; 7] {
+    if t == 1.0 { return [p[0], p[1], p[2], p[3], p[3], p[3], p[3]] }
+    let ab = pmix(p[0], p[1], t)
+    let bc = pmix(p[1], p[2], t)
+    let cd = pmix(p[2], p[3], t)
+    let abc = pmix(ab, bc, t)
+    let bcd = pmix(bc, cd, t)
+    [p[0], ab, abc, pmix(abc, bcd, t), bcd, cd, p[3]]
+}
+priv fn chop_cubic2(p: [Point; 4], t0: f32, t1: f32) -> [Point; 10] {
+    if t1 == 1.0 {
+        let c = chop_cubic(p, t0)
+        return [c[0], c[1], c[2], c[3], c[4], c[5], c[6], p[3], p[3], p[3]]
+    }
+    let ab0 = pmix(p[0], p[1], t0)
+    let bc0 = pmix(p[1], p[2], t0)
+    let cd0 = pmix(p[2], p[3], t0)
+    let ab1 = pmix(p[0], p[1], t1)
+    let bc1 = pmix(p[1], p[2], t1)
+    let cd1 = pmix(p[2], p[3], t1)
+    let abc0 = pmix(ab0, bc0, t0)
+    let bcd0 = pmix(bc0, cd0, t0)
+    let abc1 = pmix(ab1, bc1, t1)
+    let bcd1 = pmix(bc1, cd1, t1)
+    [p[0], ab0, abc0, pmix(abc0, bcd0, t0), pmix(abc0, bcd0, t1), pmix(abc1, bcd1, t0), pmix(abc1, bcd1, t1), bcd1, cd1, p[3]]
+}
+/// Cuts at up to three ascending places; `n + 1` curves, sharing ends.
+priv fn chop_cubic_at(p: [Point; 4], t: [f32; 3], n: u64) -> [Point; 13] {
+    let o: [Point; 13] = [ORIGIN; 13]
+    if n == 0 {
+        for i in 0..4 { o[i] = p[i] }
+    } else if n == 1 {
+        let c = chop_cubic(p, t[0])
+        for i in 0..7 { o[i] = c[i] }
+    } else {
+        let c = chop_cubic2(p, t[0], t[1])
+        for i in 0..10 { o[i] = c[i] }
+        if n == 3 {
+            let k = fpin((t[2] - t[1]) / (1.0 - t[1]), 0.0, 1.0)
+            let d = chop_cubic([o[6], o[7], o[8], o[9]], k)
+            for i in 0..7 { o[6 + i] = d[i] }
+        }
+    }
+    o
+}
+priv fn cubic_extrema(a: f32, b: f32, c: f32, d: f32) -> ([f32; 2], u64) {
+    unit_quad_roots(d - a + 3.0 * (b - c), 2.0 * (a - b - b + c), b - a)
+}
+priv fn chop_cubic_y(p: [Point; 4]) -> ([Point; 13], u64) {
+    let (t, n) = cubic_extrema(p[0].y, p[1].y, p[2].y, p[3].y)
+    let d = chop_cubic_at(p, [t[0], t[1], 0.0], n)
+    for i in 0..n {
+        d[3 * i + 2].y = d[3 * i + 3].y
+        d[3 * i + 4].y = d[3 * i + 3].y
+    }
+    (d, n)
+}
+priv fn chop_cubic_x(p: [Point; 4]) -> ([Point; 13], u64) {
+    let (t, n) = cubic_extrema(p[0].x, p[1].x, p[2].x, p[3].x)
+    let d = chop_cubic_at(p, [t[0], t[1], 0.0], n)
+    for i in 0..n {
+        d[3 * i + 2].x = d[3 * i + 3].x
+        d[3 * i + 4].x = d[3 * i + 3].x
+    }
+    (d, n)
+}
+priv fn cubic_inflections(p: [Point; 4]) -> ([f32; 2], u64) {
+    let ax = p[1].x - p[0].x
+    let ay = p[1].y - p[0].y
+    let bx = p[2].x - 2.0 * p[1].x + p[0].x
+    let by = p[2].y - 2.0 * p[1].y + p[0].y
+    let cx = p[3].x + 3.0 * (p[1].x - p[2].x) - p[0].x
+    let cy = p[3].y + 3.0 * (p[1].y - p[2].y) - p[0].y
+    unit_quad_roots(bx * cy - by * cx, ax * cy - ay * cx, ax * by - ay * bx)
+}
+priv fn f1_dot_f2(p0: f32, p1: f32, p2: f32, p3: f32) -> [f32; 4] {
+    let a = p1 - p0
+    let b = p2 - 2.0 * p1 + p0
+    let c = p3 + 3.0 * (p1 - p2) - p0
+    [c * c, 3.0 * b * c, 2.0 * b * b + c * a, a * b]
+}
+/// Real roots pinned to 0..1, ascending and distinct.
+priv fn solve_cubic_unit(k: [f32; 4]) -> ([f32; 3], u64) {
+    if near_zero(k[0]) {
+        let (t, n) = unit_quad_roots(k[1], k[2], k[3])
+        return ([t[0], t[1], 0.0], n)
+    }
+    let inva = 1.0 / k[0]
+    let a = k[1] * inva
+    let b = k[2] * inva
+    let c = k[3] * inva
+    let q = (a * a - b * 3.0) / 9.0
+    let r = (2.0 * a * a * a - 9.0 * a * b + 27.0 * c) / 54.0
+    let q3 = q * q * q
+    let r2q3 = r * r - q3
+    let adiv3 = a / 3.0
+    if r2q3 < 0.0 {
+        let theta = lib_acos(fpin(r / std.f32.sqrt(q3), -1.0, 1.0))
+        let m = -2.0 * std.f32.sqrt(q)
+        let t = [
+            fpin(m * lib_cos(theta / 3.0) - adiv3, 0.0, 1.0),
+            fpin(m * lib_cos((theta + 2.0 * PI32) / 3.0) - adiv3, 0.0, 1.0),
+            fpin(m * lib_cos((theta - 2.0 * PI32) / 3.0) - adiv3, 0.0, 1.0),
+        ]
+        if t[2] < t[1] { t = [t[0], t[2], t[1]] }
+        if t[1] < t[0] { t = [t[1], t[0], t[2]] }
+        if t[2] < t[1] { t = [t[0], t[2], t[1]] }
+        let n: u64 = 1
+        for i in 1..3 {
+            if t[i] != t[n - 1] {
+                t[n] = t[i]
+                n += 1
+            }
+        }
+        return (t, n)
+    }
+    let s = fabs(r) + std.f32.sqrt(r2q3)
+    s = lib_pow(s, 0.3333333)
+    if r > 0.0 { s = -s }
+    if s != 0.0 { s += q / s }
+    ([fpin(s - adiv3, 0.0, 1.0), 0.0, 0.0], 1)
+}
+priv fn cubic_max_curvature(p: [Point; 4]) -> ([f32; 3], u64) {
+    let x = f1_dot_f2(p[0].x, p[1].x, p[2].x, p[3].x)
+    let y = f1_dot_f2(p[0].y, p[1].y, p[2].y, p[3].y)
+    solve_cubic_unit([x[0] + y[0], x[1] + y[1], x[2] + y[2], x[3] + y[3]])
+}
+priv fn cubic_same_side(p: [Point; 4], ends: u64, line: u64) -> bool {
+    let o = p[line]
+    let v = psub(p[line + 1], o)
+    cross(v, psub(p[ends], o)) * cross(v, psub(p[ends + 1], o)) >= 0.0
+}
+/// Where the cubic has a cusp, or -1.
+priv fn cubic_cusp(p: [Point; 4]) -> f32 {
+    if p[0] == p[1] || p[2] == p[3] { return -1.0 }
+    if cubic_same_side(p, 0, 2) || cubic_same_side(p, 2, 0) { return -1.0 }
+    let (t, n) = cubic_max_curvature(p)
+    for i in 0..n {
+        if 0.0 >= t[i] || t[i] >= 1.0 { continue }
+        let precision = (dist_sqd(p[1], p[0]) + dist_sqd(p[2], p[1]) + dist_sqd(p[3], p[2])) * 1e-8
+        if len_sqd(cubic_derivative(p, t[i])) < precision { return t[i] }
+    }
+    -1.0
+}
+
+// Cutting a one-way cubic at a line, in doubles (SkCubics, SkQuads).
+
+priv fn tiny64(x: f64) -> bool { x == 0.0 || std.f64.abs(x) < 1.1920928955078125e-07 }
+priv fn magnitude64(x: f64) -> f64 { std.f64.from_bits(std.f64.to_bits(x) & 0x7ff0000000000000) }
+priv fn near_ulps(a: f64, b: f64) -> bool {
+    let m = std.f64.max(std.f64.max(magnitude64(a), 2.2250738585072014e-308), magnitude64(b))
+    a == b || std.f64.abs(b - a) < m * (2.220446049250313e-16 * 17.0)
+}
+priv fn nearly64(x: f64, y: f64) -> bool { if tiny64(x) { tiny64(y) } else { near_ulps(x, y) } }
+priv fn finite64(x: f64) -> bool { x - x == 0.0 }
+priv fn quad_roots64(a: f64, b: f64, c: f64) -> ([f64; 3], u64) {
+    let o: [f64; 3] = [0.0; 3]
+    if a == 0.0 || std.f64.abs(b / a) >= 1.0e+16 {
+        if tiny64(b) { return (o, if tiny64(c) { 1 } else { 0 }) }
+        o[0] = -c / b
+        return (o, if finite64(o[0]) { 1 } else { 0 })
+    }
+    let h = -0.5 * b
+    let b2 = h * h
+    let ac = a * c
+    let disc = b2 - ac
+    if 3.0 * std.f64.abs(disc) < b2 + ac {
+        disc = (b2 - ac) + (std.f64.fma(h, h, -b2) - std.f64.fma(a, c, -ac))
+    }
+    if !finite64(disc) || disc < 0.0 { return (o, 0) }
+    let r0 = h / a
+    let r1 = h / a
+    if disc > 0.0 {
+        let d = std.f64.sqrt(disc)
+        let r = if h > 0.0 { h + d } else { h - d }
+        r0 = r / a
+        r1 = c / r
+    }
+    if tiny64(r0) { r0 = 0.0 }
+    if tiny64(r1) { r1 = 0.0 }
+    let n: u64 = 0
+    if finite64(r0) {
+        o[n] = r0
+        n += 1
+    }
+    if finite64(r1) {
+        o[n] = r1
+        n += 1
+    }
+    if n == 2 && near_ulps(o[0], o[1]) { n = 1 }
+    (o, n)
+}
+priv fn cubic_roots64(a0: f64, b0: f64, c0: f64, d0: f64) -> ([f64; 3], u64) {
+    let quadratic = if tiny64(b0) { tiny64(a0) } else { std.f64.abs(a0 / b0) < 1.0e-7 }
+    if quadratic { return quad_roots64(b0, c0, d0) }
+    if tiny64(d0) {
+        let (o, n) = quad_roots64(a0, b0, c0)
+        for i in 0..n { if tiny64(o[i]) { return (o, n) } }
+        o[n] = 0.0
+        return (o, n + 1)
+    }
+    if tiny64(a0 + b0 + c0 + d0) {
+        let (o, n) = quad_roots64(a0, a0 + b0, -d0)
+        for i in 0..n { if near_ulps(o[i], 1.0) { return (o, n) } }
+        o[n] = 1.0
+        return (o, n + 1)
+    }
+    let o: [f64; 3] = [0.0; 3]
+    let inv = 1.0 / a0
+    let a = b0 * inv
+    let b = c0 * inv
+    let c = d0 * inv
+    let a2 = a * a
+    let q = (a2 - b * 3.0) / 9.0
+    let r = (2.0 * a2 * a - 9.0 * a * b + 27.0 * c) / 54.0
+    let r2 = r * r
+    let q3 = q * q * q
+    let diff = r2 - q3
+    if !finite64(diff) { return (o, 0) }
+    let adiv3 = a / 3.0
+    let n: u64 = 1
+    if diff < 0.0 {
+        let x = r / std.f64.sqrt(q3)
+        let theta = std.f64.acos(if x < -1.0 { -1.0 } else if x > 1.0 { 1.0 } else { x })
+        let m = -2.0 * std.f64.sqrt(q)
+        let pi: f64 = 3.14159265358979323846264338327950288
+        o[0] = m * std.f64.cos(theta / 3.0) - adiv3
+        let t = m * std.f64.cos((theta + 2.0 * pi) / 3.0) - adiv3
+        if !nearly64(o[0], t) {
+            o[n] = t
+            n += 1
+        }
+        t = m * std.f64.cos((theta - 2.0 * pi) / 3.0) - adiv3
+        if !nearly64(o[0], t) && (n == 1 || !nearly64(o[1], t)) {
+            o[n] = t
+            n += 1
+        }
+        return (o, n)
+    }
+    let s = std.f64.cbrt(std.f64.abs(r) + std.f64.sqrt(diff))
+    if r > 0.0 { s = -s }
+    if !tiny64(s) { s += q / s }
+    o[0] = s - adiv3
+    if !tiny64(r2) && near_ulps(r2, q3) {
+        let t = -s / 2.0 - adiv3
+        if !nearly64(o[0], t) {
+            o[1] = t
+            n = 2
+        }
+    }
+    (o, n)
+}
+priv fn cubic_eval64(k: [f64; 4], t: f64) -> f64 {
+    std.f64.fma(t, std.f64.fma(t, std.f64.fma(t, k[0], k[1]), k[2]), k[3])
+}
+priv fn cubic_bisect(k: [f64; 4], from: f64, to: f64) -> f64 {
+    let start = from
+    let stop = to
+    let left = cubic_eval64(k, start)
+    if std.f64.abs(left) < 0.00000001 { return start }
+    let right = cubic_eval64(k, stop)
+    if !finite64(left) || !finite64(right) { return -1.0 }
+    if (left > 0.0 && right > 0.0) || (left < 0.0 && right < 0.0) { return -1.0 }
+    for i in 0..1000u32 {
+        let step = (start + stop) / 2.0
+        let v = cubic_eval64(k, step)
+        if std.f64.abs(v) < 0.00000001 { return step }
+        if (v < 0.0 && left < 0.0) || (v > 0.0 && left > 0.0) { start = step } else { stop = step }
+    }
+    -1.0
+}
+/// Where the cubic with these coordinates crosses `at`.
+priv fn cubic_crossing(p0: f32, p1: f32, p2: f32, p3: f32, at: f32) -> Option<f64> {
+    let a = p0.to_f64()
+    let b = p1.to_f64()
+    let c = p2.to_f64()
+    let d = p3.to_f64()
+    let k: [f64; 4] = [-a + 3.0 * b - 3.0 * c + d, 3.0 * a - 6.0 * b + 3.0 * c, -3.0 * a + 3.0 * b, a - at.to_f64()]
+    let (all, n) = cubic_roots64(k[0], k[1], k[2], k[3])
+    let r: [f64; 3] = [0.0; 3]
+    let m: u64 = 0
+    for i in 0..n {
+        let t = all[i]
+        if t <= 1.00005 && (t >= 1.0 || near_ulps(t, 1.0)) {
+            if (m < 1 || !near_ulps(r[0], 1.0)) && (m < 2 || !near_ulps(r[1], 1.0)) {
+                r[m] = 1.0
+                m += 1
+            }
+        } else if t >= -0.00005 && (t <= 0.0 || tiny64(t)) {
+            if (m < 1 || !tiny64(r[0])) && (m < 2 || !tiny64(r[1])) {
+                r[m] = 0.0
+                m += 1
+            }
+        } else if t > 0.0 && t < 1.0 {
+            r[m] = t
+            m += 1
+        }
+    }
+    if m == 0 { return .None }
+    for i in 0..m { if std.f64.abs(cubic_eval64(k, r[i])) < 0.00001 { return .Some(r[i]) } }
+    if !finite64(k[0]) || !finite64(k[1]) || !finite64(k[2]) || !finite64(k[3]) { return .None }
+    let (e, en) = quad_roots64(3.0 * k[0], 2.0 * k[1], k[2])
+    let cuts: [f64; 4] = [0.0, 0.0, 0.0, 1.0]
+    let valid: u64 = 0
+    let ex: [f64; 2] = [0.0; 2]
+    for i in 0..en {
+        if e[i] >= 0.0 && e[i] <= 1.0 && valid < 2 {
+            ex[valid] = e[i]
+            valid += 1
+        }
+    }
+    let first = 2 - valid
+    if valid == 1 { cuts[first + 1] = ex[0] }
+    if valid == 2 {
+        cuts[1] = std.f64.min(ex[0], ex[1])
+        cuts[2] = std.f64.max(ex[0], ex[1])
+    }
+    for i in first..3 {
+        let t = cubic_bisect(k, cuts[i], cuts[i + 1])
+        if t >= 0.0 && std.f64.abs(cubic_eval64(k, t)) < 0.00001 { return .Some(t) }
+    }
+    .None
+}
+priv fn chop_cubic64(p: [Point; 4], t: f64) -> [Point; 7] {
+    let x: [f64; 4] = [p[0].x.to_f64(), p[1].x.to_f64(), p[2].x.to_f64(), p[3].x.to_f64()]
+    let y: [f64; 4] = [p[0].y.to_f64(), p[1].y.to_f64(), p[2].y.to_f64(), p[3].y.to_f64()]
+    let a = chop_axis64(x, t)
+    let b = chop_axis64(y, t)
+    let o: [Point; 7] = [ORIGIN; 7]
+    for i in 0..7 { o[i] = pt(a[i].to_f32(), b[i].to_f32()) }
+    o
+}
+priv fn chop_axis64(v: [f64; 4], t: f64) -> [f64; 7] {
+    let a = v[0] + (v[1] - v[0]) * t
+    let b = v[1] + (v[2] - v[1]) * t
+    let c = v[2] + (v[3] - v[2]) * t
+    let ab = a + (b - a) * t
+    let bc = b + (c - b) * t
+    [v[0], a, ab, ab + (bc - ab) * t, bc, c, v[3]]
+}
+/// Bisection in floats, for hit tests: SkCubicClipper::ChopMonoAtY.
+priv fn mono_cubic_t(p: [Point; 4], y: f32) -> Option<f32> {
+    let c = [p[0].y - y, p[1].y - y, p[2].y - y, p[3].y - y]
+    let neg: f32 = 0.0
+    let pos: f32 = 1.0
+    if c[0] < 0.0 {
+        if c[3] < 0.0 { return .None }
+    } else if c[0] > 0.0 {
+        if c[3] > 0.0 { return .None }
+        neg = 1.0
+        pos = 0.0
+    } else {
+        return .Some(0.0)
+    }
+    let mid: f32 = 0.0
+    for i in 0..64u32 {
+        mid = (pos + neg) / 2.0
+        let a = c[0] + (c[1] - c[0]) * mid
+        let b = c[1] + (c[2] - c[1]) * mid
+        let d = c[2] + (c[3] - c[2]) * mid
+        let ab = a + (b - a) * mid
+        let bd = b + (d - b) * mid
+        let v = ab + (bd - ab) * mid
+        if v == 0.0 { return .Some(mid) }
+        if v < 0.0 { neg = mid } else { pos = mid }
+        if !(fabs(pos - neg) > 1.0 / 65536.0) { break }
+    }
+    .Some((neg + pos) / 2.0)
+}
+
+// Conics
+
+@derive(Copy)
+priv struct Conic {
+    p: [Point; 3]
+    w: f32
+}
+priv fn conic_extremum(a: f32, b: f32, c: f32, w: f32) -> Option<f32> {
+    let p20 = c - a
+    let p10 = b - a
+    let wp10 = w * p10
+    let (t, n) = unit_quad_roots(w * p20 - p20, p20 - 2.0 * wp10, wp10)
+    if n == 1 { .Some(t[0]) } else { .None }
+}
+priv fn conic_chop_at(c: Conic, t: f32) -> Option<(Conic, Conic)> {
+    let x = conic_axis(c.p[0].x, c.p[1].x * c.w, c.p[2].x, t)
+    let y = conic_axis(c.p[0].y, c.p[1].y * c.w, c.p[2].y, t)
+    let z = conic_axis(1.0, c.w, 1.0, t)
+    let mid = pt(x[1] / z[1], y[1] / z[1])
+    let root = std.f32.sqrt(z[1])
+    let a = Conic { p: [c.p[0], pt(x[0] / z[0], y[0] / z[0]), mid], w: z[0] / root }
+    let b = Conic { p: [mid, pt(x[2] / z[2], y[2] / z[2]), c.p[2]], w: z[2] / root }
+    if pfinite(a.p[0]) && pfinite(a.p[1]) && pfinite(mid) && finite(a.w) && pfinite(b.p[1]) && pfinite(b.p[2]) && finite(b.w) {
+        .Some((a, b))
+    } else { .None }
+}
+priv fn conic_axis(a: f32, b: f32, c: f32, t: f32) -> [f32; 3] {
+    let ab = a + (b - a) * t
+    let bc = b + (c - b) * t
+    [ab, ab + (bc - ab) * t, bc]
+}
+priv fn conic_chop_y(c: Conic) -> Option<(Conic, Conic)> {
+    let .Some(t) = conic_extremum(c.p[0].y, c.p[1].y, c.p[2].y, c.w) else { return .None }
+    let .Some(q) = conic_chop_at(c, t) else { return .None }
+    let (a, b) = q
+    let v = a.p[2].y
+    a.p[1].y = v
+    b.p[0].y = v
+    b.p[1].y = v
+    .Some((a, b))
+}
+priv fn conic_chop_half(c: Conic) -> (Conic, Conic) {
+    let k = 1.0 / (1.0 + c.w)
+    let a = pmul(c.p[0], k)
+    let b = pmul(c.p[1], c.w * k)
+    let d = pmul(c.p[2], k)
+    let m = padd(padd(pmul(a, 0.5), b), pmul(d, 0.5))
+    let w = std.f32.sqrt(0.5 + c.w * 0.5)
+    (Conic { p: [c.p[0], padd(a, b), m], w }, Conic { p: [m, padd(b, d), c.p[2]], w })
+}
+priv fn conic_at(c: Conic, t: f32) -> Point {
+    let p1w = pmul(c.p[1], c.w)
+    let a = padd(psub(c.p[2], pmul(p1w, 2.0)), c.p[0])
+    let b = pmul(psub(p1w, c.p[0]), 2.0)
+    let n = padd(pmul(padd(pmul(a, t), b), t), c.p[0])
+    let db = (c.w - 1.0) * 2.0
+    let d = ((0.0 - db) * t + db) * t + 1.0
+    pt(n.x / d, n.y / d)
+}
+priv fn conic_tangent(c: Conic, t: f32) -> Point {
+    if (t == 0.0 && c.p[0] == c.p[1]) || (t == 1.0 && c.p[1] == c.p[2]) { return psub(c.p[2], c.p[0]) }
+    let p20 = psub(c.p[2], c.p[0])
+    let k = pmul(psub(c.p[1], c.p[0]), c.w)
+    let a = psub(pmul(p20, c.w), p20)
+    let b = psub(psub(p20, k), k)
+    padd(pmul(padd(pmul(a, t), b), t), k)
+}
+/// SkConic::chopAt(t1, t2): the piece between two places.
+priv fn conic_between(c: Conic, t1: f32, t2: f32) -> Conic {
+    if t1 == 0.0 || t2 == 1.0 {
+        if t1 == 0.0 && t2 == 1.0 { return c }
+        if conic_chop_at(c, if t1 != 0.0 { t1 } else { t2 }) is .Some(q) { return if t1 != 0.0 { q.1 } else { q.0 } }
+    }
+    let p1w = pmul(c.p[1], c.w)
+    let na = padd(psub(c.p[2], pmul(p1w, 2.0)), c.p[0])
+    let nb = pmul(psub(p1w, c.p[0]), 2.0)
+    let db = (c.w - 1.0) * 2.0
+    let da = 0.0 - db
+    let mid = (t1 + t2) / 2.0
+    let axy = padd(pmul(padd(pmul(na, t1), nb), t1), c.p[0])
+    let az = (da * t1 + db) * t1 + 1.0
+    let dxy = padd(pmul(padd(pmul(na, mid), nb), mid), c.p[0])
+    let dz = (da * mid + db) * mid + 1.0
+    let cxy = padd(pmul(padd(pmul(na, t2), nb), t2), c.p[0])
+    let cz = (da * t2 + db) * t2 + 1.0
+    let bxy = psub(pmul(dxy, 2.0), pmul(padd(axy, cxy), 0.5))
+    let bz = dz * 2.0 - (az + cz) * 0.5
+    Conic { p: [pt(axy.x / az, axy.y / az), pt(bxy.x / bz, bxy.y / bz), pt(cxy.x / cz, cxy.y / cz)], w: bz / std.f32.sqrt(az * cz) }
+}
+
+const MAX_CONIC_POW2: u32 = 5
+priv fn conic_pow2(c: Conic, tol: f32) -> u32 {
+    if !pfinite(c.p[0]) || !pfinite(c.p[1]) || !pfinite(c.p[2]) || c.w < 0.0 || !finite(c.w) { return 0 }
+    let a = c.w - 1.0
+    let k = a / (4.0 * (2.0 + a))
+    let x = k * (c.p[0].x - 2.0 * c.p[1].x + c.p[2].x)
+    let y = k * (c.p[0].y - 2.0 * c.p[1].y + c.p[2].y)
+    let error = std.f32.sqrt(x * x + y * y)
+    for i in 0..MAX_CONIC_POW2 {
+        if error <= tol { return i }
+        error *= 0.25
+    }
+    MAX_CONIC_POW2
+}
+priv fn ordered(a: f32, b: f32, c: f32) -> bool { (a - b) * (c - b) <= 0.0 }
+priv fn conic_subdivide(c: Conic, mut o: [Point; 65], at: u64, level: u32) -> u64 {
+    if level == 0 {
+        o[at] = c.p[1]
+        o[at + 1] = c.p[2]
+        return at + 2
+    }
+    let (a, b) = conic_chop_half(c)
+    let y0 = c.p[0].y
+    let y2 = c.p[2].y
+    if ordered(y0, c.p[1].y, y2) {
+        let mid = a.p[2].y
+        if !ordered(y0, mid, y2) {
+            let closer = if fabs(mid - y0) < fabs(mid - y2) { y0 } else { y2 }
+            a.p[2].y = closer
+            b.p[0].y = closer
+        }
+        if !ordered(y0, a.p[1].y, a.p[2].y) { a.p[1].y = y0 }
+        if !ordered(b.p[0].y, b.p[1].y, y2) { b.p[1].y = y2 }
+    }
+    let n = conic_subdivide(a, mut o, at, level - 1)
+    conic_subdivide(b, mut o, n, level - 1)
+}
+/// The conic as `n` quads sharing ends: `2 n + 1` points.
+priv fn conic_quads(c: Conic, level: u32, mut o: [Point; 65]) -> u64 {
+    let pow2: u32 = if c.w < 0.0 || !finite(c.w) { 0 } else { level }
+    o[0] = c.p[0]
+    let lines = false
+    if pow2 == MAX_CONIC_POW2 {
+        let (a, b) = conic_chop_half(c)
+        if pnear(a.p[1], a.p[2]) && pnear(b.p[0], b.p[1]) {
+            o[1] = a.p[1]
+            o[2] = a.p[1]
+            o[3] = a.p[1]
+            o[4] = b.p[2]
+            pow2 = 1
+            lines = true
+        }
+    }
+    if !lines { let end = conic_subdivide(c, mut o, 1, pow2) }
+    let n = 1u64 << pow2
+    let good = true
+    for i in 0..(2 * n + 1) { if !pfinite(o[i]) { good = false } }
+    if !good { for i in 1..(2 * n) { o[i] = c.p[1] } }
+    n
+}
+priv fn quads_of_conic(c: Conic, tol: f32, mut o: [Point; 65]) -> u64 {
+    if c.w <= 0.0 {
+        o[0] = c.p[0]
+        o[1] = c.p[1]
+        o[2] = c.p[2]
+    }
+    conic_quads(c, conic_pow2(c, tol), mut o)
+}
+
+/// Conics for the arc between two unit vectors, mapped by `m`: SkConic::BuildUnitArc.
+priv fn unit_arc(start: Point, stop: Point, ccw: bool, m: Matrix) -> ([Conic; 5], u64) {
+    let none = Conic { p: [ORIGIN; 3], w: 1.0 }
+    let o: [Conic; 5] = [none; 5]
+    let x = dot(start, stop)
+    let y = cross(start, stop)
+    if fabs(y) <= NEARLY_ZERO && x > 0.0 && ((y >= 0.0 && !ccw) || (y <= 0.0 && ccw)) { return (o, 0) }
+    if ccw { y = -y }
+    let q: u64 = 0
+    if y == 0.0 { q = 2 } else if x == 0.0 { q = if y > 0.0 { 1 } else { 3 } } else {
+        if y < 0.0 { q += 2 }
+        if (x < 0.0) != (y < 0.0) { q += 1 }
+    }
+    let ring = [pt(1.0, 0.0), pt(1.0, 1.0), pt(0.0, 1.0), pt(-1.0, 1.0), pt(-1.0, 0.0), pt(-1.0, -1.0), pt(0.0, -1.0), pt(1.0, -1.0), pt(1.0, 0.0)]
+    for i in 0..q { o[i] = Conic { p: [ring[2 * i], ring[2 * i + 1], ring[2 * i + 2]], w: ROOT2_OVER_2 } }
+    let n = q
+    let end = pt(x, y)
+    let last = ring[2 * q]
+    let d = dot(last, end)
+    if d != d { return (o, 0) }
+    if d < 1.0 {
+        let half = std.f32.sqrt((1.0 + d) / 2.0)
+        let (off, ok) = with_len(padd(last, end), 1.0 / half)
+        if !pnear(last, off) {
+            o[n] = Conic { p: [last, off, end], w: half }
+            n += 1
+        }
+    }
+    let t = sin_cos_matrix(start.y, start.x)
+    if ccw { t = t.pre_scale(1.0, -1.0) }
+    t = m.concat(t)
+    for i in 0..n { t.map_all(mut o[i].p) }
+    (o, n)
+}

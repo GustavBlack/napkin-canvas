@@ -1,0 +1,691 @@
+namespace dom
+
+@derive(Copy, Eq)
+priv enum TokenKind {
+    Eof
+    Doctype
+    StartTag
+    EndTag
+    Comment
+    Text
+    Null
+}
+
+priv struct Token {
+    kind: TokenKind
+    name: str
+    /// Name code of a tag token.
+    tag: u16
+    attrs: Vec<Attr>
+    data: str
+    self_closing: bool
+    force_quirks: bool
+    public_id: Option<str>
+    system_id: Option<str>
+    start: u64
+    end: u64
+}
+
+priv fn blank_token(kind: TokenKind, start: u64, end: u64) -> Token {
+    Token {
+        kind,
+        name: "",
+        tag: T_NONE,
+        attrs: [],
+        data: "",
+        self_closing: false,
+        force_quirks: false,
+        public_id: .None,
+        system_id: .None,
+        start,
+        end,
+    }
+}
+
+/// The tokenizer states the tree builder can put it in; the rest are followed inline.
+@derive(Copy, Eq)
+priv enum LexState {
+    Data
+    Rcdata
+    Rawtext
+    ScriptData
+    Plaintext
+    Cdata
+}
+
+priv struct Tokenizer {
+    pos: u64
+    state: LexState
+    last_tag: str
+    /// The adjusted current node is in a foreign namespace.
+    cdata_allowed: bool
+}
+
+priv fn new_tokenizer() -> Tokenizer {
+    Tokenizer { pos: 0, state: .Data, last_tag: "", cdata_allowed: false }
+}
+
+@inline
+priv fn lower_byte(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+/// True when `d` holds `lit`, which is lower case, at `at`, ignoring ASCII case.
+priv fn has_ci(d: [u8], at: u64, lit: str) -> bool {
+    let want: [u8] = lit
+    if at > d.len() || d.len() - at < want.len() {
+        return false
+    }
+    for i in 0..want.len() {
+        if lower_byte(d[at + i]) != want[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn skip_space(d: [u8], from: u64) -> u64 {
+    let at = from
+    while at < d.len() && is_space(d[at]) {
+        at += 1
+    }
+    at
+}
+
+/// `src[from..to]` with CR and CRLF as LF, and NUL as U+FFFD.
+priv fn clean(src: str, from: u64, to: u64) -> str {
+    let d: [u8] = src
+    let at = from
+    while at < to && d[at] != '\r' && d[at] != 0 {
+        at += 1
+    }
+    if at == to {
+        return src[from..to].clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(to - from)
+    push_clean(d, from, to, mut out)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn push_clean(d: [u8], from: u64, to: u64, mut out: std.bytes.Bytes) {
+    let done = from
+    let at = from
+    while at < to {
+        let c = d[at]
+        if c == '\r' {
+            out.push_bytes(d[done..at])
+            out.push_byte('\n')
+            at += 1
+            if at < to && d[at] == '\n' {
+                at += 1
+            }
+            done = at
+        } else if c == 0 {
+            out.push_bytes(d[done..at])
+            let _ = out.push_scalar(0xfffd)
+            at += 1
+            done = at
+        } else {
+            at += 1
+        }
+    }
+    out.push_bytes(d[done..to])
+}
+
+/// A tag, attribute or doctype name: ASCII lower case, NUL as U+FFFD.
+priv fn folded(src: str, from: u64, to: u64) -> str {
+    let d: [u8] = src
+    let at = from
+    while at < to && d[at] != 0 && !(d[at] >= 'A' && d[at] <= 'Z') {
+        at += 1
+    }
+    if at == to {
+        return src[from..to].clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(to - from)
+    for i in from..to {
+        if d[i] == 0 {
+            let _ = out.push_scalar(0xfffd)
+        } else {
+            out.push_byte(lower_byte(d[i]))
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Character data between `from` and the first position `stop` allows, with references
+/// decoded when `refs`. In the data state it also ends at markup and at NUL.
+priv fn read_text(src: str, from: u64, to: u64, data: bool, refs: bool, mut end: u64) -> str {
+    let d: [u8] = src
+    let out = std.bytes.Bytes.new()
+    let done = from
+    let at = from
+    while at < to {
+        let c = d[at]
+        if c == '<' && data && starts_markup(d, at) {
+            break
+        }
+        if c == '&' && refs {
+            out.push_bytes(d[done..at])
+            at = char_ref(d, at, false, mut out)
+            done = at
+        } else if c == '\r' {
+            out.push_bytes(d[done..at])
+            out.push_byte('\n')
+            at += 1
+            if at < to && d[at] == '\n' {
+                at += 1
+            }
+            done = at
+        } else if c == 0 {
+            if data {
+                break
+            }
+            out.push_bytes(d[done..at])
+            let _ = out.push_scalar(0xfffd)
+            at += 1
+            done = at
+        } else {
+            at += 1
+        }
+    }
+    end = at
+    if done == from {
+        return src[from..at].clone()
+    }
+    out.push_bytes(d[done..at])
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn starts_markup(d: [u8], lt: u64) -> bool {
+    let n = d.len()
+    if lt + 1 >= n {
+        return false
+    }
+    let c = d[lt + 1]
+    is_alpha(c) || c == '!' || c == '?' || (c == '/' && lt + 2 < n)
+}
+
+/// True when the end tag of `name` starts at `lt`.
+priv fn closes(d: [u8], lt: u64, name: str) -> bool {
+    let after = lt + 2 + name.len()
+    !name.is_empty() && after < d.len() && d[lt] == '<' && d[lt + 1] == '/' && has_ci(d, lt + 2, name)
+        && (is_space(d[after]) || d[after] == '/' || d[after] == '>')
+}
+
+/// Where the raw text starting at `from` ends: at the end tag of `name`, or at the end.
+priv fn raw_end(d: [u8], from: u64, name: str) -> u64 {
+    let at = from
+    while at < d.len() {
+        if d[at] == '<' && closes(d, at, name) {
+            return at
+        }
+        at += 1
+    }
+    d.len()
+}
+
+/// True when the letters `script` and a delimiter are at `at`.
+priv fn script_word(d: [u8], at: u64) -> bool {
+    at + 6 < d.len() && has_ci(d, at, "script")
+        && (is_space(d[at + 6]) || d[at + 6] == '/' || d[at + 6] == '>')
+}
+
+@derive(Copy, Eq)
+priv enum ScriptMode {
+    Plain
+    Escaped
+    DoubleEscaped
+}
+
+/// Where script data starting at `from` ends, following the escaped states.
+priv fn script_end(d: [u8], from: u64) -> u64 {
+    let n = d.len()
+    let at = from
+    let mode: ScriptMode = .Plain
+    let dashes: u64 = 0
+    while at < n {
+        let c = d[at]
+        if mode is .Plain {
+            if c == '<' {
+                if closes(d, at, "script") {
+                    return at
+                }
+                if has_ci(d, at + 1, "!--") {
+                    mode = .Escaped
+                    dashes = 2
+                    at += 4
+                    continue
+                }
+            }
+            at += 1
+            continue
+        }
+        if c == '-' {
+            if dashes < 2 {
+                dashes += 1
+            }
+            at += 1
+            continue
+        }
+        if c == '>' && dashes == 2 {
+            mode = .Plain
+        } else if c == '<' {
+            if mode is .Escaped {
+                if closes(d, at, "script") {
+                    return at
+                }
+                if script_word(d, at + 1) {
+                    mode = .DoubleEscaped
+                    at += 8
+                    dashes = 0
+                    continue
+                }
+            } else if at + 1 < n && d[at + 1] == '/' && script_word(d, at + 2) {
+                mode = .Escaped
+                at += 9
+                dashes = 0
+                continue
+            }
+        }
+        dashes = 0
+        at += 1
+    }
+    n
+}
+
+priv fn text_token(start: u64, end: u64, move data: str) -> Token {
+    let t = blank_token(.Text, start, end)
+    t.data = data
+    t
+}
+
+priv fn comment_token(start: u64, end: u64, move data: str) -> Token {
+    let t = blank_token(.Comment, start, end)
+    t.data = data
+    t
+}
+
+priv fn ends_cdata(d: [u8], at: u64) -> bool {
+    at + 2 < d.len() && d[at] == ']' && d[at + 1] == ']' && d[at + 2] == '>'
+}
+
+/// The next token. Character data comes in the longest runs the source allows.
+priv fn next_token(mut tk: Tokenizer, src: str) -> Token {
+    let d: [u8] = src
+    let n = d.len()
+    while tk.pos < n {
+        let start = tk.pos
+        match tk.state {
+            .Data => {
+                let c = d[start]
+                if c == '<' && starts_markup(d, start) {
+                    let token = markup(mut tk, src)
+                    if token.kind is .Text && token.data.is_empty() {
+                        continue
+                    }
+                    return token
+                }
+                if c == 0 {
+                    tk.pos += 1
+                    return blank_token(.Null, start, tk.pos)
+                }
+                let end: u64 = 0
+                let data = read_text(src, start, n, true, true, mut end)
+                tk.pos = end
+                return text_token(start, end, move data)
+            }
+            .Rcdata | .Rawtext | .ScriptData => {
+                if closes(d, start, tk.last_tag) {
+                    tk.state = .Data
+                    return tag(mut tk, src, start, true)
+                }
+                let stop = if tk.state is .ScriptData { script_end(d, start) } else { raw_end(d, start, tk.last_tag) }
+                let end: u64 = 0
+                let data = read_text(src, start, stop, false, tk.state is .Rcdata, mut end)
+                tk.pos = stop
+                return text_token(start, stop, move data)
+            }
+            .Plaintext => {
+                tk.pos = n
+                return text_token(start, n, clean(src, start, n))
+            }
+            .Cdata => {
+                if d[start] == 0 {
+                    tk.pos += 1
+                    return blank_token(.Null, start, tk.pos)
+                }
+                let at = start
+                while at < n && d[at] != 0 && !ends_cdata(d, at) {
+                    at += 1
+                }
+                tk.pos = at
+                if ends_cdata(d, at) {
+                    tk.pos = at + 3
+                    tk.state = .Data
+                }
+                if at > start {
+                    return text_token(start, at, clean(src, start, at))
+                }
+            }
+        }
+    }
+    blank_token(.Eof, n, n)
+}
+
+/// Everything that begins at a `<` which `starts_markup` accepted.
+priv fn markup(mut tk: Tokenizer, src: str) -> Token {
+    let d: [u8] = src
+    let lt = tk.pos
+    let c = d[lt + 1]
+    if is_alpha(c) {
+        return tag(mut tk, src, lt, false)
+    }
+    if c == '/' {
+        let first = d[lt + 2]
+        if is_alpha(first) {
+            return tag(mut tk, src, lt, true)
+        }
+        if first == '>' {
+            tk.pos = lt + 3
+            return text_token(lt, tk.pos, "")
+        }
+        return bogus_comment(mut tk, src, lt, lt + 2)
+    }
+    if c == '?' {
+        return bogus_comment(mut tk, src, lt, lt + 1)
+    }
+    let at = lt + 2
+    if at + 1 < d.len() && d[at] == '-' && d[at + 1] == '-' {
+        return comment(mut tk, src, lt)
+    }
+    if has_ci(d, at, "doctype") {
+        return doctype(mut tk, src, lt)
+    }
+    if tk.cdata_allowed && at + 7 <= d.len() && std.slice.eq(d[at..at + 7], b"[CDATA[") {
+        tk.pos = at + 7
+        tk.state = .Cdata
+        return text_token(lt, tk.pos, "")
+    }
+    bogus_comment(mut tk, src, lt, at)
+}
+
+priv fn bogus_comment(mut tk: Tokenizer, src: str, lt: u64, from: u64) -> Token {
+    let d: [u8] = src
+    let at = from
+    while at < d.len() && d[at] != '>' {
+        at += 1
+    }
+    tk.pos = if at < d.len() { at + 1 } else { at }
+    comment_token(lt, tk.pos, clean(src, from, at))
+}
+
+priv fn comment(mut tk: Tokenizer, src: str, lt: u64) -> Token {
+    let d: [u8] = src
+    let n = d.len()
+    let from = lt + 4
+    if from < n && d[from] == '>' {
+        tk.pos = from + 1
+        return comment_token(lt, tk.pos, "")
+    }
+    if from + 1 < n && d[from] == '-' && d[from + 1] == '>' {
+        tk.pos = from + 2
+        return comment_token(lt, tk.pos, "")
+    }
+    let at = from
+    while at + 2 < n {
+        if d[at] == '-' && d[at + 1] == '-' {
+            if d[at + 2] == '>' {
+                tk.pos = at + 3
+                return comment_token(lt, tk.pos, clean(src, from, at))
+            }
+            if d[at + 2] == '!' && at + 3 < n && d[at + 3] == '>' {
+                tk.pos = at + 4
+                return comment_token(lt, tk.pos, clean(src, from, at))
+            }
+        }
+        at += 1
+    }
+    let end = n
+    if end >= from + 3 && d[end - 3] == '-' && d[end - 2] == '-' && d[end - 1] == '!' {
+        end -= 3
+    } else if end >= from + 2 && d[end - 2] == '-' && d[end - 1] == '-' {
+        end -= 2
+    } else if end >= from + 1 && d[end - 1] == '-' {
+        end -= 1
+    }
+    tk.pos = n
+    comment_token(lt, n, clean(src, from, end))
+}
+
+/// A quoted doctype identifier whose opening quote is at `at`. `.None` means the doctype is
+/// broken here: `at` is left on what broke it.
+priv fn quoted_id(src: str, mut at: u64, mut broken: bool) -> str {
+    let d: [u8] = src
+    let q = d[at]
+    at += 1
+    let from = at
+    while at < d.len() && d[at] != q && d[at] != '>' {
+        at += 1
+    }
+    let id = clean(src, from, at)
+    if at < d.len() && d[at] == q {
+        at += 1
+    } else {
+        broken = true
+    }
+    id
+}
+
+@inline
+priv fn is_quote(c: u8) -> bool {
+    c == '"' || c == '\''
+}
+
+priv fn doctype(mut tk: Tokenizer, src: str, lt: u64) -> Token {
+    let d: [u8] = src
+    let n = d.len()
+    let t = blank_token(.Doctype, lt, n)
+    let at = skip_space(d, lt + 9)
+    if at >= n || d[at] == '>' {
+        t.force_quirks = true
+    } else {
+        let from = at
+        while at < n && !is_space(d[at]) && d[at] != '>' {
+            at += 1
+        }
+        t.name = folded(src, from, at)
+        at = doctype_ids(src, skip_space(d, at), mut t)
+    }
+    while at < n && d[at] != '>' {
+        at += 1
+    }
+    tk.pos = if at < n { at + 1 } else { n }
+    t.end = tk.pos
+    t
+}
+
+/// Reads what follows the doctype name and returns where it stopped; the caller skips to
+/// `>`.
+priv fn doctype_ids(src: str, from: u64, mut t: Token) -> u64 {
+    let d: [u8] = src
+    let n = d.len()
+    let at = from
+    if at >= n {
+        t.force_quirks = true
+        return at
+    }
+    if d[at] == '>' {
+        return at
+    }
+    let public = has_ci(d, at, "public")
+    if !public && !has_ci(d, at, "system") {
+        t.force_quirks = true
+        return at
+    }
+    at = skip_space(d, at + 6)
+    if at >= n || !is_quote(d[at]) {
+        t.force_quirks = true
+        return at
+    }
+    let broken = false
+    let id = quoted_id(src, mut at, mut broken)
+    if public {
+        t.public_id = .Some(id)
+    } else {
+        t.system_id = .Some(id)
+    }
+    if broken {
+        t.force_quirks = true
+        return at
+    }
+    at = skip_space(d, at)
+    if at >= n {
+        t.force_quirks = true
+        return at
+    }
+    if d[at] == '>' {
+        return at
+    }
+    if public {
+        if !is_quote(d[at]) {
+            t.force_quirks = true
+            return at
+        }
+        t.system_id = .Some(quoted_id(src, mut at, mut broken))
+        if broken {
+            t.force_quirks = true
+            return at
+        }
+        at = skip_space(d, at)
+        if at >= n {
+            t.force_quirks = true
+        }
+    }
+    at
+}
+
+priv fn has_attr(attrs: [Attr], name: str) -> bool {
+    for i in 0..attrs.len() {
+        if attrs[i].name == name {
+            return true
+        }
+    }
+    false
+}
+
+/// A start or end tag whose `<` is at `lt`. A tag cut off by the end of input is dropped.
+priv fn tag(mut tk: Tokenizer, src: str, lt: u64, is_end: bool) -> Token {
+    let d: [u8] = src
+    let n = d.len()
+    let at = lt + if is_end { 2 } else { 1 }
+    let from = at
+    while at < n && !is_space(d[at]) && d[at] != '/' && d[at] != '>' {
+        at += 1
+    }
+    let t = blank_token(if is_end { .EndTag } else { .StartTag }, lt, n)
+    t.name = folded(src, from, at)
+    t.tag = tag_of(t.name)
+    let seen: Set<str> = []
+    while true {
+        at = skip_space(d, at)
+        if at >= n {
+            break
+        }
+        let c = d[at]
+        if c == '>' {
+            tk.pos = at + 1
+            t.end = tk.pos
+            return t
+        }
+        if c == '/' {
+            at += 1
+            if at < n && d[at] == '>' {
+                t.self_closing = true
+            }
+            continue
+        }
+        let name_from = at
+        at += 1
+        while at < n && !is_space(d[at]) && d[at] != '/' && d[at] != '>' && d[at] != '=' {
+            at += 1
+        }
+        let name = folded(src, name_from, at)
+        let value = ""
+        at = skip_space(d, at)
+        if at < n && d[at] == '=' {
+            at = skip_space(d, at + 1)
+            if at >= n {
+                break
+            }
+            if is_quote(d[at]) {
+                let q = d[at]
+                at += 1
+                value = attr_value(src, mut at, q)
+                if at >= n {
+                    break
+                }
+                at += 1
+            } else if d[at] != '>' {
+                value = attr_value(src, mut at, 0)
+            }
+        }
+        if t.attrs.len() == 24 {
+            for i in 0..t.attrs.len() {
+                seen.insert(t.attrs[i].name.clone())
+            }
+        }
+        let repeated = if t.attrs.len() < 24 {
+            has_attr(t.attrs, name)
+        } else {
+            !seen.insert(name.clone())
+        }
+        if !repeated {
+            t.attrs.push(Attr { name, value })
+        }
+    }
+    tk.pos = n
+    blank_token(.Eof, n, n)
+}
+
+/// The value starting at `at` and ending before `quote`, or (`quote` 0, unquoted) before
+/// space or `>`.
+priv fn attr_value(src: str, mut at: u64, quote: u8) -> str {
+    let d: [u8] = src
+    let n = d.len()
+    let from = at
+    let done = at
+    let out = std.bytes.Bytes.new()
+    while at < n {
+        let c = d[at]
+        if quote == 0 {
+            if c == '>' || is_space(c) {
+                break
+            }
+        } else if c == quote {
+            break
+        }
+        if c == '&' {
+            out.push_bytes(d[done..at])
+            at = char_ref(d, at, true, mut out)
+            done = at
+        } else if c == '\r' || c == 0 {
+            let next = if c == '\r' && at + 1 < n && d[at + 1] == '\n' { at + 2 } else { at + 1 }
+            out.push_bytes(d[done..at])
+            if c == '\r' {
+                out.push_byte('\n')
+            } else {
+                let _ = out.push_scalar(0xfffd)
+            }
+            at = next
+            done = at
+        } else {
+            at += 1
+        }
+    }
+    if done == from {
+        return src[from..at].clone()
+    }
+    out.push_bytes(d[done..at])
+    std.bytes.Bytes.into_str_lossy(move out)
+}

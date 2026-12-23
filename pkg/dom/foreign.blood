@@ -1,0 +1,242 @@
+namespace dom
+
+priv fn is_math_text_point(p: Parser, id: u32) -> bool {
+    if p.tree.nodes[id.to_u64()].ns != .MathMl {
+        return false
+    }
+    match p.tags[id.to_u64()] {
+        T_MI | T_MO | T_MN | T_MS | T_MTEXT => true,
+        _ => false,
+    }
+}
+
+priv fn is_html_point(p: Parser, id: u32) -> bool {
+    let tag = p.tags[id.to_u64()]
+    match p.tree.nodes[id.to_u64()].ns {
+        .Svg => tag == T_FOREIGNOBJECT || tag == T_DESC || tag == T_TITLE,
+        .MathMl => {
+            if tag != T_ANNOTATION_XML {
+                return false
+            }
+            let .Some(encoding) = Tree.attr(p.tree, id, "encoding") else { return false }
+            let e: [u8] = encoding
+            (e.len() == 9 && has_ci(e, 0, "text/html")) || (e.len() == 21 && has_ci(e, 0, "application/xhtml+xml"))
+        }
+        .Html => false,
+    }
+}
+
+/// The tree construction dispatcher: whether the token takes the foreign content rules.
+priv fn in_foreign_content(p: Parser, t: Token) -> bool {
+    if p.open.is_empty() {
+        return false
+    }
+    let id = current(p)
+    if p.tree.nodes[id.to_u64()].ns is .Html || t.kind is .Eof {
+        return false
+    }
+    let chars = t.kind is .Text || t.kind is .Null
+    if is_math_text_point(p, id) && (chars || (t.kind is .StartTag && t.tag != T_MGLYPH && t.tag != T_MALIGNMARK)) {
+        return false
+    }
+    if t.kind is .StartTag && t.tag == T_SVG && p.tree.nodes[id.to_u64()].ns is .MathMl && p.tags[id.to_u64()] == T_ANNOTATION_XML {
+        return false
+    }
+    !(is_html_point(p, id) && (chars || t.kind is .StartTag))
+}
+
+priv fn breaks_out(t: Token) -> bool {
+    match t.tag {
+        T_B | T_BIG | T_BLOCKQUOTE | T_BODY | T_BR | T_CENTER | T_CODE | T_DD | T_DIV | T_DL | T_DT | T_EM | T_EMBED => true,
+        T_H1 | T_H2 | T_H3 | T_H4 | T_H5 | T_H6 | T_HEAD | T_HR | T_I | T_IMG | T_LI | T_LISTING | T_MENU | T_META => true,
+        T_NOBR | T_OL | T_P | T_PRE | T_RUBY | T_S | T_SMALL | T_SPAN | T_STRONG | T_STRIKE | T_SUB | T_SUP | T_TABLE | T_TT | T_U | T_UL | T_VAR => true,
+        T_FONT => has_attr(t.attrs, "color") || has_attr(t.attrs, "face") || has_attr(t.attrs, "size"),
+        _ => false,
+    }
+}
+
+/// Leaves foreign content and handles the token by the current insertion mode.
+priv fn break_out(mut p: Parser, mut t: Token) -> Flow {
+    while !p.open.is_empty() {
+        let id = current(p)
+        if p.tree.nodes[id.to_u64()].ns is .Html || is_math_text_point(p, id) || is_html_point(p, id) {
+            break
+        }
+        pop(mut p)
+    }
+    by_mode(mut p, mut t)
+}
+
+priv fn foreign_content(mut p: Parser, mut t: Token) -> Flow {
+    match t.kind {
+        .Null => insert_text(mut p, "\u{fffd}", t.start, t.end),
+        .Text => {
+            let d: [u8] = t.data
+            if skip_space(d, 0) < d.len() {
+                p.frameset_ok = false
+            }
+            insert_chars(mut p, mut t)
+        }
+        .Comment => insert_comment(mut p, mut t, NONE),
+        .StartTag => {
+            if breaks_out(t) {
+                return break_out(mut p, mut t)
+            }
+            let ns = p.tree.nodes[current(p).to_u64()].ns
+            insert_foreign(mut p, mut t, ns)
+        }
+        .EndTag => return foreign_end_tag(mut p, mut t),
+        _ => {}
+    }
+    .Done
+}
+
+priv fn foreign_end_tag(mut p: Parser, mut t: Token) -> Flow {
+    if t.tag == T_BR || t.tag == T_P {
+        return break_out(mut p, mut t)
+    }
+    let i = p.open.len() - 1
+    while i > 0 {
+        let id = p.open[i].to_u64()
+        let tag: view str = p.tree.nodes[id].tag
+        let name: [u8] = t.name
+        let same = tag.len() == name.len() && has_ci(tag, 0, t.name)
+        if same {
+            close_matched(mut p, p.open[i])
+            pop_to(mut p, i)
+            return .Done
+        }
+        i -= 1
+        if p.tree.nodes[p.open[i].to_u64()].ns is .Html {
+            return by_mode(mut p, mut t)
+        }
+    }
+    .Done
+}
+
+/// Inserts a foreign element for a start tag, adjusting the case of its names.
+priv fn insert_foreign(mut p: Parser, mut t: Token, ns: Ns) {
+    let name = if ns is .Svg { svg_tag_name(t.name) } else { t.name.clone() }
+    let attrs = std.mem.replace(mut t.attrs, [])
+    for i in 0..attrs.len() {
+        if ns is .Svg {
+            if svg_attr_name(attrs[i].name) is .Some(adjusted) {
+                attrs[i].name = adjusted
+            }
+        } else if ns is .MathMl && attrs[i].name == "definitionurl" {
+            attrs[i].name = "definitionURL"
+        }
+    }
+    let _ = insert_element(mut p, ns, t.tag, move name, move attrs, t.start, t.end)
+    if t.self_closing {
+        pop_void(mut p)
+    }
+}
+
+priv fn svg_tag_name(name: str) -> str {
+    match name {
+        "altglyph" => "altGlyph",
+        "altglyphdef" => "altGlyphDef",
+        "altglyphitem" => "altGlyphItem",
+        "animatecolor" => "animateColor",
+        "animatemotion" => "animateMotion",
+        "animatetransform" => "animateTransform",
+        "clippath" => "clipPath",
+        "feblend" => "feBlend",
+        "fecolormatrix" => "feColorMatrix",
+        "fecomponenttransfer" => "feComponentTransfer",
+        "fecomposite" => "feComposite",
+        "feconvolvematrix" => "feConvolveMatrix",
+        "fediffuselighting" => "feDiffuseLighting",
+        "fedisplacementmap" => "feDisplacementMap",
+        "fedistantlight" => "feDistantLight",
+        "fedropshadow" => "feDropShadow",
+        "feflood" => "feFlood",
+        "fefunca" => "feFuncA",
+        "fefuncb" => "feFuncB",
+        "fefuncg" => "feFuncG",
+        "fefuncr" => "feFuncR",
+        "fegaussianblur" => "feGaussianBlur",
+        "feimage" => "feImage",
+        "femerge" => "feMerge",
+        "femergenode" => "feMergeNode",
+        "femorphology" => "feMorphology",
+        "feoffset" => "feOffset",
+        "fepointlight" => "fePointLight",
+        "fespecularlighting" => "feSpecularLighting",
+        "fespotlight" => "feSpotLight",
+        "fetile" => "feTile",
+        "feturbulence" => "feTurbulence",
+        "foreignobject" => "foreignObject",
+        "glyphref" => "glyphRef",
+        "lineargradient" => "linearGradient",
+        "radialgradient" => "radialGradient",
+        "textpath" => "textPath",
+        _ => name.clone(),
+    }
+}
+
+priv fn svg_attr_name(name: str) -> Option<str> {
+    let adjusted: str = match name {
+        "attributename" => "attributeName",
+        "attributetype" => "attributeType",
+        "basefrequency" => "baseFrequency",
+        "baseprofile" => "baseProfile",
+        "calcmode" => "calcMode",
+        "clippathunits" => "clipPathUnits",
+        "diffuseconstant" => "diffuseConstant",
+        "edgemode" => "edgeMode",
+        "filterunits" => "filterUnits",
+        "glyphref" => "glyphRef",
+        "gradienttransform" => "gradientTransform",
+        "gradientunits" => "gradientUnits",
+        "kernelmatrix" => "kernelMatrix",
+        "kernelunitlength" => "kernelUnitLength",
+        "keypoints" => "keyPoints",
+        "keysplines" => "keySplines",
+        "keytimes" => "keyTimes",
+        "lengthadjust" => "lengthAdjust",
+        "limitingconeangle" => "limitingConeAngle",
+        "markerheight" => "markerHeight",
+        "markerunits" => "markerUnits",
+        "markerwidth" => "markerWidth",
+        "maskcontentunits" => "maskContentUnits",
+        "maskunits" => "maskUnits",
+        "numoctaves" => "numOctaves",
+        "pathlength" => "pathLength",
+        "patterncontentunits" => "patternContentUnits",
+        "patterntransform" => "patternTransform",
+        "patternunits" => "patternUnits",
+        "pointsatx" => "pointsAtX",
+        "pointsaty" => "pointsAtY",
+        "pointsatz" => "pointsAtZ",
+        "preservealpha" => "preserveAlpha",
+        "preserveaspectratio" => "preserveAspectRatio",
+        "primitiveunits" => "primitiveUnits",
+        "refx" => "refX",
+        "refy" => "refY",
+        "repeatcount" => "repeatCount",
+        "repeatdur" => "repeatDur",
+        "requiredextensions" => "requiredExtensions",
+        "requiredfeatures" => "requiredFeatures",
+        "specularconstant" => "specularConstant",
+        "specularexponent" => "specularExponent",
+        "spreadmethod" => "spreadMethod",
+        "startoffset" => "startOffset",
+        "stddeviation" => "stdDeviation",
+        "stitchtiles" => "stitchTiles",
+        "surfacescale" => "surfaceScale",
+        "systemlanguage" => "systemLanguage",
+        "tablevalues" => "tableValues",
+        "targetx" => "targetX",
+        "targety" => "targetY",
+        "textlength" => "textLength",
+        "viewbox" => "viewBox",
+        "viewtarget" => "viewTarget",
+        "xchannelselector" => "xChannelSelector",
+        "ychannelselector" => "yChannelSelector",
+        "zoomandpan" => "zoomAndPan",
+        _ => return .None,
+    }
+    .Some(adjusted)
+}

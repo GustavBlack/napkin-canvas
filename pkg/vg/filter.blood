@@ -16,6 +16,9 @@ struct Graph {
     extent: sk.Rect
     box: sk.Rect
     in_box: bool
+    /// Where user space starts: the corner of the box for an HTML element, 0 in an SVG.
+    ox: f32
+    oy: f32
     steps: Vec<Step> = []
     names: Vec<str> = []
 }
@@ -63,7 +66,7 @@ priv fn filters_of(x: Cx, ops: Vec<css.FilterOp>, box: Option<sk.Rect>, vw: f32,
                 let u: view str = x.s.urls[i.to_u64()]
                 let at = find_ref(x, u)
                 if at == dom.NONE || !is_svg(x, at) || tag_of(x, at) != "filter" { continue }
-                let .Some(g) = filter_graph(x, at, box, cur, Env { vw, vh }, mut f) else { return .None }
+                let .Some(g) = filter_graph(x, at, box, 0.0, 0.0, cur, Env { vw, vh }, mut f) else { return .None }
                 cur = g
             }
             _ => { cur = filter_function(op, cur) }
@@ -139,12 +142,16 @@ priv fn hue_rotation(degrees: f32) -> [f32; 20] {
 // ---- <filter>
 
 /// The graph of a `<filter>` applied after `input`; `.None` when it leaves nothing of the element.
-priv fn filter_graph(x: Cx, id: u32, box: Option<sk.Rect>, input: sk.Filter, e: Env, mut f: txt.Fonts) -> Option<sk.Filter> needs { sk.Lib } {
+priv fn filter_graph(x: Cx, id: u32, box: Option<sk.Rect>, ox: f32, oy: f32, input: sk.Filter, e: Env, mut f: txt.Fonts) -> Option<sk.Filter> needs { sk.Lib } {
     let env = env_at(x, id, e)
     let area = box ?? sk.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
     let region_in_box = word(x, id, "filterUnits") != "userSpaceOnUse"
     if region_in_box && box.is_none() { return .None }
     let r = extent(x, id, region_in_box, area, env)
+    if !region_in_box {
+        r.x += ox
+        r.y += oy
+    }
     if !(r.w > 0.0) || !(r.h > 0.0) { return .None }
     let source = Step { f: sk.Filter.crop(r, input), linear: false, r }
     let only_alpha: [f32; 20] = [
@@ -159,6 +166,8 @@ priv fn filter_graph(x: Cx, id: u32, box: Option<sk.Rect>, input: sk.Filter, e: 
         extent: r,
         box: area,
         in_box: word(x, id, "primitiveUnits") == "objectBoundingBox",
+        ox,
+        oy,
     }
     let k = first_child(x, id)
     while k != dom.NONE {
@@ -194,10 +203,10 @@ priv fn subregion(x: Cx, id: u32, base: sk.Rect, g: Graph, e: Env) -> sk.Rect {
     let r = base
     let b = g.box
     if attr(x, id, "x") is .Some(v) {
-        if length(v) is .Some(l) { r.x = if g.in_box { b.x + l.v * b.w } else { resolve(x, id, l, .X, e) } }
+        if length(v) is .Some(l) { r.x = if g.in_box { b.x + l.v * b.w } else { g.ox + resolve(x, id, l, .X, e) } }
     }
     if attr(x, id, "y") is .Some(v) {
-        if length(v) is .Some(l) { r.y = if g.in_box { b.y + l.v * b.h } else { resolve(x, id, l, .Y, e) } }
+        if length(v) is .Some(l) { r.y = if g.in_box { b.y + l.v * b.h } else { g.oy + resolve(x, id, l, .Y, e) } }
     }
     if attr(x, id, "width") is .Some(v) {
         if length(v) is .Some(l) { r.w = if g.in_box { l.v * b.w } else { resolve(x, id, l, .X, e) } }
@@ -231,7 +240,7 @@ priv fn primitive(x: Cx, id: u32, g: Graph, e: Env, mut f: txt.Fonts) -> Option<
             let crop: [f32; 4] = crop_of(r)
             match tag {
                 "feFlood" => .Some(Step { f: solid(to_sk(st.flood_color, st.flood_opacity), crop), linear: false, r })
-                "feTurbulence" => .Some(Step { f: turbulence(x, id, r, crop), linear, r })
+                "feTurbulence" => .Some(Step { f: turbulence(x, id, r, g), linear, r })
                 _ => .Some(Step { f: image_step(x, id, r, e, mut f), linear: false, r })
             }
         }
@@ -379,7 +388,8 @@ priv fn blend_word(w: str) -> i32 {
 }
 
 /// The noise is drawn in the primitive's own colour space, so its values are not converted.
-priv fn turbulence(x: Cx, id: u32, r: sk.Rect, crop: [f32]) -> sk.Filter needs { sk.Lib } {
+priv fn turbulence(x: Cx, id: u32, r: sk.Rect, g: Graph) -> sk.Filter needs { sk.Lib } {
+    let crop: [f32; 4] = crop_of(r)
     let q = pair_of(x, id, "baseFrequency", 0.0)
     if q.0 < 0.0 || q.1 < 0.0 { return nothing(crop) }
     let octaves = std.num.min(attr_number(x, id, "numOctaves", 1.0).to_i32(), 9)
@@ -388,7 +398,9 @@ priv fn turbulence(x: Cx, id: u32, r: sk.Rect, crop: [f32]) -> sk.Filter needs {
     let fractal = word(x, id, "type") == "fractalNoise"
     let shader = sk.Shader.noise(fractal, q.0, q.1, octaves, attr_number(x, id, "seed", 0.0), if stitch { r.w.to_i32() } else { 0 }, if stitch { r.h.to_i32() } else { 0 })
     if shader.is_none() { return nothing(crop) }
-    sk.Filter.shader(shader, crop)
+    if g.ox == 0.0 && g.oy == 0.0 { return sk.Filter.shader(shader, crop) }
+    let from: [f32; 4] = [r.x - g.ox, r.y - g.oy, r.w, r.h]
+    sk.Filter.offset(g.ox, g.oy, sk.Filter.shader(shader, from), crop)
 }
 
 priv fn matrix_of(x: Cx, id: u32) -> [f32; 20] {
@@ -523,7 +535,7 @@ priv fn light_point(x: Cx, id: u32, a: str, b: str, c: str, g: Graph) -> (f32, f
     let px = attr_number(x, id, a, 0.0)
     let py = attr_number(x, id, b, 0.0)
     let pz = attr_number(x, id, c, 0.0)
-    if !g.in_box { return (px, py, pz) }
+    if !g.in_box { return (g.ox + px, g.oy + py, pz) }
     let k = std.f32.sqrt((g.box.w * g.box.w + g.box.h * g.box.h) / 2.0)
     (g.box.x + px * g.box.w, g.box.y + py * g.box.h, pz * k)
 }

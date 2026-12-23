@@ -253,6 +253,12 @@ Face* intern(sk_sp<SkTypeface> tf) {
     return slot.get();
 }
 
+Face* face_numbered(uint32_t id) {
+    std::lock_guard<std::mutex> lock(face_mutex);
+    auto at = faces().find(id);
+    return at == faces().end() ? nullptr : at->second.get();
+}
+
 hb_blob_t* table_blob(hb_face_t*, hb_tag_t tag, void* user) {
     auto* tf = static_cast<SkTypeface*>(user);
     sk_sp<SkData> d = tf->copyTableData(tag);
@@ -738,10 +744,12 @@ NK int32_t nk_path_at(Path* p, float d, float* o, size_t) {
     }
     return 0;
 }
-// Verbs as (code, points): 0 move 1 line 2 quad 3 cubic 4 close. Conics become quads.
-NK int64_t nk_path_dump(Path* p) {
+// Verbs as (code, points): 0 move 1 line 2 quad 3 cubic 4 close. Conics become quads, or with `exact` a
+// 5 with its weight after the points, and the first number is then the fill rule: 1 for even-odd.
+NK int64_t nk_path_dump(Path* p, int32_t exact) {
     std::vector<float> v;
     SkPath s = p->b.snapshot();
+    if (exact) v.push_back(s.getFillType() == SkPathFillType::kEvenOdd);
     SkPath::Iter it(s, false);
     while (auto rec = it.next()) {
         const SkPoint* q = rec->fPoints.data();
@@ -751,6 +759,7 @@ NK int64_t nk_path_dump(Path* p) {
             case SkPathVerb::kLine: v.push_back(1); put(q[1]); break;
             case SkPathVerb::kQuad: v.push_back(2); put(q[1]); put(q[2]); break;
             case SkPathVerb::kConic: {
+                if (exact) { v.push_back(5); put(q[1]); put(q[2]); v.push_back(rec->conicWeight()); break; }
                 SkPoint out[5];
                 int n = SkPath::ConvertConicToQuads(q[0], q[1], q[2], rec->conicWeight(), out, 1);
                 for (int i = 0; i < n; i++) { v.push_back(2); put(out[1 + 2 * i]); put(out[2 + 2 * i]); }
@@ -987,6 +996,7 @@ NK int64_t nk_face_position(Face* f) {
     for (int i = 0; i < n; i++) { uint32_t u; memcpy(&u, &c[i].value, 4); v.push_back(c[i].axis); v.push_back(u); }
     return give(v.data(), v.size() * 4);
 }
+NK Face* nk_face_numbered(uint32_t id) { return face_numbered(id); }
 NK uint32_t nk_face_id(Face* f) { return f->tf->uniqueID(); }
 NK int32_t nk_face_upem(Face* f) { return f->upem; }
 NK int32_t nk_face_glyph(Face* f, int32_t cp) { return f->tf->unicharToGlyph(cp); }

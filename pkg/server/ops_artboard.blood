@@ -1,0 +1,380 @@
+/// Artboard operations: listing, opening and making pages, looking into them, patching them and
+/// taking pictures.
+namespace server
+
+priv fn artboard_list(ctx: Ctx) -> str needs { std.sys.Fs } fails { ServerError } {
+    let board = board_of(ctx)?
+    let root = ctx.state.project_root(ctx.project)?
+    let discovered: Vec<watcher.DiscoveredArtboard> = []
+    if ctx.state.is_workspace_project(ctx.project) {
+        discovered = ctx.state.discovered_artboards()
+    } else if (try watcher.discover_artboards(root)) is .Ok(found) {
+        discovered = found.clone()
+    }
+    let seen: Set<str> = Set.new()
+    let listed: Vec<str> = []
+    for artboard in discovered {
+        let _ = seen.insert(artboard.path.clone())
+        let o = Obj.new()
+        o.text("path", artboard.path)
+        o.text("relPath", artboard.rel_path)
+        o.text("revision", artboard.revision)
+        if card_showing(board, artboard.path) is .Some(card) {
+            o.text("title", card.title ?? artboard.title)
+            o.raw("viewport", viewport_json(card.viewport ?? artboard.viewport))
+            o.put("order", card.order)
+            o.flag("onBoard", true)
+            o.flag("excluded", false)
+            o.text("cardId", card.id)
+            o.text_or_null("code", card.code)
+        } else {
+            o.text("title", artboard.title)
+            o.raw("viewport", viewport_json(artboard.viewport))
+            o.count("order", artboard.order.to_u64())
+            o.flag("onBoard", false)
+            o.flag("excluded", board.is_artboard_excluded(artboard.path))
+            o.raw("cardId", "null")
+            o.raw("code", "null")
+        }
+        listed.push(o.finish())
+    }
+    for card in board.cards {
+        if !(card.kind is .Artboard) { continue }
+        let .Some(path) = card.html_path else { continue }
+        if !seen.insert(path.clone()) { continue }
+        let o = about(card)
+        o.text("path", path)
+        o.text_or_null("title", card.title)
+        o.raw("viewport", viewport_json(card.viewport_or_default()))
+        o.put("order", card.order)
+        o.text_or_null("revision", card.revision)
+        o.flag("onBoard", true)
+        o.flag("excluded", false)
+        listed.push(o.finish())
+    }
+    let out = Obj.new()
+    out.text("root", root)
+    out.raw("artboards", json_array(listed))
+    out.finish()
+}
+
+/// The first artboard card showing the file `path`.
+priv fn card_showing(board: model.Board, path: str) -> Option<model.Card> {
+    for card in board.cards { if card.kind is .Artboard && card.html_path == .Some(path.clone()) { return .Some(card.clone()) } }
+    .None
+}
+
+priv struct OpenInput {
+    path: str
+    title: Option<str> = .None
+    viewport: Option<[u32; 2]> = .None
+    order: Option<u32> = .None
+    in_area: Option<str> = .None
+    after: Option<str> = .None
+    x: Option<f64> = .None
+    y: Option<f64> = .None
+}
+
+priv fn open_input(i: Input) -> OpenInput {
+    OpenInput {
+        path: i.text("path") ?? "",
+        title: i.text("title"),
+        viewport: i.viewport("viewport"),
+        order: Input.part<u32>(i, "order"),
+        in_area: i.text("in"),
+        after: i.text("after"),
+        x: i.real("x"),
+        y: i.real("y"),
+    }
+}
+
+/// The card showing a page, made when there is none yet, and whether there was.
+priv fn artboard_open(ctx: Ctx, input: OpenInput) -> Obj needs { OpServices } fails { ServerError } {
+    check_viewport(input.viewport)?
+    let file = html_file(ctx, input.path)?
+    let page = probe(ctx, file)?
+    let existing = false
+    let opened: Result<model.Card, model.ModelError> = try ctx.state.store.transact(ctx.project) { mut board =>
+        if card_showing(board, file) is .Some(found) {
+            existing = true
+            let update = model.CardUpdate.default()
+            update.id = found.id.clone()
+            update.title = input.title.clone()
+            update.viewport = input.viewport
+            update.order = input.order
+            update.revision = .Some(page.revision.clone())
+            board.update_card(update, ctx.agent)?
+        } else {
+            let add = model.CardAddInput.new(.Artboard)
+            add.html_path = .Some(file.clone())
+            add.title = .Some((input.title ?? page.title ?? file_stem(file)).clone())
+            add.viewport = .Some(input.viewport ?? page.viewport ?? [1920, 1080])
+            add.order = input.order
+            add.revision = .Some(page.revision.clone())
+            add.in_area = input.in_area.clone()
+            add.after = input.after.clone()
+            add.x = input.x
+            add.y = input.y
+            add.code = .Some(model.sheet_code(model.next_sheet_number(board), 0))
+            board.add_card(add, ctx.agent)?
+        }
+    }
+    let card = from_board(move opened)?
+    focus(ctx, card, .None)
+    let out = members(to_json(card))
+    out.flag("existing", existing)
+    out
+}
+
+priv fn escape_html(raw: str) -> str { raw.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+
+/// A page with its head filled in, around `body`.
+priv fn build_starter_html(title: str, viewport: [u32; 2], stylesheets: Vec<str>, body: str) -> str {
+    let out = "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n"
+    out.push("  <meta name=\"canvas-viewport\" content=\"${viewport[0]}x${viewport[1]}\">\n")
+    out.push("  <title>${escape_html(title)}</title>\n")
+    for href in stylesheets {
+        if !href.trim().is_empty() { out.push("  <link rel=\"stylesheet\" href=\"${escape_html(href.trim()).replace("\"", "&quot;")}\">\n") }
+    }
+    out.push("</head>\n<body>\n")
+    out.push(body)
+    if !body.is_empty() && !body.ends_with("\n") { out.push("\n") }
+    out.push("</body>\n</html>\n")
+    out
+}
+
+/// `html` with the text of its `<title>` replaced; as it was when it has none.
+priv fn replace_html_title(html: str, title: str) -> str {
+    let .Some(span) = title_span(html) else { return html.clone() }
+    "${html[..span.start]}${escape_html(title)}${html[span.end..]}"
+}
+
+priv fn title_span(html: str) -> Option<model.ByteSpan> {
+    let open = find_ascii_ci(html, 0, "<title")?
+    let next = open + 6
+    if next < html.len() {
+        let b = html.byte(next)
+        if !(b == '>' || b == '/' || b == ' ' || b == 9 || b == 10 || b == 13) { return .None }
+    }
+    let start = find_byte(html, '>', open)? + 1
+    .Some(model.ByteSpan.new(start, find_ascii_ci(html, start, "</title")?))
+}
+
+priv fn write_page(ctx: Ctx, target: str, html: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { ServerError } {
+    ctx.state.guard.mark_self_write(target, std.bytes.of_str(html))
+    match move (try src.write_atomic(target, html)) {
+        .Ok(revision) => revision
+        .Err(why) => fail ServerError.from_patch(why)
+    }
+}
+
+priv fn file_there(what: str, target: str) -> ServerError {
+    let details = Obj.new()
+    details.text("path", target)
+    ServerError.conflict(what, details)
+}
+
+priv fn artboard_create(ctx: Ctx, input: Input) -> str needs { OpServices } fails { ServerError } {
+    let viewport = input.viewport("viewport")
+    check_viewport(viewport)?
+    let root = root_of(ctx)?
+    let target: str = if input.text("path") is .Some(raw) { resolve_new_html_path(root, raw)? } else { next_auto_artboard_path(root.real) }
+    let existed = exists(target)
+    if existed {
+        if is_folder(target) { fail ServerError.bad_request("$target is a directory") }
+        if input.flag("overwrite") != .Some(true) {
+            fail file_there("Artboard file already exists at $target: pass overwrite:true to replace it", target)
+        }
+    }
+    make_folder(parent_path(target) ?? "")?
+    let title = input.text("title")
+    let given = input.text("html")
+    let size = viewport ?? [1920, 1080]
+    let content = given ?? build_starter_html(filled(title) ?? file_stem(target), size, input.texts("stylesheets") ?? [], input.text("body") ?? "")
+    let revision = write_page(ctx, target, content)?
+    if existed {
+        ctx.state.worker.invalidate(target)
+        ctx.state.artboard_written(target, revision)
+    }
+    let shown: Option<[u32; 2]> = if given.is_some() { viewport } else { .Some(size) }
+    let out = artboard_open(ctx, OpenInput { path: target.clone(), title, viewport: shown, in_area: input.text("in"), after: input.text("after") })?
+    out.text("path", target)
+    if relative_to(target, root) is .Some(rel) { out.text("relPath", rel) }
+    out.finish()
+}
+
+priv fn artboard_duplicate(ctx: Ctx, input: Input) -> str needs { OpServices } fails { ServerError } {
+    let source = artboard(ctx, input.text("cardId") ?? "")?
+    let from: str = source.page.path.clone()
+    let bytes = std.sys.Fs.read_os(std.path.OsPath.from_str(from)) catch {
+        e => {
+            if e.kind is .NotFound { fail ServerError.not_found("No artboard file at $from") }
+            fail ServerError.internal("Cannot read $from: ${io_text(e)}")
+        }
+    }
+    let .Some(html) = text_of(move bytes) else { fail ServerError.bad_request("$from is not UTF-8") }
+    let title = input.text("title")
+    if filled(title) is .Some(name) { html = replace_html_title(html, name) }
+    let root = root_of(ctx)?
+    let target = ""
+    if input.text("path") is .Some(raw) {
+        target = resolve_new_html_path(root, raw)?
+    } else {
+        let folder = parent_path(resolved_or_same(from)) ?? ""
+        if !is_below(folder, root.real) { folder = root.real.clone() }
+        target = next_copy_artboard_path(folder, file_stem(from), if extension(from) == "htm" { "htm" } else { "html" })
+    }
+    if exists(target) { fail file_there("Artboard file already exists at $target", target) }
+    make_folder(parent_path(target) ?? "")?
+    let _ = write_page(ctx, target, html)?
+    let out = artboard_open(ctx, OpenInput {
+        path: target.clone(),
+        title,
+        viewport: .Some(source.page.viewport),
+        in_area: input.text("in"),
+        after: .Some(input.text("after") ?? source.card.id),
+    })?
+    out.text("path", target)
+    out.text("sourceCardId", source.card.id)
+    if relative_to(target, root) is .Some(rel) { out.text("relPath", rel) }
+    out.finish()
+}
+
+priv fn artboard_tree(ctx: Ctx, input: Input, live: () -> bool) -> str needs { std.sys.Fs, std.sys.Clock } fails { ServerError } {
+    let source = artboard(ctx, input.text("cardId") ?? "")?
+    let tree = ctx.state.worker.tree(source.page, input.whole("maxDepth"), live)?
+    focus(ctx, source.card, .None)
+    let out = about(source.card)
+    out.merge(tree.obj())
+    out.finish()
+}
+
+priv const STYLES_LEFT_OUT: str = "Computed styles are left out of a whole-artboard answer: pass a selector, or styles: true."
+
+priv fn artboard_inspect(ctx: Ctx, input: Input, live: () -> bool) -> str needs { std.sys.Fs, std.sys.Clock } fails { ServerError } {
+    let at = point_of(input)?
+    let source = artboard(ctx, input.text("cardId") ?? "")?
+    let selector = input.text("selector")
+    let found = ctx.state.worker.inspect(source.page, selector, at, input.whole("limit"), live)?
+    let narrowed = at.is_some() || filled(selector).is_some()
+    let on: Option<str> = selector.clone()
+    if on.is_none() && found.hit is .Some(hit) { on = .Some(hit.selector.clone()) }
+    focus(ctx, source.card, on)
+    // They are more than half of an element, so a whole artboard comes without unless asked.
+    let styles = input.flag("styles") ?? narrowed
+    let out = about(source.card)
+    out.merge(found.obj(styles))
+    if !styles { out.text("hint", if found.hint is .Some(cut) { "$cut $STYLES_LEFT_OUT" } else { STYLES_LEFT_OUT }) }
+    out.finish()
+}
+
+/// `style` with what only `styles` names added, by name.
+priv fn styles_of(input: Input) -> Option<Map<str, Option<str>>> {
+    let first = input.style_map("style")
+    let second = input.style_map("styles")
+    let .Some(some) = first else { return second }
+    let .Some(more) = second else { return first }
+    let names: Vec<str> = some.keys()
+    for name in more.keys() { if !some.contains(name) { names.push(name.clone()) } }
+    names.sort()
+    let out: Map<str, Option<str>> = Map.new()
+    for name in names {
+        let value: Option<str> = if some.contains(name) { some.lookup(name) ?? .None } else { more.lookup(name) ?? .None }
+        let _ = out.insert(name.clone(), value)
+    }
+    .Some(out)
+}
+
+priv fn artboard_patch(ctx: Ctx, input: Input, live: () -> bool) -> str needs { OpServices } fails { ServerError } {
+    let selector = filled(input.text("selector"))
+    let span = Input.part<model.ByteSpan>(input, "byteSpan")
+    if selector.is_none() && span.is_none() { fail ServerError.bad_request("selector is required") }
+    let styles = styles_of(input)
+    if styles is .Some(map) { if map.is_empty() { styles = .None } }
+    let patch = src.StylePatch {
+        selector: selector.clone(),
+        byte_span: span,
+        text: input.text("text"),
+        styles,
+        nudge: Input.part<Vec<f64>>(input, "nudge"),
+        resize: Input.part<Vec<Option<f64>>>(input, "resize"),
+        visible: input.flag("visible"),
+        delete: if input.flag("delete") == .Some(true) { .Some(true) } else { .None },
+    }
+    if patch.text.is_none() && patch.styles.is_none() && patch.nudge.is_none() && patch.resize.is_none() && patch.visible.is_none() && patch.delete.is_none() {
+        fail ServerError.bad_request("Nothing to change: pass text, style, nudge, resize, visible or delete")
+    }
+    let source = artboard(ctx, input.text("cardId") ?? "")?
+    let warning = claim_warning(ctx, source.card)
+    let done = ctx.state.worker.patch(source.page, move patch, input.text("revision"), live)?
+    if done.changed {
+        ctx.state.artboard_written(done.file, done.revision)
+        if done.file != source.page.path { ctx.state.artboard_written(source.page.path, done.revision) }
+    }
+    focus(ctx, source.card, selector)
+    let out = about(source.card)
+    out.put_some("warning", warning)
+    out.merge(done.obj())
+    out.finish()
+}
+
+priv fn artboard_shot(ctx: Ctx, input: Input, live: () -> bool) -> str needs { std.sys.Fs, std.sys.Clock } fails { ServerError } {
+    let source = artboard(ctx, input.text("cardId") ?? "")?
+    let selector = input.text("selector")
+    let shot = ctx.state.worker.shot(source.page, selector, (input.real("scale") ?? 1.0).to_f32(), live)?
+    focus(ctx, source.card, selector)
+    let out = about(source.card)
+    out.merge(shot.obj())
+    out.finish()
+}
+
+// ----- PDF ------------------------------------------------------------------------------
+
+priv fn parse_pdf_compression(said: Option<str>) -> pdf.PdfCompression fails { ServerError } {
+    let .Some(raw) = filled(said) else { return .Original }
+    match pdf.PdfCompression.parse(raw) {
+        .Ok(mode) => mode
+        .Err(why) => fail ServerError.bad_request(why)
+    }
+}
+
+/// The pages of a PDF and the cards they are.
+priv struct Deck { pages: Vec<Page>, ids: Vec<str> }
+
+/// The cards named, or every artboard in deck order.
+priv fn deck_of(board: model.Board, named: Vec<str>) -> Deck fails { ServerError } {
+    let cards: Vec<model.Card> = []
+    if named.is_empty() {
+        for card in board.cards { if card.kind is .Artboard && card.html_path.is_some() { cards.push(card.clone()) } }
+        cards.sort_by { a, b =>
+            let (x, y) = (a.order ?? std.u32.MAX, b.order ?? std.u32.MAX)
+            if x != y { return x.cmp(y) }
+            if a.y != b.y { return total_cmp(a.y, b.y) }
+            total_cmp(a.x, b.x)
+        }
+    }
+    for id in named { cards.push(card_named(board, id)?) }
+    if cards.is_empty() { fail ServerError.bad_request("There are no artboards to export") }
+    let deck = Deck { pages: [], ids: [] }
+    for card in cards {
+        let source = source_of(card)?
+        deck.pages.push(source.page)
+        deck.ids.push(source.card.id)
+    }
+    deck
+}
+
+priv fn export_pdf(ctx: Ctx, input: Input, live: () -> bool) -> str needs { std.sys.Fs } fails { ServerError } {
+    let compression = parse_pdf_compression(input.text("compression"))?
+    let deck = deck_of(board_of(ctx)?, input.texts("cardIds") ?? [])?
+    let path: str = join_path(join_path(project_dir(ctx.state.store, ctx.project)?, "export"), "${ctx.project}.pdf")
+    if filled(input.text("out")) is .Some(raw) {
+        path = if raw.starts_with("/") { raw.clone() } else { join_path(ctx.state.project_root(ctx.project)?, raw) }
+    }
+    if extension(path) != "pdf" { fail ServerError.bad_request("out must be a .pdf file, not $path") }
+    make_folder(parent_path(path) ?? "")?
+    let written = ctx.state.worker.export_pdf(deck.pages, path, compression, live)?
+    let out = written.obj()
+    out.raw("cardIds", texts_json(deck.ids))
+    out.finish()
+}

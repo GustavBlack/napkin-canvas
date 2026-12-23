@@ -1,0 +1,1002 @@
+/// The artboards of the open board, and edits to their source.
+///
+/// `ArtboardManager` owns the live document, the picture and the thumbnail of every artboard, the
+/// images of image cards, and the inline text editor of Artboard Edit mode.
+///
+/// Every source edit goes through the byte-span mutators of `src`, so only the bytes the edit owns
+/// change on disk. Each write first keeps the file's previous text for undo, marks the watcher's
+/// guard so the change is not reported back, replaces the file in one step, and then reloads every
+/// document backed by it.
+namespace app
+
+/// Undo steps kept per source file.
+pub const HTML_HISTORY_CAPACITY: u64 = 200
+/// Documents kept in memory at once. An evicted artboard keeps its picture, thumbnail and undo
+/// history, and loads again when it is inspected or edited.
+pub const MAX_LIVE_DOCS: u64 = 24
+/// Pictures are in CSS px and stay crisp at every zoom, so documents are laid out at 1.
+priv const DOC_SCALE: f32 = 1.0
+/// How long a write of ours is recognised when it is reported back as a reload.
+priv const SELF_WRITE_ECHO_NS: u64 = 10000000000
+
+/// A run of patches that undoes as one step.
+priv struct UndoGroup {
+    path: str
+    before: str
+    pushed: bool = false
+}
+
+/// Why a card has no document or image, kept so that a broken file is not read again on every sync.
+priv struct LoadFailure {
+    card: str
+    path: str
+    revision: Option<str>
+    error: str
+}
+
+/// What is known of an artboard whether or not its document is in memory.
+priv struct Artboard {
+    id: str
+    path: str
+    viewport: [u32; 2]
+    revision: str
+    loaded_assets: Vec<str>
+    title: Option<str>
+    last_used: u64
+}
+
+priv struct LiveDoc {
+    id: str
+    page: doc.ArtboardDoc
+}
+
+priv struct SourceHistory {
+    path: str
+    steps: model.History<str>
+}
+
+priv struct SelfWrite {
+    path: str
+    revision: str
+    at_ns: u64
+}
+
+/// Owns a reference to each image it hands out in `pictures`, `thumbnails` and `card_images`: the
+/// cache may let go of its own at any time.
+pub struct ArtboardManager {
+    pub pictures: Map<str, sk.Picture> = Map.new()
+    pub thumbnails: Map<str, sk.Image> = Map.new()
+    pub card_images: Map<str, sk.Image> = Map.new()
+    pub inline_editor: Option<src.InlineTextEditor> = .None
+    /// Whether the preview lags behind the inline editor's text.
+    pub preview_dirty: bool = false
+    pub guard: watcher.SelfWriteGuard
+    priv docs: Vec<LiveDoc> = []
+    priv artboards: Vec<Artboard> = []
+    priv clock: u64 = 0
+    priv max_live_docs: u64 = MAX_LIVE_DOCS
+    priv pinned_card: Option<str> = .None
+    priv cache: render.ArtboardCache
+    priv image_paths: Map<str, str> = Map.new()
+    priv failures: Vec<LoadFailure> = []
+    priv history: Vec<SourceHistory> = []
+    /// The source the open inline editor's byte spans index.
+    priv edit_base: Option<str> = .None
+    priv undo_group: Option<UndoGroup> = .None
+    priv self_writes: Vec<SelfWrite> = []
+    priv workspace_dir: str = ""
+    /// What `~/` stands for.
+    priv home: str
+}
+
+/// `guard` is marked before every write.
+pub fn ArtboardManager.new(move guard: watcher.SelfWriteGuard, home: str) -> ArtboardManager {
+    ArtboardManager { guard, home: home.clone(), cache: render.ArtboardCache.new() }
+}
+
+pub fn ArtboardManager.free(move m: ArtboardManager) needs { sk.Lib } {
+    let ArtboardManager { pictures, thumbnails, card_images, docs, cache, guard, .. } = move m
+    for p in pictures.values() { p.free() }
+    for i in thumbnails.values() { i.free() }
+    for i in card_images.values() { i.free() }
+    for live in move docs {
+        let LiveDoc { page, .. } = move live
+        page.free()
+    }
+    cache.free()
+    guard.release()
+}
+
+/// Sets how many documents stay in memory (at least 1).
+pub fn ArtboardManager.set_max_live_docs(mut m: ArtboardManager, max: u64) needs { sk.Lib } {
+    m.max_live_docs = std.num.max(max, 1)
+    m.evict_idle_docs("")
+}
+
+/// Keeps this artboard's document in memory whatever else is loaded.
+pub fn ArtboardManager.set_pinned_artboard(mut m: ArtboardManager, card_id: Option<str>) needs { sk.Lib } {
+    m.pinned_card = card_id.clone()
+    m.evict_idle_docs("")
+}
+
+fn ArtboardManager.live_at(m: ArtboardManager, card_id: str) -> Option<u64> {
+    for i in 0..m.docs.len() {
+        if m.docs[i].id == card_id { return .Some(i) }
+    }
+    .None
+}
+
+fn ArtboardManager.known_at(m: ArtboardManager, card_id: str) -> Option<u64> {
+    for i in 0..m.artboards.len() {
+        if m.artboards[i].id == card_id { return .Some(i) }
+    }
+    .None
+}
+
+fn ArtboardManager.failure_of(m: ArtboardManager, card_id: str) -> Option<view LoadFailure> from { m } {
+    for i in 0..m.failures.len() {
+        if m.failures[i].card == card_id { return m.failures.get_view(i) }
+    }
+    .None
+}
+
+fn ArtboardManager.forget_failure(mut m: ArtboardManager, card_id: str) { m.failures.retain { f => f.card != card_id } }
+
+fn ArtboardManager.note_failure(mut m: ArtboardManager, card: str, path: str, revision: Option<str>, error: str) needs { std.sys.Stdio } {
+    warn("$path does not load: $error")
+    m.forget_failure(card)
+    m.failures.push(LoadFailure { card: card.clone(), path: path.clone(), revision: revision.clone(), error: error.clone() })
+}
+
+/// Whether the inline editor is open on this card.
+pub fn ArtboardManager.is_editing(m: ArtboardManager, card_id: str) -> bool {
+    m.inline_editor is .Some(e) && e.artboard_id == card_id
+}
+
+/// Has the card's document in memory, reading its file again if it was evicted.
+pub fn ArtboardManager.ensure_doc(mut m: ArtboardManager, card_id: str) -> bool needs { sk.Lib, std.sys.Fs, std.sys.Stdio } {
+    let .Some(at) = m.known_at(card_id) else { return false }
+    if m.live_at(card_id) is .Some(_) {
+        m.clock += 1
+        m.artboards[at].last_used = m.clock
+        return true
+    }
+    let path = m.artboards[at].path.clone()
+    let revision = m.artboards[at].revision.clone()
+    let viewport = m.artboards[at].viewport
+    if !m.load(card_id, path, viewport, .Some(revision.clone())) { return false }
+    if m.artboards[at].revision != revision || !m.pictures.contains(card_id) { let _ = m.compile(card_id) }
+    m.evict_idle_docs(card_id)
+    true
+}
+
+/// Reads the document of a card from `path` in place of the one it has.
+fn ArtboardManager.load(mut m: ArtboardManager, card_id: str, path: str, viewport: [u32; 2], revision: Option<str>) -> bool
+    needs { sk.Lib, std.sys.Fs, std.sys.Stdio }
+{
+    let page = doc.ArtboardDoc.from_file(mut m.cache.engine, path, viewport, DOC_SCALE) catch {
+        e => {
+            m.note_failure(card_id, path, revision, "$e")
+            return false
+        }
+    }
+    m.forget_failure(card_id)
+    m.drop_doc(card_id)
+    m.docs.push(LiveDoc { id: card_id.clone(), page })
+    m.note_doc(card_id)
+    true
+}
+
+fn ArtboardManager.drop_doc(mut m: ArtboardManager, card_id: str) needs { sk.Lib } {
+    if m.live_at(card_id) is .Some(i) && m.docs.try_remove(i) is .Some(live) {
+        let LiveDoc { page, .. } = move live
+        page.free()
+    }
+}
+
+/// Copies what outlives the document out of it.
+fn ArtboardManager.note_doc(mut m: ArtboardManager, card_id: str) {
+    let .Some(i) = m.live_at(card_id) else { return }
+    m.clock += 1
+    let fresh = Artboard {
+        id: card_id.clone(),
+        path: m.docs[i].page.path.clone() ?? "",
+        viewport: m.docs[i].page.viewport,
+        revision: m.docs[i].page.revision.clone(),
+        loaded_assets: m.docs[i].page.loaded_assets.clone(),
+        title: m.docs[i].page.title(),
+        last_used: m.clock,
+    }
+    if m.known_at(card_id) is .Some(at) { m.artboards[at] = move fresh } else { m.artboards.push(move fresh) }
+}
+
+/// Drops the documents used longest ago past the limit: never `keep`, the pinned one or the one
+/// being edited.
+fn ArtboardManager.evict_idle_docs(mut m: ArtboardManager, keep: str) needs { sk.Lib } {
+    while m.docs.len() > m.max_live_docs {
+        let victim: Option<u64> = .None
+        let oldest = std.u64.MAX
+        for i in 0..m.docs.len() {
+            let id = m.docs[i].id.clone()
+            if id == keep || m.is_editing(id) || (m.pinned_card is .Some(pinned) && pinned == id) { continue }
+            let used: u64 = if m.known_at(id) is .Some(at) { m.artboards[at].last_used } else { 0 }
+            if used < oldest {
+                oldest = used
+                victim = .Some(i)
+            }
+        }
+        let .Some(i) = victim else { return }
+        let id = m.docs[i].id.clone()
+        m.drop_doc(id)
+    }
+}
+
+// Questions
+
+/// The card's document, if it is in memory.
+pub fn ArtboardManager.page(m: ArtboardManager, card_id: str) -> Option<view doc.ArtboardDoc> from { m } {
+    for i in 0..m.docs.len() {
+        if m.docs[i].id == card_id { return .Some(m.docs[i].page) }
+    }
+    .None
+}
+
+pub fn ArtboardManager.doc_count(m: ArtboardManager) -> u64 { m.docs.len() }
+
+/// Canonical source file of a card's artboard.
+pub fn ArtboardManager.doc_path(m: ArtboardManager, card_id: str) -> Option<str> {
+    match m.known_at(card_id) {
+        .Some(i) => .Some(m.artboards[i].path.clone())
+        .None => .None
+    }
+}
+
+/// Revision of a card's artboard as last read.
+pub fn ArtboardManager.revision(m: ArtboardManager, card_id: str) -> Option<str> {
+    match m.known_at(card_id) {
+        .Some(i) => .Some(m.artboards[i].revision.clone())
+        .None => .None
+    }
+}
+
+/// Why a card's artboard or image could not be loaded, if it could not.
+pub fn ArtboardManager.load_error(m: ArtboardManager, card_id: str) -> Option<str> {
+    match m.failure_of(card_id) {
+        .Some(f) => .Some(f.error.clone())
+        .None => .None
+    }
+}
+
+fn ArtboardManager.history_at(m: ArtboardManager, path: str) -> Option<u64> {
+    for i in 0..m.history.len() {
+        if m.history[i].path == path { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether the card's source has an undo step.
+pub fn ArtboardManager.can_undo(m: ArtboardManager, card_id: str) -> bool {
+    m.doc_path(card_id) is .Some(path) && m.history_at(path) is .Some(i) && m.history[i].steps.can_undo()
+}
+
+/// Whether the card's source has a redo step.
+pub fn ArtboardManager.can_redo(m: ArtboardManager, card_id: str) -> bool {
+    m.doc_path(card_id) is .Some(path) && m.history_at(path) is .Some(i) && m.history[i].steps.can_redo()
+}
+
+// Loading
+
+/// Loads every artboard and image card that is new, or whose file, viewport or revision changed,
+/// and drops what belongs to cards that left the board. Returns how many were loaded.
+pub fn ArtboardManager.sync_board_cards(mut m: ArtboardManager, board: model.Board, workspace_dir: str) -> u64
+    needs { sk.Lib, std.sys.Fs, std.sys.Stdio }
+{
+    m.workspace_dir = workspace_dir.clone()
+    let live: Set<str> = Set.new()
+    let loaded: u64 = 0
+    for i in 0..board.cards.len() {
+        if board.cards[i].kind is .Artboard | .Image { let _ = live.insert(board.cards[i].id.clone()) }
+        if m.sync_card(board.cards[i]) { loaded += 1 }
+    }
+    let gone: Vec<str> = []
+    for i in 0..m.artboards.len() {
+        if !live.contains(m.artboards[i].id) { gone.push(m.artboards[i].id.clone()) }
+    }
+    for id in m.image_paths.keys() { if !live.contains(id) { gone.push(id.clone()) } }
+    for i in 0..m.failures.len() {
+        if !live.contains(m.failures[i].card) { gone.push(m.failures[i].card.clone()) }
+    }
+    for id in gone { m.forget_card(id) }
+    loaded
+}
+
+fn ArtboardManager.sync_card(mut m: ArtboardManager, card: model.Card) -> bool
+    needs { sk.Lib, std.sys.Fs, std.sys.Stdio }
+{
+    match card.kind {
+        .Artboard => m.sync_artboard(card)
+        .Image => m.sync_image(card)
+        _ => false
+    }
+}
+
+/// Reloads whatever depends on `path` after it changed on disk: artboards it is the source or an
+/// asset of, image cards showing it, and cards that failed to load it. Our own writes reported back
+/// are skipped. Returns how many cards were refreshed.
+pub fn ArtboardManager.reload_path(mut m: ArtboardManager, path: str, board: model.Board) -> u64
+    needs { sk.Lib, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+{
+    let target = canonical(path)
+    let refreshed: u64 = 0
+    let ids: Vec<str> = []
+    // Documents in memory first, so loading an evicted one does not evict one still to come.
+    for resident in [true, false] {
+        for i in 0..m.artboards.len() {
+            let id = m.artboards[i].id.clone()
+            if m.live_at(id).is_some() != resident || m.is_editing(id) { continue }
+            if m.artboards[i].path == target || m.artboards[i].loaded_assets.contains(target) { ids.push(id) }
+        }
+    }
+    for id in ids {
+        if m.reload_artboard(id, target) && m.compile(id) { refreshed += 1 }
+        m.evict_idle_docs("")
+    }
+
+    let shown: Vec<str> = []
+    for (id, at) in m.image_paths.entries() { if at == target { shown.push(id.clone()) } }
+    for id in shown {
+        let image = m.cache.load_image_cached(target) catch {
+            e => {
+                warn("$target does not load: $e")
+                continue
+            }
+        }
+        m.set_card_image(id, image)
+        refreshed += 1
+    }
+
+    if m.workspace_dir.is_empty() { return refreshed }
+    for i in 0..board.cards.len() {
+        if !(m.failure_of(board.cards[i].id) is .Some(f) && f.path == target) { continue }
+        m.forget_failure(board.cards[i].id)
+        if m.sync_card(board.cards[i]) { refreshed += 1 }
+    }
+    refreshed
+}
+
+/// Brings one artboard up to date after `target` changed; false when there was nothing to do.
+fn ArtboardManager.reload_artboard(mut m: ArtboardManager, id: str, target: str) -> bool
+    needs { sk.Lib, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+{
+    let .Some(at) = m.known_at(id) else { return false }
+    let is_source = m.artboards[at].path == target
+    let .Some(i) = m.live_at(id) else {
+        let revision = m.artboards[at].revision.clone()
+        if is_source && m.wrote(target, revision) {
+            let now = read_source(target) catch { _ => "" }
+            if doc.content_revision(now) == revision { return false }
+        }
+        let viewport = m.artboards[at].viewport
+        let path = m.artboards[at].path.clone()
+        return m.load(id, path, viewport, .Some(revision))
+    }
+    if is_source {
+        let changed = m.docs[i].page.reload_from_disk(mut m.cache.engine) catch {
+            e => {
+                warn("$target does not load: $e")
+                return false
+            }
+        }
+        if !changed {
+            if m.wrote(target, m.docs[i].page.revision) { return false }
+            // The source is the same: something it links to changed.
+            m.docs[i].page.reload_assets(mut m.cache.engine)
+        }
+    } else {
+        m.docs[i].page.reload_assets(mut m.cache.engine)
+    }
+    m.note_doc(id)
+    true
+}
+
+/// Whether we wrote `revision` to `path` a moment ago.
+fn ArtboardManager.wrote(m: ArtboardManager, path: str, revision: str) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    for w in m.self_writes {
+        if w.path == path && w.revision == revision && now - w.at_ns < SELF_WRITE_ECHO_NS { return true }
+    }
+    false
+}
+
+fn ArtboardManager.sync_artboard(mut m: ArtboardManager, card: model.Card) -> bool
+    needs { sk.Lib, std.sys.Fs, std.sys.Stdio }
+{
+    let .Some(path) = resolve_source_path(card.html_path ?? "", m.workspace_dir, m.home) else {
+        m.forget_card(card.id)
+        return false
+    }
+    let viewport = card.viewport_or_default()
+    if m.known_at(card.id) is .Some(at) && m.artboards[at].path == path {
+        let resized = m.artboards[at].viewport != viewport
+        let revised = !m.is_editing(card.id) && card.revision is .Some(r) && r != m.artboards[at].revision
+        let unpainted = !m.pictures.contains(card.id)
+        if !resized && !revised && !unpainted { return false }
+
+        let dirty = unpainted
+        if m.live_at(card.id) is .Some(i) {
+            if m.docs[i].page.viewport != viewport {
+                m.docs[i].page.set_viewport(mut m.cache.engine, viewport, DOC_SCALE)
+                dirty = true
+            }
+            if revised {
+                let changed = m.docs[i].page.reload_from_disk(mut m.cache.engine) catch {
+                    e => {
+                        warn("$path does not load: $e")
+                        false
+                    }
+                }
+                if changed { dirty = true }
+            }
+            if !dirty { return false }
+            m.note_doc(card.id)
+            return m.compile(card.id)
+        }
+        let before = m.artboards[at].revision.clone()
+        if !m.load(card.id, path, viewport, card.revision) { return false }
+        let compiled = (dirty || resized || m.artboards[at].revision != before) && m.compile(card.id)
+        m.evict_idle_docs("")
+        return compiled
+    }
+    if m.failure_of(card.id) is .Some(f) && f.path == path && f.revision == card.revision { return false }
+    if !m.load(card.id, path, viewport, card.revision) {
+        m.drop_artboard(card.id)
+        return false
+    }
+    let compiled = m.compile(card.id)
+    m.evict_idle_docs("")
+    compiled
+}
+
+fn ArtboardManager.sync_image(mut m: ArtboardManager, card: model.Card) -> bool
+    needs { sk.Lib, std.sys.Fs, std.sys.Stdio }
+{
+    let .Some(path) = resolve_source_path(card.image ?? "", m.workspace_dir, m.home) else {
+        m.drop_card_image(card.id)
+        let _ = m.image_paths.remove(card.id)
+        return false
+    }
+    if m.card_images.contains(card.id) && m.image_paths.get_view(card.id) is .Some(at) && at == path { return false }
+    if m.failure_of(card.id) is .Some(f) && f.path == path { return false }
+    m.image_paths.insert(card.id.clone(), path.clone())
+    let image = m.cache.load_image_cached(path) catch {
+        e => {
+            m.drop_card_image(card.id)
+            m.note_failure(card.id, path, .None, "$e")
+            return false
+        }
+    }
+    m.forget_failure(card.id)
+    m.set_card_image(card.id, image)
+    true
+}
+
+fn ArtboardManager.set_card_image(mut m: ArtboardManager, id: str, image: sk.Image) needs { sk.Lib } {
+    image.retain()
+    m.drop_card_image(id)
+    m.card_images.insert(id.clone(), image)
+}
+
+fn ArtboardManager.drop_card_image(mut m: ArtboardManager, id: str) needs { sk.Lib } {
+    if m.card_images.remove(id) is .Some(old) { old.free() }
+}
+
+fn ArtboardManager.drop_thumbnail(mut m: ArtboardManager, id: str) needs { sk.Lib } {
+    if m.thumbnails.remove(id) is .Some(old) { old.free() }
+}
+
+/// Records the card's picture again. The cache forgets the old one first, since an asset may have
+/// changed under the same source revision.
+fn ArtboardManager.record(mut m: ArtboardManager, card_id: str) -> bool needs { sk.Lib, std.sys.Stdio } {
+    let .Some(i) = m.live_at(card_id) else { return false }
+    m.cache.invalidate(card_id)
+    let recorded = try { m.cache.get_or_render(card_id, m.docs[i].page)? }
+    if m.pictures.remove(card_id) is .Some(old) { old.free() }
+    match recorded {
+        .Ok(picture) => {
+            picture.retain()
+            m.pictures.insert(card_id.clone(), picture)
+            true
+        }
+        .Err(why) => {
+            warn("artboard $card_id does not paint: $why")
+            m.drop_thumbnail(card_id)
+            false
+        }
+    }
+}
+
+/// Makes the card's picture and thumbnail from its document.
+fn ArtboardManager.compile(mut m: ArtboardManager, card_id: str) -> bool needs { sk.Lib, std.sys.Stdio } {
+    if !m.record(card_id) { return false }
+    let .Some(i) = m.live_at(card_id) else { return false }
+    m.drop_thumbnail(card_id)
+    match try { m.cache.get_or_raster(card_id, m.docs[i].page, render.THUMBNAIL_SCALE)? } {
+        .Ok(image) => {
+            image.retain()
+            m.thumbnails.insert(card_id.clone(), image)
+        }
+        .Err(why) => warn("artboard $card_id has no thumbnail: $why")
+    }
+    true
+}
+
+fn ArtboardManager.drop_artboard(mut m: ArtboardManager, card_id: str) needs { sk.Lib } {
+    m.drop_doc(card_id)
+    m.artboards.retain { a => a.id != card_id }
+    if m.pictures.remove(card_id) is .Some(old) { old.free() }
+    m.drop_thumbnail(card_id)
+    m.cache.invalidate(card_id)
+}
+
+/// Forgets which files did not load, so the next sync tries them again. Returns whether there were any.
+pub fn ArtboardManager.forget_failures(mut m: ArtboardManager) -> bool {
+    let any = !m.failures.is_empty()
+    m.failures.clear()
+    any
+}
+
+fn ArtboardManager.forget_card(mut m: ArtboardManager, card_id: str) needs { sk.Lib } {
+    m.drop_artboard(card_id)
+    m.drop_card_image(card_id)
+    let _ = m.image_paths.remove(card_id)
+    m.forget_failure(card_id)
+    if m.pinned_card is .Some(pinned) && pinned == card_id { m.pinned_card = .None }
+    if m.is_editing(card_id) {
+        m.inline_editor = .None
+        m.edit_base = .None
+        m.preview_dirty = false
+    }
+}
+
+// Inspection
+
+/// The innermost element at `at` (CSS px) of a card's artboard.
+pub fn ArtboardManager.hit_test(mut m: ArtboardManager, card_id: str, at: model.Point) -> Option<model.ElementHit>
+    needs { sk.Lib, std.sys.Fs, std.sys.Stdio }
+{
+    if !m.ensure_doc(card_id) { return .None }
+    let .Some(i) = m.live_at(card_id) else { return .None }
+    m.docs[i].page.sync_source_map()
+    doc.hit_test(m.docs[i].page, at.x, at.y)
+}
+
+/// The element matching `selector` in a card's artboard.
+pub fn ArtboardManager.find_element(mut m: ArtboardManager, card_id: str, selector: str) -> Option<model.ElementHit>
+    needs { sk.Lib, std.sys.Fs, std.sys.Stdio }
+{
+    if !m.ensure_doc(card_id) { return .None }
+    let .Some(i) = m.live_at(card_id) else { return .None }
+    m.docs[i].page.sync_source_map()
+    doc.find_element_by_selector(m.docs[i].page, selector)
+}
+
+// Inline text editing
+
+/// Opens the inline editor on the text of `element`. The document is brought up to date with its
+/// file first, so the editor's byte spans index the source as it is on disk. Returns false when the
+/// element has no editable text.
+pub fn ArtboardManager.begin_inline_edit(mut m: ArtboardManager, card_id: str, element: model.ElementHit) -> bool
+    needs { sk.Lib, std.sys.Fs, std.sys.Stdio }
+{
+    m.cancel_inline_edit()
+    if !m.ensure_doc(card_id) { return false }
+    let .Some(i) = m.live_at(card_id) else { return false }
+    let changed = m.docs[i].page.reload_from_disk(mut m.cache.engine) catch {
+        e => {
+            warn("cannot edit the text of $card_id: $e")
+            return false
+        }
+    }
+    let editor = editor_of(m.docs[i].page, card_id, element)
+    let base = m.docs[i].page.html.clone()
+    if changed {
+        m.note_doc(card_id)
+        let _ = m.compile(card_id)
+    }
+    let .Some(open) = move editor else { return false }
+    m.edit_base = .Some(base)
+    m.inline_editor = .Some(move open)
+    m.preview_dirty = false
+    true
+}
+
+priv fn editor_of(page: doc.ArtboardDoc, card_id: str, element: model.ElementHit) -> Option<src.InlineTextEditor> {
+    let source = page.source_map.find_by_selector(element.selector)
+    if !(source is .Some(s) && s.tag == element.tag) { source = page.source_map.find_by_byte_span(element.byte_span) }
+    let .Some(found) = source else { return .None }
+    let .Some(editor) = src.InlineTextEditor.from_element(card_id, page.path ?? "", found, element.rect) else { return .None }
+    // A reload gives the nodes new ids.
+    let node = match doc.find_element_by_selector(page, element.selector) {
+        .Some(now) => now.node_id
+        .None => element.node_id
+    }
+    editor.face = page.text_face(node).key()
+    .Some(move editor)
+}
+
+/// Runs `edit` on the open inline editor; false when none is open. The preview follows with the
+/// next `refresh_inline_preview`.
+pub fn ArtboardManager.edit_inline(mut m: ArtboardManager, mut ui: render.Ui, edit: |mut src.InlineTextEditor| -> ()) -> bool {
+    let .Some(editor) = m.inline_editor.take() else { return false }
+    let before = editor.display_text()
+    edit(mut editor)
+    render.reset_caret_blink(mut ui)
+    if editor.display_text() != before { m.preview_dirty = true }
+    m.inline_editor = .Some(move editor)
+    true
+}
+
+/// Lays the edited artboard out again with the text as typed so far, so what surrounds it reflows.
+/// The file is not touched. Returns whether the picture changed.
+pub fn ArtboardManager.refresh_inline_preview(mut m: ArtboardManager) -> bool needs { sk.Lib, std.sys.Fs, std.sys.Stdio } {
+    if !m.preview_dirty { return false }
+    m.preview_dirty = false
+    let .Some(editor) = m.inline_editor else { return false }
+    let .Some(base) = m.edit_base else { return false }
+    let html = editor.preview_html(base) catch { _ => return false }
+    let (card_id, selector, text) = (editor.artboard_id.clone(), editor.selector.clone(), editor.display_text())
+    let .Some(i) = m.live_at(card_id) else { return false }
+    if m.docs[i].page.html == html { return false }
+    if m.docs[i].page.update_text_in_place(mut m.cache.engine, selector, text, move html, .None, false) is .Err(whole) {
+        m.docs[i].page.reload_html(mut m.cache.engine, move whole)
+    }
+    if !m.record(card_id) { return false }
+    // The old thumbnail must not be drawn over the live preview.
+    m.drop_thumbnail(card_id)
+    true
+}
+
+/// The byte offset in the editor's text closest to `at` (artboard px), measured as the overlay
+/// draws it.
+priv fn inline_offset_at(mut ui: render.Ui, editor: src.InlineTextEditor, at: model.Point, styles: Option<view Map<str, str>>) -> u64
+    needs { sk.Lib }
+{
+    let metrics = render.inline_editor_metrics(mut ui, styles, sk.Face.of_key(editor.face), editor.rect.h.to_f32(), 1.0)
+    let box_w = std.f32.max(editor.rect.w.to_f32(), metrics.font.size)
+    let lines = metrics.wrap(mut ui, editor.buffer, box_w)
+    if lines.is_empty() { return 0 }
+    let widest = box_w
+    for line in lines { widest = std.f32.max(widest, metrics.width(mut ui, editor.buffer[line.0..line.1])) }
+    let below = std.f32.max(((at.y - editor.rect.y).to_f32() / metrics.line_height).floor(), 0.0)
+    let row = std.num.min(below.to_u64(), lines.len() - 1)
+    let (start, end) = lines[row]
+    let free = widest - metrics.width(mut ui, editor.buffer[start..end])
+    let indent: f32 = match metrics.align {
+        .Left => 0.0
+        .Center => free * 0.5
+        .Right => free
+    }
+    let x = (at.x - editor.rect.x).to_f32() - indent
+    let best = start
+    let nearest = x.abs()
+    for stop in start + 1..end + 1 {
+        if !editor.buffer.is_char_boundary(stop) { continue }
+        let distance = (metrics.width(mut ui, editor.buffer[start..stop]) - x).abs()
+        if distance < nearest {
+            best = stop
+            nearest = distance
+        }
+    }
+    best
+}
+
+/// Moves the caret of the open inline editor to the glyph nearest `at`; `extend` grows the
+/// selection.
+pub fn ArtboardManager.place_inline_caret(mut m: ArtboardManager, mut ui: render.Ui, at: model.Point, extend: bool, styles: Option<view Map<str, str>>) -> bool
+    needs { sk.Lib }
+{
+    let .Some(editor) = m.inline_editor.take() else { return false }
+    if editor.preedit.is_some() {
+        editor.commit_preedit()
+        m.preview_dirty = true
+    }
+    let offset = inline_offset_at(mut ui, editor, at, styles)
+    editor.set_cursor(offset, extend)
+    render.reset_caret_blink(mut ui)
+    m.inline_editor = .Some(move editor)
+    true
+}
+
+/// Selects the word at `at` in the open inline editor.
+pub fn ArtboardManager.select_inline_word_at(mut m: ArtboardManager, mut ui: render.Ui, at: model.Point, styles: Option<view Map<str, str>>) -> bool
+    needs { sk.Lib }
+{
+    let .Some(editor) = m.inline_editor.take() else { return false }
+    if editor.preedit.is_some() {
+        editor.commit_preedit()
+        m.preview_dirty = true
+    }
+    let offset = inline_offset_at(mut ui, editor, at, styles)
+    editor.select_word_at(offset)
+    render.reset_caret_blink(mut ui)
+    m.inline_editor = .Some(move editor)
+    true
+}
+
+/// A source file as an edit left it.
+pub struct SourceEdit {
+    pub card_id: str
+    pub revision: str
+}
+
+/// Writes the open inline edit, composition included, over exactly the text it edits. `None` when
+/// no editor was open or the text is as it was.
+pub fn ArtboardManager.commit_inline_edit(mut m: ArtboardManager) -> Option<SourceEdit>
+    needs { sk.Lib, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { AppError }
+{
+    let .Some(editor) = m.inline_editor.take() else { return .None }
+    m.edit_base = .None
+    m.preview_dirty = false
+    editor.commit_preedit()
+    let card_id = editor.artboard_id.clone()
+    let path = editor.file_path.clone()
+    let patched = try { inline_result(editor)? }
+    let (html, result) = match move patched {
+        .Ok(both) => both
+        .Err(why) => {
+            m.restore_from_disk(card_id)
+            fail move why
+        }
+    }
+    if !result.changed {
+        m.restore_from_disk(card_id)
+        return .None
+    }
+    let revision = m.write_source(path, html, result.html)?
+    m.evict_idle_docs("")
+    .Some(SourceEdit { card_id, revision })
+}
+
+/// The file being edited as it is now, and with the edit in it.
+priv fn inline_result(editor: src.InlineTextEditor) -> (str, src.PatchResult) needs { std.sys.Fs } fails { AppError } {
+    let html = read_source(editor.file_path)?
+    let result = editor.commit(html) catch { e => fail AppError.Patch(e) }
+    (html, result)
+}
+
+/// Closes the inline editor without writing and takes the preview back.
+pub fn ArtboardManager.cancel_inline_edit(mut m: ArtboardManager) needs { sk.Lib, std.sys.Fs, std.sys.Stdio } {
+    m.preview_dirty = false
+    let base = m.edit_base.take()
+    let .Some(editor) = m.inline_editor.take() else { return }
+    if m.live_at(editor.artboard_id) is .Some(i) {
+        if base is .Some(html) && m.docs[i].page.html != html {
+            m.docs[i].page.reload_html(mut m.cache.engine, move html)
+            m.note_doc(editor.artboard_id)
+            let _ = m.compile(editor.artboard_id)
+        } else {
+            m.docs[i].page.sync_source_map()
+        }
+    }
+    m.evict_idle_docs("")
+}
+
+/// Brings a card's document back in line with its file after a preview.
+fn ArtboardManager.restore_from_disk(mut m: ArtboardManager, card_id: str) needs { sk.Lib, std.sys.Fs, std.sys.Stdio } {
+    if m.live_at(card_id) is .Some(i) {
+        let changed = m.docs[i].page.reload_from_disk(mut m.cache.engine) catch { _ => false }
+        if changed {
+            m.note_doc(card_id)
+            let _ = m.compile(card_id)
+        } else {
+            m.docs[i].page.sync_source_map()
+        }
+    }
+    m.evict_idle_docs("")
+}
+
+// Patches
+
+/// Makes every patch of this card's source until `end_undo_group` one undo step.
+pub fn ArtboardManager.begin_undo_group(mut m: ArtboardManager, card_id: str) needs { std.sys.Fs } {
+    let .Some(path) = m.doc_path(card_id) else { return }
+    let before = read_source(path) catch {
+        _ => {
+            let .Some(i) = m.live_at(card_id) else { return }
+            m.docs[i].page.html.clone()
+        }
+    }
+    m.undo_group = .Some(UndoGroup { path, before })
+}
+
+pub fn ArtboardManager.end_undo_group(mut m: ArtboardManager) { m.undo_group = .None }
+
+/// What `apply_patch` did.
+pub struct Patched {
+    pub revision: str
+    /// The patched element as it is now; for a delete, as it was.
+    pub element: model.ElementHit
+}
+
+/// Applies a patch to a card's source file. `None` when it changed nothing or the element cannot be
+/// found afterwards.
+pub fn ArtboardManager.apply_patch(mut m: ArtboardManager, card_id: str, patch: src.StylePatch) -> Option<Patched>
+    needs { sk.Lib, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { AppError }
+{
+    if m.is_editing(card_id) { let _ = m.commit_inline_edit()? }
+    let .Some(path) = m.doc_path(card_id) else { fail AppError.NoArtboard(card_id.clone()) }
+    let _ = m.ensure_doc(card_id)
+    let html = read_source(path)?
+    let selector = patch.selector ?? ""
+    let element: Option<model.ElementHit> = if selector.is_empty() { .None } else { m.find_element(card_id, selector) }
+    let result = src.apply_patch(html, patch) catch { e => fail AppError.Patch(e) }
+    if !result.changed { return .None }
+    let revision = m.write_source(path, html, result.html)?
+    if !selector.is_empty() && !(patch.delete is .Some(true)) && m.find_element(card_id, selector) is .Some(now) {
+        element = .Some(move now)
+    }
+    let .Some(found) = move element else { return .None }
+    .Some(Patched { revision, element: move found })
+}
+
+/// Undoes the last source edit of a card's file; false with nothing to undo.
+pub fn ArtboardManager.undo_html(mut m: ArtboardManager, card_id: str) -> bool
+    needs { sk.Lib, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { AppError }
+{ m.step_history(card_id, true)? }
+
+/// Redoes the last undone source edit of a card's file; false with nothing to redo.
+pub fn ArtboardManager.redo_html(mut m: ArtboardManager, card_id: str) -> bool
+    needs { sk.Lib, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { AppError }
+{ m.step_history(card_id, false)? }
+
+fn ArtboardManager.step_history(mut m: ArtboardManager, card_id: str, undo: bool) -> bool
+    needs { sk.Lib, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { AppError }
+{
+    if m.is_editing(card_id) { m.cancel_inline_edit() }
+    if !m.ensure_doc(card_id) { return false }
+    let .Some(i) = m.live_at(card_id) else { return false }
+    let .Some(path) = m.doc_path(card_id) else { return false }
+    let current = read_source(path) catch { _ => m.docs[i].page.html.clone() }
+    let .Some(at) = m.history_at(path) else { return false }
+    let step = if undo { m.history[at].steps.undo(current) } else { m.history[at].steps.redo(current) }
+    let .Some(target) = step else { return false }
+    let _ = m.write_file(path, target)?
+    true
+}
+
+/// Keeps `before` for undo, then writes `after` over `path`.
+fn ArtboardManager.write_source(mut m: ArtboardManager, path: str, before: str, after: str) -> str
+    needs { sk.Lib, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { AppError }
+{
+    let at = match m.history_at(path) {
+        .Some(i) => i
+        .None => {
+            m.history.push(SourceHistory { path: path.clone(), steps: model.History.new<str>(HTML_HISTORY_CAPACITY) })
+            m.history.len() - 1
+        }
+    }
+    let kept = before.clone()
+    let grouped = false
+    if m.undo_group is .Some(group) && group.path == path {
+        grouped = group.pushed
+        kept = group.before.clone()
+        m.undo_group = .Some(UndoGroup { path: path.clone(), before: kept.clone(), pushed: true })
+    }
+    if !grouped { m.history[at].steps.push(kept) }
+    m.write_file(path, after)?
+}
+
+/// Writes `content` and reloads every document backed by `path`.
+fn ArtboardManager.write_file(mut m: ArtboardManager, path: str, content: str) -> str
+    needs { sk.Lib, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { AppError }
+{
+    m.guard.mark_self_write(path, content)
+    let revision = src.write_atomic(path, content) catch { e => fail AppError.Patch(e) }
+    let now = std.sys.Clock.now()
+    m.self_writes.retain { w => w.path != path && now - w.at_ns < SELF_WRITE_ECHO_NS }
+    m.self_writes.push(SelfWrite { path: path.clone(), revision: revision.clone(), at_ns: now })
+    let ids: Vec<str> = []
+    for resident in [true, false] {
+        for a in m.artboards {
+            if a.path == path && m.live_at(a.id).is_some() == resident { ids.push(a.id.clone()) }
+        }
+    }
+    for id in ids {
+        let .Some(at) = m.known_at(id) else { continue }
+        let .Some(i) = m.live_at(id) else {
+            let viewport = m.artboards[at].viewport
+            if m.load(id, path, viewport, .Some(revision.clone())) { let _ = m.compile(id) }
+            m.evict_idle_docs("")
+            continue
+        }
+        // Also parses the source map again, which a preview left behind.
+        let changed = m.docs[i].page.reload_from_disk(mut m.cache.engine) catch { e => fail AppError.Html(e) }
+        if changed || m.artboards[at].revision != revision { m.note_doc(id) }
+        if changed || !m.thumbnails.contains(id) { let _ = m.compile(id) }
+    }
+    revision
+}
+
+// Export
+
+/// Writes every artboard of the board (or only `card_ids`, when there are any) as one page each,
+/// and returns how many. The pictures on screen are recorded for speed, so pages are laid out from
+/// their files again.
+pub fn ArtboardManager.export_deck_pdf(mut m: ArtboardManager, board: model.Board, card_ids: [str], path: str, compression: pdf.PdfCompression) -> u64
+    needs { sk.Lib, std.sys.Fs, std.sys.Stdio } fails { AppError }
+{
+    let order = if card_ids.is_empty() { deck_order(board) } else { card_ids.to_vec() }
+    let pages: Vec<doc.ArtboardDoc> = []
+    for id in order {
+        let .Some(card) = board.card(id) else { continue }
+        let .Some(file) = resolve_source_path(card.html_path ?? "", m.workspace_dir, m.home) else { continue }
+        match try { doc.ArtboardDoc.from_file(mut m.cache.engine, file, card.viewport_or_default(), DOC_SCALE)? } {
+            .Ok(page) => pages.push(move page)
+            .Err(why) => warn("$file is left out of the PDF: $why")
+        }
+    }
+    let written = try { render.export_deck_pdf_with(mut m.cache, pages, path, compression)? }
+    for page in move pages { page.free() }
+    match move written {
+        .Ok(count) => count
+        .Err(why) => fail AppError.Render(move why)
+    }
+}
+
+/// Artboard card ids in deck order: by `card.order` (cards without one last), then top to bottom,
+/// then left to right.
+pub fn deck_order(board: model.Board) -> Vec<str> {
+    let at: Vec<u64> = []
+    for i in 0..board.cards.len() { if board.cards[i].kind is .Artboard { at.push(i) } }
+    at.sort_by { a, b => deck_cmp(board.cards[a], board.cards[b]) }
+    let ids: Vec<str> = []
+    for i in at { ids.push(board.cards[i].id.clone()) }
+    ids
+}
+
+priv fn deck_cmp(a: model.Card, b: model.Card) -> Ordering {
+    let (first, second) = (a.order ?? std.u32.MAX, b.order ?? std.u32.MAX)
+    if first != second { return if first < second { .Less } else { .Greater } }
+    if a.y != b.y { return if a.y < b.y { .Less } else { .Greater } }
+    if a.x != b.x { return if a.x < b.x { .Less } else { .Greater } }
+    .Equal
+}
+
+/// The file a card's `htmlPath` or `image` names: `~/` is `home`, `file://` is dropped,
+/// relative paths are in `base`, links are followed. `None` for remote and `data:` URLs.
+pub fn resolve_source_path(raw: str, base: str, home: str) -> Option<str> needs { std.sys.Fs } {
+    let path = raw.trim()
+    if path.is_empty() || path.starts_with("http://") || path.starts_with("https://") || path.starts_with("data:") { return .None }
+    if path.starts_with("file://") { path = path[7..].clone() }
+    if path.starts_with("~/") { path = std.path.join(home, path[2..].clone()) }
+    if !path.starts_with("/") { path = std.path.join(base, path) }
+    .Some(canonical(path))
+}
+
+/// The next font size up or down from a CSS `font-size` value (16 px when unknown): about 10% and
+/// at least 1 px, never below 6 px. Returns a CSS value like `48px`.
+pub fn stepped_font_size(current: Option<str>, larger: bool) -> str {
+    let size: f32 = 16.0
+    if current is .Some(value) { size = parse_css_px(value) ?? 16.0 }
+    let next = if larger {
+        std.f32.max((size * 1.1).round(), size.floor() + 1.0)
+    } else {
+        std.f32.max(std.f32.min((size / 1.1).round(), size.ceil() - 1.0), 6.0)
+    }
+    "${next.to_u64()}px"
+}
+
+/// A CSS length in px (`86px`, `1.5rem`, `2em`, `24`).
+pub fn parse_css_px(value: str) -> Option<f32> {
+    let number = value.trim()
+    let unit: f32 = 1.0
+    for suffix in ["px", "rem", "em"] {
+        if number.ends_with(suffix) {
+            number = number[..number.len() - suffix.len()].trim()
+            if suffix != "px" { unit = 16.0 }
+            break
+        }
+    }
+    let px = (std.num.parse_f64(number) catch { _ => return .None }).to_f32() * unit
+    if px.is_finite() && px > 0.0 { .Some(px) } else { .None }
+}

@@ -1,0 +1,234 @@
+/// Splits text by level, script and face, shapes each part once, and keeps the glyphs for the next
+/// time the same words are laid out.
+namespace txt
+
+/// A shaped glyph, in reading order.
+@derive(Copy)
+pub struct Glyph {
+    /// Byte of `Prepared.text` of the character it draws.
+    byte: u32
+    id: u16
+    dx: f32
+    dy: f32
+    ax: f32
+}
+
+/// What a character's advance grows by when a line breaks next to it and undoes its kerning.
+@derive(Copy)
+pub struct Fix {
+    byte: u32
+    dx: f32
+}
+
+priv struct Shaped {
+    text: str
+    glyphs: Vec<sk.Glyph>
+    /// For a last character and for a first one.
+    ends: Vec<Fix>
+    starts: Vec<Fix>
+}
+
+pub struct ShapeCache {
+    list: Vec<Shaped> = []
+    of: Map<u64, u32> = Map.new()
+    glyphs: u64 = 0
+}
+
+priv const S_COMMON: u32 = 0x5a797979
+priv const S_LATN: u32 = 0x4c61746e
+
+/// Scripts whose letters change shape with their neighbours, across a change of style too.
+priv fn is_cursive(script: u32) -> bool {
+    script == 0x41726162 || script == 0x53797263 || script == 0x4e6b6f6f || script == 0x4d6f6e67 || script == 0x41646c6d || script == 0x4d616e64 || script == 0x526f6867
+}
+/// Scripts where a character's advance is its own but for kerning.
+priv fn is_simple(script: u32) -> bool {
+    script == S_LATN || script == S_COMMON || script == 0x4379726c || script == 0x4772656b || script == 0x48656272 || script == 0x41726d6e || script == 0x47656f72
+}
+
+/// Splits every text item of `raw` into items of one face, script and level.
+priv fn itemize(mut f: Fonts, raw: Vec<Item>, looks: Vec<Look>, text: str, m: Marks) -> Vec<Item> needs { sk.Lib } {
+    let out: Vec<Item> = Vec.with_capacity(raw.len() + 8)
+    let b: [u8] = text
+    let leveled = !m.levels.is_empty()
+    for it in raw {
+        let x = it
+        if leveled && x.start.to_u64() < m.levels.len() { x.level = m.levels[x.start.to_u64()] }
+        if !(it.kind is .Text) {
+            out.push(x)
+            continue
+        }
+        let look = looks[it.look.to_u64()]
+        let plain = look.inst != NONE && f.cache.insts[look.inst.to_u64()].plain
+        if m.scripts.is_empty() && plain {
+            x.inst = look.inst
+            out.push(x)
+            continue
+        }
+        let i = it.start.to_u64()
+        let end = it.end.to_u64()
+        let start = i
+        let script: u32 = 0
+        x.inst = NONE
+        while i < end {
+            let j = i + 1
+            while j < end && m.flags[j] & B_CLUSTER == 0 { j += 1 }
+            let c = decode(b, i).0
+            let k = if c < 128 && j == i + 1 && plain {
+                look.inst
+            } else {
+                cluster_inst(mut f, look, text, i, j, x.inst)
+            }
+            let level = if leveled { m.levels[i] } else { 0 }
+            let sc = if m.scripts.is_empty() { 0 } else { m.scripts[i] }
+            if i > start && (k != x.inst || level != x.level || sc != script) {
+                x.start = start.to_u32()
+                x.end = i.to_u32()
+                out.push(x)
+                start = i
+            }
+            x.inst = k
+            x.level = level
+            script = sc
+            i = j
+        }
+        if end > start {
+            x.start = start.to_u32()
+            x.end = end.to_u32()
+            out.push(x)
+        }
+    }
+    out
+}
+
+/// Characters that show nothing and need no glyph of their own.
+priv fn is_ignorable(c: u32) -> bool {
+    c == 0xad || c == 0x34f || c == 0x61c || (c >= 0x200b && c <= 0x200f) || (c >= 0x202a && c <= 0x202e) || (c >= 0x2060 && c <= 0x206f) || (c >= 0xfe00 && c <= 0xfe0f) || c == 0xfeff || (c >= 0xe0000 && c <= 0xe0fff) || c < 32
+}
+
+/// The instance for the cluster `text[i..j]`; `last` drew the one before.
+priv fn cluster_inst(mut f: Fonts, look: Look, text: str, i: u64, j: u64, last: u32) -> u32 needs { sk.Lib } {
+    let b: [u8] = text
+    let d = decode(b, i)
+    let c = d.0
+    if is_ignorable(c) && i + d.1 == j { return if last == NONE { look.inst } else { last } }
+    let emoji = emoji_presentation(c)
+    let more = false
+    let at = i + d.1
+    while at < j {
+        let e = decode(b, at)
+        if e.0 == 0xfe0f && is_emoji(c) {
+            emoji = true
+        } else if e.0 == 0xfe0e {
+            emoji = false
+        } else if !is_ignorable(e.0) {
+            more = true
+        }
+        at += e.1
+    }
+    let k = inst_for(mut f, look.set, c, emoji)
+    if !more || emoji || k == NONE || draws(mut f, k, text, i, j) { return k }
+    // The face lacks a mark: take the first that draws the whole cluster.
+    let si = look.set.to_u64()
+    let n: u64 = 0
+    while n < f.cache.sets[si].insts.len() || grow(mut f, look.set) {
+        let o = f.cache.sets[si].insts[n]
+        if o != k && has_char(mut f, o, c) && draws(mut f, o, text, i, j) { return o }
+        n += 1
+    }
+    at = i + d.1
+    while at < j {
+        let e = decode(b, at)
+        if !is_ignorable(e.0) {
+            let o = inst_for(mut f, look.set, e.0, false)
+            if o != NONE && has_char(mut f, o, c) && draws(mut f, o, text, i, j) { return o }
+        }
+        at += e.1
+    }
+    k
+}
+priv fn draws(mut f: Fonts, inst: u32, text: str, i: u64, j: u64) -> bool needs { sk.Lib } {
+    let face = f.cache.insts[inst.to_u64()].face
+    let part: view str = text[i..j]
+    let key = std.hash.wyhash(part, face.key())
+    if f.cache.covers.lookup(key) is .Some(b) { return b }
+    let yes = true
+    for g in face.shape(16.0, text, i, j, 0, "", false, []) { if g.id == 0 { yes = false } }
+    f.cache.covers.insert(key, yes)
+    yes
+}
+
+/// Index into `ShapeCache.list` of `text[start..end]` in one instance.
+priv fn shape(mut f: Fonts, inst: u32, look: Look, text: str, start: u64, end: u64, script: u32, lang: str, rtl: bool) -> u32 needs { sk.Lib } {
+    let i = f.cache.insts[inst.to_u64()]
+    let from = start
+    let to = end
+    if is_cursive(script) {
+        for _ in 0..4 { if from > 0 { from = std.text.char_start_before(text, from) } }
+        for _ in 0..4 { if to < text.len() { to += decode(text, to).1 } }
+    }
+    let size = look.size * i.scale
+    let part: view str = text[from..to]
+    let h = mix_f(mix(i.face.key(), script.to_u64() * 2 + if rtl { 1 } else { 0 }), size)
+    h = mix(h, look.features.to_u64() + (start - from) * 65536 + (to - end) * 16777216)
+    if i.web != NONE { for v in f.web[i.web.to_u64()].rule.features { h = mix_f(mix(h, v.tag.to_u64()), v.value) } }
+    h = std.hash.wyhash(part, std.hash.wyhash(lang, h))
+    if f.shapes.of.lookup(h) is .Some(k) {
+        if f.shapes.list[k.to_u64()].text == part { return k }
+    }
+    let features: Vec<u32> = []
+    if i.web != NONE {
+        for v in f.web[i.web.to_u64()].rule.features {
+            features.push(v.tag)
+            features.push(v.value.to_u32())
+        }
+    }
+    for v in f.looks.features[look.features.to_u64()] { features.push(v) }
+    let glyphs = i.face.shape(size, text, start, end, script, lang, rtl, features)
+    if rtl { glyphs.reverse() }
+    for g in 0..glyphs.len() { glyphs[g].cluster -= start.to_u32() }
+    let ends: Vec<Fix> = []
+    let starts: Vec<Fix> = []
+    if is_simple(script) {
+        let n = glyphs.len()
+        for g in 1..n {
+            // Only where the ASCII rules and most others end a line. Chrome keeps the kerning of a
+            // word with the space after it.
+            let at = start + glyphs[g - 1].cluster.to_u64()
+            let c = decode(text, at)
+            if c.0 != ' ' && !breaks_after(c.0) { continue }
+            let next = start + glyphs[g].cluster.to_u64()
+            if next != at + c.1 { continue }
+            let d = decode(text, next).0
+            if c.0 != ' ' {
+                let own = nominal(mut f, i.face, size, c.0, features)
+                if own != glyphs[g - 1].ax { ends.push(Fix { byte: glyphs[g - 1].cluster, dx: own - glyphs[g - 1].ax }) }
+            }
+            if d != ' ' {
+                let back = second_kern(mut f, i.face, size, c.0, d, features)
+                if back != 0.0 { starts.push(Fix { byte: glyphs[g].cluster, dx: 0.0 - back }) }
+            }
+        }
+    }
+    let k = f.shapes.list.len().to_u32()
+    f.shapes.glyphs += glyphs.len() + 8
+    f.shapes.list.push(Shaped { text: part.to_owned(), glyphs, ends, starts })
+    f.shapes.of.insert(h, k)
+    k
+}
+
+priv fn breaks_after(c: u32) -> bool { c == '-' || c == '?' || c == 0xad || c == 0x2010 || c == 0x2013 || c == 0x2014 }
+
+/// HarfBuzz splits the kerning of a `kern` table between both characters: the second one's share.
+priv fn second_kern(mut f: Fonts, face: sk.Face, size: f32, a: u32, b: u32, features: Vec<u32>) -> f32 needs { sk.Lib } {
+    let key = mix_f(mix(mix(face.key(), a.to_u64()), b.to_u64() + 0x1000000), size)
+    for v in features { key = mix(key, v.to_u64()) }
+    if f.cache.advances.lookup(key) is .Some(w) { return w }
+    let t = std.text.from_scalar(a)
+    t.push(std.text.from_scalar(b))
+    let g = face.shape(size, t, 0, t.len(), 0, "", false, features)
+    let w = if g.len() == 2 { g[1].dx } else { 0.0 }
+    if g.len() == 2 && std.f32.abs(g[1].ax - w - nominal(mut f, face, size, b, features)) > 0.01 { w = 0.0 }
+    f.cache.advances.insert(key, w)
+    w
+}

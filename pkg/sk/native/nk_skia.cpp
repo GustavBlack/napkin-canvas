@@ -58,6 +58,9 @@
 #include "include/encode/SkPngEncoder.h"
 #include "include/pathops/SkPathOps.h"
 #include "include/utils/SkParsePath.h"
+#include "src/core/SkAdvancedTypefaceMetrics.h"
+#include "src/core/SkDescriptor.h"
+#include "src/core/SkScalerContext.h"
 #include "modules/skunicode/include/SkUnicode.h"
 #include "modules/skunicode/include/SkUnicode_icu.h"
 
@@ -80,6 +83,83 @@
 #endif
 
 #define NK extern "C" __attribute__((visibility("default")))
+
+// A typeface whose glyph masks skip Skia's contrast and gamma curve. Chrome builds Skia without
+// SK_GAMMA_APPLY_TO_A8, so its plain grey text has no curve; this library is built with it.
+// Skia declares the names of both classes as friends, which is what makes forwarding possible.
+class SkTypeface_proxy : public SkTypeface {
+public:
+    explicit SkTypeface_proxy(sk_sp<SkTypeface> tf)
+        : SkTypeface(tf->fontStyle(), tf->isFixedPitch()), real(std::move(tf)) {}
+
+protected:
+    void onFilterRec(SkScalerContextRec* rec) const override {
+        real->onFilterRec(rec);
+        rec->ignorePreBlend();
+    }
+    std::unique_ptr<SkScalerContext> onCreateScalerContext(const SkScalerContextEffects&, const SkDescriptor*) const override;
+
+    int onGetUPEM() const override { return real->getUnitsPerEm(); }
+    std::unique_ptr<SkStreamAsset> onOpenStream(int* i) const override { return real->onOpenStream(i); }
+    sk_sp<SkTypeface> onMakeClone(const SkFontArguments& a) const override { return real->onMakeClone(a); }
+    bool onGlyphMaskNeedsCurrentColor() const override { return real->glyphMaskNeedsCurrentColor(); }
+    int onGetVariationDesignPosition(SkSpan<SkFontArguments::VariationPosition::Coordinate> c) const override {
+        return real->onGetVariationDesignPosition(c);
+    }
+    int onGetVariationDesignParameters(SkSpan<SkFontParameters::Variation::Axis> a) const override {
+        return real->onGetVariationDesignParameters(a);
+    }
+    SkFontStyle onGetFontStyle() const override { return real->onGetFontStyle(); }
+    bool onGetFixedPitch() const override { return real->onGetFixedPitch(); }
+    void onGetFamilyName(SkString* n) const override { real->onGetFamilyName(n); }
+    bool onGetPostScriptName(SkString* n) const override { return real->getPostScriptName(n); }
+    int onGetResourceName(SkString* n) const override { return real->getResourceName(n); }
+    LocalizedStrings* onCreateFamilyNameIterator() const override { return real->createFamilyNameIterator(); }
+    int onGetTableTags(SkSpan<SkFontTableTag> t) const override { return real->readTableTags(t); }
+    size_t onGetTableData(SkFontTableTag t, size_t at, size_t n, void* out) const override {
+        return real->getTableData(t, at, n, out);
+    }
+    void onGetFontDescriptor(SkFontDescriptor* d, bool* local) const override { real->onGetFontDescriptor(d, local); }
+    void getGlyphToUnicodeMap(SkSpan<SkUnichar> m) const override { real->getGlyphToUnicodeMap(m); }
+    void getPostScriptGlyphNames(SkString* n) const override { real->getPostScriptGlyphNames(n); }
+    std::unique_ptr<SkAdvancedTypefaceMetrics> onGetAdvancedMetrics() const override { return real->onGetAdvancedMetrics(); }
+    void onCharsToGlyphs(SkSpan<const SkUnichar> c, SkSpan<SkGlyphID> g) const override { real->unicharsToGlyphs(c, g); }
+    int onCountGlyphs() const override { return real->countGlyphs(); }
+    void* onGetCTFontRef() const override { return real->onGetCTFontRef(); }
+    bool onGetKerningPairAdjustments(SkSpan<const SkGlyphID> g, SkSpan<int32_t> a) const override {
+        return real->onGetKerningPairAdjustments(g, a);
+    }
+
+private:
+    sk_sp<SkTypeface> real;
+};
+
+class SkScalerContext_proxy : public SkScalerContext {
+public:
+    SkScalerContext_proxy(std::unique_ptr<SkScalerContext> c, SkTypeface& tf, const SkScalerContextEffects& fx,
+                          const SkDescriptor* d)
+        : SkScalerContext(tf, fx, d), real(std::move(c)) {}
+
+protected:
+    GlyphMetrics generateMetrics(const SkGlyph& g, SkArenaAlloc* a) override { return real->generateMetrics(g, a); }
+    void generateImage(const SkGlyph& g, void* out) override { real->generateImage(g, out); }
+    std::optional<GeneratedPath> generatePath(const SkGlyph& g) override { return real->generatePath(g); }
+    sk_sp<SkDrawable> generateDrawable(const SkGlyph& g) override { return real->generateDrawable(g); }
+    void generateFontMetrics(SkFontMetrics* m) override { real->generateFontMetrics(m); }
+
+private:
+    std::unique_ptr<SkScalerContext> real;
+};
+
+std::unique_ptr<SkScalerContext> SkTypeface_proxy::onCreateScalerContext(const SkScalerContextEffects& fx,
+                                                                         const SkDescriptor* d) const {
+    // The real context filters the record again by its own rules, so it gets one without the curve.
+    SkAutoDescriptor flat(*d);
+    const void* rec = flat.getDesc()->findEntry(kRec_SkDescriptorTag, nullptr);
+    static_cast<SkScalerContextRec*>(const_cast<void*>(rec))->ignorePreBlend();
+    return std::make_unique<SkScalerContext_proxy>(real->onCreateScalerContext(fx, flat.getDesc()),
+                                                   *const_cast<SkTypeface_proxy*>(this), fx, d);
+}
 
 namespace {
 
@@ -122,6 +202,8 @@ sk_sp<SkUnicode>& unicode() {
 
 struct Face {
     sk_sp<SkTypeface> tf;
+    std::once_flag plain_once;
+    sk_sp<SkTypeface> plain;  // tf without the curve
     std::once_flag hb_once;
     hb_font_t* hb = nullptr;
     int upem = 1000;
@@ -174,6 +256,11 @@ hb_font_t* hb_of(Face* f) {
         f->hb = font;
     });
     return f->hb;
+}
+
+const sk_sp<SkTypeface>& plain_of(Face* f) {
+    std::call_once(f->plain_once, [f] { f->plain = sk_make_sp<SkTypeface_proxy>(f->tf); });
+    return f->plain;
 }
 
 sk_sp<SkData> take(const uint8_t* p, size_t n) { return SkData::MakeWithCopy(p, n); }
@@ -230,6 +317,7 @@ struct NkFont {
     int32_t edging;   // 0 alias, 1 gray, 2 subpixel
     int32_t hinting;  // 0 none, 1 slight, 2 normal, 3 full
     int32_t subpixel, linear, embolden, baseline_snap;
+    int32_t no_curve;
 };
 
 static SkPaint to_paint(const NkPaint* p) {
@@ -261,7 +349,7 @@ static SkPaint to_paint(const NkPaint* p) {
 
 static SkFont to_font(const NkFont* f) {
     auto* face = reinterpret_cast<Face*>(f->face);
-    SkFont o(face ? face->tf : nullptr, f->size, f->scale_x, f->skew_x);
+    SkFont o(!face ? nullptr : f->no_curve ? plain_of(face) : face->tf, f->size, f->scale_x, f->skew_x);
     o.setEdging(static_cast<SkFont::Edging>(f->edging));
     o.setHinting(static_cast<SkFontHinting>(f->hinting));
     o.setSubpixel(f->subpixel != 0);

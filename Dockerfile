@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM debian:bookworm AS builder
+FROM debian:trixie AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
@@ -22,7 +22,7 @@ RUN curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/instal
 COPY . .
 RUN scripts/build.sh
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:trixie-slim AS runtime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \

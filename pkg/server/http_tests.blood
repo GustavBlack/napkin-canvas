@@ -1,0 +1,161 @@
+/// The HTTP client of the server tests.
+namespace server
+
+/// A reply, with its JSON looked into by paths such as `cards.0.id`.
+struct Said {
+    status: u16
+    /// The status line and the fields, whose names the server writes in lower case.
+    head: str
+    body: std.bytes.Bytes
+    json: std.json.Value
+}
+
+/// Asks for `op` on project `deck`; `agent` is empty for an anonymous call. The body is written
+/// with `'` for `"`.
+fn Harness.call(h: Harness, op: str, agent: str, body: str) -> Said needs { std.sys.Net } fails { Trouble } {
+    h.call_in("deck", op, agent, body)?
+}
+
+fn Harness.call_in(h: Harness, project: str, op: str, agent: str, body: str) -> Said needs { std.sys.Net } fails { Trouble } {
+    let text = body.replace("'", "\"")
+    let who = if agent.is_empty() { "" } else { "X-Canvas-Agent: $agent\r\n" }
+    let said = h.raw("POST /api/$op?project=$project HTTP/1.1\r\nHost: 127.0.0.1:${h.port}\r\nContent-Type: application/json\r\nContent-Length: ${text.len()}\r\n${who}Connection: close\r\n\r\n$text")?
+    if said.json.is_null() { fail Trouble { what: "$op: no JSON in reply ${said.status}: ${said.text()}" } }
+    said
+}
+
+/// [[server.Harness.call]] that must succeed.
+fn Harness.ok(h: Harness, op: str, agent: str, body: str) -> Said needs { std.sys.Net } fails { Trouble } {
+    let said = h.call(op, agent, body)?
+    if said.status != 200 { fail Trouble { what: "$op failed: ${said.status} ${said.text()}" } }
+    said
+}
+
+/// The status and error text of a call that must fail.
+fn Harness.refused(h: Harness, op: str, agent: str, body: str) -> (u16, str) needs { std.sys.Net } fails { Trouble } {
+    let said = h.call(op, agent, body)?
+    if said.status == 200 { fail Trouble { what: "$op worked: ${said.text()}" } }
+    (said.status, said.at("error"))
+}
+
+/// Only the status of a call.
+fn Harness.status(h: Harness, op: str, body: str) -> u16 needs { std.sys.Net } fails { Trouble } { h.call(op, "", body)?.status }
+
+fn Harness.get(h: Harness, path: str) -> Said needs { std.sys.Net } fails { Trouble } {
+    h.raw("GET $path HTTP/1.1\r\nHost: 127.0.0.1:${h.port}\r\nConnection: close\r\n\r\n")?
+}
+
+fn Harness.board(h: Harness) -> Said needs { std.sys.Net } fails { Trouble } { h.ok("board.get", "", "{}")? }
+
+/// The field at `path` of the card with this code.
+fn Harness.card(h: Harness, code: str, path: str) -> str needs { std.sys.Net } fails { Trouble } {
+    let board = h.board()?
+    let i = board.find("cards", "code", code)
+    if i is .None { fail Trouble { what: "no card $code in ${board.text()}" } }
+    board.at("cards.${i ?? 0}.$path")
+}
+
+fn Harness.raw(h: Harness, request: str) -> Said needs { std.sys.Net } fails { Trouble } {
+    let got = std.bytes.Bytes.new()
+    let trouble: str = try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(h.port), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, std.bytes.of_str(request))?
+        while std.sys.Net.recv(fd, mut got)? > 0 {}
+        ""
+    } catch {
+        why => "$why"
+    }
+    if !trouble.is_empty() { fail Trouble { what: trouble } }
+    read_reply(got.view_of())?
+}
+
+priv fn read_reply(bytes: [u8]) -> Said fails { Trouble } {
+    let split: u64 = 0
+    while split + 4 <= bytes.len() && !(bytes[split] == '\r' && bytes[split + 1] == '\n' && bytes[split + 2] == '\r' && bytes[split + 3] == '\n') { split += 1 }
+    if split + 4 > bytes.len() { fail Trouble { what: "no reply head in ${std.text.from_utf8_lossy(bytes)}" } }
+    let head = std.text.from_utf8_lossy(bytes[..split])
+    let status = if head.len() >= 12 { std.num.parse_u64(head[9..12]) ?? 0 } else { 0 }
+    let body = std.bytes.Bytes.new()
+    if head.contains("transfer-encoding: chunked") { dechunk(bytes[split + 4..], mut body) } else { body.push_bytes(bytes[split + 4..]) }
+    let json: std.json.Value = std.json.decode_bytes<std.json.Value>(body.view_of()) ?? .Null
+    Said { status: status.to_u16(), head, body, json }
+}
+
+priv fn dechunk(raw: [u8], mut out: std.bytes.Bytes) {
+    let at: u64 = 0
+    while at < raw.len() {
+        let size: u64 = 0
+        while at < raw.len() && raw[at] != '\r' {
+            let b = raw[at]
+            size = size * 16 + (if b >= 'a' { b - 'a' + 10 } else if b >= 'A' { b - 'A' + 10 } else { b - '0' }).to_u64()
+            at += 1
+        }
+        if size == 0 || at + 2 + size > raw.len() { return }
+        out.push_bytes(raw[at + 2..at + 2 + size])
+        at += 2 + size + 2
+    }
+}
+
+fn Said.text(s: Said) -> str { std.text.from_utf8_lossy(s.body.view_of()) }
+
+/// The value at `path`: a string's text, anything else as compact JSON, `<none>` when absent.
+fn Said.at(s: Said, path: str) -> str { value_at(s.json, path) }
+
+fn value_at(v: std.json.Value, path: str) -> str {
+    match pick(v, path) {
+        .None => "<none>"
+        .Some(found) => found.as_str() ?? found.encode()
+    }
+}
+
+priv fn pick(v: std.json.Value, path: str) -> Option<std.json.Value> {
+    let here = v.clone()
+    if path.is_empty() { return .Some(here) }
+    for name in path.split(".") {
+        let next: Option<std.json.Value> = if here.is_array() { try here.at(std.num.parse_u64(name) ?? 1 << 40) } else { try here.get(name) }
+        here = (move next)?
+    }
+    .Some(here)
+}
+
+fn Said.has(s: Said, path: str) -> bool { pick(s.json, path).is_some() }
+
+/// How many entries the list at `path` has; 0 when there is none.
+fn Said.count(s: Said, path: str) -> u64 { if pick(s.json, path) is .Some(v) { v.len() } else { 0 } }
+
+fn Said.num(s: Said, path: str) -> f64 { if pick(s.json, path) is .Some(v) { v.as_f64() ?? -1e300 } else { -1e300 } }
+
+/// The place in the list at `path` of the entry whose `name` is `value`.
+fn Said.find(s: Said, path: str, name: str, value: str) -> Option<u64> {
+    for i in 0..s.count(path) { if s.at("$path.$i.$name") == value { return .Some(i) } }
+    .None
+}
+
+/// `name` of every entry of the list at `path`.
+fn Said.each(s: Said, path: str, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..s.count(path) { out.push(s.at("$path.$i.$name")) }
+    out
+}
+
+/// Whether the board has an arrow between two cards.
+fn Said.wired(s: Said, from_id: str, to_id: str) -> bool {
+    for i in 0..s.count("edges") { if s.at("edges.$i.from") == from_id && s.at("edges.$i.to") == to_id { return true } }
+    false
+}
+
+/// Width and height of the PNG in base64 at `path`.
+fn Said.png_size(s: Said, path: str) -> (u32, u32) fails { Trouble } {
+    match move decode_base64(s.at(path)) {
+        .Ok(png) => size_of_png(png)?
+        .Err(why) => fail Trouble { what: "no base64 at $path: $why" }
+    }
+}
+
+fn size_of_png(png: [u8]) -> (u32, u32) fails { Trouble } {
+    if png.len() < 24 || png[1] != 'P' || png[2] != 'N' || png[3] != 'G' { fail Trouble { what: "not a PNG" } }
+    (be32(png, 16), be32(png, 20))
+}
+
+priv fn be32(b: [u8], at: u64) -> u32 { (b[at].to_u32() << 24) | (b[at + 1].to_u32() << 16) | (b[at + 2].to_u32() << 8) | b[at + 3].to_u32() }

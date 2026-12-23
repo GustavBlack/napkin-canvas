@@ -1,0 +1,167 @@
+/// Cards, arrows, sheets and drawings over HTTP.
+namespace server
+
+test "deleting a whole kind has to be asked for" {
+    provide { sk.Lib, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } { with_deck(.DeleteKind) }
+}
+
+fn play_delete_kind(h: Harness) needs { PlayServices } fails { Trouble } {
+    for text in ["one", "two", "three"] { h.ok("card.add", "", "{'kind':'note','text':'$text'}")? }
+    let before = h.board()?.count("cards")
+
+    // No card named: neither an empty list nor a bare kind may take the whole kind with it.
+    for body in ["{'kind':'note'}", "{'ids':[],'kind':'note'}", "{'ids':[],'kind':'artboard'}"] {
+        let refused = h.call("card.delete", "", body)?
+        assert refused.status == 400
+        assert refused.at("error").contains("all")
+    }
+    assert h.board()?.count("cards") == before
+    let disk = std.json.decode<std.json.Value>(read_file("${h.root}/data/projects/deck/board.json")) ?? .Null
+    let excluded = value_at(disk, "excludedArtboards")
+    assert excluded == "<none>" || excluded == "[]"
+
+    // Asked for in so many words, it works, and the board it replaced is kept as a snapshot.
+    assert h.ok("card.delete", "", "{'kind':'note','all':true}")?.count("ids") == 3
+    assert h.board()?.count("cards") == before - 3
+    assert files_in("${h.root}/data/projects/deck/backups") == 1
+}
+
+/// How many entries a folder has.
+priv fn files_in(folder: str) -> u64 needs { std.sys.Fs } { (std.sys.Fs.list(folder) ?? []).len() }
+
+test "a board the system will not let us read says which file and why" {
+    provide { sk.Lib, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } { with_deck(.Unreadable) }
+}
+
+fn play_unreadable(h: Harness) needs { PlayServices } fails { Trouble } {
+    h.ok("card.add", "", "{'kind':'note','text':'kept'}")?
+    let file = "${h.root}/data/projects/deck/board.json"
+    set_mode(file, 0)?
+    if (try std.sys.Fs.read(file)) is .Ok(_) { return } // running as root: nothing is unreadable
+    let read = h.call("board.get", "", "{}")?
+    let update = h.call("card.add", "", "{'kind':'note','text':'lost?'}")?
+    set_mode(file, 0o644)?
+
+    assert read.status == 500
+    assert read.at("code") == "permission_denied"
+    assert read.at("path").ends_with("board.json")
+    assert read.at("error").contains("board.json")
+    assert read.at("hint").contains("Privacy & Security")
+    assert update.status == 500
+    assert update.at("code") == "permission_denied"
+    // Once access is back the board is as it was.
+    assert h.board()?.find("cards", "text", "kept").is_some()
+}
+
+test "cards, edges, restore and draw" {
+    provide { sk.Lib, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } { with_deck(.Cards) }
+}
+
+fn play_cards(h: Harness) needs { PlayServices } fails { Trouble } {
+    let empty = h.board()?
+    for key in ["cards", "edges", "areas", "mentions", "agents", "claims", "selection"] { assert empty.has(key) }
+
+    let note = h.ok("card.add", "Fable", "{'kind':'note','text':'Plan the deck'}")?
+    let note_id = note.at("id")
+    assert note.at("updatedBy") == "Fable"
+    let idea = h.ok("card.add", "Fable", "{'kind':'idea','text':'Darker cover?','after':'$note_id'}")?
+    let idea_id = idea.at("id")
+    assert idea.num("x") > note.num("x") // after places right
+
+    let board = h.board()?
+    assert board.wired(note_id, idea_id) // after wires an arrow
+    let edge = board.at("edges.${board.find("edges", "to", idea_id) ?? 0}.id")
+    // connect is idempotent.
+    assert h.ok("connect", "", "{'from':'$note_id','to':'$idea_id'}")?.at("id") == edge
+    assert h.status("connect", "{'from':'$note_id','to':'$note_id'}")? == 400 // self loop refused
+
+    let updated = h.ok("card.update", "Fable", "{'id':'$note_id','title':'Deck plan','x':900}")?
+    assert updated.at("title") == "Deck plan"
+    assert updated.num("x") == 900.0
+
+    // Delete returns what board.restore needs.
+    let deleted = h.ok("card.delete", "", "{'id':'$idea_id'}")?
+    assert deleted.at("ids") == "[\"$idea_id\"]"
+    assert deleted.count("cards") == 1
+    assert deleted.count("edges") == 1
+    assert h.status("card.delete", "{}")? == 400
+    assert h.status("card.delete", "{'id':'nope'}")? == 404
+    let restored = h.ok("board.restore", "", "{'cards':${deleted.at("cards")},'edges':${deleted.at("edges")}}")?
+    assert restored.count("cards") == 1
+    assert restored.count("edges") == 1
+    assert h.ok("disconnect", "", "{'id':'$edge'}")?.at("removed") == "true"
+    assert h.ok("disconnect", "", "{'id':'$edge'}")?.at("removed") == "false"
+
+    let drawn = h.ok("draw", "Codex", "{'section':'Flow','items':[{'shape':'rect','label':'Start','x':0,'y':0,'w':160,'h':80,'ref':'a'},{'shape':'diamond','label':'Choice','x':260,'y':0,'w':160,'h':80,'ref':'b'},{'note':'Context','x':0,'y':140},{'arrow':['a','b']}]}")?
+    assert drawn.at("cards.0.kind") == "area"
+    assert drawn.count("cards") == 4
+    assert drawn.count("edges") == 1
+    let after = h.board()?
+    let area = after.find("areas", "name", "Flow")
+    assert area.is_some()
+    assert after.count("areas.${area ?? 0}.cards") == 3
+
+    // Agents that call operations show up live, on the card they touched.
+    let agents = h.ok("agents.list", "", "{}")?
+    let names = agents.each("agents", "name")
+    assert names.contains("Fable") && names.contains("Codex")
+    let fable = "agents.${agents.find("agents", "name", "Fable") ?? 0}"
+    assert agents.at("$fable.status") == "editing"
+    assert agents.count("$fable.cursor") > 0
+    assert agents.has("$fable.cardId")
+}
+
+test "show: sheets, codes and media" {
+    provide { sk.Lib, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } { with_deck(.Show) }
+}
+
+fn play_show(h: Harness) needs { PlayServices } fails { Trouble } {
+    // The workspace mirrored as sheet 1.
+    assert h.card("1A", "kind")? == "artboard"
+    assert h.card("1A", "title")? == "Cover"
+    assert h.card("1B", "title")? == "Next"
+
+    let shown = h.ok("show", "Fable", "{'title':'Responsive check','text':'Cover on two screens and the logo','items':[{'path':'01-cover.html','sizes':['phone','tablet'],'label':'Cover'},{'data':'$PIXEL_PNG','filename':'logo.png','label':'Logo'}]}")?
+    assert shown.count("cards") == 4 // caption note + 3 cards
+    assert shown.at("cards.0.kind") == "note"
+    assert shown.at("cards.0.title") == "Responsive check"
+    assert shown.each("cards", "code")[1..] == ["2A", "2B", "2C"]
+    assert shown.at("cards.1.title") == "Cover · phone"
+    assert shown.at("cards.1.viewport") == "[390,844]"
+    assert shown.at("cards.2.title") == "Cover · tablet"
+    assert shown.at("cards.3.kind") == "image"
+    for group in shown.each("cards", "group") { assert group == shown.at("cards.0.group") } // one sheet group
+    // Different screen sizes share one scale: the tablet card is taller than the phone card.
+    assert shown.num("cards.2.h") > shown.num("cards.1.h")
+
+    // The uploaded image is stored and served from the project's media folder.
+    let media = "${h.root}/data/projects/deck/media"
+    let image = shown.at("cards.3.image")
+    assert image.starts_with("$media/")
+    assert mode_of(image)? == 0o644
+    let served = h.get("/media/deck/${image[media.len() + 1..]}")?
+    assert served.status == 200
+    assert served.head.contains("content-type: image/png")
+    assert served.head.contains("content-security-policy")
+    assert std.enc.base64_str(served.body.view_of(), .Standard) == PIXEL_PNG
+    for evil in ["..%2Fboard.json", "%2E%2E%2F%2E%2E%2Fboard.json", ".hidden"] {
+        let status = h.get("/media/deck/$evil")?.status
+        assert status == 400 || status == 404
+    }
+    assert h.get("/media/deck/missing.png")?.status == 404
+
+    // A sequence after a card: chained arrows plus one from the source.
+    let seq = h.ok("show", "", "{'sequence':true,'after':'1A','items':[{'path':'01-cover.html'},{'path':'${h.workspace}/02-next.html'}]}")?
+    assert seq.count("cards") == 2
+    assert seq.at("cards.0.code") == "3A"
+    let board = h.board()?
+    assert board.wired(seq.at("cards.0.id"), seq.at("cards.1.id"))
+    assert board.wired(h.card("1A", "id")?, seq.at("cards.0.id"))
+
+    // Validation: one source per item, existing files only, no half sheets.
+    assert h.status("show", "{'items':[{'path':'01-cover.html','url':'https://x.dev/a.png'}]}")? == 400
+    assert h.status("show", "{'items':[{'path':'missing.html'}]}")? == 404
+    let before = files_in(media)
+    assert h.status("show", "{'items':[{'data':'$PIXEL_PNG','filename':'a.png'},{'path':'missing.html'}]}")? == 404
+    assert files_in(media) == before // a failed show leaves no files behind
+}

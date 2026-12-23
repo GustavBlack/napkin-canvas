@@ -2,7 +2,7 @@
 
 These files are **optional, copy-and-adapt starting points** — never required. Feel free to write custom HTML, CSS, SVG, or imagery from scratch, bring in your own design system, or pull assets with any external tool.
 
-Every rule and SVG primitive here is built to stay lightweight and **100% pure-vector** in PDF export (no rasterized blur/filter layers). Note that Blitz + Skia also natively supports `backdrop-filter`, `background-clip: text`, `mix-blend-mode`, `conic-gradient`, CSS `filter`, `clip-path`, `mask-image`, and SVG `feGaussianBlur`/`feTurbulence` whenever you want richer effects.
+Every rule and SVG primitive here is built to stay lightweight and **100% pure-vector** in PDF export (no rasterized blur/filter layers). The canvas also draws `backdrop-filter`, `background-clip: text`, `mix-blend-mode`, `conic-gradient`, CSS `filter`, `clip-path`, `mask-image`, and SVG `feGaussianBlur`/`feTurbulence` whenever you want richer effects.
 
 ## Files
 

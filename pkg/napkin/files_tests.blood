@@ -1,0 +1,159 @@
+/// `shot`, `pdf`, `inspect`, `patch` and `bench` on files.
+namespace napkin
+
+test "pdf pages expand folders in natural order" {
+    provide { std.sys.Host, Sys } {
+        let deck = "examples/demo-deck"
+        let pages = collect_pdf_pages([deck.clone()], .None, .None)?
+        let names: Vec<str> = []
+        for p in pages {
+            names.push(file_name(p.path))
+            assert p.viewport == [1920, 1080]
+        }
+        assert names == ["01-cover.html", "02-overview.html", "03-agents.html", "04-features.html"]
+        let mixed = collect_pdf_pages(["$deck/01-cover.html", deck.clone()], .Some(1280), .None)?
+        assert mixed.len() == 5
+        for p in mixed { assert p.viewport == [1280, 1080] }
+        assert (try collect_pdf_pages(["$deck/missing.html"], .None, .None)) is .Err(_)
+    }
+}
+
+const DIAGNOSED: str = """
+    <!doctype html>
+    <html>
+    <head>
+      <title>Diag</title>
+      <link rel="stylesheet" href="./missing.css">
+      <style>
+        body { margin: 0; width: 800px; height: 600px; }
+        .spill { position: absolute; left: 720px; top: 520px; width: 200px; height: 120px; background: #2563eb; }
+      </style>
+    </head>
+    <body>
+      <div class="spill">Overflowing card</div>
+      <img src="https://example.com/blocked.png" alt="remote">
+    </body>
+    </html>
+    """
+
+test "inspect reports overflows and files that did not load" {
+    provide { sk.Lib, std.sys.Host, Sys } {
+        let scratch = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move scratch)
+        let file = std.path.join(scratch.path(), "diag.html")
+        std.sys.write_text(file, DIAGNOSED)?
+        let engine = doc.Engine.new()
+        let d = load_doc(mut engine, PageFile { path: file.clone(), viewport: [800, 600] })?
+        let out = std.json.encode(inspect_output(d, file, .None, .None, 100))
+        assert out.contains("\"title\":\"Diag\"") && out.contains("\"viewport\":[800,600]")
+        assert out.contains("\"edges\":[\"right\",\"bottom\"]") && out.contains("\"kind\":\"viewport\"")
+        assert out.split("\"edges\"").len() == 2
+        assert out.contains("missing.css") && out.contains("https://example.com/blocked.png")
+
+        let .Inspect(args) = typed(["inspect", file.clone(), "--tree", "--max-depth", "2", "--width", "800", "--height", "600"])? else { fail failure("unexpected") }
+        run_inspect(args)?
+        let tree = doc.artboard_tree(d, .Some(1))
+        assert tree.contains("div.spill") && tree.contains("[OVERFLOW right,bottom]")
+        d.free()
+
+        let clean = std.path.join(scratch.path(), "clean.html")
+        std.sys.write_text(clean, "<!doctype html><html><body style=\"margin:0\"><p>OK</p></body></html>")?
+        let ok = load_doc(mut engine, PageFile { path: clean.clone(), viewport: [800, 600] })?
+        let quiet = std.json.encode(inspect_output(ok, clean, .None, .None, 100))
+        assert quiet.contains("\"overflows\":[]") && quiet.contains("\"netFailures\":[]")
+        ok.free()
+        engine.free()
+    }
+}
+
+fn patched(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, Sys } fails { Failure } {
+    if typed(args)? is .Patch(read) { run_patch(read)? } else { fail failure("not a patch") }
+}
+
+test "a patch changes one line and a dry run nothing" {
+    provide { std.sys.Host, Sys } {
+        let scratch = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move scratch)
+        let file = std.path.join(scratch.path(), "slide.html")
+        let html = "<!doctype html>\n<html>\n<body>\n  <h1 class=\"title\"   data-x=\"1\">Старт</h1>\n  <p class=\"lead\">Keep   this   spacing</p>\n</body>\n</html>\n"
+        std.sys.write_text(file, html)?
+        patched(["patch", file.clone(), "--selector", ".title", "--text", "Готово", "--dry-run"])?
+        assert read_text(file)? == html
+        patched(["patch", file.clone(), "--selector", ".title", "--text", "Готово"])?
+        let changed = html.replace("Старт", "Готово")
+        assert read_text(file)? == changed
+        patched(["patch", file.clone(), "--selector", ".lead", "--style", "color=#ff5a1f"])?
+        // The odd spacing elsewhere is left alone.
+        assert read_text(file)? == changed.replace("<p class=\"lead\">", "<p class=\"lead\" style=\"color: #ff5a1f;\">")
+        assert (try patched(["patch", file.clone(), "--selector", ".missing", "--hide"])) is .Err(_)
+    }
+}
+
+test "a crop snaps out and stays inside the page" {
+    let page: [u32; 2] = [1920, 1080]
+    assert crop_rect(model.Rect.new(10.4, 20.6, 100.2, 50.0), page) == .Some(model.Rect.new(10.0, 20.0, 101.0, 51.0))
+    assert crop_rect(model.Rect.new(1900.0, -10.0, 100.0, 40.0), page) == .Some(model.Rect.new(1900.0, 0.0, 20.0, 30.0))
+    assert crop_rect(model.Rect.new(3000.0, 0.0, 10.0, 10.0), page) is .None
+    assert crop_rect(model.Rect.new(std.f64.NAN, 0.0, 10.0, 10.0), page) is .None
+}
+
+fn span(start: u64, end: u64) -> model.ByteSpan { model.ByteSpan { start, end } }
+
+test "a diff shows whole lines" {
+    let before = "<p>\n  <h1 class=\"t\">Hello</h1>\n</p>\n"
+    let start = before.find("Hello") ?? 0
+    let old = span(start, start + 5)
+    let after = before.replace("Hello", "Привет")
+    assert span_lines(before, old) == (2, "  <h1 class=\"t\">Hello</h1>")
+    assert render_diff(before, old, after, span(start, start + "Привет".len())) == "-    2 |   <h1 class=\"t\">Hello</h1>\n+    2 |   <h1 class=\"t\">Привет</h1>\n"
+    // Spans at the very start and end of a document are fine.
+    assert span_lines("abc", span(0, 3)) == (1, "abc")
+    assert span_lines("a\n", span(2, 2)) == (2, "")
+}
+
+test "percentiles are nearest rank" {
+    let samples: Vec<f64> = []
+    for i in 1..101 { samples.push(i.to_f64()) }
+    let s = stats_of(samples)
+    assert s.n == 100 && (s.mean - 50.5).abs() < 1e-9
+    assert s.p50 == 50.0 && s.p95 == 95.0 && s.p99 == 99.0 && s.min == 1.0 && s.max == 100.0
+    let one = stats_of([7.0])
+    assert one.p50 == 7.0 && one.p99 == 7.0
+    assert stats_of([]).n == 0
+    assert stats_of([std.f64.NAN, 2.0]).n == 1
+    assert std.json.encode(stats_json(s, "Ms")).contains("\"p95Ms\":95.0")
+}
+
+test "peak memory is reported" {
+    let mb = peak_rss_mb() ?? 0.0
+    assert mb > 1.0 && mb < 1_000_000.0
+}
+
+test "numbers are read as serde_json reads them" {
+    let cases: Vec<(str, f64)> = [("1e3", 1000.0), ("-0.5", -0.5), ("0.1", 0.1), ("2.5E-2", 0.025)]
+    for (text, value) in cases { assert serde_float(text) == value }
+}
+
+test "the app's property list matches the program and the script" {
+    provide { std.sys.Host } {
+        let plist = read_text("packaging/macos/Info.plist")?
+        let script = read_text("scripts/build-app.sh")?
+        let name = plist_string(plist, "CFBundleName")
+        let program = plist_string(plist, "CFBundleExecutable")
+        assert script.contains("name=\"$name\"") && script.contains("$$app/Contents/MacOS/$program")
+        assert in_app_bundle("/Applications/$name.app/Contents/MacOS/$program")
+        assert script.contains("Contents/Resources/${plist_string(plist, "CFBundleIconFile")}.icns")
+        let id = plist_string(plist, "CFBundleIdentifier")
+        assert id.split(".").len() >= 3
+        for i in 0..id.len() { assert is_alphanumeric(id.byte(i)) || id.byte(i) == '.' || id.byte(i) == '-' }
+        for key in ["CFBundleVersion", "CFBundleShortVersionString"] { assert plist_string(plist, key) == "@VERSION@" }
+        assert plist.contains("<string>public.folder</string>")
+    }
+}
+
+/// The value after `key` in the app's property list, or nothing.
+fn plist_string(plist: str, key: str) -> str {
+    let after = plist.split("<key>$key</key>")
+    if after.len() < 2 { return "" }
+    trimmed(after[1].split("</string>")[0]).replace("<string>", "")
+}

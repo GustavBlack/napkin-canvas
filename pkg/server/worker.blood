@@ -2,17 +2,30 @@
 /// them hot between requests and answer inspect, tree, patch, screenshot and PDF jobs that arrive
 /// over channels.
 ///
-/// A document always goes to the same worker, chosen by its canonical path, and is cached by
-/// `(canonical path, viewport)`. Every access re-reads the file and compares its SHA-256 with the
+/// Which worker does what is up to the [[server.Desk]]. A document is cached by `(canonical path,
+/// viewport)` in each worker that needed it. Every access re-reads the file and compares its SHA-256 with the
 /// cached document's revision, so an edit by anyone is picked up even without a watcher;
 /// [[server.DocWorkers.invalidate]] also drops documents and screenshots whose stylesheets,
 /// images or fonts changed.
 namespace server
 
-/// Most documents kept loaded over all workers; the least recently used one goes beyond this.
+/// Most documents the first worker keeps loaded; the least recently used one goes beyond this.
 pub const MAX_CACHED_DOCS: u64 = 48
+/// The same for the other workers, which are there for the moments when jobs wait.
+pub const MAX_CACHED_DOCS_EXTRA: u64 = 12
 /// Most encoded screenshots cached per worker.
 pub const MAX_CACHED_SHOTS: u64 = 32
+/// Most bytes of them. A single one larger than this is not kept.
+pub const MAX_CACHED_SHOT_BYTES: u64 = 64 * 1024 * 1024
+/// Most workers, on any computer.
+pub const MAX_DOC_WORKERS: u64 = 4
+/// A shot of more pixels waits for others that large: drawing one takes 8 bytes a pixel, and up to
+/// 4 GB in all.
+pub const BIG_SHOT_PIXELS: u64 = 16_000_000
+/// A worker past the first frees its documents and engine after this long without a job.
+priv const SPARE_IDLE_NS: u64 = 30_000_000_000
+/// Memory a computer needs per worker.
+priv const MEMORY_PER_WORKER: u64 = 2 * 1024 * 1024 * 1024
 /// Elements `inspect` returns when a selector or a point narrows the question.
 pub const DEFAULT_INSPECT_LIMIT: u64 = 200
 /// Elements returned for a whole artboard. A page has a hundred or more, each a few hundred
@@ -141,15 +154,18 @@ priv struct Reply {
 }
 
 priv enum Job {
-    Asked { work: Work, reply: Reply }
+    /// `file` is the artboard it is about, or empty.
+    Asked { work: Work, file: str, reply: Reply }
     Told(Work)
 }
 
-/// The queues of the workers. Whoever holds one runs each worker with
-/// [[server.run_doc_worker]] and gives it back with [[server.DocWorkers.release]] when they have
-/// ended.
+/// The queues of the workers. Whoever holds one runs them with [[server.DocWorkers.run]] and gives
+/// it back with [[server.DocWorkers.release]] when that has ended.
 pub struct DocWorkers {
     priv queues: Vec<std.sync.Channel<Job>>
+    priv desk: std.sync.Shared<std.sync.Mutex<Desk>>
+    /// Held while a big shot is drawn.
+    priv big: std.sync.Semaphore
     /// Once raised no job is begun, and an export ends at its next page.
     priv halt: web.Stop
 }
@@ -157,10 +173,40 @@ pub struct DocWorkers {
 pub fn DocWorkers.new(count: u64) -> DocWorkers {
     let queues = Vec.new_linear<std.sync.Channel<Job>>()
     for _ in 0..std.num.max(count, 1) { queues.push_linear(std.sync.Channel.new(QUEUED_JOBS)) }
-    DocWorkers { queues, halt: web.Stop.new() }
+    DocWorkers { desk: std.sync.Shared.new_mutex(Desk.new(queues.len_linear())), queues, big: std.sync.Semaphore.new(1), halt: web.Stop.new() }
 }
 
-pub fn DocWorkers.count(w: DocWorkers) -> u64 { w.queues.len() }
+/// How many workers to run here: a second one keeps pages coming while a long export runs, and more
+/// than four gain little.
+pub fn doc_worker_count() -> u64 needs { sk.Lib, std.os.Libc } {
+    let memory = sk.memory_size()
+    let fit = if memory == 0 { MAX_DOC_WORKERS } else { std.num.max(memory / MEMORY_PER_WORKER, 1) }
+    std.num.min(std.num.clamp(std.os.cpu_count(), 2, MAX_DOC_WORKERS), fit)
+}
+
+/// Runs `count` workers until [[server.DocWorkers.shutdown]], the first on the calling task.
+/// `guard` learns of every file a patch writes.
+pub fn DocWorkers.run(w: DocWorkers, count: u64, guard: watcher.SelfWriteGuard) needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let spares = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let open = std.num.clamp(count, 1, w.queues.len())
+        for i in 1..open { spares.push_linear(fork { run_spare_worker(w, i, guard) }) }
+        w.at_desk { d => d.open = open }
+        run_first_worker(w, guard)
+        Vec.drain_with(move spares, { move t => std.tasks.Task.join_ok(move t) })
+    }
+}
+
+fn DocWorkers.at_desk<R>(w: DocWorkers, body: (mut Desk) -> R) -> R { std.sync.Shared.with(w.desk, { m => m.with(body) }) }
+
+/// Workers that may have documents loaded.
+fn DocWorkers.awake(w: DocWorkers) -> Vec<u64> {
+    w.at_desk { d =>
+        let out: Vec<u64> = []
+        for i in 0..d.awake.len() { if d.awake[i] { out.push(i) } }
+        out
+    }
+}
 
 /// Makes the workers halt with whatever else `stop` ends.
 fn DocWorkers.halt_with(mut w: DocWorkers, move stop: web.Stop) { std.mem.replace(mut w.halt, move stop).release() }
@@ -172,12 +218,13 @@ pub fn DocWorkers.shutdown(w: DocWorkers) {
 }
 
 pub fn DocWorkers.release(move w: DocWorkers) {
-    let DocWorkers { queues, halt } = move w
+    let DocWorkers { queues, desk, big: _, halt } = move w
+    std.sync.Shared.release_mutex(move desk)
     halt.release()
     Vec.drain_with(move queues, { move q => std.sync.Channel.close_drain(move q, { move job => drop_job(move job) }) })
 }
 
-priv fn drop_job(move job: Job) { if move job is .Asked { work: _, reply } { drop_reply(move reply) } }
+priv fn drop_job(move job: Job) { if move job is .Asked { work: _, file: _, reply } { drop_reply(move reply) } }
 
 priv fn drop_reply(move r: Reply) {
     let Reply { to, gone } = move r
@@ -187,33 +234,26 @@ priv fn drop_reply(move r: Reply) {
 
 priv fn stopped() -> ServerError { ServerError.internal("The document worker has stopped") }
 
-priv fn fnv1a_64(s: str) -> u64 {
-    let hash: u64 = 0xcbf29ce484222325
-    for i in 0..s.len() { hash = (hash ^ s.byte(i).to_u64()).wrapping_mul(0x100000001b3) }
-    hash
-}
-
-/// The worker that owns `path`: FNV-1a of its canonical bytes.
-pub fn DocWorkers.shard_index(w: DocWorkers, path: str) -> u64 needs { std.sys.Fs } {
-    fnv1a_64(resolved_or_same(path)) % w.queues.len()
-}
-
 /// How often a request looks whether its caller is still there.
 priv const ASK_SLICE_NS: u64 = 250_000_000
 
 /// How long the outcome of a patch is still waited for once nobody else would: it may be writing.
 priv const PATCH_GRACE_NS: u64 = 1_000_000_000
 
-/// Sends `work` to worker `shard` and waits for the answer. When `live` turns false the job is
+/// Gives `work`, about the artboard `file` or none, to a worker and waits for the answer. When `live` turns false the job is
 /// skipped if it has not begun, and this fails: the caller has gone or the server is stopping.
-priv fn DocWorkers.ask(w: DocWorkers, shard: u64, move work: Work, live: () -> bool) -> Outcome fails { ServerError } {
+priv fn DocWorkers.ask(w: DocWorkers, file: str, move work: Work, live: () -> bool) -> Outcome fails { ServerError } {
+    w.ask_at(w.at_desk { d => d.place(file) }, file, move work, live)?
+}
+
+priv fn DocWorkers.ask_at(w: DocWorkers, worker: u64, file: str, move work: Work, live: () -> bool) -> Outcome fails { ServerError } {
     let answer: std.sync.Channel<Outcome> = std.sync.Channel.new(1)
     defer std.sync.Channel.release(move answer)
     let gone = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move gone)
     let writes = work is .Patch { .. }
-    let job = Job.Asked { work: move work, reply: Reply { to: answer.sink(), gone: gone.share() } }
-    if move w.queues[shard].send(move job) is .Err(unsent) {
+    let job = Job.Asked { work: move work, file: file.clone(), reply: Reply { to: answer.sink(), gone: gone.share() } }
+    if move w.queues[worker].send(move job) is .Err(unsent) {
         drop_unsent(move unsent)
         fail stopped()
     }
@@ -243,8 +283,8 @@ priv fn drop_unsent(move unsent: std.sync.SendError<Job>) {
     }
 }
 
-priv fn DocWorkers.tell(w: DocWorkers, shard: u64, move work: Work) {
-    if move w.queues[shard].send(Job.Told(move work)) is .Err(unsent) { drop_unsent(move unsent) }
+priv fn DocWorkers.tell(w: DocWorkers, worker: u64, move work: Work) {
+    if move w.queues[worker].send(Job.Told(move work)) is .Err(unsent) { drop_unsent(move unsent) }
 }
 
 /// Elements of the artboard: all of them, those matching `selector`, or the stack under `point`
@@ -252,7 +292,7 @@ priv fn DocWorkers.tell(w: DocWorkers, shard: u64, move work: Work) {
 pub fn DocWorkers.inspect(w: DocWorkers, page: Page, selector: Option<str>, point: Option<(f64, f64)>, limit: Option<u64>, live: () -> bool) -> InspectOutput
 needs { std.sys.Fs } fails { ServerError } {
     let work = Work.Inspect { page: page.clone(), selector: selector.clone(), point, limit }
-    match move w.ask(w.shard_index(page.path), move work, live)? {
+    match move w.ask(resolved_or_same(page.path), move work, live)? {
         .Inspected(out) => out
         _ => fail stopped()
     }
@@ -261,7 +301,7 @@ needs { std.sys.Fs } fails { ServerError } {
 /// Compact indented hierarchy of the artboard.
 pub fn DocWorkers.tree(w: DocWorkers, page: Page, max_depth: Option<u64>, live: () -> bool) -> TreeOutput
 needs { std.sys.Fs } fails { ServerError } {
-    match move w.ask(w.shard_index(page.path), Work.Tree { page: page.clone(), max_depth }, live)? {
+    match move w.ask(resolved_or_same(page.path), Work.Tree { page: page.clone(), max_depth }, live)? {
         .Outlined(out) => out
         _ => fail stopped()
     }
@@ -270,7 +310,7 @@ needs { std.sys.Fs } fails { ServerError } {
 /// The laid out element matching `selector`, if any.
 pub fn DocWorkers.element(w: DocWorkers, page: Page, selector: str, live: () -> bool) -> Option<model.ElementHit>
 needs { std.sys.Fs } fails { ServerError } {
-    match move w.ask(w.shard_index(page.path), Work.Element { page: page.clone(), selector: selector.clone() }, live)? {
+    match move w.ask(resolved_or_same(page.path), Work.Element { page: page.clone(), selector: selector.clone() }, live)? {
         .Found(out) => out
         _ => fail stopped()
     }
@@ -282,7 +322,7 @@ needs { std.sys.Fs } fails { ServerError } {
 pub fn DocWorkers.patch(w: DocWorkers, page: Page, move patch: src.StylePatch, expected_revision: Option<str>, live: () -> bool) -> PatchOutput
 needs { std.sys.Fs } fails { ServerError } {
     let work = Work.Patch { page: page.clone(), patch, expected_revision: expected_revision.clone() }
-    match move w.ask(w.shard_index(page.path), move work, live)? {
+    match move w.ask(resolved_or_same(page.path), move work, live)? {
         .Patched(out) => out
         _ => fail stopped()
     }
@@ -291,7 +331,7 @@ needs { std.sys.Fs } fails { ServerError } {
 /// PNG of the artboard, cropped to `selector` when given.
 pub fn DocWorkers.shot(w: DocWorkers, page: Page, selector: Option<str>, scale: f32, live: () -> bool) -> ShotOutput
 needs { std.sys.Fs } fails { ServerError } {
-    match move w.ask(w.shard_index(page.path), Work.Shot { page: page.clone(), selector: selector.clone(), scale }, live)? {
+    match move w.ask(resolved_or_same(page.path), Work.Shot { page: page.clone(), selector: selector.clone(), scale }, live)? {
         .Shot(out) => out
         _ => fail stopped()
     }
@@ -299,7 +339,7 @@ needs { std.sys.Fs } fails { ServerError } {
 
 /// One vector PDF page per item, in order.
 pub fn DocWorkers.export_pdf(w: DocWorkers, pages: Vec<Page>, out_path: str, compression: pdf.PdfCompression, live: () -> bool) -> PdfOutput fails { ServerError } {
-    match move w.ask(0, Work.ExportPdf { pages: pages.clone(), out_path: out_path.clone(), compression }, live)? {
+    match move w.ask("", Work.ExportPdf { pages: pages.clone(), out_path: out_path.clone(), compression }, live)? {
         .Exported(out) => out
         _ => fail stopped()
     }
@@ -307,28 +347,28 @@ pub fn DocWorkers.export_pdf(w: DocWorkers, pages: Vec<Page>, out_path: str, com
 
 /// The font families whose name has `query` in it: the system's and those installed under `dir`.
 pub fn DocWorkers.fonts(w: DocWorkers, dir: str, query: Option<str>, live: () -> bool) -> Vec<doc.FontFamilyInfo> fails { ServerError } {
-    match move w.ask(0, Work.Fonts { dir: dir.clone(), query: query.clone() }, live)? {
+    match move w.ask("", Work.Fonts { dir: dir.clone(), query: query.clone() }, live)? {
         .Listed(out) => out
         _ => fail stopped()
     }
 }
 
 /// Preloads up to `MAX_WARM_DOCS` documents in the background.
-pub fn DocWorkers.warm(w: DocWorkers, pages: Vec<Page>) needs { std.sys.Fs } {
-    let batches: Vec<Vec<Page>> = []
-    for _ in 0..w.queues.len() { batches.push([]) }
-    for i in 0..std.num.min(pages.len(), MAX_WARM_DOCS) { batches[w.shard_index(pages[i].path)].push(pages[i].clone()) }
-    for i in 0..batches.len() { if !batches[i].is_empty() { w.tell(i, Work.Warm(batches[i].clone())) } }
+pub fn DocWorkers.warm(w: DocWorkers, pages: Vec<Page>) {
+    if !pages.is_empty() { w.tell(0, Work.Warm(pages.slice(0, std.num.min(pages.len(), MAX_WARM_DOCS)))) }
 }
 
 /// Drops every cached document and screenshot backed by or depending on `path`.
-pub fn DocWorkers.invalidate(w: DocWorkers, path: str) { for i in 0..w.queues.len() { w.tell(i, Work.Invalidate(path.clone())) } }
+pub fn DocWorkers.invalidate(w: DocWorkers, path: str) { for i in w.awake() { w.tell(i, Work.Invalidate(path.clone())) } }
 
-pub fn DocWorkers.invalidate_all(w: DocWorkers) { for i in 0..w.queues.len() { w.tell(i, Work.InvalidateAll) } }
+pub fn DocWorkers.invalidate_all(w: DocWorkers) { for i in w.awake() { w.tell(i, Work.InvalidateAll) } }
 
 /// Loaded documents over all workers.
 pub fn DocWorkers.cached_docs(w: DocWorkers) -> u64 fails { ServerError } {
     let total: u64 = 0
-    for i in 0..w.queues.len() { if w.ask(i, Work.Count, { => true })? is .Counted(n) { total += n } }
+    for i in w.awake() {
+        w.at_desk { d => d.waiting[i] += 1 }
+        if w.ask_at(i, "", Work.Count, { => true })? is .Counted(n) { total += n }
+    }
     total
 }

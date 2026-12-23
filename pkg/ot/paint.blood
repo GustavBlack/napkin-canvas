@@ -1,0 +1,548 @@
+/// Glyphs drawn in steps: `COLR` of both versions with the colours of `CPAL`, and `SVG ` documents.
+namespace ot
+
+/// `v`: xx, yx, xy, yy, dx, dy. Goes on top of the transform in force.
+pub const PUSH_TRANSFORM: u8 = 0
+pub const POP_TRANSFORM: u8 = 1
+/// Clips to the outline of `glyph`, in font units.
+pub const CLIP_GLYPH: u8 = 2
+/// `v`: left, bottom, right, top.
+pub const CLIP_RECT: u8 = 3
+pub const POP_CLIP: u8 = 4
+/// Fills everything inside the clip with `color`.
+pub const FILL: u8 = 5
+/// Fills the outline of `glyph` with `color`.
+pub const FILL_GLYPH: u8 = 6
+/// `v`: the points 0, 1 and 2 of a linear gradient: along 0 to 1, with stops running parallel to 0 to 2.
+pub const LINEAR: u8 = 7
+/// `v`: centre and radius of the first circle, then of the second.
+pub const RADIAL: u8 = 8
+/// `v`: centre, then the first and the last angle in radians, counter-clockwise from the right.
+pub const SWEEP: u8 = 9
+pub const PUSH_GROUP: u8 = 10
+/// Puts the group onto what is under it; `mode` is a `COMPOSITE_` number.
+pub const POP_GROUP: u8 = 11
+
+pub const EXTEND_PAD: u8 = 0
+pub const EXTEND_REPEAT: u8 = 1
+pub const EXTEND_REFLECT: u8 = 2
+
+/// Ways to put a group onto what is under it, in the order of the `COLR` table.
+pub const COMPOSITE_CLEAR: u8 = 0
+pub const COMPOSITE_SRC: u8 = 1
+pub const COMPOSITE_DEST: u8 = 2
+pub const COMPOSITE_SRC_OVER: u8 = 3
+pub const COMPOSITE_DEST_OVER: u8 = 4
+pub const COMPOSITE_SRC_IN: u8 = 5
+pub const COMPOSITE_DEST_IN: u8 = 6
+pub const COMPOSITE_SRC_OUT: u8 = 7
+pub const COMPOSITE_DEST_OUT: u8 = 8
+pub const COMPOSITE_SRC_ATOP: u8 = 9
+pub const COMPOSITE_DEST_ATOP: u8 = 10
+pub const COMPOSITE_XOR: u8 = 11
+pub const COMPOSITE_PLUS: u8 = 12
+pub const COMPOSITE_SCREEN: u8 = 13
+pub const COMPOSITE_OVERLAY: u8 = 14
+pub const COMPOSITE_DARKEN: u8 = 15
+pub const COMPOSITE_LIGHTEN: u8 = 16
+pub const COMPOSITE_COLOR_DODGE: u8 = 17
+pub const COMPOSITE_COLOR_BURN: u8 = 18
+pub const COMPOSITE_HARD_LIGHT: u8 = 19
+pub const COMPOSITE_SOFT_LIGHT: u8 = 20
+pub const COMPOSITE_DIFFERENCE: u8 = 21
+pub const COMPOSITE_EXCLUSION: u8 = 22
+pub const COMPOSITE_MULTIPLY: u8 = 23
+pub const COMPOSITE_HSL_HUE: u8 = 24
+pub const COMPOSITE_HSL_SATURATION: u8 = 25
+pub const COMPOSITE_HSL_COLOR: u8 = 26
+pub const COMPOSITE_HSL_LUMINOSITY: u8 = 27
+
+/// One step of painting a glyph. Lengths are font units, y grows upwards.
+@derive(Copy, Show)
+pub struct PaintOp {
+    kind: u8
+    /// The composite mode of `POP_GROUP`, the extend mode of a gradient.
+    mode: u8
+    /// The colour is the text's own, with the alpha of `color`.
+    foreground: bool
+    /// 0xAARRGGBB, not multiplied by alpha.
+    color: u32
+    glyph: u32
+    /// Where the stops of a gradient start in `Paint.stops`, and how many it has.
+    first: u32
+    count: u32
+    v: [f32; 6]
+}
+@derive(Copy, Show)
+pub struct Stop { at: f32, color: u32, foreground: bool }
+
+/// The steps that draw one glyph. Keep one and hand it in again: its lists are reused.
+pub struct Paint {
+    ops: Vec<PaintOp>
+    /// Stops of all gradients, as the font lists them: not always in order.
+    stops: Vec<Stop>
+    priv edges: i32
+    priv glyphs: Vec<u32>
+    priv layers: Vec<u32>
+}
+pub fn Paint.new() -> Paint { Paint { ops: [], stops: [], edges: 0, glyphs: [], layers: [] } }
+
+priv const NO_OP: PaintOp = PaintOp { kind: 0, mode: 0, foreground: false, color: 0, glyph: 0, first: 0, count: 0, v: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }
+priv const MAX_EDGES: i32 = 16384
+priv const MAX_DEPTH: u32 = 64
+
+/// What the paint tables are read with: the table, its deltas at this place, the palette.
+struct Inks { d: [u8], scalars: [f32], store: u64, map: u64, cpal: [u8], palette: u32, text: u32 }
+
+@overflow(wrap)
+priv fn Inks.vary(c: Inks, base: u32, i: u32) -> f32 {
+    if base == NONE || c.scalars.is_empty() { 0.0 } else { store_delta(c.d, c.store, c.scalars, map_index(c.d, c.map, base + i)) }
+}
+/// A colour of the palette times `alpha`; 0xffff is the colour of the text.
+priv fn Inks.color(c: Inks, i: u32, alpha: f32) -> (u32, bool) {
+    let v = if i == 0xffff { c.text } else { palette_color(c.cpal, c.palette, i) }
+    let a = whole((v >> 24).to_f32() * std.num.max(0.0f32, std.num.min(1.0f32, alpha))).to_u32()
+    ((a << 24) | (v & 0xffffff), i == 0xffff)
+}
+@overflow(wrap)
+priv fn palette_color(d: [u8], palette: u32, i: u32) -> u32 {
+    if i >= r16(d, 2) || palette >= r16(d, 4) { return 0 }
+    let at = r16(d, 12 + palette.to_u64() * 2) + i
+    let p = r32l(d, 8) + at.to_u64() * 4
+    if at >= r16(d, 6) || p + 4 > d.len() { return 0 }
+    r8(d, p) | (r8(d, p + 1) << 8) | (r8(d, p + 2) << 16) | (r8(d, p + 3) << 24)
+}
+
+/// How many palettes the font offers.
+pub fn Face.palette_count(f: Face) -> u32 { r16(f.t(T_CPAL), 4) }
+/// The colours of palette `i`, 0xAARRGGBB.
+pub fn Face.palette(f: Face, i: u32) -> Vec<u32> {
+    let d = f.t(T_CPAL)
+    Vec.from_fn(if i < r16(d, 4) { r16l(d, 2) } else { 0 }) { k => palette_color(d, i, k.to_u32()) }
+}
+/// Bit 0: palette `i` is for light backgrounds; bit 1: for dark ones.
+@overflow(wrap)
+pub fn Face.palette_flags(f: Face, i: u32) -> u32 {
+    let d = f.t(T_CPAL)
+    let n = r16(d, 4)
+    if r16(d, 0) == 0 || i >= n { return 0 }
+    let at = o32(d, 0, 12 + n.to_u64() * 2)
+    r32(d, at + i.to_u64() * 4)
+}
+
+/// The steps that paint glyph `g` in the colours of `palette`; `text` is the colour of the text,
+/// 0xAARRGGBB. False when `COLR` has no such glyph.
+pub fn Face.paint(f: Face, at: Instance, g: u32, palette: u32, text: u32, mut p: Paint) -> bool {
+    paint_glyph(f, at, g, palette, text, mut p)
+}
+@overflow(wrap)
+priv fn paint_glyph(f: Face, at: Instance, g: u32, palette: u32, text: u32, mut p: Paint) -> bool {
+    p.ops.clear()
+    p.stops.clear()
+    let d = f.t(T_COLR)
+    if !colr_sound(d) { return false }
+    let cpal = f.t(T_CPAL)
+    let c = Inks { d, scalars: at.colr.view_of(), store: o32(d, 0, 30), map: o32(d, 0, 26), cpal, palette: if palette < r16(cpal, 4) { palette } else { 0 }, text }
+    if r16(d, 0) >= 1 {
+        let start = glyph_paint(d, g)
+        if start != NIL {
+            p.edges = MAX_EDGES
+            p.glyphs.clear()
+            p.layers.clear()
+            p.glyphs.push(g)
+            let clip = clip_box(c, g)
+            match clip { .Some(b) => p.ops.push(clip_op(b)), .None => {} }
+            paint_at(c, start, mut p, MAX_DEPTH)
+            match clip {
+                .Some(_) => p.ops.push(PaintOp { kind: POP_CLIP, ..NO_OP }),
+                .None => if !bounded(p.ops.view_of()) { p.ops.clear(); p.stops.clear() },
+            }
+            return true
+        }
+    }
+    let r = record_of(d, r32l(d, 4), r16l(d, 2), 6, g)
+    if r == NIL { return false }
+    let first = r16l(d, r + 2)
+    let layers = r32l(d, 8)
+    for i in first..std.num.min(first + r16l(d, r + 4), r16l(d, 12)) {
+        let (color, foreground) = c.color(r16(d, layers + i * 4 + 2), 1.0)
+        p.ops.push(PaintOp { kind: FILL_GLYPH, color, foreground, glyph: r16(d, layers + i * 4), ..NO_OP })
+    }
+    true
+}
+/// Whether the lists `COLR` starts with lie inside it; HarfBuzz takes no notice of the table otherwise.
+@overflow(wrap)
+priv fn colr_sound(d: [u8]) -> bool {
+    d.len() >= 14 && r32l(d, 4) + r16l(d, 2) * 6 <= d.len() && r32l(d, 8) + r16l(d, 12) * 4 <= d.len() && (r16(d, 0) == 0 || d.len() >= 34)
+}
+/// The record of `size` bytes that starts with glyph `g`, in a sorted list of `n`.
+@overflow(wrap)
+priv fn record_of(d: [u8], at: u64, n: u64, size: u64, g: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi {
+        let mid = (lo + hi - 1) >> 1
+        let p = at + mid * size
+        let v = r16(d, p)
+        if g < v { hi = mid } else if g > v { lo = mid + 1 } else { return if p + size <= d.len() { p } else { NIL } }
+    }
+    NIL
+}
+@overflow(wrap)
+priv fn glyph_paint(d: [u8], g: u32) -> u64 {
+    let list = o32(d, 0, 14)
+    if list == NIL || list + 4 + r32l(d, list) * 6 > d.len() { return NIL }
+    let r = record_of(d, list + 4, r32l(d, list), 6, g)
+    if r == NIL { NIL } else { list + r32l(d, r + 2) }
+}
+
+@overflow(wrap)
+priv fn clip_box(c: Inks, g: u32) -> Option<[f32; 4]> {
+    let d = c.d
+    if r16(d, 0) == 0 { return .None }
+    let list = o32(d, 0, 22)
+    if list == NIL || list + 5 + r32l(d, list + 1) * 7 > d.len() { return .None }
+    let lo: u64 = 0
+    let hi = r32l(d, list + 1)
+    while lo < hi {
+        let mid = (lo + hi - 1) >> 1
+        let p = list + 5 + mid * 7
+        if g < r16(d, p) { hi = mid; continue }
+        if g > r16(d, p + 2) { lo = mid + 1; continue }
+        let b = o24(d, list, p + 4)
+        let format = r8(d, b)
+        if format != 1 && format != 2 { return .None }
+        let base = if format == 2 { r32(d, b + 9) } else { NONE }
+        let out: [f32; 4] = [0.0; 4]
+        for i in 0..4u64 { out[i] = clamp_i32(i16_at(d, b + 1 + i * 2).to_i64() + clamp_i32(whole(c.vary(base, i.to_u32())).to_i64()).to_i64()).to_f32() }
+        return .Some(out)
+    }
+    .None
+}
+priv fn clip_op(b: [f32; 4]) -> PaintOp { PaintOp { kind: CLIP_RECT, v: [b[0], b[1], b[2], b[3], 0.0, 0.0], ..NO_OP } }
+
+/// Whether going to `value` closes a circle, by the walk HarfBuzz does: a second pointer half as fast.
+priv fn goes_round(chain: [u32], value: u32) -> bool { chain.len() > 1 && chain[(chain.len() - 1) / 2] == value }
+
+@overflow(wrap)
+priv fn fixed14(d: [u8], at: u64, by: f32) -> f32 { (i16_at(d, at).to_f32() + by) / 16384.0 }
+@overflow(wrap)
+priv fn unit(d: [u8], at: u64, by: f32) -> f32 { i16_at(d, at).to_f32() + by }
+
+@overflow(wrap)
+priv fn paint_at(c: Inks, at: u64, mut p: Paint, depth: u32) {
+    if depth == 0 || p.edges <= 0 { return }
+    p.edges -= 1
+    let d = c.d
+    if at >= d.len() { return }
+    let format = r8(d, at)
+    match format {
+        1 => {
+            let list = o32(d, 0, 18)
+            let first = r32(d, at + 2)
+            p.layers.push(0)
+            let top = p.layers.len() - 1
+            for i in 0..r8(d, at + 1) {
+                let k = first + i
+                p.layers[top] = k
+                if goes_round(p.layers.view_of(), k) { break }
+                paint_at(c, if list == NIL || k >= r32(d, list) { NIL } else { o32(d, list, list + 4 + k.to_u64() * 4) }, mut p, depth - 1)
+            }
+            p.layers.truncate(top)
+        },
+        2 | 3 => {
+            let (color, foreground) = solid(c, at)
+            p.ops.push(PaintOp { kind: FILL, color, foreground, ..NO_OP })
+        },
+        4 | 5 | 6 | 7 | 8 | 9 => gradient(c, at, format, mut p),
+        10 => {
+            let next = o24(d, at, at + 1)
+            let glyph = r16(d, at + 4)
+            let kind = r8(d, next)
+            if depth > 1 && p.edges > 0 && (kind == 2 || kind == 3) {
+                p.edges -= 1
+                let (color, foreground) = solid(c, next)
+                p.ops.push(PaintOp { kind: FILL_GLYPH, color, foreground, glyph, ..NO_OP })
+                return
+            }
+            p.ops.push(PaintOp { kind: CLIP_GLYPH, glyph, ..NO_OP })
+            paint_at(c, next, mut p, depth - 1)
+            p.ops.push(PaintOp { kind: POP_CLIP, ..NO_OP })
+        },
+        11 => {
+            let g = r16(d, at + 1)
+            p.glyphs.push(g)
+            if !goes_round(p.glyphs.view_of(), g) {
+                let clip = clip_box(c, g)
+                match clip { .Some(b) => p.ops.push(clip_op(b)), .None => {} }
+                let start = glyph_paint(d, g)
+                if start != NIL { paint_at(c, start, mut p, depth - 1) }
+                if clip.is_some() { p.ops.push(PaintOp { kind: POP_CLIP, ..NO_OP }) }
+            }
+            p.glyphs.truncate(p.glyphs.len() - 1)
+        },
+        32 => {
+            let mode = r8(d, at + 4).to_u8()
+            if mode > COMPOSITE_HSL_LUMINOSITY { mode = COMPOSITE_CLEAR }
+            p.ops.push(PaintOp { kind: PUSH_GROUP, mode: COMPOSITE_SRC_OVER, ..NO_OP })
+            paint_at(c, o24(d, at, at + 5), mut p, depth - 1)
+            p.ops.push(PaintOp { kind: PUSH_GROUP, mode, ..NO_OP })
+            paint_at(c, o24(d, at, at + 1), mut p, depth - 1)
+            p.ops.push(PaintOp { kind: POP_GROUP, mode, ..NO_OP })
+            p.ops.push(PaintOp { kind: POP_GROUP, mode: COMPOSITE_SRC_OVER, ..NO_OP })
+        },
+        _ => {
+            if format < 12 || format > 31 { return }
+            p.ops.push(PaintOp { kind: PUSH_TRANSFORM, v: matrix_of(c, at, format), ..NO_OP })
+            paint_at(c, o24(d, at, at + 1), mut p, depth - 1)
+            p.ops.push(PaintOp { kind: POP_TRANSFORM, ..NO_OP })
+        },
+    }
+}
+@overflow(wrap)
+priv fn solid(c: Inks, at: u64) -> (u32, bool) {
+    let by = if r8(c.d, at) == 3 { c.vary(r32(c.d, at + 5), 0) } else { 0.0 }
+    c.color(r16(c.d, at + 1), fixed14(c.d, at + 3, by))
+}
+@overflow(wrap)
+priv fn gradient(c: Inks, at: u64, format: u32, mut p: Paint) {
+    let d = c.d
+    let varies = (format & 1) != 0
+    let n: u64 = if format < 8 { 6 } else { 4 }
+    let base = if varies { r32(d, at + 4 + n * 2) } else { NONE }
+    let v: [f32; 6] = [0.0; 6]
+    for i in 0..n {
+        let q = at + 4 + i * 2
+        let by = c.vary(base, i.to_u32())
+        v[i] = if format >= 8 && i >= 2 { (fixed14(d, q, by) + 1.0) * 3.14159265358979 } else if (format & ~1) == 6 && (i == 2 || i == 5) { r16(d, q).to_f32() + by } else { unit(d, q, by) }
+    }
+    let line = o24(d, at, at + 1)
+    let count = r16l(d, line + 1)
+    let size: u64 = if varies { 10 } else { 6 }
+    if line == NIL || line + 3 + count * size > d.len() { count = 0 }
+    let first = p.stops.len().to_u32()
+    for i in 0..count {
+        let q = line + 3 + i * size
+        let own = if varies { r32(d, q + 6) } else { NONE }
+        let (color, foreground) = c.color(r16(d, q + 2), fixed14(d, q + 4, c.vary(own, 1)))
+        p.stops.push(Stop { at: fixed14(d, q, c.vary(own, 0)), color, foreground })
+    }
+    let extend = if count > 0 { r8(d, line) } else { 0 }
+    p.ops.push(PaintOp {
+        kind: if format < 6 { LINEAR } else if format < 8 { RADIAL } else { SWEEP }, mode: if extend > 2 { EXTEND_PAD } else { extend.to_u8() },
+        first, count: count.to_u32(), v, ..NO_OP
+    })
+}
+/// The transform of paint formats 12 to 31.
+@overflow(wrap)
+priv fn matrix_of(c: Inks, at: u64, format: u32) -> [f32; 6] {
+    let d = c.d
+    let varies = (format & 1) != 0
+    let a = at + 4
+    if format < 14 {
+        let m = o24(d, at, at + 4)
+        let base = if varies { r32(d, m + 24) } else { NONE }
+        let v: [f32; 6] = [0.0; 6]
+        for i in 0..6u64 { v[i] = (i32_at(d, m + i * 4).to_f32() + c.vary(base, i.to_u32())) / 65536.0 }
+        return v
+    }
+    let kind = format & ~1
+    // Numbers of their own, then the two of the centre.
+    let own: u64 = if kind == 20 || kind == 22 || kind == 24 || kind == 26 { 1 } else { 2 }
+    let about = kind == 18 || kind == 22 || kind == 26 || kind == 30
+    let base = if varies { r32(d, a + own * 2 + (if about { 4u64 } else { 0 })) } else { NONE }
+    if kind == 14 { return [1.0, 0.0, 0.0, 1.0, unit(d, a, c.vary(base, 0)), unit(d, a + 2, c.vary(base, 1))] }
+    let s = fixed14(d, a, c.vary(base, 0))
+    let t = if own == 2 { fixed14(d, a + 2, c.vary(base, 1)) } else { s }
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    if about {
+        x = unit(d, a + own * 2, c.vary(base, own.to_u32()))
+        y = unit(d, a + own * 2 + 2, c.vary(base, own.to_u32() + 1))
+    }
+    if kind < 24 { return [s, 0.0, 0.0, t, if x != 0.0 { (1.0 - s) * x } else { 0.0 }, if y != 0.0 { (1.0 - t) * y } else { 0.0 }] }
+    if kind < 28 {
+        let sin = (s * 3.14159265358979).sin()
+        let cos = (s * 3.14159265358979).cos()
+        return [cos, sin, -sin, cos, if about { (1.0 - cos) * x + sin * y } else { 0.0 }, if about { -sin * x + (1.0 - cos) * y } else { 0.0 }]
+    }
+    let kx = if s != 0.0 { (-s * 3.14159265358979).tan() } else { 0.0 }
+    let ky = if t != 0.0 { (t * 3.14159265358979).tan() } else { 0.0 }
+    [1.0, ky, kx, 1.0, if y != 0.0 { -kx * y } else { 0.0 }, if x != 0.0 { -ky * x } else { 0.0 }]
+}
+
+// ---- how much is painted
+
+/// Whether the steps paint a limited area.
+priv fn bounded(ops: [PaintOp]) -> bool {
+    let clips: u64 = 0
+    let groups: Vec<bool> = []
+    let now = true
+    for o in ops {
+        match o.kind {
+            CLIP_GLYPH | CLIP_RECT => clips += 1,
+            POP_CLIP => if clips > 0 { clips -= 1 },
+            FILL | LINEAR | RADIAL | SWEEP => if clips == 0 { now = false },
+            PUSH_GROUP => { groups.push(now); now = true },
+            POP_GROUP => {
+                let top = now
+                now = groups[groups.len() - 1]
+                groups.truncate(groups.len() - 1)
+                now = match o.mode {
+                    COMPOSITE_CLEAR => true,
+                    COMPOSITE_SRC | COMPOSITE_SRC_OUT => top,
+                    COMPOSITE_DEST | COMPOSITE_DEST_OUT => now,
+                    COMPOSITE_SRC_IN | COMPOSITE_DEST_IN => now && top,
+                    _ => now || top,
+                }
+            },
+            _ => {},
+        }
+    }
+    now
+}
+
+priv const ENDLESS: u8 = 0
+priv const LIMITED: u8 = 1
+priv const NOTHING: u8 = 2
+/// An area: a box, nothing, or everything. A box starts out inside out, as in HarfBuzz.
+@derive(Copy)
+struct Area { how: u8, x0: f32, y0: f32, x1: f32, y1: f32 }
+priv fn new_area(how: u8) -> Area { Area { how, x0: 0.0, y0: 0.0, x1: -1.0, y1: -1.0 } }
+priv fn Area.flat(a: Area) -> bool { a.x0 >= a.x1 || a.y0 >= a.y1 }
+priv fn Area.grow(mut a: Area, x: f32, y: f32) {
+    if a.x0 > a.x1 { a.x0 = x; a.x1 = x; a.y0 = y; a.y1 = y; return }
+    a.x0 = std.num.min(a.x0, x)
+    a.y0 = std.num.min(a.y0, y)
+    a.x1 = std.num.max(a.x1, x)
+    a.y1 = std.num.max(a.y1, y)
+}
+priv fn Area.join(mut a: Area, o: Area) {
+    if o.how == ENDLESS { a.how = ENDLESS; return }
+    if o.how != LIMITED || a.how == ENDLESS { return }
+    if a.how == NOTHING || a.flat() { a = o; return }
+    if o.flat() { return }
+    a.x0 = std.num.min(a.x0, o.x0)
+    a.y0 = std.num.min(a.y0, o.y0)
+    a.x1 = std.num.max(a.x1, o.x1)
+    a.y1 = std.num.max(a.y1, o.y1)
+}
+priv fn Area.meet(mut a: Area, o: Area) {
+    if o.how == NOTHING { a.how = NOTHING; return }
+    if o.how != LIMITED || a.how == NOTHING { return }
+    if a.how == ENDLESS { a = o; return }
+    if o.flat() || a.flat() { a = new_area(NOTHING); return }
+    a.x0 = std.num.max(a.x0, o.x0)
+    a.y0 = std.num.max(a.y0, o.y0)
+    a.x1 = std.num.min(a.x1, o.x1)
+    a.y1 = std.num.min(a.y1, o.y1)
+    if a.flat() { a.how = NOTHING }
+}
+
+/// The box of what `COLR` paints for `g`.
+priv fn paint_extents(f: Face, at: Instance, g: u32) -> Option<Extents> {
+    let d = f.t(T_COLR)
+    if !colr_sound(d) { return .None }
+    let c = Inks { d, scalars: at.colr.view_of(), store: o32(d, 0, 30), map: o32(d, 0, 26), cpal: [], palette: 0, text: 0 }
+    match clip_box(c, g) {
+        .Some(b) => return .Some(Extents { x: b[0].to_i32(), y: b[3].to_i32(), w: clamp_i32((b[2].to_f64() - b[0].to_f64()).to_i64()), h: clamp_i32((b[1].to_f64() - b[3].to_f64()).to_i64()) }),
+        .None => {},
+    }
+    let p = Paint.new()
+    if !paint_glyph(f, at, g, 0, 0, mut p) { return .None }
+    let turns: Vec<[f32; 6]> = [[1.0, 0.0, 0.0, 1.0, 0.0, 0.0]]
+    let clips: Vec<Area> = [new_area(ENDLESS)]
+    let groups: Vec<Area> = [new_area(NOTHING)]
+    let s = Outline.new()
+    let budget: u64 = 1 << 22
+    for o in p.ops {
+        match o.kind {
+            PUSH_TRANSFORM => { let t = turns[turns.len() - 1]; turns.push(through(t, o.v)) },
+            POP_TRANSFORM => turns.truncate(turns.len() - 1),
+            CLIP_GLYPH | CLIP_RECT | FILL_GLYPH => {
+                let a = new_area(LIMITED)
+                if o.kind == CLIP_RECT {
+                    a.x0 = o.v[0]
+                    a.y0 = o.v[1]
+                    a.x1 = o.v[2]
+                    a.y1 = o.v[3]
+                } else if budget > 0 {
+                    outline_area(f, at, o.glyph, mut s, mut a)
+                    budget -= std.num.min(budget, 16 + s.points.len() + s.s.all.len())
+                }
+                let t = turns[turns.len() - 1]
+                let b = new_area(LIMITED)
+                for k in 0..4u32 {
+                    let x = if k < 2 { a.x0 } else { a.x1 }
+                    let y = if (k & 1) == 0 { a.y0 } else { a.y1 }
+                    b.grow(t[4] + t[0] * x + t[2] * y, t[5] + t[1] * x + t[3] * y)
+                }
+                if b.flat() { b.how = NOTHING }
+                b.meet(clips[clips.len() - 1])
+                if o.kind == FILL_GLYPH { let g = groups.len() - 1; groups[g].join(b) } else { clips.push(b) }
+            },
+            POP_CLIP => clips.truncate(clips.len() - 1),
+            FILL | LINEAR | RADIAL | SWEEP => { let g = groups.len() - 1; groups[g].join(clips[clips.len() - 1]) },
+            PUSH_GROUP => groups.push(new_area(NOTHING)),
+            POP_GROUP => {
+                let top = groups[groups.len() - 1]
+                groups.truncate(groups.len() - 1)
+                let k = groups.len() - 1
+                match o.mode {
+                    COMPOSITE_CLEAR => groups[k].how = NOTHING,
+                    COMPOSITE_SRC | COMPOSITE_SRC_OUT => groups[k] = top,
+                    COMPOSITE_DEST | COMPOSITE_DEST_OUT => {},
+                    COMPOSITE_SRC_IN | COMPOSITE_DEST_IN => groups[k].meet(top),
+                    _ => groups[k].join(top),
+                }
+            },
+            _ => {},
+        }
+    }
+    let a = groups[0]
+    if a.x0 > a.x1 { return .Some(Extents { x: 0, y: 0, w: 0, h: 0 }) }
+    let (x0, y0, x1, y1) = (a.x0.to_f64().round(), a.y0.to_f64().round(), a.x1.to_f64().round(), a.y1.to_f64().round())
+    .Some(Extents { x: x0.to_i32(), y: y1.to_i32(), w: (x1 - x0).to_i32(), h: (y0 - y1).to_i32() })
+}
+priv fn through(a: [f32; 6], b: [f32; 6]) -> [f32; 6] {
+    [
+        a[0] * b[0] + a[2] * b[1], a[1] * b[0] + a[3] * b[1], a[0] * b[2] + a[2] * b[3], a[1] * b[2] + a[3] * b[3],
+        a[0] * b[4] + a[2] * b[5] + a[4], a[1] * b[4] + a[3] * b[5] + a[5],
+    ]
+}
+/// Adds every point of an outline, on it or off, where HarfBuzz has it.
+priv fn outline_area(f: Face, at: Instance, g: u32, mut s: Outline, mut a: Area) {
+    if g < f.glyf_count() {
+        if !read_points(f, at, g, mut s.s, false) { return }
+        let n = s.s.all.len() - 4
+        let shift = s.s.all[n].x
+        for i in 0..n { let p = s.s.all[i]; a.grow(p.x - shift, p.y) }
+        return
+    }
+    if !f.outline(at, g, mut s) { return }
+    let i: u64 = 0
+    while i + 1 < s.points.len() { a.grow(s.points[i], s.points[i + 1]); i += 2 }
+}
+
+// ---- SVG
+
+/// The `SVG ` document that holds glyph `g`, as it is in the font: it may be packed with gzip, and
+/// may draw other glyphs too. The glyph is the element whose id is `glyph` and its number.
+@overflow(wrap)
+pub fn Face.svg(f: Face, g: u32) -> Option<[u8]> {
+    let d = f.t(T_SVG)
+    let list = o32(d, 0, 2)
+    if list == NIL { return .None }
+    let lo: u64 = 0
+    let hi = r16l(d, list)
+    if list + 2 + hi * 12 > d.len() { return .None }
+    while lo < hi {
+        let mid = (lo + hi - 1) >> 1
+        let p = list + 2 + mid * 12
+        if g < r16(d, p) { hi = mid; continue }
+        if g > r16(d, p + 2) { lo = mid + 1; continue }
+        let v = cut(d, list + r32l(d, p + 4), r32l(d, p + 8))
+        return if v.is_empty() { .None } else { .Some(v) }
+    }
+    .None
+}

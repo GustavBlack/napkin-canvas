@@ -1,4 +1,180 @@
-/// Port the app listens on.
+/// Starting, serving and stopping a canvas server.
+///
+/// [[server.CanvasServer.new]] opens the boards, mirrors the workspace and takes the port;
+/// [[server.CanvasServer.serve]] runs everything until [[server.Stopper.stop]]. The task that
+/// calls `serve` renders the pages; the watcher, the connections and the sweeper are forked.
+/// To open another board: stop, close, and start a new server on the same port.
 namespace server
 
-pub const DEFAULT_PORT: u16 = 4318
+/// How often expired claims and idle agents are swept.
+priv const MAINTENANCE_NS: u64 = 5_000_000_000
+/// How often a background task looks whether the server is stopping.
+priv const BACKGROUND_SLICE_NS: u64 = 100_000_000
+/// Tasks running the operations of in-process clients.
+priv const CLIENT_TASKS: u64 = 3
+
+/// What a server needs while it serves.
+pub bundle ServeServices = {
+    sk.Lib,
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.Random,
+    std.tasks.Tasks,
+}
+
+/// A server holding its port. Ends in [[server.CanvasServer.close]].
+pub struct CanvasServer {
+    pub state: AppState
+    priv http: web.Server
+    priv asked: std.sync.Channel<ClientJob>
+}
+
+/// Opens the store and (with a workspace) the watcher, mirrors the workspace's artboards onto the
+/// default project and binds `host:port`.
+pub fn CanvasServer.new(config: ServerConfig) -> CanvasServer
+needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random } fails { ServerError } {
+    let state = AppState.open(config)?
+    let ready: Result<(), ServerError> = try {
+        if state.workspace.is_some() {
+            provide { model.StoreListener = StoreEvents(state.collab) } {
+                let synced: Result<Vec<model.Card>, model.ModelError> = try sync_workspace(state.store, state.config.default_project, state.discovered_artboards())
+                let _ = from_board(move synced)?
+            }
+        }
+    }
+    if ready is .Err(why) {
+        state.release()
+        fail why
+    }
+    match move (try web.Server.bind(state.config.web())) {
+        .Ok(http) => {
+            // One flag stops the connections, the waits and the background work.
+            std.mem.replace(mut state.stop, http.stop_handle()).release()
+            CanvasServer { state: move state, http: move http, asked: std.sync.Channel.unbounded<ClientJob>() }
+        }
+        .Err(why) => {
+            state.release()
+            fail ServerError.internal("$why")
+        }
+    }
+}
+
+/// The port actually bound.
+pub fn CanvasServer.port(s: CanvasServer) -> u16 { s.http.port() }
+
+/// `http://host:port`.
+pub fn CanvasServer.url(s: CanvasServer) -> str { s.http.url() }
+
+/// Stops a server from any task. Ends in [[server.Stopper.release]].
+pub struct Stopper { priv stop: web.Stop }
+
+pub fn CanvasServer.stopper(s: CanvasServer) -> Stopper { Stopper { stop: s.http.stop_handle() } }
+
+/// Ends event streams and waits, gives requests in flight five seconds, then ends
+/// [[server.CanvasServer.serve]].
+pub fn Stopper.stop(s: Stopper) { s.stop.stop() }
+
+pub fn Stopper.is_stopped(s: Stopper) -> bool { s.stop.is_stopped() }
+
+pub fn Stopper.release(move s: Stopper) {
+    let Stopper { stop } = move s
+    stop.release()
+}
+
+/// Releases a server, served or not.
+pub fn CanvasServer.close(move s: CanvasServer) needs { std.sys.Net } {
+    let CanvasServer { state, http, asked } = move s
+    std.sync.Channel.close_drain(move asked) { move job => drop_client_job(move job) }
+    http.close()
+    state.release()
+}
+
+/// Serves until stopped, on the calling task and a few forked ones. A server serves once.
+pub fn CanvasServer.serve(s: CanvasServer) needs { ServeServices } {
+    scope {
+        let front = fork { s.serve_requests() }
+        run_doc_worker(s.state.worker, 0, s.state.guard)
+        std.tasks.Task.join_ok(move front)
+    }
+}
+
+/// Everything but the rendering.
+priv fn CanvasServer.serve_requests(s: CanvasServer)
+needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    let watched = s.state.watching.len_linear() > 0
+    // Listening before the watcher runs, so its first change is not missed.
+    let changes: std.sync.Channel<watcher.WatchEvent> = if watched { s.state.watching[0].subscribe() } else { std.sync.Channel.new(1) }
+    defer std.sync.Channel.release(move changes)
+    provide { model.StoreListener = StoreEvents(s.state.collab) } {
+        provide { web.Handler = Routes(s.state) } {
+            scope {
+                let background = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                if watched { background.push_linear(fork { watch(s.state) }) }
+                background.push_linear(fork { bridge(s.state, changes) })
+                background.push_linear(fork { maintenance(s.state) })
+                for _ in 0..CLIENT_TASKS { background.push_linear(fork { answer_clients(s.state, s.asked) }) }
+                warm_up(s.state)
+                s.http.serve()
+                for i in 0..s.state.watching.len_linear() { s.state.watching[i].stop() }
+                s.asked.close()
+                s.state.worker.shutdown()
+                Vec.drain_with(move background, { move t => std.tasks.Task.join_ok(move t) })
+            }
+        }
+    }
+}
+
+priv fn watch(state: AppState) needs { std.os.Libc, std.sys.Fs, std.sys.Clock } { let _ = watcher.watch_until_stopped(state.watching[0]) }
+
+/// Lets the artboards on disk be loaded before anyone asks for them.
+priv fn warm_up(state: AppState) needs { std.sys.Fs } {
+    let pages: Vec<Page> = []
+    for artboard in state.discovered_artboards() { pages.push(Page { path: artboard.path.clone(), viewport: artboard.viewport }) }
+    state.worker.warm(pages)
+}
+
+/// Turns what the watcher sees into board changes and events.
+priv fn bridge(state: AppState, changes: std.sync.Channel<watcher.WatchEvent>)
+needs { std.sys.Fs, std.sys.Clock, std.sys.Random, model.StoreListener } {
+    while !state.is_shutting_down() {
+        match changes.recv_timeout(BACKGROUND_SLICE_NS) {
+            .Ok(event) => state.handle_watch_event(event)
+            .Err(why) => if why is .Closed { return }
+        }
+    }
+}
+
+/// Sweeps expired claims and idle agents.
+priv fn maintenance(state: AppState) needs { std.sys.Clock, std.tasks.Tasks } {
+    let due = std.sys.Clock.now() + MAINTENANCE_NS
+    while !state.is_shutting_down() {
+        std.tasks.sleep(std.time.millis(100)) ?? ()
+        if std.sys.Clock.now() < due { continue }
+        state.collab.maintain(IDLE_AGENT_MS)
+        due += MAINTENANCE_NS
+    }
+}
+
+/// Opens a server and serves until it is stopped or the process is asked to end (Ctrl+C or
+/// `SIGTERM`): the `napkin serve` command. `ready` runs once the port is taken.
+pub fn start_server(config: ServerConfig, ready: |CanvasServer| -> ()) needs { ServeServices, std.sys.Signals } fails { ServerError } {
+    let server = CanvasServer.new(config)?
+    defer CanvasServer.close(move server)
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail ServerError.internal("Cannot listen for Ctrl+C: ${io_text(e)}") }
+    ready(server)
+    scope {
+        let front = fork { server.serve_requests() }
+        let worker = DocWorker.new(server.state.worker)
+        while worker.turn(server.state.worker, 0, server.state.guard) {
+            if (std.sys.Signals.try_recv(signals) ?? .None).is_some() { server.state.stop.stop() }
+        }
+        worker.finish()
+        std.tasks.Task.join_ok(move front)
+    }
+    signals.close() ?? ()
+}

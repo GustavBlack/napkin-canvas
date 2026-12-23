@@ -1,0 +1,167 @@
+/// The workspace folder and the board it is shown on: discovered artboards become cards, and
+/// changed files reach the cards that show them.
+namespace server
+
+/// Mirrors discovered artboards onto `project`. Cards already on the board keep their viewport
+/// and relative deck order; new files that are not excluded are put at their natural place among
+/// them, and every artboard's `order` is then written again as `1..=N`. Without new files no
+/// `order` changes.
+priv fn sync_workspace(store: model.Store, project: str, discovered: Vec<watcher.DiscoveredArtboard>) -> Vec<model.Card>
+needs { std.sys.Fs, std.sys.Clock, std.sys.Random, model.StoreListener } fails { model.ModelError } {
+    if discovered.is_empty() { return [] }
+    store.transact(project) { mut board => mirror(mut board, discovered) }?
+}
+
+priv fn mirror(mut board: model.Board, discovered: Vec<watcher.DiscoveredArtboard>) -> Vec<model.Card> needs { std.sys.Random } {
+    let known: Set<str> = Set.new()
+    for card in board.cards { if card.kind is .Artboard && card.html_path is .Some(path) { let _ = known.insert(path.clone()) } }
+    let entries: Vec<model.ArtboardEntry> = []
+    for artboard in discovered {
+        let entry = model.ArtboardEntry.new(artboard.path)
+        entry.title = .Some(artboard.title.clone())
+        if !known.contains(artboard.path) { entry.viewport = .Some(artboard.viewport) }
+        entry.revision = .Some(artboard.revision.clone())
+        entries.push(entry)
+    }
+    let synced = board.sync_artboards(entries)
+    let fresh: Set<str> = Set.new()
+    for entry in entries {
+        if !known.contains(entry.html_path) && !board.is_artboard_excluded(entry.html_path) { let _ = fresh.insert(entry.html_path.clone()) }
+    }
+    if fresh.is_empty() { return synced }
+    assign_artboard_orders(mut board, entries, fresh)
+    for i in 0..synced.len() { if board.card(synced[i].id) is .Some(updated) { synced[i].order = updated.order } }
+    synced
+}
+
+priv struct DeckPlace {
+    id: str
+    path: Option<str>
+    order: u32
+    x: f64
+    y: f64
+}
+
+/// Puts the new cards (those of `fresh`) into the deck, each right after its nearest predecessor
+/// in `entries` that has a place, else right before its nearest successor, and numbers every
+/// artboard card from 1. The outcome does not depend on how the arrivals were batched.
+priv fn assign_artboard_orders(mut board: model.Board, entries: Vec<model.ArtboardEntry>, fresh: Set<str>) {
+    let paths: Vec<str> = []
+    for entry in entries { if !paths.contains(entry.html_path) { paths.push(entry.html_path.clone()) } }
+    let deck: Vec<DeckPlace> = []
+    let arrivals: Vec<DeckPlace> = []
+    let arrived: Set<str> = Set.new()
+    let placed: Set<str> = Set.new()
+    for card in board.cards {
+        if !(card.kind is .Artboard) { continue }
+        let place = DeckPlace { id: card.id.clone(), path: card.html_path.clone(), order: card.order ?? std.u32.MAX, x: card.x, y: card.y }
+        if card.html_path is .Some(path) && fresh.contains(path) && !arrived.contains(path) {
+            let _ = arrived.insert(path.clone())
+            arrivals.push(place)
+        } else {
+            if card.html_path is .Some(path) { let _ = placed.insert(path.clone()) }
+            deck.push(place)
+        }
+    }
+    deck.sort_by { a, b =>
+        if a.order != b.order { return a.order.cmp(b.order) }
+        let by_y = total_cmp(a.y, b.y)
+        if !(by_y is .Equal) { return by_y }
+        let by_x = total_cmp(a.x, b.x)
+        if by_x is .Equal { a.id.cmp(b.id) } else { by_x }
+    }
+    for i in 0..paths.len() {
+        let .Some(from) = arrivals.find_index({ a => a.path == .Some(paths[i].clone()) }) else { continue }
+        let at = place_for(deck, paths, placed, i)
+        deck.insert(at, arrivals[from].clone()) ?? ()
+        let _ = placed.insert(paths[i].clone())
+    }
+    for n in 0..deck.len() { if board.card_index(deck[n].id) is .Some(at) { board.cards[at].order = .Some((n + 1).to_u32()) } }
+}
+
+priv fn place_for(deck: Vec<DeckPlace>, paths: Vec<str>, placed: Set<str>, i: u64) -> u64 {
+    let before = i
+    while before > 0 {
+        before -= 1
+        if placed.contains(paths[before]) {
+            let at = deck.len()
+            while at > 0 {
+                if deck[at - 1].path == .Some(paths[before].clone()) { return at }
+                at -= 1
+            }
+            return deck.len()
+        }
+    }
+    for after in i + 1..paths.len() {
+        if placed.contains(paths[after]) { return deck.find_index({ d => d.path == .Some(paths[after].clone()) }) ?? 0 }
+    }
+    deck.len()
+}
+
+priv struct ShownCard { project: str, card: model.Card }
+
+/// The artboard cards showing `path`, in every project, with their revision set to `revision`
+/// when one is given.
+fn AppState.refresh_cards(s: AppState, path: str, revision: Option<str>) -> Vec<ShownCard>
+needs { std.sys.Fs, std.sys.Clock, model.StoreListener } {
+    let out: Vec<ShownCard> = []
+    for project in s.known_projects() {
+        let hit: Result<Vec<model.Card>, model.ModelError> = try s.store.transact(project) { mut board => stamp_cards(mut board, path, revision) }
+        match move hit {
+            .Ok(cards) => for card in cards { out.push(ShownCard { project: project.clone(), card: card.clone() }) }
+            .Err(_) => return []
+        }
+    }
+    out
+}
+
+priv fn stamp_cards(mut board: model.Board, path: str, revision: Option<str>) -> Vec<model.Card> {
+    let hit: Vec<model.Card> = []
+    for i in 0..board.cards.len() {
+        if board.cards[i].kind is .Artboard && board.cards[i].html_path == .Some(path.clone()) {
+            if revision.is_some() { board.cards[i].revision = revision.clone() }
+            hit.push(board.cards[i].clone())
+        }
+    }
+    hit
+}
+
+/// Publishes `artboard_reloaded` for each card.
+fn AppState.publish_reloads(s: AppState, shown: Vec<ShownCard>) {
+    for one in shown {
+        let _ = s.collab.publish(one.project, .ArtboardReloaded {
+            project: one.project.clone(),
+            card_id: one.card.id.clone(),
+            html_path: (one.card.html_path ?? "").clone(),
+            revision: (one.card.revision ?? "").clone(),
+        })
+    }
+}
+
+/// Sets the revision of every card showing `path` and publishes `artboard_reloaded` for each.
+/// For the server's own writes, which the watcher deliberately ignores.
+fn AppState.artboard_written(s: AppState, path: str, revision: str) needs { std.sys.Fs, std.sys.Clock, model.StoreListener } {
+    s.publish_reloads(s.refresh_cards(path, .Some(revision.clone())))
+}
+
+fn AppState.handle_watch_event(s: AppState, event: watcher.WatchEvent)
+needs { std.sys.Fs, std.sys.Clock, std.sys.Random, model.StoreListener } {
+    match event {
+        .ArtboardChanged { path, revision } => {
+            s.worker.invalidate(path)
+            s.artboard_written(path, revision)
+        }
+        .ArtboardAdded { artboard } => {
+            s.worker.invalidate(artboard.path)
+            // A board that cannot be saved now is mirrored again on the next arrival.
+            let _: Option<Vec<model.Card>> = try sync_workspace(s.store, s.config.default_project, s.discovered_artboards())
+        }
+        // The card stays (the file may come back); its document goes.
+        .ArtboardRemoved { path } => s.worker.invalidate(path)
+        .AssetChanged { path, affected_artboards } => {
+            s.worker.invalidate(path)
+            for artboard in affected_artboards { s.worker.invalidate(artboard) }
+            for artboard in affected_artboards { s.publish_reloads(s.refresh_cards(artboard, .None)) }
+        }
+    }
+}

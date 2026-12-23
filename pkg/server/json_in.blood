@@ -1,0 +1,301 @@
+/// Reading JSON: object names sorted and unique, and refusals worded and positioned as
+/// `serde_json` words them.
+namespace server
+
+priv const MAX_DEPTH: u64 = 128
+
+priv struct Fault {
+    what: str
+    at: u64
+}
+
+/// `v` with every object's keys in byte order and the last of any duplicate kept.
+priv fn sorted(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let order: Vec<u64> = []
+            for i in 0..keys.len() { order.push(i) }
+            order.sort_by { a, b =>
+                let by_key = keys.get(a).cmp(keys.get(b))
+                if by_key is .Equal { a.cmp(b) } else { by_key }
+            }
+            let out_keys = std.buf.new<str>()
+            let out_values = std.buf.new<std.json.Value>()
+            for n in 0..order.len() {
+                let i = order[n]
+                if n + 1 < order.len() && keys.get(order[n + 1]) == keys.get(i) { continue }
+                out_keys.push(keys.get(i).clone())
+                out_values.push(sorted(values.get(i)))
+            }
+            .Object { keys: move out_keys, values: move out_values }
+        }
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { out.push(sorted(items.get(i))) }
+            .List { items: move out }
+        }
+        _ => v.clone()
+    }
+}
+
+/// Whether every object's keys are already in byte order, once each.
+priv fn in_order(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if i > 0 && !(keys.get(i - 1).cmp(keys.get(i)) is .Less) { return false }
+                if !in_order(values.get(i)) { return false }
+            }
+            true
+        }
+        .List { items } => {
+            for i in 0..items.len() { if !in_order(items.get(i)) { return false } }
+            true
+        }
+        _ => true
+    }
+}
+
+/// One JSON document, or the message `serde_json` would give for refusing it.
+priv fn parse_json(bytes: [u8]) -> Result<std.json.Value, str> {
+    try {
+        let at: u64 = 0
+        scan_value(bytes, mut at, 0)?
+        skip_ws(bytes, mut at)
+        if at < bytes.len() { fail peeked(bytes, at, "trailing characters") }
+    } catch {
+        Fault { what, at } => return .Err(located(bytes, what, at))
+    }
+    try {
+        let value = std.json.decode_bytes<std.json.Value>(bytes)?
+        if in_order(value) { .Ok(value) } else { .Ok(sorted(value)) }
+    } catch {
+        std.json.Bad { .. } => .Err("invalid JSON")
+    }
+}
+
+priv fn located(bytes: [u8], what: str, at: u64) -> str {
+    let line: u64 = 1
+    let column: u64 = 0
+    for i in 0..std.num.min(at, bytes.len()) {
+        if bytes[i] == '\n' {
+            line += 1
+            column = 0
+        } else {
+            column += 1
+        }
+    }
+    "$what at line $line column $column"
+}
+
+// An error about a byte not yet consumed counts that byte in its column.
+priv fn peeked(bytes: [u8], at: u64, what: str) -> Fault {
+    Fault { what: what.clone(), at: std.num.min(at + 1, bytes.len()) }
+}
+
+priv fn consumed(at: u64, what: str) -> Fault { Fault { what: what.clone(), at } }
+
+priv fn skip_ws(bytes: [u8], mut at: u64) {
+    while at < bytes.len() {
+        let b = bytes[at]
+        if b != ' ' && b != '\n' && b != '\t' && b != '\r' { break }
+        at += 1
+    }
+}
+
+priv fn scan_value(bytes: [u8], mut at: u64, depth: u64) fails { Fault } {
+    skip_ws(bytes, mut at)
+    if at >= bytes.len() { fail peeked(bytes, at, "EOF while parsing a value") }
+    let b = bytes[at]
+    if b == 'n' {
+        at += 1
+        scan_ident(bytes, mut at, "ull")?
+    } else if b == 't' {
+        at += 1
+        scan_ident(bytes, mut at, "rue")?
+    } else if b == 'f' {
+        at += 1
+        scan_ident(bytes, mut at, "alse")?
+    } else if b == '-' || (b >= '0' && b <= '9') {
+        scan_number(bytes, mut at)?
+    } else if b == '"' {
+        at += 1
+        scan_string(bytes, mut at)?
+    } else if b == '[' {
+        if depth + 1 >= MAX_DEPTH { fail peeked(bytes, at, "recursion limit exceeded") }
+        at += 1
+        scan_list(bytes, mut at, depth + 1)?
+    } else if b == '{' {
+        if depth + 1 >= MAX_DEPTH { fail peeked(bytes, at, "recursion limit exceeded") }
+        at += 1
+        scan_object(bytes, mut at, depth + 1)?
+    } else {
+        fail peeked(bytes, at, "expected value")
+    }
+}
+
+priv fn scan_ident(bytes: [u8], mut at: u64, rest: str) fails { Fault } {
+    for i in 0..rest.len() {
+        if at >= bytes.len() { fail consumed(at, "EOF while parsing a value") }
+        let b = bytes[at]
+        at += 1
+        if b != rest.byte(i) { fail consumed(at, "expected ident") }
+    }
+}
+
+priv fn scan_list(bytes: [u8], mut at: u64, depth: u64) fails { Fault } {
+    loop (first: bool = true) {
+        skip_ws(bytes, mut at)
+        if at >= bytes.len() { fail peeked(bytes, at, "EOF while parsing a list") }
+        if bytes[at] == ']' {
+            at += 1
+            break
+        }
+        if !first {
+            if bytes[at] != ',' { fail peeked(bytes, at, "expected `,` or `]`") }
+            at += 1
+            skip_ws(bytes, mut at)
+            if at >= bytes.len() { fail peeked(bytes, at, "EOF while parsing a value") }
+            if bytes[at] == ']' { fail peeked(bytes, at, "trailing comma") }
+        }
+        scan_value(bytes, mut at, depth)?
+        continue(false)
+    }
+}
+
+priv fn scan_object(bytes: [u8], mut at: u64, depth: u64) fails { Fault } {
+    loop (first: bool = true) {
+        skip_ws(bytes, mut at)
+        if at >= bytes.len() { fail peeked(bytes, at, "EOF while parsing an object") }
+        if bytes[at] == '}' {
+            at += 1
+            break
+        }
+        if !first {
+            if bytes[at] != ',' { fail peeked(bytes, at, "expected `,` or `}`") }
+            at += 1
+            skip_ws(bytes, mut at)
+            if at >= bytes.len() { fail peeked(bytes, at, "EOF while parsing a value") }
+            if bytes[at] == '}' { fail peeked(bytes, at, "trailing comma") }
+        }
+        if bytes[at] != '"' { fail peeked(bytes, at, "key must be a string") }
+        at += 1
+        scan_string(bytes, mut at)?
+        skip_ws(bytes, mut at)
+        if at >= bytes.len() { fail peeked(bytes, at, "EOF while parsing an object") }
+        if bytes[at] != ':' { fail peeked(bytes, at, "expected `:`") }
+        at += 1
+        scan_value(bytes, mut at, depth)?
+        continue(false)
+    }
+}
+
+priv fn scan_string(bytes: [u8], mut at: u64) fails { Fault } {
+    let start = at
+    loop (_n: u64 = 0) {
+        if at >= bytes.len() { fail consumed(at, "EOF while parsing a string") }
+        let b = bytes[at]
+        if b == '"' { break }
+        at += 1
+        if b < 0x20 { fail consumed(at, "control character (\\u0000-\\u001F) found while parsing a string") }
+        if b == '\\' { scan_escape(bytes, mut at)? }
+        continue(0)
+    }
+    let inner = bytes[start..at]
+    at += 1
+    if !std.bytes.is_valid_utf8(inner) { fail consumed(at, "invalid unicode code point") }
+}
+
+priv fn scan_escape(bytes: [u8], mut at: u64) fails { Fault } {
+    if at >= bytes.len() { fail consumed(at, "EOF while parsing a string") }
+    let b = bytes[at]
+    at += 1
+    if b == 'u' {
+        scan_unicode(bytes, mut at)?
+    } else if b != '"' && b != '\\' && b != '/' && b != 'b' && b != 'f' && b != 'n' && b != 'r' && b != 't' {
+        fail consumed(at, "invalid escape")
+    }
+}
+
+priv fn scan_unicode(bytes: [u8], mut at: u64) fails { Fault } {
+    let first = hex4(bytes, mut at)?
+    if first >= 0xDC00 && first <= 0xDFFF { fail consumed(at, "lone leading surrogate in hex escape") }
+    if first < 0xD800 || first > 0xDBFF { return }
+    let tail: [u8; 2] = ['\\', 'u']
+    for expected in tail {
+        if at >= bytes.len() { fail consumed(at, "EOF while parsing a string") }
+        let b = bytes[at]
+        at += 1
+        if b != expected { fail consumed(at, "unexpected end of hex escape") }
+    }
+    let second = hex4(bytes, mut at)?
+    if second < 0xDC00 || second > 0xDFFF { fail consumed(at, "lone leading surrogate in hex escape") }
+}
+
+priv fn hex4(bytes: [u8], mut at: u64) -> u32 fails { Fault } {
+    if at + 4 > bytes.len() {
+        at = bytes.len()
+        fail consumed(at, "EOF while parsing a string")
+    }
+    let value: u32 = 0
+    let ok = true
+    for i in 0..4 {
+        let b = bytes[at + i]
+        let digit: u8 = if b >= '0' && b <= '9' {
+            b - '0'
+        } else if b >= 'a' && b <= 'f' {
+            b - 'a' + 10
+        } else if b >= 'A' && b <= 'F' {
+            b - 'A' + 10
+        } else {
+            ok = false
+            0
+        }
+        value = value * 16 + digit.to_u32()
+    }
+    at += 4
+    if !ok { fail consumed(at, "invalid escape") }
+    value
+}
+
+priv fn is_digit(bytes: [u8], at: u64) -> bool { at < bytes.len() && bytes[at] >= '0' && bytes[at] <= '9' }
+
+priv fn skip_digits(bytes: [u8], mut at: u64) {
+    while is_digit(bytes, at) { at += 1 }
+}
+
+priv fn scan_number(bytes: [u8], mut at: u64) fails { Fault } {
+    let start = at
+    if bytes[at] == '-' { at += 1 }
+    if at >= bytes.len() { fail consumed(at, "EOF while parsing a value") }
+    if bytes[at] == '0' {
+        at += 1
+        if is_digit(bytes, at) { fail peeked(bytes, at, "invalid number") }
+    } else if is_digit(bytes, at) {
+        skip_digits(bytes, mut at)
+    } else {
+        at += 1
+        fail consumed(at, "invalid number")
+    }
+    if at < bytes.len() && bytes[at] == '.' {
+        at += 1
+        if !is_digit(bytes, at) {
+            let what = if at < bytes.len() { "invalid number" } else { "EOF while parsing a value" }
+            fail peeked(bytes, at, what)
+        }
+        skip_digits(bytes, mut at)
+    }
+    if at < bytes.len() && (bytes[at] == 'e' || bytes[at] == 'E') {
+        at += 1
+        if at < bytes.len() && (bytes[at] == '+' || bytes[at] == '-') { at += 1 }
+        if at >= bytes.len() { fail consumed(at, "EOF while parsing a value") }
+        if !is_digit(bytes, at) {
+            at += 1
+            fail consumed(at, "invalid number")
+        }
+        skip_digits(bytes, mut at)
+    }
+    let text = std.text.from_utf8_lossy(bytes[start..at])
+    let value = std.num.parse_f64(text) ?? 0.0
+    if !value.is_finite() { fail consumed(at, "number out of range") }
+}

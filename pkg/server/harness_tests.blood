@@ -1,0 +1,128 @@
+/// What the server tests share: a server on a free port over a fresh deck, and a small HTTP client
+/// talking to it as `napkin mcp` and the CLI do.
+///
+/// Bodies and expectations are written with `'` for `"`.
+namespace server
+
+const TOKENS: str = "body { margin: 0; font-family: Helvetica, Arial, sans-serif; }\nh1 { margin: 0; height: 100px; font-size: 64px; }\np { margin: 0; height: 40px; font-size: 24px; }\n"
+
+fn page_html(title: str, heading: str, sub: str) -> str {
+    "<!doctype html>\n<html>\n<head>\n  <meta charset=\"utf-8\">\n  <title>$title</title>\n  <link rel=\"stylesheet\" href=\"./tokens.css\">\n</head>\n<body>\n  <h1 id=\"title\">$heading</h1>\n  <p class=\"sub\">$sub</p>\n</body>\n</html>\n"
+}
+
+/// 1x1 transparent PNG.
+const PIXEL_PNG: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+
+/// The scenarios played against a server. A forked task takes no function value that needs
+/// services, so a test names its scenario.
+enum Play {
+    Health
+    DeleteKind
+    Unreadable
+    Cards
+    Show
+    Artboards
+}
+
+fn Play.act(p: Play, h: Harness, _s: CanvasServer) needs { PlayServices } fails { Trouble } {
+    match p {
+        .Health => play_health(h)?
+        .DeleteKind => play_delete_kind(h)?
+        .Unreadable => play_unreadable(h)?
+        .Cards => play_cards(h)?
+        .Show => play_show(h)?
+        .Artboards => play_artboards(h)?
+    }
+}
+
+/// What a scenario may use. It runs beside the server, in a fork.
+bundle PlayServices = { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+
+/// A running server and the folders it works on.
+struct Harness {
+    port: u16
+    /// Holds `deck/` and `data/`.
+    root: str
+    workspace: str
+}
+
+/// Something the test itself could not do.
+@derive(Show)
+struct Trouble { what: str }
+
+fn write_file(path: str, text: str) needs { std.sys.Fs } fails { Trouble } {
+    std.sys.Fs.make_dir_all(parent_of(path)) catch { e => fail Trouble { what: "$path: $e" } }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text)) catch { e => fail Trouble { what: "$path: $e" } }
+}
+
+fn read_file(path: str) -> str needs { std.sys.Fs } {
+    std.text.from_utf8_lossy(std.sys.Fs.read(path) ?? [])
+}
+
+fn mode_of(path: str) -> u32 needs { std.sys.Fs } fails { Trouble } {
+    (std.sys.Fs.stat(path) catch { e => fail Trouble { what: "$path: $e" } }).mode.to_u32() & 0o777
+}
+
+fn set_mode(path: str, mode: u32) needs { std.sys.Process } fails { Trouble } {
+    let cmd = std.sys.command("/bin/chmod")
+    cmd.args.push(if mode == 0 { "000" } else if mode == 0o600 { "600" } else { "644" })
+    cmd.args.push(path.clone())
+    let done: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if done is .None { fail Trouble { what: "cannot chmod $path" } }
+}
+
+fn parent_of(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) != '/' { end -= 1 }
+    if end > 1 { path[..end - 1].clone() } else { "/" }
+}
+
+/// Runs `play` against a server over a fresh deck of two pages.
+fn with_deck(play: Play) needs { ServeServices } { with_config(ServerConfig {}, play) }
+
+/// [[server.with_deck]] with `base` for everything but the port, the folders and the project.
+fn with_config(base: ServerConfig, play: Play) needs { ServeServices } {
+    let failure: str = try {
+        std.r#test.with_temp_dir("canvas-server", { dir: str => play_in(real_path(dir) ?? dir, base, play) })?
+    } catch {
+        why => "$why"
+    }
+    assert failure == ""
+}
+
+priv fn play_in(root: str, base: ServerConfig, play: Play) -> str needs { ServeServices } {
+    let workspace = join_path(root, "deck")
+    let config = base.clone()
+    config.port = 0
+    config.data_dir = join_path(root, "data")
+    config.workspace_dir = .Some(workspace.clone())
+    config.default_project = "deck"
+    try {
+        write_file(join_path(workspace, "tokens.css"), TOKENS)?
+        write_file(join_path(workspace, "01-cover.html"), page_html("Cover", "Cover", "First slide"))?
+        write_file(join_path(workspace, "02-next.html"), page_html("Next", "Next steps", "Second slide"))?
+        serve_and_play(config, root, play)?
+        ""
+    } catch {
+        why => why.what
+    }
+}
+
+/// Starts a server, runs `play` beside it, and stops it.
+fn serve_and_play(config: ServerConfig, root: str, play: Play) needs { ServeServices } fails { Trouble } {
+    let server = CanvasServer.new(config) catch { why => fail Trouble { what: "$why" } }
+    defer CanvasServer.close(move server)
+    let h = Harness { port: server.port(), root: root.clone(), workspace: join_path(root, "deck") }
+    let said: Result<(), Trouble> = scope {
+        let playing = fork { play_then_stop(h, server, play) }
+        server.serve()
+        std.tasks.Task.join_ok(move playing)
+    }
+    if said is .Err(why) { fail why }
+}
+
+priv fn play_then_stop(h: Harness, server: CanvasServer, play: Play) -> Result<(), Trouble> needs { PlayServices } {
+    let outcome = try play.act(h, server)
+    server.state.stop.stop()
+    outcome
+}

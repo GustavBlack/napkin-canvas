@@ -19,8 +19,10 @@
 
 #ifdef __APPLE__
 #include <malloc/malloc.h>
+#include <sys/sysctl.h>
 #else
 #include <malloc.h>
+#include <unistd.h>
 #endif
 #include "include/codec/SkCodec.h"
 #include "include/core/SkAnnotation.h"
@@ -1134,6 +1136,17 @@ NK void* nk_gpu_upload(void*, void*, int32_t) { return nullptr; }
 
 NK uint64_t nk_live_pool() { return pool().paths.size() + pool().flats.size(); }
 NK void nk_purge() { SkGraphics::PurgeAllCaches(); }
+// Bytes of memory in this computer; 0 when it does not say.
+NK uint64_t nk_memory_size() {
+#ifdef __APPLE__
+    uint64_t n = 0;
+    size_t len = sizeof n;
+    return sysctlbyname("hw.memsize", &n, &len, nullptr, 0) == 0 ? n : 0;
+#else
+    long pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGESIZE);
+    return pages > 0 && size > 0 ? static_cast<uint64_t>(pages) * static_cast<uint64_t>(size) : 0;
+#endif
+}
 // Freed memory the allocator keeps for later goes back to the system.
 NK void nk_trim() {
 #ifdef __APPLE__

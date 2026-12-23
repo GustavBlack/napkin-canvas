@@ -1,0 +1,500 @@
+/// Soft shapes: `Paint.blur`, which is `sk`'s mask blur. The shape's coverage is drawn on its own,
+/// blurred, and then used as coverage. SkBlurMaskFilterImpl, SkBlurMask, SkMaskBlurFilter.
+///
+/// Rectangles come from a formula and rounded ones from a small version whose middle is stretched, so a
+/// large shadow costs what its edges cost.
+namespace ras
+
+/// Coverage of `box`, a byte each.
+priv struct Mask {
+    box: IRect
+    px: Vec<u8>
+}
+priv fn no_mask() -> Mask { Mask { box: NO_IRECT, px: [] } }
+priv fn mask_side(m: Mask) -> i32 { m.box.r - m.box.l }
+/// Masks that stretch, kept because shadows are drawn again and again.
+priv struct KeptMask {
+    sigma: f32
+    /// Four corners, or how the two rectangles lie to each other and to the pixels.
+    key: [f32; 12]
+    round: bool
+    mask: Mask
+    used: u64 = 0
+}
+priv struct Blurs {
+    kept: Vec<KeptMask>
+    clock: u64 = 0
+    bytes: u64 = 0
+    /// Draws coverage.
+    blit: Blitter
+    dev: Bitmap
+}
+priv fn new_blurs() -> Blurs { Blurs { kept: [], blit: new_blitter(), dev: Bitmap.new(0, 0) } }
+const KEPT_BYTES: u64 = 8388608
+
+/// The blur in pixels.
+priv fn pixel_sigma(sigma: f32, m: Matrix) -> f32 {
+    let a = plen(m.map_vector(pt(sigma, 0.0)))
+    let b = plen(m.map_vector(pt(0.0, sigma)))
+    fmin(std.f32.sqrt(a * b), 128.0)
+}
+/// Less than this is no blur at all.
+priv fn too_sharp(sigma: f64) -> bool { !(sigma >= 1.0 / 3.0) }
+
+/// How far a blur reaches.
+priv fn blur_reach(sigma: f64) -> i32 { if sigma < 2.0 { gauss_factors(sigma).1 } else { box_plan(sigma).border } }
+
+// Under two pixels: a true Gaussian with weights of 16 bits, SkGaussFilter
+
+/// The weight of the middle and of what lies 1, 2.. beside it, and how many of those there are.
+priv fn gauss_factors(sigma: f64) -> ([u32; 6], i32) {
+    let v = sigma * sigma
+    let q = v * v / 4.0
+    let i0: f64 = 1.0
+    let f: f64 = 1.0
+    let k: f64 = 1.0
+    while f > 1.0 / 1000000.0 {
+        f *= q / (k * k)
+        i0 += f
+        k += 1.0
+    }
+    let i1 = v / 2.0
+    f = i1
+    k = 1.0
+    while f > 1.0 / 1000000.0 {
+        f *= q / (k * (k + 1.0))
+        i1 += f
+        k += 1.0
+    }
+    let d = std.f64.exp(v)
+    let b: [f64; 7] = [i0, i1, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let g: [f64; 7] = [i0 / d, i1 / d, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let n: u64 = 1
+    while n < 5 && g[n] > 0.01 {
+        b[n + 1] = -(2.0 * n.to_f64() / v) * b[n] + b[n - 1]
+        g[n + 1] = b[n + 1] / d
+        n += 1
+    }
+    let sum: f64 = 0.0
+    for j in 1..n { sum += 2.0 * g[n - j] }
+    sum += g[0]
+    for j in 0..n { g[j] /= sum }
+    sum = 0.0
+    for j in 1..n { sum += 2.0 * g[n - j] }
+    g[0] = 1.0 - sum
+    let o: [u32; 6] = [0; 6]
+    for j in 0..n { o[j] = std.f64.round(g[j] * 65536.0).to_u32() & 65535 }
+    (o, n.to_i32() - 1)
+}
+/// Every product loses its last bits by itself, as in Skia's 16 bit lanes.
+@overflow(wrap)
+priv fn small_blur(src: Mask, sigma: f64) -> Mask {
+    let (g, reach) = gauss_factors(sigma)
+    let box = src.box.outset(reach, reach)
+    let sw = mask_side(src).to_u64()
+    let sh = (src.box.b - src.box.t).to_u64()
+    let w = (box.r - box.l).to_u64()
+    let h = (box.b - box.t).to_u64()
+    let r = reach.to_u64()
+    let o: Vec<u8> = []
+    room_u8(mut o, w * h)
+    let sum: Vec<u32> = []
+    room_u32(mut sum, w)
+    let mid: Vec<u32> = []
+    // Room on both sides so that no weight falls off
+    room_u32(mut mid, sw + 4 * r)
+    for y in 0..h {
+        for x in 0..sw { mid[2 * r + x] = 128 }
+        for j in 0..(2 * r + 1) {
+            if y < j || y - j >= sh { continue }
+            let k = g[if j < r { r - j } else { j - r }]
+            let row = src.px.view_of()[((y - j) * sw)..((y - j + 1) * sw)]
+            let to = mid.slice_mut(2 * r, 2 * r + sw)
+            for x in 0..sw { to[x] += row[x].to_u32() * k >> 8 }
+        }
+        for x in 0..sw { mid[2 * r + x] = mid[2 * r + x] >> 8 & 255 }
+        for x in 0..w { sum[x] = 128 }
+        for j in 0..(2 * r + 1) {
+            let k = g[if j < r { r - j } else { j - r }]
+            let row = mid.view_of()[(2 * r - j)..(2 * r - j + w)]
+            let to = sum.slice_mut(0, w)
+            for x in 0..w { to[x] += row[x] * k >> 8 }
+        }
+        let to = o.slice_mut(y * w, (y + 1) * w)
+        for x in 0..w { to[x] = (sum[x] >> 8).to_u8() }
+    }
+    Mask { box, px: move o }
+}
+
+// From two pixels on: three boxes one after the other, which is close to a Gaussian
+
+@derive(Copy)
+priv struct BoxPlan {
+    /// How many values each box remembers; the last remembers one more when the window is even.
+    n: u64
+    last: u64
+    border: i32
+    weight: u32
+}
+priv fn box_plan(sigma: f64) -> BoxPlan {
+    let window = imax(1, std.f64.floor(sigma * 3.0 * std.f64.sqrt(2.0 * 3.14159265358979323846264338327950288) / 4.0 + 0.5).to_i32())
+    let odd = window & 1 == 1
+    let w = window.to_f64()
+    let d = if odd { w * w * w } else { w * w * w + w * w }
+    BoxPlan {
+        n: (window - 1).to_u64(), last: if odd { window - 1 } else { window }.to_u64(),
+        border: if odd { 3 * ((window - 1) / 2) } else { 3 * (window / 2) - 1 },
+        weight: std.f64.round(1.0 / d * 4294967296.0).to_u32(),
+    }
+}
+const LINES: u64 = 8
+/// `LINES` lines at once, `n` values long and `step` apart, into lines longer by twice the border.
+priv struct Lines {
+    step: u64
+    /// From one line to the next.
+    next: u64
+}
+@overflow(wrap)
+priv fn box_lines(src: [u8], a: Lines, n: u64, mut out: [u8], b: Lines, many: u64, p: BoxPlan, mut ring: Vec<simd<u32, 8>>) {
+    let zero = std.simd.u32x8.splat(0)
+    let e0 = p.n
+    let e1 = 2 * p.n
+    let e2 = e1 + p.last
+    while ring.len() < e2 { ring.push(zero) }
+    for i in 0..e2 { ring[i] = zero }
+    let r = ring.slice_mut(0, e2)
+    let c0: u64 = 0
+    let c1 = e0
+    let c2 = e1
+    let s0 = zero
+    let s1 = zero
+    let s2 = zero
+    // The product with the weight has 64 bits, of which the upper half counts: four products of 16
+    let wl = std.simd.u32x8.splat(p.weight & 65535)
+    let wh = std.simd.u32x8.splat(p.weight >> 16)
+    let low = std.simd.u32x8.splat(65535)
+    let half = std.simd.u32x8.splat(32768)
+    let k16 = std.simd.u32x8.splat(16)
+    let total = n + 2 * p.border.to_u64()
+    for i in 0..total {
+        let lead = zero
+        if i < n {
+            let v: [u32; 8] = [0; 8]
+            let at = i * a.step
+            for j in 0..many { v[j] = src[at + j * a.next].to_u32() }
+            lead = std.simd.u32x8.from_array(v)
+        }
+        s0 = s0 + lead
+        s1 = s1 + s0
+        s2 = s2 + s1
+        let sl = s2 & low
+        let sh = s2 >> k16
+        let m1 = wh * sl
+        let m2 = wl * sh
+        let t = (wl * sl >> k16) + (m1 & low) + (m2 & low) + half
+        let q = std.simd.u32x8.to_array(wh * sh + (m1 >> k16) + (m2 >> k16) + (t >> k16))
+        let to = i * b.step
+        for j in 0..many { out[to + j * b.next] = q[j].to_u8() }
+        s2 = s2 - r[c2]
+        r[c2] = s1
+        c2 = if c2 + 1 < e2 { c2 + 1 } else { e1 }
+        s1 = s1 - r[c1]
+        r[c1] = s0
+        c1 = if c1 + 1 < e1 { c1 + 1 } else { e0 }
+        s0 = s0 - r[c0]
+        r[c0] = lead
+        c0 = if c0 + 1 < e0 { c0 + 1 } else { 0 }
+    }
+}
+priv fn box_blur(src: Mask, sigma: f64) -> Mask {
+    let p = box_plan(sigma)
+    let box = src.box.outset(p.border, p.border)
+    let sw = mask_side(src).to_u64()
+    let sh = (src.box.b - src.box.t).to_u64()
+    let w = (box.r - box.l).to_u64()
+    let h = (box.b - box.t).to_u64()
+    let mid: Vec<u8> = []
+    room_u8(mut mid, w * sh)
+    let o: Vec<u8> = []
+    room_u8(mut o, w * h)
+    let ring: Vec<simd<u32, 8>> = []
+    let y: u64 = 0
+    while y < sh {
+        let many = std.num.min(LINES, sh - y)
+        box_lines(src.px.view_of()[(y * sw)..], Lines { step: 1, next: sw }, sw, mut mid.slice_mut(y * w, w * sh), Lines { step: 1, next: w }, many, p, mut ring)
+        y += many
+    }
+    let x: u64 = 0
+    while x < w {
+        let many = std.num.min(LINES, w - x)
+        box_lines(mid.view_of()[x..], Lines { step: w, next: 1 }, sh, mut o.slice_mut(x, w * h), Lines { step: w, next: 1 }, many, p, mut ring)
+        x += many
+    }
+    Mask { box, px: move o }
+}
+priv fn blur_mask(src: Mask, sigma: f64) -> Mask {
+    if src.px.len() == 0 { return Mask { box: src.box, px: [] } }
+    if sigma < 2.0 { small_blur(src, sigma) } else { box_blur(src, sigma) }
+}
+
+// Rectangles by formula: SkBlurMask::BlurRect
+
+/// The part of a blurred edge that lies beyond `x`, of three boxes.
+priv fn edge_part(x: f32) -> f32 {
+    if x > 1.5 { return 0.0 }
+    if x < -1.5 { return 1.0 }
+    let x2 = x * x
+    let x3 = x2 * x
+    if x > 0.5 { return 0.5625 - (x3 / 6.0 - 3.0 * x2 * 0.25 + 1.125 * x) }
+    if x > -0.5 { return 0.5 - (0.75 * x - x3 / 3.0) }
+    0.4375 + (-x3 / 6.0 - 3.0 * x2 * 0.25 - 1.125 * x)
+}
+priv fn rect_blur_size(sigma: f32) -> i32 { std.f32.ceil(6.0 * sigma).to_i32() }
+priv fn rect_blur_box(sigma: f32, r: Rect) -> IRect {
+    let pad = (rect_blur_size(sigma) / 2).to_f32()
+    IRect { l: round_int(r.l - pad), t: round_int(r.t - pad), r: round_int(r.r + pad), b: round_int(r.b + pad) }
+}
+@overflow(wrap)
+priv fn blurred_line(sigma: f32, n: i32) -> Vec<u32> {
+    let size = rect_blur_size(sigma)
+    let sharp = n - size
+    let o: Vec<u32> = []
+    if size <= sharp {
+        let profile: Vec<u32> = [255]
+        let center = size >> 1
+        let k = 1.0 / (2.0 * sigma)
+        for x in 1..size { profile.push(255 - ((255.0 * edge_part(((center - x).to_f32() - 0.5) * k)).to_i32() & 255).to_u32()) }
+        let w = sharp - ((size & -2) - 1)
+        for x in 0..n {
+            let d = 2 * x + 1 - n
+            let at = ((if d < 0 { -d } else { d }) - w) >> 1
+            o.push(profile[imax(at, 0).to_u64()])
+        }
+        return o
+    }
+    let span = sharp.to_f32() / (2.0 * sigma)
+    for x in 0..n {
+        let g = 1.5 - (x.to_f32() + 0.5) / (2.0 * sigma)
+        o.push(((255.0 * (edge_part(g) - edge_part(g + span))).to_i32() & 255).to_u32())
+    }
+    o
+}
+priv fn blurred_rect(sigma: f32, r: Rect) -> Mask {
+    let box = rect_blur_box(sigma, r)
+    if box.is_empty() { return no_mask() }
+    let across = blurred_line(sigma, box.r - box.l)
+    let down = blurred_line(sigma, box.b - box.t)
+    let o: Vec<u8> = Vec.with_capacity(across.len() * down.len())
+    for d in down { for a in across { o.push(mul255(a, d).to_u8()) } }
+    Mask { box, px: move o }
+}
+
+// Drawing
+
+/// The coverage of a path given in pixels, inside `box`.
+priv fn path_mask(mut s: Scan, mut u: Blurs, st: Store, p0: Path, hair: bool, box: IRect) -> Mask {
+    let w = box.r - box.l
+    let h = box.b - box.t
+    let p = Path.new()
+    transform_into(p0, Matrix.translate(-box.l.to_f32(), -box.t.to_f32()), mut p)
+    p.convexity = p0.convexity
+    u.dev = Bitmap.new(w, h)
+    let all = IRect { l: 0, t: 0, r: w, b: h }
+    u.blit.rc = box_clip(all)
+    u.blit.kind = B_GREY
+    if hair { hair_path(mut u.blit, mut u.dev, st, p, CAP_BUTT, all, true) } else {
+        let convex = resolve_convexity(mut p)
+        fill_path_aa(mut s, mut u.blit, mut u.dev, st, p, convex, all, false)
+    }
+    let o: Vec<u8> = Vec.with_capacity(u.dev.px.len())
+    for v in u.dev.px { o.push(v.to_u8()) }
+    u.dev = Bitmap.new(0, 0)
+    Mask { box, px: move o }
+}
+priv fn keep_mask(mut u: Blurs, sigma: f32, key: [f32; 12], round: bool, move m: Mask) -> u64 {
+    u.bytes += m.px.len()
+    while u.kept.len() > 0 && (u.bytes > KEPT_BYTES || u.kept.len() >= 64) {
+        let old: u64 = 0
+        for i in 1..u.kept.len() { if u.kept[i].used < u.kept[old].used { old = i } }
+        u.bytes -= u.kept[old].mask.px.len()
+        let gone = u.kept.swap_remove(old) ?? KeptMask { sigma: 0.0, key: [0.0; 12], round: false, mask: no_mask() }
+    }
+    u.clock += 1
+    u.kept.push(KeptMask { sigma, key, round, mask: move m, used: u.clock })
+    u.kept.len() - 1
+}
+priv fn find_mask(mut u: Blurs, sigma: f32, key: [f32; 12], round: bool) -> Option<u64> {
+    for i in 0..u.kept.len() {
+        if u.kept[i].sigma == sigma && u.kept[i].round == round && u.kept[i].key == key {
+            u.clock += 1
+            u.kept[i].used = u.clock
+            return .Some(i)
+        }
+    }
+    .None
+}
+priv fn far_out(r: Rect) -> bool {
+    let v: f32 = 32767.0
+    r.l < -v || r.t < -v || r.r > v || r.b > v || r.r - r.l > v || r.b - r.t > v
+}
+priv fn round_key(q: RRect) -> [f32; 12] {
+    let o: [f32; 12] = [q.rect.r, q.rect.b, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0..4u64 {
+        o[2 + 2 * i] = q.radii[i].x
+        o[3 + 2 * i] = q.radii[i].y
+    }
+    o
+}
+/// A rounded rectangle in pixels; false when it has no middle to stretch, and the general way must do.
+/// SkBlurMaskFilterImpl::filterRRectToNine
+priv fn blur_rrect(mut s: Scan, mut u: Blurs, mut b: Blitter, mut d: Bitmap, st: Store, q: RRect, sigma: f32) -> bool {
+    if q.kind == RR_EMPTY || q.kind == RR_RECT || q.kind == RR_OVAL || far_out(q.rect) || too_sharp(sigma.to_f64()) { return false }
+    let m = blur_reach(sigma.to_f64())
+    let r = q.radii
+    let left = std.f32.ceil(fmax(r[0].x, r[3].x)).to_i32() + m
+    let right = std.f32.ceil(fmax(r[1].x, r[2].x)).to_i32() + m
+    let w = left + right + 1
+    if w.to_f32() >= q.rect.r - q.rect.l { return false }
+    let top = std.f32.ceil(fmax(r[0].y, r[1].y)).to_i32() + m
+    let low = std.f32.ceil(fmax(r[3].y, r[2].y)).to_i32() + m
+    let h = top + low + 1
+    if h.to_f32() >= q.rect.b - q.rect.t { return false }
+    let small = RRect.with_radii(Rect { l: 0.0, t: 0.0, r: w.to_f32(), b: h.to_f32() }, r)
+    let key = round_key(small)
+    let at = find_mask(mut u, sigma, key, true) ?? {
+        let p = Path.new()
+        p.add_rrect(small, false)
+        let a = path_mask(mut s, mut u, st, p, false, IRect { l: 0, t: 0, r: w, b: h })
+        keep_mask(mut u, sigma, key, true, blur_mask(a, sigma.to_f64()))
+    }
+    draw_nine(mut b, mut d, st, u.kept[at].mask, q.rect.round_out().outset(m, m), m + left, m + top, true)
+    true
+}
+/// What came of drawing rectangles: done; nothing, so draw without a blur; not this way.
+const N_DONE: u8 = 0
+const N_SHARP: u8 = 1
+const N_OTHER: u8 = 2
+/// One rectangle in pixels, or the ring between two: SkBlurMaskFilterImpl::filterRectsToNine
+priv fn blur_rects(mut s: Scan, mut u: Blurs, mut b: Blitter, mut d: Bitmap, st: Store, r: Rect, inner: Option<Rect>, sigma: f32) -> u8 {
+    if far_out(r) { return N_OTHER }
+    let src = r.round_out()
+    let ring = inner is .Some(_)
+    let hole = inner ?? NO_RECT
+    if ring && too_sharp(sigma.to_f64()) { return N_SHARP }
+    let m = if ring { blur_reach(sigma.to_f64()) } else { 0 }
+    let out = if ring { src.outset(m, m) } else { rect_blur_box(sigma, r) }
+    let w = out.r - out.l - (src.r - src.l) + 2
+    let h = out.b - out.t - (src.b - src.t) + 2
+    let i = if ring { round_in(hole) } else { src }
+    let cx = if ring { w + i.l - src.l } else { w }
+    let cy = if ring { h + i.t - src.t } else { h }
+    let dx = i.r - i.l - (w + 1)
+    let dy = i.b - i.t - (h + 1)
+    if dx < 0 || dy < 0 { return N_OTHER }
+    let a = Rect { l: r.l, t: r.t, r: r.r - dx.to_f32(), b: r.b - dy.to_f32() }
+    if a.r - a.l < 2.0 || a.b - a.t < 2.0 { return N_OTHER }
+    let z = Rect { l: hole.l, t: hole.t, r: hole.r - dx.to_f32(), b: hole.b - dy.to_f32() }
+    let e = a.round_out()
+    let key: [f32; 12] = [a.r - a.l, a.b - a.t, 0.0, 0.0, 0.0, 0.0, a.l - e.l.to_f32(), a.t - e.t.to_f32(), 0.0, 0.0, 0.0, 0.0]
+    if ring {
+        key[2] = z.r - z.l
+        key[3] = z.b - z.t
+        key[4] = a.l - z.l
+        key[5] = a.t - z.t
+    }
+    let at = find_mask(mut u, sigma, key, false) ?? {
+        let made = if ring {
+            let p = Path.new()
+            add_rect_at(mut p, a, false, 0)
+            add_rect_at(mut p, z, false, 0)
+            p.set_even_odd(true)
+            blur_mask(path_mask(mut s, mut u, st, p, false, e), sigma.to_f64())
+        } else { blurred_rect(sigma, a) }
+        keep_mask(mut u, sigma, key, false, move made)
+    }
+    draw_nine(mut b, mut d, st, u.kept[at].mask, out, cx, cy, !ring)
+    N_DONE
+}
+priv fn round_in(r: Rect) -> IRect { IRect { l: std.f32.ceil(r.l).to_i32(), t: std.f32.ceil(r.t).to_i32(), r: std.f32.floor(r.r).to_i32(), b: std.f32.floor(r.b).to_i32() } }
+
+/// Stretches a mask over `out`: its column `cx` and row `cy` are repeated.
+priv fn draw_nine(mut b: Blitter, mut d: Bitmap, st: Store, m: Mask, out: IRect, cx: i32, cy: i32, middle: bool) {
+    if m.px.len() == 0 { return }
+    let n = b.rc.rects.len()
+    if n == 0 {
+        if b.rc.box.intersect(out) is .Some(k) { nine_part(mut b, mut d, st, m, out, cx, cy, middle, k) }
+        return
+    }
+    for i in 0..n { if b.rc.rects[i].intersect(out) is .Some(k) { nine_part(mut b, mut d, st, m, out, cx, cy, middle, k) } }
+}
+priv fn nine_part(mut b: Blitter, mut d: Bitmap, st: Store, m: Mask, out: IRect, cx: i32, cy: i32, middle: bool, clip: IRect) {
+    let w = mask_side(m)
+    let h = m.box.b - m.box.t
+    // Where the mask lies when it is put into each corner
+    let right = out.r - w
+    let low = out.b - h
+    let l = out.l + cx
+    let t = out.t + cy
+    let r = right + cx + 1
+    let e = low + cy + 1
+    let px = m.px.view_of()
+    let tl = IRect { l: out.l, t: out.t, r: out.l + w, b: out.t + h }
+    if (IRect { l: out.l, t: out.t, r: l, b: t }).intersect(clip) is .Some(k) { mid_mask(mut b, mut d, st, px, tl, w, k) }
+    if (IRect { l: r, t: out.t, r: out.r, b: t }).intersect(clip) is .Some(k) { mid_mask(mut b, mut d, st, px, tl.offset(right - out.l, 0), w, k) }
+    if (IRect { l: out.l, t: e, r: l, b: out.b }).intersect(clip) is .Some(k) { mid_mask(mut b, mut d, st, px, tl.offset(0, low - out.t), w, k) }
+    if (IRect { l: r, t: e, r: out.r, b: out.b }).intersect(clip) is .Some(k) { mid_mask(mut b, mut d, st, px, tl.offset(right - out.l, low - out.t), w, k) }
+    if middle { if (IRect { l, t, r, b: e }).intersect(clip) is .Some(k) { mid_rect(mut b, mut d, st, k.l, k.t, k.r - k.l, k.b - k.t) } }
+    if (IRect { l, t: out.t, r, b: t }).intersect(clip) is .Some(k) {
+        for y in k.t..k.b { mid_cover(mut b, mut d, st, k.l, y, k.r - k.l, px[((y - out.t) * w + cx).to_u64()].to_u32()) }
+    }
+    if (IRect { l, t: e, r, b: out.b }).intersect(clip) is .Some(k) {
+        for y in 0..(k.b - k.t) { mid_cover(mut b, mut d, st, k.l, k.b - 1 - y, k.r - k.l, px[((k.b - 1 - y - low) * w + cx).to_u64()].to_u32()) }
+    }
+    // The sides are one row of the mask over and over
+    let row = px[(cy * w).to_u64()..((cy + 1) * w).to_u64()]
+    if (IRect { l: out.l, t, r: l, b: e }).intersect(clip) is .Some(k) { mid_mask(mut b, mut d, st, row, IRect { l: out.l, t, r: out.l + w, b: e }, 0, k) }
+    if (IRect { l: r, t, r: out.r, b: e }).intersect(clip) is .Some(k) { mid_mask(mut b, mut d, st, row, IRect { l: right, t, r: out.r, b: e }, 0, k) }
+}
+/// A path in pixels, blurred: SkMaskFilterBase::filterPath. False when it should be drawn as it is.
+priv fn blur_path(mut s: Scan, mut u: Blurs, mut b: Blitter, mut d: Bitmap, st: Store, p: Path, fill: bool, sigma: f32) -> bool {
+    if fill {
+        let how = N_OTHER
+        if nested_rects(p) is .Some((o, i)) { how = blur_rects(mut s, mut u, mut b, mut d, st, o, .Some(i), sigma) } else if as_rect(p) is .Some(r) {
+            how = blur_rects(mut s, mut u, mut b, mut d, st, r.rect, .None, sigma)
+        }
+        if how != N_OTHER { return how == N_DONE }
+    }
+    if p.verbs.len() == 0 || too_sharp(sigma.to_f64()) { return false }
+    let m = imin(blur_reach(sigma.to_f64()), 128)
+    let .Some(box) = loose_bounds(p).outset(0.5, 0.5).round_out().intersect(b.rc.box.outset(m, m)) else { return false }
+    let a = blur_mask(path_mask(mut s, mut u, st, p, !fill, box), sigma.to_f64())
+    let n = b.rc.rects.len()
+    if n == 0 { if b.rc.box.intersect(a.box) is .Some(k) { mid_mask(mut b, mut d, st, a.px, a.box, mask_side(a), k) } }
+    for i in 0..n { if b.rc.rects[i].intersect(a.box) is .Some(k) { mid_mask(mut b, mut d, st, a.px, a.box, mask_side(a), k) } }
+    true
+}
+/// Two rectangles one in the other, the outer first: SkPathPriv::IsNestedFillRects
+priv fn nested_rects(p: Path) -> Option<(Rect, Rect)> {
+    let .Some(a) = rect_contour(p, 0, 0, true) else { return .None }
+    let .Some(b) = rect_contour(p, a.verbs, a.pts, false) else { return .None }
+    if a.rect.contains(b.rect) { return .Some((a.rect, b.rect)) }
+    if b.rect.contains(a.rect) { .Some((b.rect, a.rect)) } else { .None }
+}
+
+// Into coverage: SkA8_Blitter
+
+@inline(always)
+@overflow(wrap)
+priv fn grey_over(p: u32, a: u32) -> u32 { a + (((255 - a) * p + 128) * 257 >> 16) }
+@overflow(wrap)
+priv fn grey_row(mut row: [u32], a: u32) {
+    if a == 255 { return fill_px(mut row, 255) }
+    if a != 0 { for i in 0..row.len() { row[i] = grey_over(row[i], a) } }
+}
+@overflow(wrap)
+priv fn grey_mask(mut row: [u32], cov: [u8]) {
+    for i in 0..row.len() {
+        let a = cov[i].to_u32()
+        row[i] = ((255 - a) * row[i] + a * 255 + 128) * 257 >> 16
+    }
+}

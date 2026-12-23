@@ -508,7 +508,7 @@ private:
     void onDrawTextBlob(const SkTextBlob* b, SkScalar x, SkScalar y, const SkPaint& p) override {
         std::string text;
         text.swap(note);
-        if (sub) { sub->drawTextBlob(b, x, y, p); return; }
+        if (sub) sub->drawTextBlob(b, x, y, p);
         for (SkTextBlobRunIterator it(b); !it.done(); it.next()) {
             uint32_t n = it.glyphCount();
             if (n == 0) continue;
@@ -521,15 +521,34 @@ private:
             else if (kind == SkTextBlobRunIterator::kDefault_Positioning) font.getPos({it.glyphs(), n}, {at.data(), n}, {0, 0});
             else turned = true;
             SkPoint o = {x + it.offset().x(), y + it.offset().y()};
+            if (sub) {
+                if (!turned) put_hidden(it, at, o, p, text);
+                continue;
+            }
             Ink ink;
             if (turned || this->getTotalMatrix().hasPerspective() || p.getMaskFilter() ||
                 (p.getPathEffect() && !as_PEB(p.getPathEffect())->asADash())) {
                 if (!turned) {
                     // As shapes: a blur or a picture frame has no use for letters.
                     SkPathBuilder all;
-                    for (uint32_t i = 0; i < n; i++)
-                        if (auto g = font.getPath(it.glyphs()[i])) all.addPath(g->makeOffset(at[i].x() + o.x(), at[i].y() + o.y()));
+                    // Emoji have no shape: they become pixels.
+                    std::vector<SkGlyphID> ids;
+                    std::vector<SkPoint> spots;
+                    SkRect room = SkRect::MakeEmpty();
+                    for (uint32_t i = 0; i < n; i++) {
+                        SkGlyphID id = it.glyphs()[i];
+                        if (auto g = font.getPath(id)) { all.addPath(g->makeOffset(at[i].x() + o.x(), at[i].y() + o.y())); continue; }
+                        SkRect r = font.getBounds(id, nullptr);
+                        if (r.isEmpty()) continue;
+                        room.join(r.makeOffset(at[i].x() + o.x(), at[i].y() + o.y()));
+                        ids.push_back(id);
+                        spots.push_back(at[i]);
+                    }
                     onDrawPath(all.detach(), p);
+                    put_hidden(it, at, o, p, text);
+                    if (!ids.empty()) pixels(&room, &p, [&](SkCanvas* c, const SkPaint& q) {
+                        c->drawGlyphs({ids.data(), ids.size()}, {spots.data(), spots.size()}, o, font, q);
+                    });
                 } else {
                     SkRect r = b->bounds().makeOffset(x, y);
                     pixels(&r, &p, [&](SkCanvas* c, const SkPaint& q) { c->drawTextBlob(b, x, y, q); });
@@ -543,28 +562,55 @@ private:
                 return;
             }
             if (ink.nothing) continue;
-            auto face = reinterpret_cast<uint64_t>(intern(sk_ref_sp(font.getTypeface())));
-            size_t w = begin(T_GLYPHS);
-            put_paint(p, ink);
-            u(static_cast<uint32_t>(face)); u(static_cast<uint32_t>(face >> 32));
-            f(font.getSize()); f(font.getScaleX()); f(font.getSkewX()); u(font.isEmbolden());
-            pt(o);
-            u(n);
-            for (uint32_t i = 0; i < n; i++) u(it.glyphs()[i]);
-            for (auto q : at) pt(q);
-            // How many bytes of text, then where in it each glyph comes from.
-            uint32_t bytes = 0;
-            if (text.size() >= 4 + n * 4) memcpy(&bytes, text.data(), 4);
-            if (bytes && text.size() == 4 + n * 4 + bytes) {
-                u(bytes);
-                size_t from = t->words.size();
-                t->words.resize(from + n + (bytes + 3) / 4);
-                memcpy(&t->words[from], text.data() + 4, n * 4 + bytes);
-            } else {
-                u(0);
-            }
-            end(w);
+            put_glyphs(it, at, o, p, ink, text, false);
         }
+    }
+    void put_glyphs(const SkTextBlobRunIterator& it, const std::vector<SkPoint>& at, SkPoint o, const SkPaint& p, const Ink& ink, const std::string& text, bool hidden) {
+        const SkFont& font = it.font();
+        uint32_t n = it.glyphCount();
+        auto face = reinterpret_cast<uint64_t>(intern(sk_ref_sp(font.getTypeface())));
+        size_t w = begin(T_GLYPHS);
+        put_paint(p, ink);
+        u(static_cast<uint32_t>(face)); u(static_cast<uint32_t>(face >> 32));
+        f(font.getSize()); f(font.getScaleX()); f(font.getSkewX()); u(font.isEmbolden() | hidden << 1);
+        pt(o);
+        u(n);
+        for (uint32_t i = 0; i < n; i++) u(it.glyphs()[i]);
+        for (auto q : at) pt(q);
+        // How many bytes of text, then where in it each glyph comes from.
+        uint32_t bytes = 0;
+        if (text.size() >= 4 + n * 4) memcpy(&bytes, text.data(), 4);
+        if (bytes && text.size() == 4 + n * 4 + bytes) {
+            u(bytes);
+            size_t from = t->words.size();
+            t->words.resize(from + n + (bytes + 3) / 4);
+            memcpy(&t->words[from], text.data() + 4, n * 4 + bytes);
+        } else {
+            u(0);
+        }
+        end(w);
+    }
+    // Text drawn as shapes or pixels can still be found and copied: it is there a second time, unseen.
+    void put_hidden(const SkTextBlobRunIterator& it, const std::vector<SkPoint>& at, SkPoint o, const SkPaint& p, const std::string& text) {
+        if (text.empty() || p.getMaskFilter() || p.getAlpha() == 0) return;
+        SkMatrix m = this->getTotalMatrix();
+        if (m.hasPerspective()) {
+            // The flat matrix that agrees with it at both ends of the line and one line up.
+            float w = std::max(at.back().x() - at[0].x(), it.font().getSize()), h = it.font().getSize();
+            SkPoint q[3] = {o + at[0], o + at[0] + SkPoint{w, 0}, o + at[0] - SkPoint{0, h}}, r[3];
+            m.mapPoints({r, 3}, {q, 3});
+            SkVector x = (r[1] - r[0]) * (1 / w), y = (r[0] - r[2]) * (1 / h);
+            m = SkMatrix::MakeAll(x.x(), y.x(), r[0].x() - x.x() * q[0].x() - y.x() * q[0].y(), x.y(), y.y(), r[0].y() - x.y() * q[0].x() - y.y() * q[0].y(), 0, 0, 1);
+        }
+        if (!m.isFinite()) return;
+        begin(T_SAVE);
+        size_t w = begin(T_MATRIX);
+        mat(m);
+        end(w);
+        SkPaint plain;
+        Ink ink;
+        if (ink_of(plain, &ink)) put_glyphs(it, at, o, plain, ink, text, true);
+        begin(T_RESTORE);
     }
 
     void onDrawAnnotation(const SkRect& r, const char key[], SkData* value) override {

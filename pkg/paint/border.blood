@@ -26,8 +26,18 @@ priv fn style_at(e: css.Edge, width: f32) -> css.LineStyle {
     }
 }
 
-priv fn draw_sides(c: sk.Canvas, e: [css.Edge; 4], f: Frame) needs { sk.Lib } {
+priv fn draw_sides(c: sk.Canvas, edges: [css.Edge; 4], f: Frame) needs { sk.Lib } {
     let w = f.border
+    let e = edges
+    let alpha = one_alpha(e, w)
+    if alpha > 0.0 && alpha < 1.0 {
+        // Where sides of one see-through colour overlap they must not add up.
+        for i in 0..4 { e[i].color.a = 1.0 }
+        c.save_layer_in(f.x, f.y, f.w, f.h, sk.Paint.alpha(alpha), sk.NO_FILTER)
+        draw_sides(c, e, f)
+        c.restore()
+        return
+    }
     let first: u64 = 4
     let same = true
     let count: u32 = 0
@@ -65,6 +75,22 @@ priv fn draw_sides(c: sk.Canvas, e: [css.Edge; 4], f: Frame) needs { sk.Lib } {
         }
     }
     if round { round_sides(c, e, f) } else { straight_sides(c, e, f) }
+}
+
+/// The alpha that all visible sides share, unless one plain shape will do for them.
+priv fn one_alpha(e: [css.Edge; 4], w: [f32; 4]) -> f32 {
+    let alpha: f32 = 0.0
+    let plain = true
+    let color = CLEAR
+    for i in 0..4 {
+        if !draws(e[i], w[i]) { continue }
+        if alpha > 0.0 && e[i].color.a != alpha { return 0.0 }
+        if style_at(e[i], w[i]) != .Solid || (alpha > 0.0 && e[i].color != color) { plain = false }
+        alpha = e[i].color.a
+        color = e[i].color
+    }
+    // A hidden side needs its mitres, which one ring does not have.
+    if plain { 0.0 } else { alpha }
 }
 
 /// Widths of the outer line of a double border, or how far in the inner one starts.
@@ -121,42 +147,95 @@ priv fn quad_path(q: [f32; 8]) -> sk.Path needs { sk.Lib } {
     p
 }
 
-priv fn is_straight_cut(f: Frame, i: u64) -> bool {
-    let (a, b) = if i == TOP || i == BOTTOM { (f.border[LEFT], f.border[RIGHT]) } else { (f.border[TOP], f.border[BOTTOM]) }
-    !(a > 0.0 || b > 0.0)
-}
-
 priv const SIDE_ORDER: [u64; 4] = [TOP, BOTTOM, LEFT, RIGHT]
 
+/// How a side meets the next one at a corner.
+@derive(Copy, Eq)
+priv enum Miter {
+    /// It goes through: there is no neighbour, or one that covers or continues it.
+    Through
+    /// An anti-aliased diagonal, between colours.
+    Soft
+    /// A sharp one, between parts of one colour.
+    Hard
+}
+
+priv fn fills(s: css.LineStyle) -> bool {
+    match s {
+        .Solid | .Inset | .Outset | .Groove | .Ridge => true
+        _ => false
+    }
+}
+
+/// Light and dark shades meet at the top right and bottom left corners.
+priv fn shades_differ(s: css.LineStyle, i: u64, k: u64) -> bool {
+    let bent = (i == TOP || i == LEFT) != (k == TOP || k == LEFT)
+    match s {
+        .Inset | .Outset | .Groove | .Ridge => bent
+        _ => false
+    }
+}
+
+priv fn miter_at(e: [css.Edge; 4], f: Frame, i: u64, k: u64, done: [bool; 4]) -> Miter {
+    if !(f.border[k] > 0.0) { return .Through }
+    let seen = draws(e[k], f.border[k])
+    let a = style_at(e[i], f.border[i])
+    let b = style_at(e[k], f.border[k])
+    if seen && !done[k] && fills(b) && e[k].color.a >= 1.0 { return .Through }
+    if !seen || e[i].color != e[k].color || shades_differ(a, i, k) { return .Soft }
+    if a != b || !(a == .Solid || a == .Dashed || a == .Dotted) { return .Hard }
+    .Through
+}
+
 priv fn straight_sides(c: sk.Canvas, e: [css.Edge; 4], f: Frame) needs { sk.Lib } {
+    let done: [bool; 4] = [false, false, false, false]
     for i in SIDE_ORDER {
         if !draws(e[i], f.border[i]) { continue }
         let style = style_at(e[i], f.border[i])
+        let (before, after) = if i == TOP || i == BOTTOM { (LEFT, RIGHT) } else { (TOP, BOTTOM) }
+        let m: [Miter; 2] = [miter_at(e, f, i, before, done), miter_at(e, f, i, after, done)]
         match style {
             .Dashed | .Dotted => {
-                if mitres(e, f, i) {
+                if m[0] == .Through && m[1] == .Through {
+                    dash_side(c, e[i], f, i)
+                } else {
                     let _ = c.save()
-                    c.clip_path(quad_path(side_quad(f, i, NO_SIDES, f.border)))
+                    c.clip_path(quad_path(cut_quad(f, i, NO_SIDES, f.border, m)))
                     dash_side(c, e[i], f, i)
                     c.restore()
-                } else {
-                    dash_side(c, e[i], f, i)
                 }
             }
             .Double => {
-                part(c, f, i, NO_SIDES, third(f.border, false), e[i].color)
-                part(c, f, i, third(f.border, true), f.border, e[i].color)
+                part(c, f, i, NO_SIDES, third(f.border, false), e[i].color, m)
+                part(c, f, i, third(f.border, true), f.border, e[i].color, m)
             }
             .Groove | .Ridge => {
                 let half = halves(f.border)
-                part(c, f, i, NO_SIDES, half, bevel(e[i].color, i, style == .Groove))
-                part(c, f, i, half, f.border, bevel(e[i].color, i, style == .Ridge))
+                part(c, f, i, NO_SIDES, half, bevel(e[i].color, i, style == .Groove), m)
+                part(c, f, i, half, f.border, bevel(e[i].color, i, style == .Ridge), m)
             }
-            .Inset => part(c, f, i, NO_SIDES, f.border, bevel(e[i].color, i, true))
-            .Outset => part(c, f, i, NO_SIDES, f.border, bevel(e[i].color, i, false))
-            _ => part(c, f, i, NO_SIDES, f.border, e[i].color)
+            .Inset => part(c, f, i, NO_SIDES, f.border, bevel(e[i].color, i, true), m)
+            .Outset => part(c, f, i, NO_SIDES, f.border, bevel(e[i].color, i, false), m)
+            _ => part(c, f, i, NO_SIDES, f.border, e[i].color, m)
         }
+        done[i] = true
     }
+}
+
+/// `side_quad` with its ends square where the side goes through the corner.
+priv fn cut_quad(f: Frame, i: u64, from: [f32; 4], to: [f32; 4], m: [Miter; 2]) -> [f32; 8] {
+    let a = from
+    let b = to
+    let (before, after) = if i == TOP || i == BOTTOM { (LEFT, RIGHT) } else { (TOP, BOTTOM) }
+    if m[0] == .Through {
+        a[before] = 0.0
+        b[before] = 0.0
+    }
+    if m[1] == .Through {
+        a[after] = 0.0
+        b[after] = 0.0
+    }
+    side_quad(f, i, a, b)
 }
 
 priv fn halves(w: [f32; 4]) -> [f32; 4] {
@@ -165,29 +244,18 @@ priv fn halves(w: [f32; 4]) -> [f32; 4] {
     o
 }
 
-/// Whether a dashed or dotted side has to stop at the diagonal instead of running through the corner.
-priv fn mitres(e: [css.Edge; 4], f: Frame, i: u64) -> bool {
-    let next = (i + 1) % 4
-    let prev = (i + 3) % 4
-    for k in [next, prev] {
-        if !(f.border[k] > 0.0) { continue }
-        if !draws(e[k], f.border[k]) { continue }
-        if e[k].color != e[i].color || e[k].style != e[i].style { return true }
-    }
-    false
-}
-
-/// Part of a side as a flat quad. Neighbours meet on a hard diagonal, so there is no seam.
-priv fn part(c: sk.Canvas, f: Frame, i: u64, from: [f32; 4], to: [f32; 4], color: css.Color) needs { sk.Lib } {
-    let q = side_quad(f, i, from, to)
+/// Part of a side as a flat quad.
+priv fn part(c: sk.Canvas, f: Frame, i: u64, from: [f32; 4], to: [f32; 4], color: css.Color, m: [Miter; 2]) needs { sk.Lib } {
+    let q = cut_quad(f, i, from, to, m)
     let paint = sk.Paint.fill(sk_color(color))
-    if is_straight_cut(f, i) {
+    if m[0] == .Through && m[1] == .Through {
         let x = std.f32.min(q[0], q[4])
         let y = std.f32.min(q[1], q[5])
         c.draw_rect(x, y, std.f32.abs(q[0] - q[4]), std.f32.abs(q[1] - q[5]), paint)
         return
     }
-    c.draw_path(quad_path(q), sk.Paint { aa: 0, ..paint })
+    let soft = m[0] == .Soft || m[1] == .Soft
+    c.draw_path(quad_path(q), sk.Paint { aa: if soft { 1 } else { 0 }, ..paint })
 }
 
 // Chrome's shading of `inset`, `outset`, `groove` and `ridge`.
@@ -203,15 +271,11 @@ priv fn lighter(c: css.Color) -> css.Color {
     let k = std.f32.min(1.0, v + 0.33) / v
     css.Color { r: c.r * k, g: c.g * k, b: c.b * k, a: c.a }
 }
-priv fn linear_of(v: f32) -> f32 { if v <= 0.04045 { v / 12.92 } else { std.f32.pow((v + 0.055) / 1.055, 2.4) } }
-priv fn luminance(c: css.Color) -> f32 { 0.2126 * linear_of(c.r) + 0.7152 * linear_of(c.g) + 0.0722 * linear_of(c.b) }
-
 priv fn bevel(c: css.Color, side: u64, sunken: bool) -> css.Color {
     let lit = (side == TOP || side == LEFT) != sunken
-    let dark = darker(c)
-    if !lit { return dark }
-    if c.r >= 150.0 / 255.0 || c.g >= 92.0 / 255.0 { return c }
-    if (luminance(c) + 0.05) / (luminance(dark) + 0.05) < 1.75 { lighter(c) } else { c }
+    // Black has nothing to darken: both its shades are lighter.
+    let base = if c.r == 0.0 && c.g == 0.0 && c.b == 0.0 { lighter(c) } else { c }
+    if lit { lighter(base) } else if base == c { darker(c) } else { base }
 }
 
 // ---- dashes
@@ -238,6 +302,12 @@ priv fn dash_paint(color: sk.Color, style: css.LineStyle, width: f32, length: f3
             on = width * (if width >= 3.0 { 2.0 } else { 3.0 })
             off = width * (if width >= 3.0 { 1.0 } else { 2.0 })
         }
+        if style == .Dotted && !closed {
+            // Square dots keep their distance; the last one may be cut.
+            p.dash_on = on
+            p.dash_off = off
+            return p
+        }
         if length <= on * 2.0 { return p }
         if length <= on * 2.0 + off {
             let k = length / (on * 2.0 + off)
@@ -263,6 +333,10 @@ priv fn dash_paint(color: sk.Color, style: css.LineStyle, width: f32, length: f3
 priv fn dash_line(c: sk.Canvas, x0: f32, y0: f32, x1: f32, y1: f32, color: sk.Color, style: css.LineStyle, width: f32) needs { sk.Lib } {
     let length = std.f32.abs(x1 - x0) + std.f32.abs(y1 - y0)
     if !(length > 0.0) { return }
+    if style == .Dotted && width <= 3.0 {
+        square_dots(c, x0, y0, x1, y1, sk.Paint.fill(color), width.to_u32(), length)
+        return
+    }
     let p = dash_paint(color, style, width, length, false)
     if p.cap == sk.CAP_ROUND {
         let r = width / 2.0
@@ -274,6 +348,41 @@ priv fn dash_line(c: sk.Canvas, x0: f32, y0: f32, x1: f32, y1: f32, color: sk.Co
         return
     }
     c.draw_line(x0, y0, x1, y1, p)
+}
+
+/// The gap after the first dot, by dot size and by the length over the distance between dots.
+priv const FIRST_GAP: [[u32; 6]; 3] = [[0, 1, 0, 0, 0, 0], [1, 1, 2, 3, 0, 0], [4, 2, 2, 3, 4, 4]]
+
+/// Dots of 1 to 3 px as Chrome sets them: one in each corner, and those between are a dot apart,
+/// with what is left over at the two ends.
+priv fn square_dots(c: sk.Canvas, x0: f32, y0: f32, x1: f32, y1: f32, p: sk.Paint, size: u32, length: f32) needs { sk.Lib } {
+    let w = std.num.clamp(size, 1, 3)
+    let d = w.to_f32()
+    let across = x0 != x1
+    let left = if across { x0 } else { x0 - d / 2.0 }
+    let top = if across { y0 - d / 2.0 } else { y0 }
+    let n = std.f32.round(length).to_u32()
+    c.draw_rect(left, top, d, d, p)
+    if n <= w { return }
+    let far = length - d
+    c.draw_rect(if across { left + far } else { left }, if across { top } else { top + far }, d, d, p)
+    let rest = n % (w * 2)
+    let first = w + FIRST_GAP[(w - 1).to_u64()][rest.to_u64()]
+    let stop = n - w
+    if w == 3 && rest == 0 && n > 9 {
+        // Half dots at both ends.
+        c.draw_rect(if across { left + 3.0 } else { left }, if across { top } else { top + 3.0 }, if across { 1.0 } else { d }, if across { d } else { 1.0 }, p)
+        let k = far - 1.0
+        c.draw_rect(if across { left + k } else { left }, if across { top } else { top + k }, if across { 1.0 } else { d }, if across { d } else { 1.0 }, p)
+    }
+    let count: u32 = 0
+    while first + (count + 1) * w * 2 - w <= stop { count += 1 }
+    // The last one keeps off the corner.
+    if count == 0 { return }
+    let from = first.to_f32()
+    let to = from + (count * w * 2 - w).to_f32()
+    let q = sk.Paint { dash_on: d, dash_off: d, ..sk.Paint.stroke(p.color, d) }
+    if across { c.draw_line(x0 + from, y0, x0 + to, y0, q) } else { c.draw_line(x0, y0 + from, x0, y0 + to, q) }
 }
 
 priv fn dash_side(c: sk.Canvas, e: css.Edge, f: Frame, i: u64) needs { sk.Lib } {
@@ -314,10 +423,11 @@ priv fn wedge(f: Frame, i: u64, past: f32) -> [f32; 8] {
     q
 }
 
-/// The rounded line through the middle of the border, started where Chrome starts it: at the left
+/// The rounded line through the middle of the border, in whole px from the edge, started where Chrome starts it: at the left
 /// end of the top side.
 priv fn middle(f: Frame) -> sk.Path needs { sk.Lib } {
-    let by = scale_sides(f.border, 0.5)
+    let by = f.border
+    for i in 0..4 { by[i] = std.f32.floor(by[i] / 2.0) }
     let r = inset(frame_rect(f), by)
     round_path(r, shrink_radii(f.radii, by))
 }
@@ -399,7 +509,11 @@ priv fn round_side(c: sk.Canvas, e: css.Edge, f: Frame, i: u64) needs { sk.Lib }
             c.clip_rrect(rounded(frame_rect(f), f.radii))
             let hole = area_shape(f, .Padding)
             if hole[2] > 0.0 && hole[3] > 0.0 { c.clip_out_rrect(hole) }
-            c.draw_path(line, dash_paint(sk_color(e.color), e.style, w[i], line.length(), true))
+            // Chrome fits the dashes to a whole number of px.
+            let paint = dash_paint(sk_color(e.color), e.style, w[i], std.f32.floor(line.length()), true)
+            // The line may be half a px off the middle, and dashes still fill the ring.
+            if paint.cap != sk.CAP_ROUND { paint.width += 1.0 }
+            c.draw_path(line, paint)
             c.restore()
         }
         .Double => {

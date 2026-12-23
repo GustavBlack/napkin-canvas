@@ -1,0 +1,254 @@
+/// A PNG encoder for screenshots: Paeth rows and one fixed Huffman table with runs of zeros, the
+/// scheme of the `fdeflate` crate. Several times faster than zlib, for files within about a fifth.
+namespace render
+
+/// Code lengths fitted to filtered image rows: 0..255 literals, 256 end, 257..285 run lengths.
+priv const LENGTHS: [u8; 286] = [
+    2, 3, 4, 5, 5, 6, 6, 7, 7, 7, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 10, 10, 10, 10, 10, 10, 10, 10, 10, 11,
+    11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11,
+    10, 11, 10, 10, 10, 10, 10, 10, 10, 10, 10, 9, 9, 9, 9, 9, 8, 9, 8, 8, 8, 8, 8, 7, 7, 7, 6, 6, 6, 5, 4, 3,
+    12, 12, 12, 9, 9, 11, 10, 11, 11, 10, 11, 11, 11, 11, 11, 11, 12, 11, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 9,
+]
+
+/// The zlib header and the dynamic block header that carries `LENGTHS`; 5 bits of the last byte
+/// belong to it.
+priv const HEADER: [u8; 54] = [
+    120, 1, 237, 192, 3, 160, 36, 89, 150, 198, 241, 255, 119, 238, 141, 200, 204, 167, 114, 75, 99, 174, 109, 219, 182, 109, 219, 182,
+    109, 219, 182, 109, 105, 140, 158, 150, 74, 175, 158, 50, 51, 34, 238, 249, 118, 183, 106, 122, 166, 135, 59, 107, 213, 15,
+]
+
+/// Each symbol as `code | bits << 32`, and what a run of `n + 3` zeros is written as.
+priv struct Codes {
+    symbol: Vec<u64>
+    run: Vec<u64>
+}
+
+priv fn build_codes() -> Codes {
+    let symbol: Vec<u64> = Vec.filled(286, 0)
+    let code: u32 = 0
+    for bits in 1..=16u32 {
+        for i in 0..286 {
+            if LENGTHS[i].to_u32() != bits { continue }
+            symbol[i] = (code.reverse_bits() >> (32 - bits)).to_u64() | (bits.to_u64() << 32)
+            code += 1
+        }
+        code <<= 1
+    }
+    // Lengths 3 to 258: a symbol, its extra bits, and one zero bit for distance 1.
+    let run: Vec<u64> = []
+    let sym: u64 = 257
+    let extra: u64 = 0
+    while run.len() < 255 {
+        let symbols: u64 = if sym == 257 { 8 } else { 4 }
+        for _ in 0..symbols {
+            for n in 0..(1u64 << extra) {
+                if run.len() == 255 { break }
+                let bits = symbol[sym] >> 32
+                run.push((symbol[sym] & 0xffff) | (n << bits) | ((bits + extra + 1) << 32))
+            }
+            sym += 1
+        }
+        extra += 1
+    }
+    run.push(symbol[285] & 0xffff | (((symbol[285] >> 32) + 1) << 32))
+    Codes { symbol, run }
+}
+
+/// `out` always holds zeros past the write position; every 64 bits written leave `acc`.
+priv struct BitWriter {
+    out: Vec<u8>
+    at: u64
+    acc: u64
+    n: u64
+}
+
+/// Appends at most 56 bits. The buffer has room for eight bytes more than it needs.
+@inline @overflow(wrap)
+fn BitWriter.put(mut w: BitWriter, bits: u64, count: u64) {
+    w.acc |= bits << w.n
+    w.n += count
+    w.out.put_u64_le(w.at, w.acc)
+    w.at += w.n >> 3
+    w.acc >>= w.n & 56
+    w.n &= 7
+}
+
+@inline
+fn BitWriter.code(mut w: BitWriter, packed: u64) { w.put(packed & 0xffff_ffff, packed >> 32) }
+
+fn BitWriter.zeros(mut w: BitWriter, codes: Codes, zeros: u64) {
+    w.code(codes.symbol[0])
+    let left = zeros - 1
+    while left >= 258 {
+        w.code(codes.run[255])
+        left -= 258
+    }
+    if left > 4 { w.code(codes.run[left - 3]) } else { w.put(0, left * 2) }
+}
+
+/// One filtered row. Runs of zeros are found eight bytes at a time and end with the row.
+@overflow(wrap)
+fn BitWriter.row(mut w: BitWriter, codes: Codes, row: [u8]) {
+    let symbol = codes.symbol.view_of()
+    let run: u64 = 0
+    let at: u64 = 0
+    while at + 8 <= row.len() {
+        let word = std.bytes.load_u64_le(row, at)
+        let from: u64 = 0
+        if word == 0 {
+            run += 8
+            at += 8
+            continue
+        }
+        if run > 0 {
+            from = word.trailing_zeros() / 8
+            w.zeros(codes, run + from)
+            run = 0
+        }
+        let tail = word.leading_zeros() / 8
+        if from == 0 && tail == 0 {
+            for half in 0..2 {
+                let four = (word >> (half * 32)) & 0xffff_ffff
+                let bits: u64 = 0
+                let n: u64 = 0
+                for k in 0..4 {
+                    let c = symbol[(four >> (k * 8)) & 0xff]
+                    bits |= (c & 0xffff_ffff) << n
+                    n += c >> 32
+                }
+                w.put(bits, n)
+            }
+        } else {
+            for k in from..8 - tail { w.code(symbol[(word >> (k * 8)) & 0xff]) }
+            run = tail
+        }
+        at += 8
+    }
+    if run > 0 { w.zeros(codes, run) }
+    while at < row.len() {
+        w.code(symbol[row[at].to_u64()])
+        at += 1
+    }
+}
+
+/// `out[1..] = current - paeth(left, up, up-left)`, `bpp` bytes to a pixel.
+@overflow(wrap)
+priv fn filter_paeth(cur: [u8], prev: [u8], bpp: u64, mut out: [u8]) {
+    let n = cur.len()
+    for i in 0..std.num.min(bpp, n) { out[i + 1] = cur[i] - prev[i] }
+    let i = bpp
+    while i + 16 <= n {
+        let a = std.simd.u8x16.load_slice(cur, i - bpp)
+        let b = std.simd.u8x16.load_slice(prev, i)
+        let c = std.simd.u8x16.load_slice(prev, i - bpp)
+        let bc = std.simd.u8x16.sat_sub(b, c)
+        let cb = std.simd.u8x16.sat_sub(c, b)
+        let ac = std.simd.u8x16.sat_sub(a, c)
+        let ca = std.simd.u8x16.sat_sub(c, a)
+        let pa = bc | cb
+        let pb = ac | ca
+        // Where a and b lie on the same side of c, the third distance is never the shortest.
+        let far = std.simd.u8x16.min(bc, ac) | std.simd.u8x16.min(cb, ca)
+        let apart = std.simd.u8x16.sat_sub(pa, pb) | std.simd.u8x16.sat_sub(pb, pa)
+        let pc = std.simd.u8x16.select(far == std.simd.u8x16.splat(0), apart, std.simd.u8x16.splat(255))
+        let least = std.simd.u8x16.min(pa, std.simd.u8x16.min(pb, pc))
+        let guess = std.simd.u8x16.select(pa == least, a, std.simd.u8x16.select(pb == least, b, c))
+        std.simd.u8x16.store_slice(std.simd.u8x16.load_slice(cur, i) - guess, mut out, i + 1)
+        i += 16
+    }
+    while i < n {
+        out[i + 1] = cur[i] - paeth(cur[i - bpp], prev[i], prev[i - bpp])
+        i += 1
+    }
+}
+
+priv fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let (x, y, z) = (a.to_i32(), b.to_i32(), c.to_i32())
+    let (pa, pb, pc) = ((y - z).abs(), (x - z).abs(), (x + y - 2 * z).abs())
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+priv fn push_chunk(mut png: Vec<u8>, kind: str, data: [u8]) {
+    png.push_u32_be(data.len().to_u32())
+    let start = png.len()
+    png.push_str(kind)
+    png.push_bytes(data)
+    let crc = std.hash.crc32(png.view_range(start, png.len()))
+    png.push_u32_be(crc)
+}
+
+/// Encodes 8-bit rows of 3 (RGB) or 4 (RGBA) channels.
+pub fn encode_png_pixels(pixels: [u8], w: u32, h: u32, channels: u64) -> Vec<u8> {
+    let stride = w.to_u64() * channels
+    let codes = build_codes()
+    let bits = BitWriter { out: Vec.filled(stride * 2 + 4096, 0), at: 53, acc: 0, n: 0 }
+    for i in 0..53 { bits.out[i] = HEADER[i] }
+    bits.put(HEADER[53].to_u64(), 5)
+    let row: Vec<u8> = Vec.filled(stride + 1, 0)
+    row[0] = 4
+    let above: Vec<u8> = Vec.filled(stride, 0)
+    let adler: u32 = 1
+    for y in 0..h.to_u64() {
+        let cur = pixels[y * stride..(y + 1) * stride]
+        if y == 0 {
+            filter_paeth(cur, above, channels, mut row)
+        } else {
+            filter_paeth(cur, pixels[(y - 1) * stride..y * stride], channels, mut row)
+        }
+        adler = std.compress.deflate.adler32_from(adler, row)
+        // At most 12 bits to a byte.
+        if bits.at + stride * 2 + 64 > bits.out.len() { bits.out.resize_u8(bits.out.len() * 2 + stride * 2, 0) }
+        bits.row(codes, row)
+    }
+    bits.code(codes.symbol[256])
+    let end = bits.at + if bits.n > 0 { 1 } else { 0 }
+    let stored = stored_size((stride + 1) * h.to_u64())
+    let png = Vec.with_capacity_u8(std.num.min(end, stored) + 128)
+    png.push_bytes([137, 80, 78, 71, 13, 10, 26, 10])
+    let head: Vec<u8> = []
+    head.push_u32_be(w)
+    head.push_u32_be(h)
+    head.push_bytes([8, if channels == 3 { 2 } else { 6 }, 0, 0, 0])
+    push_chunk(mut png, "IHDR", head)
+    if end + 4 > stored {
+        push_chunk(mut png, "IDAT", stored_stream(pixels, stride, h.to_u64()))
+    } else {
+        for i in 0..4 { bits.out[end + i] = (adler >> (24 - 8 * i.to_u32())).to_u8() & 0xff }
+        push_chunk(mut png, "IDAT", bits.out.view_range(0, end + 4))
+    }
+    push_chunk(mut png, "IEND", [])
+    png
+}
+
+priv const STORED_BLOCK: u64 = 65535
+
+priv fn stored_size(raw: u64) -> u64 {
+    (raw - 1) / STORED_BLOCK * (STORED_BLOCK + 5) + raw % STORED_BLOCK + 11
+}
+
+/// Unfiltered rows in stored blocks, for noise the codes would only make longer.
+priv fn stored_stream(pixels: [u8], stride: u64, h: u64) -> Vec<u8> {
+    let raw = Vec.with_capacity_u8((stride + 1) * h)
+    for y in 0..h {
+        raw.push(0)
+        raw.push_bytes(pixels[y * stride..(y + 1) * stride])
+    }
+    let out = Vec.with_capacity_u8(stored_size(raw.len()) + 8)
+    out.push_bytes([0x78, 1])
+    let at: u64 = 0
+    while at < raw.len() {
+        let n = std.num.min(STORED_BLOCK, raw.len() - at)
+        out.push(if at + n == raw.len() { 1 } else { 0 })
+        out.push_u16_le(n.to_u16())
+        out.push_u16_le((STORED_BLOCK - n).to_u16())
+        out.push_bytes(raw.view_range(at, at + n))
+        at += n
+    }
+    out.push_u32_be(std.compress.deflate.adler32(raw))
+    out
+}

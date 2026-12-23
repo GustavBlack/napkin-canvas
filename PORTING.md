@@ -88,6 +88,8 @@ report and do the closest thing that works.
   `mac` is the window: events come from `mac.next_event`. Read the `///` docs of what you call.
 - `priv fn Type.method` is visible only in its own file; `priv fn free_function` in the whole package.
   Leave `priv` off a method that a sibling file calls.
+- Never name a source file `*_test.blood`, `*_tests.blood`, `*_spec.blood` or `tests.blood` unless it
+  holds tests: `blood check` reads it, `blood build` leaves it out.
 
 ## Blood in practice
 

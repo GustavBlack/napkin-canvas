@@ -1,11 +1,18 @@
 /// Artboards as Skia pictures and rasters, cached by revision.
 namespace render
 
+/// Artboards are opaque pages, like a browser's canvas.
+pub const ARTBOARD_BACKDROP: sk.Color = sk.WHITE
 pub const MIN_RASTER_SCALE: f32 = 0.015625
 pub const MAX_RASTER_SCALE: f32 = 4.0
+/// Longest edge of a cached raster in px.
 pub const MAX_RASTER_EDGE: u32 = 16384
 pub const DEFAULT_MAX_RASTER_BYTES: u64 = 256 * 1024 * 1024
 pub const DEFAULT_MAX_PICTURES: u64 = 256
+
+priv const MAX_RASTERS_PER_ARTBOARD: u64 = 3
+/// Longest edge an SVG on an image card is drawn at.
+priv const SVG_RASTER_EDGE: f32 = 2048.0
 
 pub enum RenderError {
     EmptyViewport { width: u32, height: u32 }
@@ -18,6 +25,127 @@ pub enum RenderError {
     Io { path: str, source: std.sys.IoError }
     EmptyDeck
     Html(doc.HtmlError)
+}
+
+impl std.Show for RenderError {
+    fn show(e: Self, mut s: str) {
+        match e {
+            .EmptyViewport { width, height } => s.push("artboard has an empty viewport (${width}x$height)")
+            .PendingResources => s.push("artboard is still waiting for render-blocking resources")
+            .Record => s.push("failed to record the artboard display list")
+            .Surface { width, height } => s.push("failed to allocate a ${width}x$height raster surface")
+            .InvalidCrop { x, y, w, h, viewport_w, viewport_h } => {
+                s.push("crop $x,$y ${w}x$h does not overlap the ${viewport_w}x$viewport_h artboard")
+            }
+            .Encode(format) => s.push("failed to encode $format")
+            .Decode { path, reason } => s.push("failed to decode image $path: $reason")
+            .Io { path, source } => {
+                s.push("I/O error on $path: ")
+                src.push_io_error(mut s, source)
+            }
+            .EmptyDeck => s.push("PDF export needs at least one artboard")
+            .Html(source) => s.push("$source")
+        }
+    }
+}
+
+/// Text contrast and gamma that make Skia weigh glyphs as Chrome does on this system.
+pub fn text_contrast() -> f32 { if std.os.target() is .MacOs { 0.0 } else { 0.2 } }
+pub fn text_gamma() -> f32 { if std.os.target() is .MacOs { 0.0 } else { 1.2 } }
+
+/// A raster surface that draws text as Chrome does. The caller frees it.
+pub fn raster_surface(width: i32, height: i32) -> sk.Surface needs { sk.Lib } fails { RenderError } {
+    let s = sk.Surface.raster(width, height, text_contrast(), text_gamma())
+    if s.is_none() { fail RenderError.Surface { width, height } }
+    s
+}
+
+/// Draws the page at the canvas origin in CSS px, clipped to its own edges: artboards are pages,
+/// so no shadow or transform bleeds out.
+pub fn paint_doc(mut e: doc.Engine, c: sk.Canvas, d: doc.ArtboardDoc, scale: f32, pdf: bool) needs { sk.Lib } fails { RenderError } {
+    let (w, h) = (d.viewport[0], d.viewport[1])
+    if w == 0 || h == 0 { fail RenderError.EmptyViewport { width: w, height: h } }
+    let mark = sk.pool_begin()
+    defer sk.pool_end(mark)
+    let saved = c.save()
+    c.clip_rect(0.0, 0.0, w.to_f32(), h.to_f32())
+    d.draw(mut e, c, scale, pdf)
+    c.restore_to(saved)
+}
+
+/// Records the page in CSS px with its links. The caller frees the picture.
+pub fn record_doc_picture(mut e: doc.Engine, d: doc.ArtboardDoc, pdf: bool) -> sk.Picture needs { sk.Lib } fails { RenderError } {
+    let r = sk.Recorder.new()
+    let c = r.begin(0.0, 0.0, d.viewport[0].to_f32(), d.viewport[1].to_f32())
+    let painted = try { paint_doc(mut e, c, d, d.scale, pdf)? }
+    for (rect, href) in doc.extract_links(d) {
+        c.annotate_url(rect.x.to_f32(), rect.y.to_f32(), rect.w.to_f32(), rect.h.to_f32(), href)
+    }
+    let picture = r.finish()
+    if painted is .Err(why) {
+        if !picture.is_none() { picture.free() }
+        fail why
+    }
+    if picture.is_none() { fail RenderError.Record }
+    picture
+}
+
+/// Draws a picture of `viewport` CSS px at `scale`. The caller frees the image.
+pub fn rasterize_picture(picture: sk.Picture, viewport: [u32; 2], scale: f32, backdrop: sk.Color) -> sk.Image needs { sk.Lib } fails { RenderError } {
+    let (css_w, css_h) = (viewport[0], viewport[1])
+    if css_w == 0 || css_h == 0 { fail RenderError.EmptyViewport { width: css_w, height: css_h } }
+    let width = std.f32.max(1.0, std.f32.round(css_w.to_f32() * scale))
+    let height = std.f32.max(1.0, std.f32.round(css_h.to_f32() * scale))
+    let s = raster_surface(width.to_i32(), height.to_i32())?
+    let c = s.canvas()
+    c.clear(backdrop)
+    // Exact fit, so rounding never leaves a hairline of backdrop on the right or bottom edge.
+    c.scale(width / css_w.to_f32(), height / css_h.to_f32())
+    c.draw_picture(picture)
+    let image = s.snapshot()
+    s.free()
+    image
+}
+
+/// The power of two at or above `scale`, as an exponent.
+pub fn raster_scale_bucket(scale: f32) -> i32 {
+    let s: f32 = 1.0
+    if scale.is_finite() && scale > 0.0 { s = std.f32.max(MIN_RASTER_SCALE, std.f32.min(scale, MAX_RASTER_SCALE)) }
+    // 0.5000001 stays in the 0.5 bucket.
+    std.f32.ceil(std.f32.log2(s) - 0.0001).to_i32()
+}
+pub fn raster_bucket_scale(bucket: i32) -> f32 { std.f32.pow(2.0, bucket.to_f32()) }
+
+priv fn fit_bucket(bucket: i32, viewport: [u32; 2]) -> i32 {
+    let longest = std.num.max(std.num.max(viewport[0], viewport[1]), 1).to_f32()
+    let least = raster_scale_bucket(MIN_RASTER_SCALE)
+    let b = bucket
+    while b > least && longest * raster_bucket_scale(b) > MAX_RASTER_EDGE.to_f32() { b -= 1 }
+    b
+}
+
+priv struct Raster {
+    bucket: i32
+    image: sk.Image
+    bytes: u64
+    last_used: u64
+}
+
+priv struct Entry {
+    key: str
+    revision: str
+    viewport: [u32; 2]
+    scale: f32
+    picture: sk.Picture
+    rasters: Vec<Raster>
+    last_used: u64
+}
+
+priv struct CachedImage {
+    path: str
+    len: u64
+    modified: std.time.Timestamp
+    image: sk.Image
 }
 
 @derive(Copy, Eq, Show)
@@ -34,21 +162,230 @@ pub struct CacheStats {
 /// stay valid until the entry changes. Retain one to keep it longer.
 pub struct ArtboardCache {
     pub engine: doc.Engine
+    priv entries: Vec<Entry> = []
+    priv images: Vec<CachedImage> = []
+    priv tick: u64 = 0
+    priv max_raster_bytes: u64
+    priv held: u64 = 0
+    priv max_pictures: u64
     priv stats: CacheStats = CacheStats {}
 }
 
 pub fn ArtboardCache.new() -> ArtboardCache { ArtboardCache.with_limits(DEFAULT_MAX_PICTURES, DEFAULT_MAX_RASTER_BYTES) }
-pub fn ArtboardCache.with_limits(max_pictures: u64, max_raster_bytes: u64) -> ArtboardCache { ArtboardCache { engine: doc.Engine.new() } }
-pub fn ArtboardCache.free(move c: ArtboardCache) needs { sk.Lib } {}
+
+pub fn ArtboardCache.with_limits(max_pictures: u64, max_raster_bytes: u64) -> ArtboardCache {
+    ArtboardCache { engine: doc.Engine.new(), max_raster_bytes, max_pictures }
+}
+
+pub fn ArtboardCache.free(move c: ArtboardCache) needs { sk.Lib } {
+    c.invalidate_all()
+    let ArtboardCache { engine, .. } = move c
+    engine.free()
+}
+
 /// Records the page (in CSS px, over nothing). The caller frees the picture.
-pub fn ArtboardCache.paint_to_picture(mut c: ArtboardCache, d: doc.ArtboardDoc) -> sk.Picture needs { sk.Lib } fails { RenderError } { fail RenderError.Record }
-pub fn ArtboardCache.get_or_render(mut c: ArtboardCache, key: str, d: doc.ArtboardDoc) -> sk.Picture needs { sk.Lib } fails { RenderError } { fail RenderError.Record }
-pub fn ArtboardCache.get_or_raster(mut c: ArtboardCache, key: str, d: doc.ArtboardDoc, scale: f32) -> sk.Image needs { sk.Lib } fails { RenderError } { fail RenderError.Record }
-pub fn ArtboardCache.is_fresh(c: ArtboardCache, key: str, d: doc.ArtboardDoc) -> bool { false }
-pub fn ArtboardCache.invalidate(mut c: ArtboardCache, key: str) needs { sk.Lib } {}
-pub fn ArtboardCache.invalidate_all(mut c: ArtboardCache) needs { sk.Lib } {}
-pub fn ArtboardCache.len(c: ArtboardCache) -> u64 { 0 }
-pub fn ArtboardCache.raster_bytes(c: ArtboardCache) -> u64 { 0 }
+pub fn ArtboardCache.paint_to_picture(mut c: ArtboardCache, d: doc.ArtboardDoc) -> sk.Picture needs { sk.Lib } fails { RenderError } {
+    record_doc_picture(mut c.engine, d, false)?
+}
+
+/// The picture for `key`, recorded again only when the document's revision, viewport or scale
+/// changed.
+pub fn ArtboardCache.get_or_render(mut c: ArtboardCache, key: str, d: doc.ArtboardDoc) -> sk.Picture needs { sk.Lib } fails { RenderError } {
+    let i = c.fresh_entry(key, d)?
+    c.entries[i].picture
+}
+
+/// Where the current entry of `key` is.
+fn ArtboardCache.fresh_entry(mut c: ArtboardCache, key: str, d: doc.ArtboardDoc) -> u64 needs { sk.Lib } fails { RenderError } {
+    c.tick += 1
+    if c.position(key) is .Some(i) {
+        if c.entries[i].shows(d) {
+            c.stats.picture_hits += 1
+            c.entries[i].last_used = c.tick
+            return i
+        }
+    }
+    c.stats.picture_misses += 1
+    let picture = record_doc_picture(mut c.engine, d, false)?
+    c.invalidate(key)
+    c.entries.push(Entry {
+        key: key.clone(),
+        revision: d.revision.clone(),
+        viewport: d.viewport,
+        scale: d.scale,
+        picture,
+        rasters: [],
+        last_used: c.tick,
+    })
+    while c.entries.len() > std.num.max(c.max_pictures, 1) {
+        let lru: u64 = 0
+        for i in 0..c.entries.len() {
+            if c.entries[i].last_used < c.entries[lru].last_used { lru = i }
+        }
+        c.drop_entry(lru)
+    }
+    // Entries leave from the front of the list or anywhere else, but the newest is always last.
+    c.entries.len() - 1
+}
+
+fn ArtboardCache.position(c: ArtboardCache, key: str) -> Option<u64> {
+    for i in 0..c.entries.len() {
+        if c.entries[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+fn Entry.shows(e: Entry, d: doc.ArtboardDoc) -> bool {
+    e.viewport == d.viewport && e.scale == d.scale && e.revision == d.revision
+}
+
+/// A mipmapped raster of `key` for drawing at about `scale` device px per CSS px. Rasters come in
+/// powers of two from 1/64 to 4: draw it into the card with mipmap sampling.
+pub fn ArtboardCache.get_or_raster(mut c: ArtboardCache, key: str, d: doc.ArtboardDoc, scale: f32) -> sk.Image needs { sk.Lib } fails { RenderError } {
+    let i = c.fresh_entry(key, d)?
+    let bucket = fit_bucket(raster_scale_bucket(scale), d.viewport)
+    c.tick += 1
+    for j in 0..c.entries[i].rasters.len() {
+        if c.entries[i].rasters[j].bucket == bucket {
+            c.entries[i].rasters[j].last_used = c.tick
+            c.stats.raster_hits += 1
+            return c.entries[i].rasters[j].image
+        }
+    }
+    c.stats.raster_misses += 1
+    let image = with_mipmaps(rasterize_picture(c.entries[i].picture, d.viewport, raster_bucket_scale(bucket), ARTBOARD_BACKDROP)?)
+    let bytes = image.width().to_u64() * image.height().to_u64() * 4 * 4 / 3
+    if c.entries[i].rasters.len() >= MAX_RASTERS_PER_ARTBOARD {
+        let lru: u64 = 0
+        for j in 0..c.entries[i].rasters.len() {
+            if c.entries[i].rasters[j].last_used < c.entries[i].rasters[lru].last_used { lru = j }
+        }
+        c.drop_raster(i, lru)
+    }
+    c.entries[i].rasters.push(Raster { bucket, image, bytes, last_used: c.tick })
+    c.held += bytes
+    c.evict_rasters()
+    image
+}
+
+/// Trades an image for its mipmapped copy.
+priv fn with_mipmaps(flat: sk.Image) -> sk.Image needs { sk.Lib } {
+    let m = flat.with_mipmaps()
+    if m.is_none() { return flat }
+    flat.free()
+    m
+}
+
+fn ArtboardCache.drop_raster(mut c: ArtboardCache, i: u64, j: u64) needs { sk.Lib } {
+    if c.entries[i].rasters.try_remove(j) is .Some(r) {
+        r.image.free()
+        c.held -= r.bytes
+    }
+}
+
+fn ArtboardCache.drop_entry(mut c: ArtboardCache, i: u64) needs { sk.Lib } {
+    if c.entries.try_remove(i) is .Some(e) {
+        e.picture.free()
+        for r in e.rasters {
+            r.image.free()
+            c.held -= r.bytes
+        }
+    }
+}
+
+/// Drops the least recently used rasters over budget, never the one used last.
+fn ArtboardCache.evict_rasters(mut c: ArtboardCache) needs { sk.Lib } {
+    while c.held > c.max_raster_bytes {
+        let at: (u64, u64) = (0, 0)
+        let oldest = c.tick
+        for i in 0..c.entries.len() {
+            for j in 0..c.entries[i].rasters.len() {
+                if c.entries[i].rasters[j].last_used < oldest {
+                    oldest = c.entries[i].rasters[j].last_used
+                    at = (i, j)
+                }
+            }
+        }
+        if oldest == c.tick { return }
+        c.drop_raster(at.0, at.1)
+    }
+}
+
+/// Whether the picture of `key` is current for the document.
+pub fn ArtboardCache.is_fresh(c: ArtboardCache, key: str, d: doc.ArtboardDoc) -> bool {
+    match c.position(key) {
+        .Some(i) => c.entries[i].shows(d)
+        .None => false
+    }
+}
+
+pub fn ArtboardCache.invalidate(mut c: ArtboardCache, key: str) needs { sk.Lib } {
+    if c.position(key) is .Some(i) { c.drop_entry(i) }
+}
+
+/// Drops every picture, raster and decoded card image.
+pub fn ArtboardCache.invalidate_all(mut c: ArtboardCache) needs { sk.Lib } {
+    while !c.entries.is_empty() { c.drop_entry(c.entries.len() - 1) }
+    for i in c.images { i.image.free() }
+    c.images.clear()
+}
+
+pub fn ArtboardCache.len(c: ArtboardCache) -> u64 { c.entries.len() }
+/// About how much the cached rasters take.
+pub fn ArtboardCache.raster_bytes(c: ArtboardCache) -> u64 { c.held }
 pub fn ArtboardCache.stats(c: ArtboardCache) -> CacheStats { c.stats }
-/// An image file, decoded once until it changes on disk.
-pub fn ArtboardCache.load_image_cached(mut c: ArtboardCache, path: str) -> sk.Image needs { sk.Lib, std.sys.Fs } fails { RenderError } { fail RenderError.Record }
+
+/// The picture on an image card (PNG, JPEG, WebP, GIF, BMP or SVG), decoded once until the file
+/// changes. An SVG is drawn with its longest edge at 2048 px.
+pub fn ArtboardCache.load_image_cached(mut c: ArtboardCache, path: str) -> sk.Image needs { sk.Lib, std.sys.Fs } fails { RenderError } {
+    let real = std.sys.Fs.resolve(path) catch { e => fail RenderError.Io { path: path.clone(), source: e } }
+    let st = std.sys.Fs.stat(real) catch { e => fail RenderError.Io { path: real, source: e } }
+    let known: Option<u64> = .None
+    for i in 0..c.images.len() {
+        if c.images[i].path == real { known = .Some(i) }
+    }
+    if known is .Some(i) {
+        if c.images[i].len == st.len && c.images[i].modified == st.modified {
+            c.stats.image_hits += 1
+            return c.images[i].image
+        }
+    }
+    c.stats.image_misses += 1
+    let bytes = std.sys.Fs.read(real) catch { e => fail RenderError.Io { path: real, source: e } }
+    let image = with_mipmaps(if is_svg(real, bytes) { c.decode_svg(real, bytes)? } else { decode_raster(real, bytes)? })
+    if known is .Some(i) {
+        if c.images.try_remove(i) is .Some(old) { old.image.free() }
+    }
+    c.images.push(CachedImage { path: real, len: st.len, modified: st.modified, image })
+    image
+}
+
+fn ArtboardCache.decode_svg(mut c: ArtboardCache, path: str, bytes: [u8]) -> sk.Image needs { sk.Lib } fails { RenderError } {
+    let .Some(picture) = doc.record_svg(mut c.engine, bytes, doc.url_of_path(path)) else {
+        fail RenderError.Decode { path: path.clone(), reason: "not an SVG image" }
+    }
+    let longest = std.num.max(picture.size[0], picture.size[1]).to_f32()
+    let scale = std.f32.max(MIN_RASTER_SCALE, std.f32.min(SVG_RASTER_EDGE / longest, 64.0))
+    let image = try { rasterize_picture(picture.picture, picture.size, scale, sk.TRANSPARENT)? }
+    picture.picture.free()
+    match image {
+        .Ok(i) => i
+        .Err(why) => fail why
+    }
+}
+
+priv fn is_svg(path: str, bytes: [u8]) -> bool {
+    let lower = std.text.ascii_lower_str(path)
+    if lower.ends_with(".svg") || lower.ends_with(".svgz") { return true }
+    let head = std.text.from_utf8_lossy(bytes[0..std.num.min(bytes.len(), 512)]).replace("\u{feff}", "").trim()
+    head.starts_with("<svg") || (head.starts_with("<?xml") && head.contains("<svg"))
+}
+
+priv fn decode_raster(path: str, bytes: [u8]) -> sk.Image needs { sk.Lib } fails { RenderError } {
+    let px = image.decode(bytes, image.Caps.default()) catch {
+        e => fail RenderError.Decode { path: path.clone(), reason: "$e" }
+    }
+    let i = sk.Image.from_rgba(px.w.to_i32(), px.h.to_i32(), false, px.pixels)
+    if i.is_none() { fail RenderError.Decode { path: path.clone(), reason: "cannot wrap ${px.w}x${px.h} RGBA pixels" } }
+    i
+}

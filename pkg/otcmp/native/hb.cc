@@ -7,6 +7,7 @@
 #include <hb.h>
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -57,6 +58,54 @@ static hb_font_t* font_of(const std::string& path, const std::string& index, con
     return fonts[full] = font;
 }
 
+struct Show {
+    std::string out;
+    std::vector<bool> shown;
+    void num(float v) {
+        double k = floor(fabs(v * 100.0) + 0.5) / 100.0 * (v < 0 ? -1 : 1);
+        char b[64];
+        snprintf(b, sizeof b, "%.2f", k == 0 ? 0 : k);
+        std::string s = b;
+        while (s.back() == '0') s.pop_back();
+        if (s.back() == '.') s.pop_back();
+        out += " " + s;
+    }
+    void color(hb_color_t c, hb_bool_t text) {
+        unsigned v = (unsigned)hb_color_get_alpha(c) << 24 | hb_color_get_red(c) << 16 | hb_color_get_green(c) << 8 | hb_color_get_blue(c);
+        out += std::to_string(v) + "," + (text ? "true" : "false");
+    }
+    void line(char kind, hb_color_line_t* l, std::vector<float> v) {
+        out += kind + std::to_string((int)hb_color_line_get_extend(l));
+        for (float x : v) num(x);
+        unsigned n = hb_color_line_get_color_stops(l, 0, nullptr, nullptr);
+        std::vector<hb_color_stop_t> s(n);
+        hb_color_line_get_color_stops(l, 0, &n, s.data());
+        for (unsigned i = 0; i < n; i++) { out += ";"; color(s[i].color, s[i].is_foreground); num(s[i].offset); }
+        out += "|";
+    }
+};
+#define SHOW Show& s = *(Show*)data
+static hb_paint_funcs_t* show_funcs() {
+    hb_paint_funcs_t* f = hb_paint_funcs_create();
+    hb_paint_funcs_set_push_transform_func(f, [](hb_paint_funcs_t*, void* data, float a, float b, float c, float d, float e, float g, void*) {
+        SHOW; bool real = a != 1 || b != 0 || c != 0 || d != 1 || e != 0 || g != 0;
+        s.shown.push_back(real);
+        if (real) { s.out += "T"; for (float v : {a, b, c, d, e, g}) s.num(v); s.out += "|"; }
+    }, nullptr, nullptr);
+    hb_paint_funcs_set_pop_transform_func(f, [](hb_paint_funcs_t*, void* data, void*) { SHOW; if (s.shown.back()) s.out += "t|"; s.shown.pop_back(); }, nullptr, nullptr);
+    hb_paint_funcs_set_push_clip_glyph_func(f, [](hb_paint_funcs_t*, void* data, hb_codepoint_t g, hb_font_t*, void*) { SHOW; s.out += "G" + std::to_string(g) + "|"; }, nullptr, nullptr);
+    hb_paint_funcs_set_push_clip_rectangle_func(f, [](hb_paint_funcs_t*, void* data, float a, float b, float c, float d, void*) { SHOW; s.out += "R"; for (float v : {a, b, c, d}) s.num(v); s.out += "|"; }, nullptr, nullptr);
+    hb_paint_funcs_set_pop_clip_func(f, [](hb_paint_funcs_t*, void* data, void*) { SHOW; s.out += "c|"; }, nullptr, nullptr);
+    hb_paint_funcs_set_color_func(f, [](hb_paint_funcs_t*, void* data, hb_bool_t t, hb_color_t c, void*) { SHOW; s.out += "F"; s.color(c, t); s.out += "|"; }, nullptr, nullptr);
+    hb_paint_funcs_set_fill_glyph_func(f, [](hb_paint_funcs_t*, void* data, hb_codepoint_t g, hb_font_t*, hb_bool_t t, hb_color_t c, void*) { SHOW; s.out += "f" + std::to_string(g) + ","; s.color(c, t); s.out += "|"; }, nullptr, nullptr);
+    hb_paint_funcs_set_linear_gradient_func(f, [](hb_paint_funcs_t*, void* data, hb_color_line_t* l, float a, float b, float c, float d, float e, float g, void*) { SHOW; s.line('L', l, {a, b, c, d, e, g}); }, nullptr, nullptr);
+    hb_paint_funcs_set_radial_gradient_func(f, [](hb_paint_funcs_t*, void* data, hb_color_line_t* l, float a, float b, float c, float d, float e, float g, void*) { SHOW; s.line('O', l, {a, b, c, d, e, g}); }, nullptr, nullptr);
+    hb_paint_funcs_set_sweep_gradient_func(f, [](hb_paint_funcs_t*, void* data, hb_color_line_t* l, float a, float b, float c, float d, void*) { SHOW; s.line('S', l, {a, b, c, d}); }, nullptr, nullptr);
+    hb_paint_funcs_set_push_group_func(f, [](hb_paint_funcs_t*, void* data, void*) { SHOW; s.out += "[|"; }, nullptr, nullptr);
+    hb_paint_funcs_set_pop_group_func(f, [](hb_paint_funcs_t*, void* data, hb_paint_composite_mode_t m, void*) { SHOW; s.out += "]" + std::to_string((int)m) + "|"; }, nullptr, nullptr);
+    return f;
+}
+
 int main(int argc, char** argv) {
     std::ifstream in(argv[1]);
     std::string line;
@@ -71,6 +120,24 @@ int main(int argc, char** argv) {
                 else printf("%u:- ", g);
             }
             printf("\n");
+            continue;
+        }
+        if (a[0] == "P") {
+            static hb_paint_funcs_t* funcs = show_funcs();
+            hb_face_t* face = hb_font_get_face(font);
+            unsigned n = hb_face_get_glyph_count(face);
+            bool colr = hb_ot_color_has_layers(face) || hb_ot_color_has_paint(face);
+            std::string all;
+            for (unsigned g = 0; g < n; g++) {
+                hb_blob_t* svg = hb_ot_color_glyph_reference_svg(face, g);
+                if (hb_blob_get_length(svg)) all += std::to_string(g) + ":svg" + std::to_string(hb_blob_get_length(svg)) + " ";
+                hb_blob_destroy(svg);
+                if (!colr || !(hb_ot_color_glyph_has_paint(face, g) || hb_ot_color_glyph_get_layers(face, g, 0, nullptr, nullptr))) continue;
+                Show s;
+                hb_font_paint_glyph(font, g, funcs, &s, atoi(a[4].c_str()), HB_COLOR(0x33, 0x22, 0x11, 0xff));
+                all += std::to_string(g) + ":" + s.out + " ";
+            }
+            puts(all.c_str());
             continue;
         }
         std::string text;

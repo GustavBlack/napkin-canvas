@@ -114,6 +114,8 @@ struct Eng {
     spread_n: u64
     spread_of: Vec<u64>
     covers_of: Vec<Kept>
+    /// What rule sets may go on with, by where they are.
+    sets_of: Vec<(u64, u64)>
     /// How much may still be read to prepare lookups; a damaged font can name the same large list many times over.
     work: u64
     /// For the subtables of `morx`, and of `kerx` or `kern`.
@@ -339,8 +341,9 @@ fn Eng.find(mut e: Eng, x: Cx, index: u32) -> Look {
 fn Eng.run_subs(mut e: Eng, x: Cx, look: Look) -> bool {
     for k in look.first..look.first + look.n {
         let g = e.b.info[e.b.idx].id
+        if !e.subs[k.to_u64()].digest.has(g) { continue }
         let s = e.subs[k.to_u64()]
-        if s.digest.has(g) && apply_sub(x, mut e, s) { return true }
+        if apply_sub(x, mut e, s) { return true }
     }
     false
 }
@@ -563,18 +566,25 @@ priv const PEEK_TWO: u32 = 3
 /// The first is known, the second may be passed over: only good for telling that no rule can match.
 priv const PEEK_FIRST: u32 = 4
 
-/// Whether one of a set's rules may go on with class `k`: HarfBuzz looks at 64 bits, not at the rules.
+/// Whether one of a set's rules may go on with class `k`, by a word of 64 bits for the set.
 @overflow(wrap)
-priv fn may_go_on(t: [u8], set: u64, chained: bool, k: u32) -> bool {
+fn Eng.may_go_on(mut e: Eng, x: Cx, set: u64, chained: bool, k: u32) -> bool {
+    let key = (set << 1) | x.which.to_u64()
+    let slot = (key * 0x9e37_79b9_7f4a_7c15) >> 55
+    if e.sets_of[slot].0 != key { e.sets_of[slot] = (key, second_classes(x.t, set, chained)) }
+    (e.sets_of[slot].1 >> (k & 63)) & 1 != 0
+}
+@overflow(wrap)
+priv fn second_classes(t: [u8], set: u64, chained: bool) -> u64 {
+    let out: u64 = 0
     for i in 0..r16l(t, set) {
         let r = o16(t, set, set + 2 + i * 2)
         let at = if chained { r + 2 + r16l(t, r) * 2 } else { r }
-        if r >= t.len() || r16(t, at) <= 1 { return true }
-        if (r16(t, at + (if chained { 2u64 } else { 4 })) ^ k) & 63 == 0 { return true }
+        if r >= t.len() || r16(t, at) <= 1 { return ~0u64 }
+        out |= 1u64 << (r16(t, at + (if chained { 2u64 } else { 4 })) & 63)
     }
-    false
+    out
 }
-
 priv fn peek(x: Cx, e: Eng) -> Peek {
     let it = e.iter(true, e.b.idx, M_ANY, 0, NIL)
     let p = Peek { state: PEEK_SLOW, first: 0, second: 0, stop1: 0, stop2: 0 }
@@ -612,10 +622,8 @@ priv fn rule_set(x: Cx, mut e: Eng, set: u64, how: u32, data: u64) -> bool {
     let n = r16l(x.t, set)
     if n == 0 { return false }
     let p = if n <= 4 { Peek { state: PEEK_SLOW, first: 0, second: 0, stop1: 0, stop2: 0 } } else { peek(x, e) }
-    if p.state == PEEK_FIRST {
-        if how == M_CLASS && !may_go_on(x.t, set, false, e.class(x.t, data, p.first)) { e.b.unsafe_to_concat(e.b.idx, p.stop1); return false }
-        p.state = PEEK_SLOW
-    }
+    if how == M_CLASS && p.state >= PEEK_ONE && !e.may_go_on(x, set, false, e.class(x.t, data, p.first)) { e.b.unsafe_to_concat(e.b.idx, p.stop1); return false }
+    if p.state == PEEK_FIRST { p.state = PEEK_SLOW }
     if p.state == PEEK_SLOW {
         for i in 0..n {
             let r = o16(x.t, set, set + 2 + i * 2)
@@ -664,10 +672,8 @@ priv fn chain_set(x: Cx, mut e: Eng, set: u64, how: u32, back_data: u64, data: u
     let n = r16l(x.t, set)
     if n == 0 { return false }
     let p = if n <= 4 { Peek { state: PEEK_SLOW, first: 0, second: 0, stop1: 0, stop2: 0 } } else { peek(x, e) }
-    if p.state == PEEK_FIRST {
-        if how == M_CLASS && !may_go_on(x.t, set, true, e.class(x.t, data, p.first)) { e.b.unsafe_to_concat(e.b.idx, p.stop1); return false }
-        p.state = PEEK_SLOW
-    }
+    if how == M_CLASS && p.state >= PEEK_ONE && !e.may_go_on(x, set, true, e.class(x.t, data, p.first)) { e.b.unsafe_to_concat(e.b.idx, p.stop1); return false }
+    if p.state == PEEK_FIRST { p.state = PEEK_SLOW }
     let concat = false
     let stop: u64 = 0
     let classes = how == M_CLASS && p.state >= PEEK_ONE
@@ -679,18 +685,26 @@ priv fn chain_set(x: Cx, mut e: Eng, set: u64, how: u32, back_data: u64, data: u
     for i in 0..n {
         let r = o16(x.t, set, set + 2 + i * 2)
         if r >= x.t.len() { continue }
-        let c = chain_at(x.t, r, how, back_data, data, ahead_data)
-        if c.n == 0 { continue }
-        if p.state == PEEK_END {
-            if c.n > 1 || c.ahead_n > 0 { concat = true; stop = p.stop1; continue }
-        } else if p.state != PEEK_SLOW {
-            let ok1 = if c.n > 1 { r16(x.t, c.input) == i1 } else { c.ahead_n == 0 || r16(x.t, c.ahead) == a1 }
-            if !ok1 { if !concat { concat = true; stop = p.stop1 }; continue }
-            if p.state == PEEK_TWO {
-                let ok2 = if c.n > 2 { r16(x.t, c.input + 2) == i2 } else { c.ahead_n <= 2 - c.n || r16(x.t, c.ahead + (2 - c.n) * 2) == a2 }
-                if !ok2 { concat = true; stop = p.stop2; continue }
+        if p.state != PEEK_SLOW {
+            // Only as much of the rule is read as it takes to see that it does not fit.
+            let i = r + 2 + r16l(x.t, r) * 2
+            let n = r16l(x.t, i)
+            if n == 0 { continue }
+            let l = i + n * 2
+            let ahead_n = if n <= 2 { r16l(x.t, l) } else { 0 }
+            if p.state == PEEK_END {
+                if n > 1 || ahead_n > 0 { concat = true; stop = p.stop1; continue }
+            } else {
+                let ok1 = if n > 1 { r16(x.t, i + 2) == i1 } else { ahead_n == 0 || r16(x.t, l + 2) == a1 }
+                if !ok1 { if !concat { concat = true; stop = p.stop1 }; continue }
+                if p.state == PEEK_TWO {
+                    let ok2 = if n > 2 { r16(x.t, i + 4) == i2 } else { ahead_n <= 2 - n || r16(x.t, l + 2 + (2 - n) * 2) == a2 }
+                    if !ok2 { concat = true; stop = p.stop2; continue }
+                }
             }
         }
+        let c = chain_at(x.t, r, how, back_data, data, ahead_data)
+        if c.n == 0 { continue }
         if apply_chain(x, mut e, c) {
             if concat && p.state != PEEK_END { e.b.unsafe_to_concat(e.b.idx, stop) }
             return true

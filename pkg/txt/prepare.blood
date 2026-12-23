@@ -83,12 +83,16 @@ priv fn build(mut p: Prepared, mut f: Fonts, s: css.Styles) needs { sk.Lib } {
         look_at.push(last)
     }
     let c = Collector {}
-    collect(mut c, p.pieces, p.looks, look_at, s, root)
+    collect(mut c, p.pieces, p.looks, look_at, s, root, p.style)
     p.text = c.out.to_str() ?? ""
     p.spans = std.mem.take(mut c.spans)
     p.boxes = std.mem.take(mut c.boxes)
     let rtl = p.looks[root.to_u64()].rtl
-    mark(mut p.marks, p.text, c.wide, c.bidi, rtl)
+    if s.all[p.style.to_u64()].bidi is .Plaintext {
+        mark_plain(mut p)
+    } else {
+        mark(mut p.marks, p.text, c.wide, c.bidi, rtl)
+    }
     for it in c.items {
         if it.kind is .Text && !(p.looks[it.look.to_u64()].word_break is .Normal | .BreakWord) {
             mark_word_break(mut p.marks, p.text, it.start.to_u64(), it.end.to_u64(), p.looks[it.look.to_u64()].word_break)
@@ -195,15 +199,17 @@ priv fn shape_all(mut p: Prepared, mut f: Fonts, s: css.Styles) needs { sk.Lib }
         for x in f.shapes.list[k.to_u64()].ends { p.ends.push(Fix { byte: x.byte + it.start, dx: x.dx }) }
         for x in f.shapes.list[k.to_u64()].trims { p.trims.push(Fix { byte: x.byte + it.start, dx: x.dx }) }
         for x in f.shapes.list[k.to_u64()].starts { p.starts.push(Fix { byte: x.byte + it.start, dx: x.dx }) }
-        pos = pour(mut p, f.shapes.list[k.to_u64()].glyphs, it.start, end, look, pos)
+        pos = pour(mut p, f.shapes.list[k.to_u64()].glyphs, it.start, end, look, is_cursive(script), pos)
     }
     p.x.push(pos)
     p.glyph_at.push(p.glyphs.len().to_u32())
 }
 
-/// Adds to `ends` what words are kerned with the spaces after them, or `every` letter with the next.
+/// Adds to `ends` what words are kerned with the spaces after them, or for `every` pair of letters
+/// what a break between them undoes.
 priv fn loosen(mut p: Prepared, mut f: Fonts, every: bool) needs { sk.Lib } {
     let more: Vec<Fix> = []
+    let back: Vec<Fix> = []
     for it in p.items {
         if !(it.kind is .Text) || p.used[it.inst.to_u64()].inst == NONE { continue }
         let l = p.looks[it.look.to_u64()]
@@ -215,30 +221,39 @@ priv fn loosen(mut p: Prepared, mut f: Fonts, every: bool) needs { sk.Lib } {
             let last = p.glyphs[g.to_u64() - 1]
             let c = decode(p.text, last.byte.to_u64())
             if last.byte.to_u64() + c.1 != at.to_u64() || is_space_at(p, last.byte) { continue }
-            let dx = nominal(mut f, face, size, c.0, f.looks.features[l.features.to_u64()].clone()) + l.letter - last.ax
-            if std.f32.abs(dx) > 0.001 { more.push(Fix { byte: last.byte, dx }) }
+            let d = decode(p.text, at.to_u64()).0
+            let features = f.looks.features[l.features.to_u64()].clone()
+            let dx = first_kern(mut f, face, size, c.0, d, features)
+            if std.f32.abs(dx) > 0.001 { more.push(Fix { byte: last.byte, dx: 0.0 - dx }) }
+            if !every || d == ' ' { continue }
+            let dy = second_kern(mut f, face, size, c.0, d, features)
+            if std.f32.abs(dy) > 0.001 { back.push(Fix { byte: at, dx: 0.0 - dy }) }
         }
     }
-    if more.is_empty() { return }
+    if !more.is_empty() { p.ends = merge(p.ends, more) }
+    if !back.is_empty() { p.starts = merge(p.starts, back) }
+}
+/// Both lists in order; `more` wins.
+priv fn merge(old: Vec<Fix>, more: Vec<Fix>) -> Vec<Fix> {
     let all: Vec<Fix> = []
     let i: u64 = 0
     for m in more {
-        while i < p.ends.len() && p.ends[i].byte < m.byte {
-            all.push(p.ends[i])
+        while i < old.len() && old[i].byte < m.byte {
+            all.push(old[i])
             i += 1
         }
-        if i < p.ends.len() && p.ends[i].byte == m.byte { i += 1 }
+        if i < old.len() && old[i].byte == m.byte { i += 1 }
         all.push(m)
     }
-    while i < p.ends.len() {
-        all.push(p.ends[i])
+    while i < old.len() {
+        all.push(old[i])
         i += 1
     }
-    p.ends = all
+    all
 }
 
 /// Copies shaped glyphs in, spaced, and notes where every character begins.
-priv fn pour(mut p: Prepared, glyphs: Vec<sk.Glyph>, start: u32, end: u32, look: Look, from: f64) -> f64 {
+priv fn pour(mut p: Prepared, glyphs: Vec<sk.Glyph>, start: u32, end: u32, look: Look, cursive: bool, from: f64) -> f64 {
     let pos = from
     let n = glyphs.len()
     let spaced = look.letter != 0.0 || look.word != 0.0
@@ -266,7 +281,8 @@ priv fn pour(mut p: Prepared, glyphs: Vec<sk.Glyph>, start: u32, end: u32, look:
         if spaced && p.marks.flags[stop.to_u64()] & B_CLUSTER != 0 {
             let c = decode(p.text, byte.to_u64()).0
             let more: f32 = 0.0
-            if !is_ignorable(c) { more = look.letter }
+            // Letters that join stay joined.
+            if !is_ignorable(c) && !(cursive && c >= 0x600) { more = look.letter }
             if c == ' ' || c == 0xa0 { more += look.word }
             wide += more
             p.glyphs[p.glyphs.len() - 1].ax += more

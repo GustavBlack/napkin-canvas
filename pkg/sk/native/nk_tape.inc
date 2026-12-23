@@ -196,8 +196,10 @@ private:
                 u(2); pt(a); f(start); f(start + 360 / b.x()); f(0); f(0);
             }
         }
-        u(static_cast<uint32_t>(g->getColorCount()));
-        for (size_t i = 0; i < g->getColorCount(); i++) {
+        // Not the ends Skia added itself: the way to those goes round no hues.
+        size_t from = g->firstStopIsImplicit() ? 1 : 0, to = g->getColorCount() - (g->lastStopIsImplicit() ? 1 : 0);
+        u(static_cast<uint32_t>(to - from));
+        for (size_t i = from; i < to; i++) {
             SkColor4f c = g->colors()[i];
             if (p.getColorFilter()) c = p.getColorFilter()->filterColor4f(c, sk_srgb_singleton(), sk_srgb_singleton());
             f(g->getPos(i)); f(c.fR); f(c.fG); f(c.fB); f(c.fA);

@@ -27,7 +27,7 @@ priv fn draw_canvas(cx: Cx, c: sk.Canvas, mut fonts: txt.Fonts, source: u32) nee
     let w = std.f32.max(cx.o.width, std.f32.ceil(cx.l.width))
     let h = std.f32.max(cx.o.height, std.f32.ceil(cx.l.height))
     let all = Frame { x: 0.0, y: 0.0, w, h, border: NO_SIDES, padding: NO_SIDES, radii: NO_RADII }
-    let root = Frame { radii: NO_RADII, ..box_frame(cx.s, box_of(cx, 0)) }
+    let root = Frame { radii: NO_RADII, ..plain_frame(cx.s, box_of(cx, 0)) }
     layers(cx, c, mut fonts, source, st, root, all)
 }
 
@@ -55,8 +55,16 @@ priv fn layers(cx: Cx, c: sk.Canvas, mut fonts: txt.Fonts, id: u32, st: css.Styl
     }
     if blended { c.save_layer_in(cut.x, cut.y, cut.w, cut.h, sk.Paint.alpha(1.0), sk.NO_FILTER) }
     let tucked = tuck(st, cut)
+    // The content box itself has no shape: it is cut by the inner edge of the border's.
+    let shaped = !(cut.edges is .Own) || !st.edge_shapes.is_empty()
+    let content = area_shape(if shaped { place } else { cut }, .Content)
+    let held = shaped && st.background_clip == .Content
+    if held {
+        let _ = c.save()
+        clip_shape(c, area_shape(cut, .Padding))
+    }
     if st.background.a > 0.0 {
-        fill_shape(c, if st.background_clip == .Border { tucked } else { area_shape(cut, st.background_clip) }, sk.Paint.fill(sk_color(st.background)))
+        fill_shape(c, if st.background_clip == .Border { tucked } else if st.background_clip == .Content { content } else { area_shape(cut, st.background_clip) }, sk.Paint.fill(sk_color(st.background)))
     }
     let i = st.backgrounds.len()
     while i > 0 {
@@ -64,9 +72,10 @@ priv fn layers(cx: Cx, c: sk.Canvas, mut fonts: txt.Fonts, id: u32, st: css.Styl
         let l = st.backgrounds[i]
         if l.image is .None { continue }
         let origin = layer_origin(cx, id, l, place)
-        let shape = if scrolls_along(cx, id, l) { area_shape(cut, .Padding) } else if l.clip == .Border { tucked } else { area_shape(cut, l.clip) }
+        let shape = if scrolls_along(cx, id, l) { area_shape(cut, .Padding) } else if l.clip == .Border { tucked } else if l.clip == .Content { content } else { area_shape(cut, l.clip) }
         draw_layer(cx, c, mut fonts, st, l, origin, shape, blend_of(l.blend))
     }
+    if held { c.restore() }
     if blended { c.restore() }
 }
 
@@ -74,7 +83,7 @@ priv fn layers(cx: Cx, c: sk.Canvas, mut fonts: txt.Fonts, id: u32, st: css.Styl
 /// through the anti-aliased edge.
 priv fn tuck(st: css.Style, f: Frame) -> Contour {
     let whole = area_shape(f, .Border)
-    if !has_radii(f.radii) { return whole }
+    if !has_radii(f.radii) || !st.edge_shapes.is_empty() { return whole }
     for i in 0..4 {
         let e = st.border[i]
         if !(f.border[i] > 0.0) || e.color.a < 1.0 { return whole }
@@ -179,13 +188,13 @@ priv fn tile_axis(t: css.Tiling, at: f32, room: f32, pos: f32, size: f32, clip_a
 }
 
 /// Natural size of a layer's image; NaN for what it lacks.
-priv fn natural_of(cx: Cx, image: css.Picture, upright: bool, density: f32) -> Option<(f32, f32, f32)> {
+priv fn natural_of(cx: Cx, image: css.Picture, upright: bool, density: f32, zoom: f32) -> Option<(f32, f32, f32)> {
     match image {
         .None => .None
         .Gradient(_) => .Some((std.f32.NAN, std.f32.NAN, std.f32.NAN))
         .Url(u) => match cx.assets.shown(u, upright) {
             // An SVG has no pixels to be dense.
-            .Some(a) => if a.svg is .Some(_) { .Some((a.w, a.h, a.ratio)) } else { .Some((a.w / density, a.h / density, a.ratio)) }
+            .Some(a) => if a.svg is .Some(_) { .Some((a.w * zoom, a.h * zoom, a.ratio)) } else { .Some((a.w / density, a.h / density, a.ratio)) }
             .None => .None
         }
     }
@@ -236,8 +245,8 @@ priv fn fit_ratio(ratio: f32, room_w: f32, room_h: f32) -> (f32, f32) {
     if room_w / ratio <= room_h { (room_w, std.f32.max(1.0, std.f32.round(room_w / ratio))) } else { (std.f32.max(1.0, std.f32.round(room_h * ratio)), room_h) }
 }
 
-priv fn place_tiles(cx: Cx, upright: bool, l: css.Layer, origin: layout.Rect, clip: layout.Rect) -> Option<Tiles> {
-    let .Some(nat) = natural_of(cx, l.image, upright, l.density) else { return .None }
+priv fn place_tiles(cx: Cx, zoom: f32, upright: bool, l: css.Layer, origin: layout.Rect, clip: layout.Rect) -> Option<Tiles> {
+    let .Some(nat) = natural_of(cx, l.image, upright, l.density, zoom) else { return .None }
     let (w, h) = image_size(cx.s, l.size, nat, origin.w, origin.h)
     if !(w > 0.0 && h > 0.0) { return .None }
     // Chrome lays images out in 1/64 px and draws the tiles of a generated one in whole px.
@@ -267,7 +276,7 @@ priv fn is_whole(v: f32) -> bool { v == std.f32.floor(v) }
 priv fn draw_layer(cx: Cx, c: sk.Canvas, mut fonts: txt.Fonts, st: css.Style, l: css.Layer, origin: layout.Rect, shape: Contour, blend: i32) needs { sk.Lib } {
     let clip = layout.Rect { x: shape.q[0], y: shape.q[1], w: shape.q[2], h: shape.q[3] }
     if is_empty(clip) { return }
-    let .Some(t) = place_tiles(cx, st.upright, l, origin, clip) else { return }
+    let .Some(t) = place_tiles(cx, st.zoom, st.upright, l, origin, clip) else { return }
     let one = t.nx == 1 && t.ny == 1
     let tile = layout.Rect { x: t.x, y: t.y, w: t.w, h: t.h }
     let covered = one && t.x <= clip.x && t.y <= clip.y && t.x + t.w >= clip.x + clip.w - 0.01
@@ -380,12 +389,13 @@ priv fn draw_tile(cx: Cx, c: sk.Canvas, mut fonts: txt.Fonts, st: css.Style, l: 
         .Gradient(g) => c.draw_rect(r.x, r.y, r.w, r.h, ink_paint(gradient_ink(cx.s, g, r.x, r.y, r.w, r.h), blend))
         .Url(u) => {
             let .Some(a) = cx.assets.shown(u, st.upright) else { return }
-            draw_asset(cx, c, mut fonts, a, r, sampling_of(cx, st, a.image, r.w, r.h), blend)
+            draw_asset(cx, c, mut fonts, a, r, st.zoom, sampling_of(cx, st, a.image, r.w, r.h), blend)
         }
     }
 }
 
-priv fn draw_asset(cx: Cx, c: sk.Canvas, mut fonts: txt.Fonts, a: vg.Asset, r: layout.Rect, sampling: i32, blend: i32) needs { sk.Lib } {
+/// `zoom` is that of the element: a drawing grows with it, as text does.
+priv fn draw_asset(cx: Cx, c: sk.Canvas, mut fonts: txt.Fonts, a: vg.Asset, r: layout.Rect, zoom: f32, sampling: i32, blend: i32) needs { sk.Lib } {
     if !a.image.is_none() {
         let src = sk.Rect { x: 0.0, y: 0.0, w: a.image.width().to_f32(), h: a.image.height().to_f32() }
         let q = snap(r)
@@ -398,8 +408,12 @@ priv fn draw_asset(cx: Cx, c: sk.Canvas, mut fonts: txt.Fonts, a: vg.Asset, r: l
         if layered { c.save_layer_in(r.x, r.y, r.w, r.h, sk.Paint { blend, ..sk.Paint.alpha(1.0) }, sk.NO_FILTER) }
         let _ = c.save()
         c.clip_rect(r.x, r.y, r.w, r.h)
-        let guests = guests_of(mut fonts, doc.tree, doc.styles, doc.foreign, cx.assets, cx.o, vg.doc_root(doc), r.w, r.h)
-        vg.draw_doc(c, doc, r.x, r.y, r.w, r.h, mut fonts, cx.assets, vg_target(cx), guests)
+        c.translate(r.x, r.y)
+        if zoom != 1.0 { c.scale(zoom, zoom) }
+        let w = r.w / zoom
+        let h = r.h / zoom
+        let guests = guests_of(mut fonts, doc.tree, doc.styles, doc.foreign, cx.assets, cx.o, vg.doc_root(doc), w, h)
+        vg.draw_doc(c, doc, 0.0, 0.0, w, h, mut fonts, cx.assets, vg_target(cx), guests)
         guests.free()
         c.restore()
         if layered { c.restore() }

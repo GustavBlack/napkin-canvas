@@ -43,10 +43,17 @@ priv struct Plan {
     blends: Vec<bool> = []
     /// By box: the nearest box around some `backdrop-filter` behind which that does not see.
     behind: Vec<bool> = []
+    /// By box: the inline box, painted as an item, that a block inside it was taken out of. Empty when
+    /// there is no such box.
+    host: Vec<u32> = []
+    /// The other way round.
+    guests: Map<u32, Vec<u32>> = Map.new()
     /// Steps for boxes with nothing to show too.
     all: bool
     /// Some box escapes the overflow clip of an ancestor.
     escapes: bool = false
+    /// A marker is being put under the text beside it.
+    under: bool = false
 }
 
 @derive(Copy)
@@ -123,7 +130,7 @@ priv fn is_atomic(l: layout.Layout, b: layout.Box) -> bool {
 /// The axes in which a box clips what is inside it. The root's overflow belongs to the viewport.
 priv fn clip_axes(s: css.Styles, l: layout.Layout, id: u32) -> (bool, bool) {
     let b = l.boxes[id.to_u64()]
-    if b.anonymous || id == 0 { return (false, false) }
+    if b.anonymous || (id == 0 && !l.part) { return (false, false) }
     let st = style_of(s, b)
     let held = st.contain & css.CONTAIN_PAINT != 0
     let x = held || st.overflow_x != .Visible
@@ -190,9 +197,54 @@ priv fn plan(s: css.Styles, l: layout.Layout, all: bool) -> Plan {
     p.apart = Vec.filled(n, false)
     p.blends = Vec.filled(n, false)
     p.behind = Vec.filled(n, false)
+    find_hosts(s, l, mut p)
     survey(s, l, mut p, 0, layout.NONE, 0, 0)
     context(s, l, mut p, 0, layout.NONE)
     p
+}
+
+/// An inline box around a block is laid out as neighbours: its parts and the block. When it is painted
+/// as an item, they all belong to its first part.
+priv fn find_hosts(s: css.Styles, l: layout.Layout, mut p: Plan) {
+    for i in 0..l.boxes.len() {
+        let at = l.boxes[i].within
+        while at != layout.NONE && !is_item(s, l, at) {
+            let b = l.boxes[at.to_u64()]
+            at = if l.boxes[b.parent.to_u64()].kind == .Inline { b.parent } else { layout.NONE }
+        }
+        if at == layout.NONE { continue }
+        // The part it is in went there already.
+        let up = l.boxes[i].parent
+        while up != layout.NONE && l.boxes[up.to_u64()].kind == .Inline && !(!p.host.is_empty() && p.host[up.to_u64()] == at) { up = l.boxes[up.to_u64()].parent }
+        if up != layout.NONE && l.boxes[up.to_u64()].kind == .Inline { continue }
+        if p.host.is_empty() { p.host = Vec.filled(l.boxes.len(), layout.NONE) }
+        p.host[i] = at
+        let all = p.guests.remove(at) ?? []
+        all.push(i.to_u32())
+        p.guests.insert(at, all)
+    }
+}
+
+/// A later part of an item, which is no item of its own.
+priv fn is_part(l: layout.Layout, p: Plan, id: u32) -> bool {
+    if p.host.is_empty() { return false }
+    let h = p.host[id.to_u64()]
+    h != layout.NONE && l.boxes[id.to_u64()].kind == .Inline && l.boxes[id.to_u64()].within == h
+}
+
+/// What is painted inside a box: its children, without those that belong to an inline box and with
+/// those that belong to it.
+priv fn inside(s: css.Styles, l: layout.Layout, p: Plan, id: u32) -> Vec<u32> {
+    let all = kids(s, l, id)
+    if p.host.is_empty() { return all }
+    let out: Vec<u32> = []
+    for k in all {
+        if p.host[k.to_u64()] == layout.NONE { out.push(k) }
+    }
+    if p.guests.get_view(id) is .Some(more) {
+        for i in 0..more.len() { out.push(more[i]) }
+    }
+    out
 }
 
 priv fn survey(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32, around: u32, holder: u32, root: u32) {
@@ -227,7 +279,7 @@ priv fn survey(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32, around: u3
         if !st.backdrop.is_empty() && root != 0 { p.behind[root.to_u64()] = true }
         if has_effects(st) || st.holds_backdrop { back = id }
     }
-    for k in b.children { survey(s, l, mut p, k, inner, next, back) }
+    for k in inside(s, l, p, id) { survey(s, l, mut p, k, inner, next, back) }
 }
 
 priv fn emit(mut p: Plan, step: Step) {
@@ -290,19 +342,20 @@ priv fn context(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32, outer: u3
     let own = p.clip[id.to_u64()]
     open_clips(mut p, shared, outer)
     let b = l.boxes[id.to_u64()]
-    let grouped = !b.anonymous && {
+    // The drawing sees to the effects of a `<foreignObject>`.
+    let grouped = !b.anonymous && !(id == 0 && l.part) && {
         let st = style_of(s, b)
         !st.transforms.is_empty() || has_effects(st) || has_clip(st) || keeps_3d(s, l, id) || ((st.backface_hidden || st.moves) && in_scene(s, l, id)) || (p.blends[id.to_u64()] && !is_solid(s, l, id)) || p.behind[id.to_u64()]
     }
     let at = p.steps.len()
-    if id == 0 && is_moved_box(s, l, 0) {
+    if id == 0 && !l.part && is_moved_box(s, l, 0) {
         p.steps.push(Step { op: .Canvas, id })
         at += 1
     }
     if grouped { p.steps.push(Step { op: .GroupIn, id }) }
 
     let items: Vec<Item> = []
-    collect(s, l, id, mut items)
+    collect(s, l, p, id, mut items)
     sort_items(mut items)
 
     let inner = if clips(s, l, id) { id } else { own }
@@ -343,16 +396,16 @@ priv fn is_solid(s: css.Styles, l: layout.Layout, id: u32) -> bool {
 }
 
 /// The boxes a stacking context paints by `z-index`, in tree order.
-priv fn collect(s: css.Styles, l: layout.Layout, id: u32, mut out: Vec<Item>) {
-    for k in kids(s, l, id) {
-        if is_item(s, l, k) {
+priv fn collect(s: css.Styles, l: layout.Layout, p: Plan, id: u32, mut out: Vec<Item>) {
+    for k in inside(s, l, p, id) {
+        if is_item(s, l, k) && !is_part(l, p, k) {
             let own = is_context(s, l, k)
             let z = if own { style_of(s, l.boxes[k.to_u64()]).z ?? 0 } else { 0 }
             let counts = is_positioned(s, l.boxes[k.to_u64()]) || in_flex_or_grid(l, l.boxes[k.to_u64()])
             out.push(Item { z: if counts { z } else { 0 }, at: out.len().to_u32(), id: k })
             if own { continue }
         }
-        collect(s, l, k, mut out)
+        collect(s, l, p, k, mut out)
     }
 }
 
@@ -378,11 +431,9 @@ priv fn atom(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32) {
 }
 
 priv fn flow(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32) {
-    if l.boxes[id.to_u64()].kind != .Inline {
-        walk(s, l, mut p, id, .Blocks)
-        rules(s, l, mut p, id)
-        walk(s, l, mut p, id, .Floats)
-    }
+    walk(s, l, mut p, id, .Blocks)
+    rules(s, l, mut p, id)
+    walk(s, l, mut p, id, .Floats)
     front(s, l, mut p, id)
     walk(s, l, mut p, id, .Front)
     walk(s, l, mut p, id, .Outlines)
@@ -392,8 +443,8 @@ priv fn flow(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32) {
 priv enum Phase { Blocks, Floats, Front, Outlines }
 
 priv fn walk(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32, phase: Phase) {
-    for k in kids(s, l, id) {
-        if is_item(s, l, k) { continue }
+    for k in inside(s, l, p, id) {
+        if is_item(s, l, k) && !is_part(l, p, k) { continue }
         let b = l.boxes[k.to_u64()]
         if is_float(s, l, b) {
             if phase == .Floats { atom(s, l, mut p, k) }
@@ -428,6 +479,14 @@ priv fn front(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32) {
             if host != layout.NONE { emit(mut p, Step { op: .Lines, id: host, more: id }) }
         }
         return
+    }
+    // A list item's marker is under its text.
+    if b.kind == .Marker && b.parent != layout.NONE && l.boxes[b.parent.to_u64()].text != layout.NONE && b.parent + 1 == id && !p.under { return }
+    let next = id.to_u64() + 1
+    if b.text != layout.NONE && next < l.boxes.len() && l.boxes[next].kind == .Marker && l.boxes[next].parent == id {
+        p.under = true
+        front(s, l, mut p, id + 1)
+        p.under = false
     }
     if b.text != layout.NONE { emit(mut p, Step { op: .Lines, id }) }
     if b.kind == .Replaced || (b.kind == .Marker && b.text == layout.NONE) { emit(mut p, Step { op: .Inside, id }) }
@@ -465,6 +524,7 @@ priv fn outline(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32) {
     let b = l.boxes[id.to_u64()]
     if b.anonymous || b.kind == .Marker { return }
     let st = style_of(s, b)
+    if st.outside is .TableColumn | .TableColumnGroup { return }
     if st.outline.width > 0.0 && st.outline.color.a > 0.0 && st.text.visibility == .Visible {
         emit(mut p, Step { op: .Outline, id })
     }

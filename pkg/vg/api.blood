@@ -43,16 +43,62 @@ priv fn natural_side(x: Cx, node: u32, name: str) -> f32 {
 }
 
 /// Draws the `<svg>` element `node` into a rect (its content box), clipped as its `overflow` says.
-pub fn draw(c: sk.Canvas, t: dom.Tree, s: css.Styles, node: u32, x: f32, y: f32, w: f32, h: f32, mut fonts: txt.Fonts, assets: Assets, target: Target) needs { sk.Lib } {
+/// `foreign` has pictures of what is in its `<foreignObject>`s: see `foreign_places`.
+pub fn draw(c: sk.Canvas, t: dom.Tree, s: css.Styles, node: u32, x: f32, y: f32, w: f32, h: f32, mut fonts: txt.Fonts, assets: Assets, target: Target, foreign: Map<u32, sk.Picture> = Map.new()) needs { sk.Lib } {
     if !(w > 0.0) || !(h > 0.0) { return }
     let plain = plain_style()
     let plain_svg = plain_svg_style()
-    let cx = Cx { t, s, a: assets, ids: assets.ids, base: assets.base, plain, plain_svg, target }
+    let cx = Cx { t, s, a: assets, ids: assets.ids, base: assets.base, plain, plain_svg, target, foreign: .Some(foreign) }
     let n = c.save()
     defer c.restore_to(n)
     if clips(style_of(cx, node)) { c.clip_rect(x, y, w, h) }
-    outermost(c, cx, node, sk.Rect { x, y, w, h }, view_box(word(cx, node, "viewBox")), aspect(word(cx, node, "preserveAspectRatio")), 0, mut fonts)
+    outermost(c, cx, node, sk.Rect { x, y, w, h }, view_box(word(cx, node, "viewBox")), aspect(word(cx, node, "preserveAspectRatio")), sk.IDENTITY, 0, mut fonts)
 }
+
+/// A `<foreignObject>` and its size in user units.
+@derive(Copy, Show)
+pub struct Place {
+    node: u32
+    w: f32
+    h: f32
+}
+
+/// The `<foreignObject>`s in the `<svg>` element `node`, when that is `w` by `h` px.
+pub fn foreign_places(t: dom.Tree, s: css.Styles, node: u32, w: f32, h: f32) -> Vec<Place> {
+    let plain = plain_style()
+    let plain_svg = plain_svg_style()
+    let none = Assets {}
+    let x = Cx { t, s, a: none, ids: none.ids, base: none.base, plain, plain_svg, target: Target {} }
+    let out: Vec<Place> = []
+    let e = Env { vw: w, vh: h, svg: node }
+    if view_box(word(x, node, "viewBox")) is .Some(v) {
+        e.vw = v.w
+        e.vh = v.h
+    }
+    find_foreign(x, node, e, mut out)
+    out
+}
+/// The same for a file.
+pub fn doc_places(d: SvgDoc, w: f32, h: f32) -> Vec<Place> {
+    let node = root_of(d.tree)
+    if node == dom.NONE { [] } else { foreign_places(d.tree, d.styles, node, w, h) }
+}
+priv fn find_foreign(x: Cx, id: u32, e: Env, mut out: Vec<Place>) {
+    let k = first_child(x, id)
+    while k != dom.NONE {
+        if is_svg(x, k) && !(style_of(x, k).outside is .None) {
+            if tag_of(x, k) == "foreignObject" {
+                let w = geometry(x, k, "width", .X, e) ?? 0.0
+                let h = geometry(x, k, "height", .Y, e) ?? 0.0
+                if w > 0.0 && h > 0.0 { out.push(Place { node: k, w: std.f32.min(w, 1e6), h: std.f32.min(h, 1e6) }) }
+            } else {
+                find_foreign(x, k, if tag_of(x, k) == "svg" { env_at(x, first_or(x, k), e) } else { e }, mut out)
+            }
+        }
+        k = next_of(x, k)
+    }
+}
+priv fn first_or(x: Cx, id: u32) -> u32 { if first_child(x, id) != dom.NONE { first_child(x, id) } else { id } }
 
 /// Some element blends with what is under it.
 priv fn any_blend(s: css.Styles) -> bool {
@@ -74,7 +120,7 @@ pub fn blends_inside(t: dom.Tree, s: css.Styles, node: u32) -> bool {
     false
 }
 
-priv fn outermost(c: sk.Canvas, x: Cx, node: u32, r: sk.Rect, box: Option<ViewBox>, how: Aspect, depth: u32, mut fonts: txt.Fonts) needs { sk.Lib } {
+priv fn outermost(c: sk.Canvas, x: Cx, node: u32, r: sk.Rect, box: Option<ViewBox>, how: Aspect, more: [f32; 6], depth: u32, mut fonts: txt.Fonts) needs { sk.Lib } {
     let e = Env { vw: r.w, vh: r.h, svg: node, depth }
     let m = move_by(r.x, r.y)
     if box is .Some(v) {
@@ -83,11 +129,53 @@ priv fn outermost(c: sk.Canvas, x: Cx, node: u32, r: sk.Rect, box: Option<ViewBo
         e.vw = v.w
         e.vh = v.h
     }
+    if !is_identity(more) { m = mul(m, more) }
     let n = c.save()
     c.concat(m)
     e.m = m
     children(c, x, node, svg_style_of(x, node), e, mut fonts)
     c.restore_to(n)
+}
+
+/// What the fragment of a file's URL picks: `svgView(viewBox(...);transform(...))` or a `<view>`.
+priv fn shown_part(t: dom.Tree, ids: Map<str, u32>, url: str) -> Shown {
+    let out = Shown {}
+    let want = fragment(url)
+    if want.is_empty() { return out }
+    if want.starts_with("svgView(") {
+        let b: [u8] = want
+        let at: u64 = 8
+        while at < b.len() && b[at] != ')' {
+            // One `name(arguments)`; what is between two of them does not matter.
+            let open = at
+            while open < b.len() && b[open] != '(' && b[open] != ')' { open += 1 }
+            if open >= b.len() || b[open] == ')' { break }
+            let nest: u32 = 1
+            let end = open + 1
+            while end < b.len() && nest > 0 {
+                if b[end] == '(' { nest += 1 }
+                if b[end] == ')' { nest -= 1 }
+                end += 1
+            }
+            if nest > 0 { break }
+            let raw: str = want[at..open].clone()
+            let name: str = raw.replace(";", " ").trim()
+            let args: str = want[open + 1..end - 1].clone()
+            match name {
+                "viewBox" => { out.box = view_box(args) }
+                "preserveAspectRatio" => { out.how = .Some(aspect(args)) }
+                "transform" => { out.m = transform_list(args) ?? sk.IDENTITY }
+                _ => {}
+            }
+            at = end
+        }
+        return out
+    }
+    let .Some(id) = ids.lookup(want) else { return out }
+    if t.nodes[id.to_u64()].tag != "view" { return out }
+    if t.attr(id, "viewBox") is .Some(v) { out.box = view_box(v) }
+    if t.attr(id, "preserveAspectRatio") is .Some(v) { out.how = .Some(aspect(v)) }
+    out
 }
 
 /// Parses the bytes of an `.svg` file.
@@ -107,29 +195,34 @@ pub fn open(bytes: [u8], base: str) -> Option<SvgDoc> {
     if length(tree.attr(root, "height") ?? "") is .Some(l) && l.unit == Unit.Px { env.height = l.v }
     let styles = css.compute(tree, css.Input { sheets, env, base: base.clone() })
     let ids = ids_of(tree)
-    .Some(SvgDoc { tree, styles, base: base.clone(), ids })
+    let part = shown_part(tree, ids, base)
+    .Some(SvgDoc { tree, styles, base: base.clone(), ids, part })
 }
 
 /// Natural size of a file, for `Asset`.
-pub fn doc_size(d: SvgDoc) -> Size { natural(d.tree, d.styles, root_of(d.tree)) }
+pub fn doc_size(d: SvgDoc) -> Size {
+    let s = natural(d.tree, d.styles, root_of(d.tree))
+    if d.part.box is .Some(v) && !(s.w > 0.0 && s.h > 0.0) { s.ratio = if v.w > 0.0 && v.h > 0.0 { v.w / v.h } else { NAN } }
+    s
+}
 
 /// Draws an `.svg` file as an image into a rect.
-pub fn draw_doc(c: sk.Canvas, d: SvgDoc, x: f32, y: f32, w: f32, h: f32, mut fonts: txt.Fonts, assets: Assets, target: Target) needs { sk.Lib } {
-    doc_into(c, d, sk.Rect { x, y, w, h }, target, assets, 0, false, mut fonts)
+pub fn draw_doc(c: sk.Canvas, d: SvgDoc, x: f32, y: f32, w: f32, h: f32, mut fonts: txt.Fonts, assets: Assets, target: Target, foreign: Map<u32, sk.Picture> = Map.new()) needs { sk.Lib } {
+    doc_into(c, d, sk.Rect { x, y, w, h }, target, assets, 0, false, .Some(foreign), mut fonts)
 }
 
 /// `stretch`: fill the rect whatever `preserveAspectRatio` the file has.
-priv fn doc_into(c: sk.Canvas, d: SvgDoc, r: sk.Rect, target: Target, assets: Assets, depth: u32, stretch: bool, mut fonts: txt.Fonts) needs { sk.Lib } {
+priv fn doc_into(c: sk.Canvas, d: SvgDoc, r: sk.Rect, target: Target, assets: Assets, depth: u32, stretch: bool, foreign: Option<view Map<u32, sk.Picture>>, mut fonts: txt.Fonts) needs { sk.Lib } {
     if !(r.w > 0.0) || !(r.h > 0.0) || depth >= MAX_DEPTH { return }
     let plain = plain_style()
     let plain_svg = plain_svg_style()
-    let x = Cx { t: d.tree, s: d.styles, a: assets, ids: d.ids, base: d.base, plain, plain_svg, target }
+    let x = Cx { t: d.tree, s: d.styles, a: assets, ids: d.ids, base: d.base, plain, plain_svg, target, foreign }
     let node = root_of(d.tree)
     if node == dom.NONE { return }
     let st = style_of(x, node)
     if st.outside is .None || st.opacity <= 0.0 { return }
-    let how = if stretch { Aspect { none: true } } else { aspect(word(x, node, "preserveAspectRatio")) }
-    let box = view_box(word(x, node, "viewBox"))
+    let how = if stretch { Aspect { none: true } } else { d.part.how ?? aspect(word(x, node, "preserveAspectRatio")) }
+    let box = if d.part.box.is_some() { d.part.box } else { view_box(word(x, node, "viewBox")) }
     if box.is_none() {
         // As an image, a file with a size of its own is scaled to the rect.
         let size = natural_of(x, node)
@@ -154,9 +247,11 @@ priv fn doc_into(c: sk.Canvas, d: SvgDoc, r: sk.Rect, target: Target, assets: As
     }
     if st.opacity < 1.0 || !filter.is_none() || any_blend(d.styles) { c.save_layer(sk.Paint { filter, ..sk.Paint.alpha(st.opacity) }) }
     if st.background.a > 0.0 { c.draw_rect(r.x, r.y, r.w, r.h, sk.Paint.fill(to_sk(st.background, 1.0))) }
-    outermost(c, x, node, r, box, how, depth, mut fonts)
+    outermost(c, x, node, r, box, how, d.part.m, depth, mut fonts)
 }
 
+/// In these, `id` may also be a URL: `#id` or `file.svg#id`.
+///
 /// `filter: url(#id)` for an element whose border box is given: the filter in the caller's
 /// coordinates (pooled), or `sk.NO_FILTER` when there is no such `<filter>`.
 pub fn filter(t: dom.Tree, s: css.Styles, id: str, x: f32, y: f32, w: f32, h: f32, input: sk.Filter, target: Target) -> sk.Filter needs { sk.Lib } {
@@ -171,9 +266,16 @@ pub fn filter_with(t: dom.Tree, s: css.Styles, id: str, x: f32, y: f32, w: f32, 
     let plain = plain_style()
     let plain_svg = plain_svg_style()
     let cx = Cx { t, s, a: assets, ids: assets.ids, base: assets.base, plain, plain_svg, target }
-    let at = find(cx, id)
-    if at == dom.NONE || !is_svg(cx, at) || tag_of(cx, at) != "filter" { return sk.NO_FILTER }
-    filter_graph(cx, at, .Some(sk.Rect { x, y, w, h }), user[0], user[1], input, tainted, Env { vw: user[2], vh: user[3] }, mut fonts) ?? nothing([])
+    let env = Env { vw: user[2], vh: user[3] }
+    if away(cx, id) is .Some(far) && cx.a.items[far].svg is .Some(d) {
+        let o = Cx { t: d.tree, s: d.styles, a: assets, ids: d.ids, base: d.base, plain, plain_svg, target, bare: true }
+        let at = filter_node(o, fragment(id))
+        if at == dom.NONE { return sk.NO_FILTER }
+        return filter_graph(o, at, .Some(sk.Rect { x, y, w, h }), user[0], user[1], input, tainted, env, mut fonts) ?? nothing([])
+    }
+    let at = filter_node(cx, bare_id(id))
+    if at == dom.NONE { return sk.NO_FILTER }
+    filter_graph(cx, at, .Some(sk.Rect { x, y, w, h }), user[0], user[1], input, tainted, env, mut fonts) ?? nothing([])
 }
 
 /// `clip-path: url(#id)` as a path in the caller's coordinates (pooled).
@@ -187,7 +289,13 @@ pub fn clip_with(t: dom.Tree, s: css.Styles, id: str, x: f32, y: f32, w: f32, h:
     let plain = plain_style()
     let plain_svg = plain_svg_style()
     let cx = Cx { t, s, a: assets, ids: assets.ids, base: assets.base, plain, plain_svg, target: Target {} }
-    let at = clip_node(cx, id)
+    if away(cx, id) is .Some(far) && cx.a.items[far].svg is .Some(d) {
+        let o = Cx { t: d.tree, s: d.styles, a: assets, ids: d.ids, base: d.base, plain, plain_svg, target: Target {} }
+        return clip_at(o, clip_node(o, fragment(id)), x, y, w, h, mut fonts)
+    }
+    clip_at(cx, clip_node(cx, bare_id(id)), x, y, w, h, mut fonts)
+}
+priv fn clip_at(cx: Cx, at: u32, x: f32, y: f32, w: f32, h: f32, mut fonts: txt.Fonts) -> Option<sk.Path> needs { sk.Lib } {
     if at == dom.NONE { return .None }
     let box = sk.Rect { x, y, w, h }
     let user = word(cx, at, "clipPathUnits") != "objectBoundingBox"
@@ -202,13 +310,22 @@ pub fn mask(c: sk.Canvas, t: dom.Tree, s: css.Styles, id: str, x: f32, y: f32, w
     let plain = plain_style()
     let plain_svg = plain_svg_style()
     let cx = Cx { t, s, a: assets, ids: assets.ids, base: assets.base, plain, plain_svg, target }
-    let at = mask_node(cx, id)
+    if away(cx, id) is .Some(far) && cx.a.items[far].svg is .Some(d) {
+        let o = Cx { t: d.tree, s: d.styles, a: assets, ids: d.ids, base: d.base, plain, plain_svg, target }
+        let at = mask_node(o, fragment(id))
+        return if at == dom.NONE { .None } else { .Some(mask_at(c, o, at, x, y, w, h, mut fonts)) }
+    }
+    let at = mask_node(cx, bare_id(id))
     // What is there but is no mask shows nothing.
-    if at == dom.NONE { return if find(cx, id) == dom.NONE { .None } else { .Some(false) } }
+    if at == dom.NONE { return if find(cx, bare_id(id)) == dom.NONE { .None } else { .Some(false) } }
+    .Some(mask_at(c, cx, at, x, y, w, h, mut fonts))
+}
+priv fn mask_at(c: sk.Canvas, cx: Cx, at: u32, x: f32, y: f32, w: f32, h: f32, mut fonts: txt.Fonts) -> bool needs { sk.Lib } {
     // User space of an HTML element starts at the corner of its box.
     let n = c.save()
     c.translate(x, y)
     mask_content(c, cx, at, .Some(sk.Rect { x: 0.0, y: 0.0, w, h }), Env { vw: w, vh: h }, mut fonts)
     c.restore_to(n)
-    .Some(!by_alpha(cx, at))
+    !by_alpha(cx, at)
 }
+priv fn bare_id(link: str) -> str { if link.starts_with("#") { link[1..].clone() } else { link.clone() } }

@@ -1,0 +1,157 @@
+/// Cutting a PDF with one classic cross-reference table into its objects, and writing one.
+namespace pdf
+
+/// Maximum xref table size accepted before bailing out untouched.
+pub const MAX_DEDUP_PDF_OBJECTS: u64 = 1_000_000
+
+/// A live object: its number, and where its bytes lie, from `<id> 0 obj` up to the next object.
+@derive(Copy, Eq)
+pub struct PdfObject {
+    pub id: u64
+    pub from: u64
+    pub to: u64
+}
+
+/// A PDF with one classic cross-reference table, cut into its parts (offsets into the file).
+pub struct PdfParts {
+    /// Everything before the first object ends here.
+    pub header_to: u64
+    /// Each live object in file order.
+    pub objects: Vec<PdfObject>
+    /// From `trailer` up to `startxref`.
+    pub trailer_from: u64
+    pub trailer_to: u64
+    /// The size of the cross-reference table (one more than the highest object number).
+    pub count: u64
+}
+
+/// The position after `startxref`, and where that keyword stands.
+priv fn startxref(pdf: [u8]) -> Option<(u64, u64)> {
+    let trimmed_end = trimmed(pdf, 0, pdf.len()).1
+    if trimmed_end < 5 || !at(pdf, trimmed_end - 5, b"%%EOF") { return .None }
+    let num_end = trimmed(pdf, 0, trimmed_end - 5).1
+    let num_start = num_end
+    while num_start > 0 && is_digit(pdf[num_start - 1]) { num_start -= 1 }
+    let (offset, _) = parse_ascii_usize(pdf[..num_end], num_start)?
+    let keyword_end = trimmed(pdf, 0, num_start).1
+    if keyword_end < 9 || !at(pdf, keyword_end - 9, b"startxref") { return .None }
+    .Some((offset, keyword_end - 9))
+}
+
+/// Cuts `pdf` into its objects. `.None` for anything but the plain layout Skia writes.
+pub fn split_pdf(pdf: [u8]) -> Option<PdfParts> {
+    let (xref_offset, startxref_pos) = startxref(pdf)?
+    if xref_offset >= startxref_pos || !at(pdf, xref_offset, b"xref") { return .None }
+
+    // The single `0 <count>` classic xref section.
+    let pos = xref_offset + 4
+    if pos >= pdf.len() || !is_pdf_ws(pdf[pos]) { return .None }
+    let (first_id, after_first) = parse_ascii_usize(pdf, skip_pdf_ws(pdf, pos))?
+    if first_id != 0 { return .None }
+    let (count, after_count) = parse_ascii_usize(pdf, skip_pdf_ws(pdf, after_first))?
+    if count < 2 || count > MAX_DEDUP_PDF_OBJECTS { return .None }
+    pos = skip_pdf_ws(pdf, after_count)
+
+    let objects: Vec<PdfObject> = []
+    for id in 0..count {
+        let (off, a) = parse_ascii_usize(pdf, pos)?
+        let (generation, b) = parse_ascii_usize(pdf, skip_pdf_ws(pdf, a))?
+        let flag = skip_pdf_ws(pdf, b)
+        if flag >= pdf.len() { return .None }
+        pos = skip_pdf_ws(pdf, flag + 1)
+        match pdf[flag] {
+            'n' => {
+                if id == 0 || generation != 0 || off >= xref_offset { return .None }
+                objects.push(PdfObject { id, from: off, to: 0 })
+            },
+            'f' => {},
+            _ => return .None,
+        }
+    }
+    if objects.is_empty() || !at(pdf, pos, b"trailer") || pos >= startxref_pos { return .None }
+
+    objects.sort_unstable_by { a, b => a.from.cmp(b.from) }
+    let n = objects.len()
+    for i in 0..n {
+        let to = if i + 1 < n { objects[i + 1].from } else { xref_offset }
+        if objects[i].from >= to { return .None }
+        objects[i].to = to
+    }
+    let header_to = objects[0].from
+    .Some(PdfParts { header_to, objects, trailer_from: pos, trailer_to: startxref_pos, count })
+}
+
+/// Where the body of the object `raw` starts, just after `<id> 0 obj`. `.None` when `raw` opens
+/// with anything else.
+pub fn object_body(raw: [u8], id: u64) -> Option<u64> {
+    let (header_id, a) = parse_ascii_usize(raw, 0)?
+    let (generation, b) = parse_ascii_usize(raw, skip_pdf_ws(raw, a))?
+    let keyword = skip_pdf_ws(raw, b)
+    if header_id != id || generation != 0 || !at(raw, keyword, b"obj") || !ends_token(raw, keyword + 3) { return .None }
+    .Some(keyword + 3)
+}
+
+/// Marks an object number without an object in the offsets [[pdf.finish_pdf]] takes.
+pub const NO_OBJECT: u64 = std.u64.MAX
+
+/// Writes `value` with leading zeros to at least ten digits, as a cross-reference entry has it.
+priv fn push_offset(mut out: std.bytes.Bytes, value: u64) {
+    let digits: u64 = 1
+    let rest = value / 10
+    while rest > 0 {
+        digits += 1
+        rest /= 10
+    }
+    while digits < 10 {
+        out.push_byte('0')
+        digits += 1
+    }
+    out.push_u64(value)
+}
+
+/// Writes the `xref` keyword and one entry for each of `offsets`.
+priv fn push_xref_table(mut out: std.bytes.Bytes, offsets: [u64]) {
+    let count = offsets.len()
+    // PDF 32000-1 §7.5.4: free entries form a singly linked list starting at object 0.
+    let next_free: Vec<u64> = Vec.filled(count, 0u64)
+    let following: u64 = 0
+    let id = count
+    while id > 0 {
+        id -= 1
+        if offsets[id] == NO_OBJECT {
+            next_free[id] = following
+            following = id
+        }
+    }
+    out.push_str("xref\n0 ")
+    out.push_u64(count)
+    out.push_byte('\n')
+    out.reserve(count * 20)
+    for i in 0..count {
+        if offsets[i] != NO_OBJECT {
+            push_offset(mut out, offsets[i])
+            out.push_str(" 00000 n \n")
+        } else {
+            push_offset(mut out, next_free[i])
+            out.push_str(" 65535 f \n")
+        }
+    }
+}
+
+priv fn end_line(mut out: std.bytes.Bytes) {
+    if out.len() == 0 || out.byte(out.len() - 1) != '\n' { out.push_byte('\n') }
+}
+
+/// Writes the cross-reference table, trailer and `startxref` after the objects in `out`.
+/// `offsets[id]` is where object `id` starts, or `NO_OBJECT` when there is no such object.
+/// `trailer` starts with its keyword.
+pub fn finish_pdf(mut out: std.bytes.Bytes, offsets: [u64], trailer: [u8]) {
+    end_line(mut out)
+    let xref_offset = out.len()
+    push_xref_table(mut out, offsets)
+    out.push_bytes(trailer)
+    end_line(mut out)
+    out.push_str("startxref\n")
+    out.push_u64(xref_offset)
+    out.push_str("\n%%EOF\n")
+}

@@ -138,7 +138,7 @@ border-image-source border-image-slice border-image-width border-image-outset bo
 corner-top-left-shape corner-top-right-shape corner-bottom-right-shape corner-bottom-left-shape
 perspective perspective-origin backface-visibility transform-style clip object-view-box resize overflow-clip-margin
 offset-path offset-distance offset-rotate offset-anchor offset-position
-shape-outside shape-margin shape-image-threshold anchor-name anchor-scope position-anchor position-area margin-trim
+shape-outside shape-margin shape-image-threshold anchor-name anchor-scope position-anchor position-area margin-trim baseline-source
 column-count column-width column-fill column-span
 column-rule-width column-rule-style column-rule-color column-rule-break column-rule-inset-cap-start column-rule-inset-cap-end column-rule-inset-junction-start column-rule-inset-junction-end column-rule-visibility-items
 row-rule-width row-rule-style row-rule-color row-rule-break row-rule-inset-cap-start row-rule-inset-cap-end row-rule-inset-junction-start row-rule-inset-junction-end row-rule-visibility-items

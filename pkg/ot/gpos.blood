@@ -1,0 +1,381 @@
+/// The positioning lookups.
+namespace ot
+
+priv const ATTACH_MARK: u8 = 1
+priv const ATTACH_CURSIVE: u8 = 2
+
+@inline
+priv fn round_i(v: f32) -> i32 { v.round().to_i32() }
+
+/// The delta of the device or variation table at `at`, in font units.
+@overflow(wrap)
+priv fn device(x: Cx, at: u64) -> i32 {
+    if !x.varied || r16(x.t, at + 4) != 0x8000 { return 0 }
+    round_i(store_delta(x.gdef, x.store, x.scalars, r32(x.t, at)))
+}
+
+/// Adds the value record at `v` (offsets in it count from `base`); says whether it held anything.
+@overflow(wrap)
+priv fn add_value(x: Cx, base: u64, format: u32, v: u64, flat: bool, mut p: Pos) -> bool {
+    let any = false
+    let at = v
+    if (format & 1) != 0 { let k = i16_at(x.t, at); any = any || k != 0; p.xo = sat_add(p.xo, k); at += 2 }
+    if (format & 2) != 0 { let k = i16_at(x.t, at); any = any || k != 0; p.yo = sat_add(p.yo, k); at += 2 }
+    if (format & 4) != 0 {
+        if flat { let k = i16_at(x.t, at); any = any || k != 0; p.xa = sat_add(p.xa, k) }
+        at += 2
+    }
+    if (format & 8) != 0 {
+        if !flat { let k = i16_at(x.t, at); any = any || k != 0; p.ya = sat_sub(p.ya, k) }
+        at += 2
+    }
+    if (format & 0xf0) == 0 || !x.varied { return any }
+    if (format & 0x10) != 0 { let o = r16(x.t, at); any = any || o != 0; if o != 0 { p.xo = sat_add(p.xo, device(x, base + o.to_u64())) }; at += 2 }
+    if (format & 0x20) != 0 { let o = r16(x.t, at); any = any || o != 0; if o != 0 { p.yo = sat_add(p.yo, device(x, base + o.to_u64())) }; at += 2 }
+    if (format & 0x40) != 0 {
+        let o = r16(x.t, at)
+        if flat && o != 0 { any = true; p.xa = sat_add(p.xa, device(x, base + o.to_u64())) }
+        at += 2
+    }
+    if (format & 0x80) != 0 {
+        let o = r16(x.t, at)
+        if !flat && o != 0 { any = true; p.ya = sat_sub(p.ya, device(x, base + o.to_u64())) }
+    }
+    any
+}
+@overflow(wrap)
+priv fn value_size(format: u32) -> u64 { (format & 0xffff).popcount().to_u64() * 2 }
+
+@overflow(wrap)
+priv fn apply_single_pos(x: Cx, mut e: Eng, s: Sub) -> bool {
+    let i = covered(x.t, s.cov, e.b.cur().id)
+    if i == NONE { return false }
+    let f = r16(x.t, s.at + 4)
+    let v = s.at + 6
+    if (s.kind & 15) == 2 {
+        if i >= r16(x.t, s.at + 6) { return false }
+        v = s.at + 8 + i.to_u64() * value_size(f)
+    }
+    let _ = add_value(x, s.at, f, v, horizontal(e.b.dir), mut e.b.pos[e.b.idx])
+    e.b.idx += 1
+    true
+}
+
+@overflow(wrap)
+priv fn apply_pairs(x: Cx, mut e: Eng, s: Sub) -> bool {
+    let i = covered(x.t, s.cov, e.b.cur().id)
+    if i == NONE { return false }
+    let it = e.input
+    it.idx = e.b.idx
+    if !it.next(x, e) { e.b.unsafe_to_concat(e.b.idx, it.stop); return false }
+    let q = it.idx
+    let g = e.b.info[q].id
+    let set = if i < r16(x.t, s.at + 8) { o16(x.t, s.at, s.at + 10 + i.to_u64() * 2) } else { NIL }
+    let f1 = r16(x.t, s.at + 4)
+    let f2 = r16(x.t, s.at + 6)
+    let s1 = value_size(f1)
+    let size = 2 + s1 + value_size(f2)
+    let lo: u64 = 0
+    let hi = r16l(x.t, set)
+    while lo < hi {
+        let mid = (lo + hi - 1) >> 1
+        let r = set + 2 + mid * size
+        let v = r16(x.t, r)
+        if g < v { hi = mid; continue }
+        if g > v { lo = mid + 1; continue }
+        let flat = horizontal(e.b.dir)
+        let a = f1 != 0 && add_value(x, set, f1, r + 2, flat, mut e.b.pos[e.b.idx])
+        let b = f2 != 0 && add_value(x, set, f2, r + 2 + s1, flat, mut e.b.pos[q])
+        if a || b { e.b.unsafe_to_break(e.b.idx, q + 1) } else { e.b.unsafe_to_concat(e.b.idx, q + 1) }
+        if f2 != 0 { q += 1; e.b.unsafe_to_break(e.b.idx, q + 1) }
+        e.b.idx = q
+        return true
+    }
+    e.b.unsafe_to_concat(e.b.idx, q + 1)
+    false
+}
+
+@overflow(wrap)
+priv fn apply_pair_classes(x: Cx, mut e: Eng, s: Sub) -> bool {
+    let cur = e.b.cur().id
+    if covered(x.t, s.cov, cur) == NONE { return false }
+    let it = e.input
+    it.idx = e.b.idx
+    if !it.next(x, e) { e.b.unsafe_to_concat(e.b.idx, it.stop); return false }
+    let q = it.idx
+    let k1 = class_of(x.t, o16(x.t, s.at, s.at + 8), cur).to_u64()
+    let k2 = class_of(x.t, o16(x.t, s.at, s.at + 10), e.b.info[q].id).to_u64()
+    let n2 = r16l(x.t, s.at + 14)
+    if k1 >= r16l(x.t, s.at + 12) || k2 >= n2 { e.b.unsafe_to_concat(e.b.idx, q + 1); return false }
+    let f1 = r16(x.t, s.at + 4)
+    let f2 = r16(x.t, s.at + 6)
+    let s1 = value_size(f1)
+    let v = s.at + 16 + (s1 + value_size(f2)) * (k1 * n2 + k2)
+    let flat = horizontal(e.b.dir)
+    let a = f1 != 0 && add_value(x, s.at, f1, v, flat, mut e.b.pos[e.b.idx])
+    let b = f2 != 0 && add_value(x, s.at, f2, v + s1, flat, mut e.b.pos[q])
+    if a || b { e.b.unsafe_to_break(e.b.idx, q + 1) } else { e.b.unsafe_to_concat(e.b.idx, q + 1) }
+    if f2 != 0 { q += 1; e.b.unsafe_to_break(e.b.idx, q + 1) }
+    e.b.idx = q
+    true
+}
+
+/// The place an anchor table names, in font units.
+@overflow(wrap)
+priv fn anchor(x: Cx, at: u64) -> (f32, f32) {
+    let format = r16(x.t, at)
+    if format == 0 || format > 3 { return (0.0, 0.0) }
+    let ax = i16_at(x.t, at + 2).to_f32()
+    let ay = i16_at(x.t, at + 4).to_f32()
+    if format == 3 && x.varied {
+        let dx = r16l(x.t, at + 6)
+        let dy = r16l(x.t, at + 8)
+        if dx != 0 { ax += device(x, at + dx).to_f32() }
+        if dy != 0 { ay += device(x, at + dy).to_f32() }
+    }
+    (ax, ay)
+}
+
+@overflow(wrap)
+priv fn attach(x: Cx, mut e: Eng, marks: u64, mark: u32, matrix: u64, row: u32, classes: u32, to: u64) -> bool {
+    let class = if mark < r16(x.t, marks) { r16(x.t, marks + 2 + mark.to_u64() * 4) } else { 0 }
+    let mark_at = if mark < r16(x.t, marks) { o16(x.t, marks, marks + 4 + mark.to_u64() * 4) } else { NIL }
+    if row >= r16(x.t, matrix) || class >= classes { return false }
+    let base_at = o16(x.t, matrix, matrix + 2 + (row.to_u64() * classes.to_u64() + class.to_u64()) * 2)
+    if base_at >= x.t.len() { return false }
+    let i = e.b.idx
+    e.b.unsafe_to_break(to, i + 1)
+    let m = anchor(x, mark_at)
+    let b = anchor(x, base_at)
+    let flat = horizontal(e.b.dir)
+    let cross = resolve_cross(e.b, to, flat)
+    let gap = to.to_i64() - i.to_i64()
+    if gap == gap.to_i16().to_i64() {
+        let p = e.b.pos[i]
+        p.chain = gap.to_i16()
+        p.kind = ATTACH_MARK
+        p.xo = round_i(b.0 - m.0)
+        p.yo = round_i(b.1 - m.1)
+        if flat { p.yo = sat_add(p.yo, cross) } else { p.xo = sat_add(p.xo, cross) }
+        e.b.pos[i] = p
+        e.b.scratch |= S_ATTACHMENT
+    } else {
+        e.b.pos[i].chain = 0
+    }
+    e.b.idx += 1
+    true
+}
+priv fn resolve_cross(b: Buffer, from: u64, flat: bool) -> i32 {
+    let i = from
+    let sum = if flat { b.pos[i].yo } else { b.pos[i].xo }
+    let left = b.len
+    while (b.pos[i].kind & ATTACH_CURSIVE) != 0 && b.pos[i].chain != 0 && left > 0 {
+        let j = i.to_i64() + b.pos[i].chain.to_i64()
+        if j < 0 || j >= b.len.to_i64() { break }
+        i = j.to_u64()
+        left -= 1
+        sum = sat_add(sum, if flat { b.pos[i].yo } else { b.pos[i].xo })
+    }
+    sum
+}
+
+@overflow(wrap)
+priv fn accepts(b: Buffer, i: u64, ligature: bool) -> bool {
+    let g = b.info[i]
+    if (g.props & MULTIPLIED) == 0 || lig_comp(g) == 0 { return true }
+    if ligature { return false }
+    if i == 0 { return true }
+    let p = b.info[i - 1]
+    is_mark(p) || (p.props & MULTIPLIED) == 0 || lig_id(g) != lig_id(p) || lig_comp(g) != lig_comp(p) + 1
+}
+
+/// Puts a mark on the base glyph, or the ligature, before it.
+@overflow(wrap)
+priv fn apply_mark(x: Cx, mut e: Eng, s: Sub, ligature: bool) -> bool {
+    let i = e.b.idx
+    let cur = e.b.cur()
+    let mark = covered(x.t, s.cov, cur.id)
+    if mark == NONE { return false }
+    let bases = o16(x.t, s.at, s.at + 4)
+    let it = e.input
+    it.props = IGNORE_MARKS
+    if e.last_base_until > i { e.last_base_until = 0; e.last_base = -1 }
+    let j = i
+    while j > e.last_base_until {
+        let g = e.b.info[j - 1]
+        if try_match(x, e.mark_cov, it, g) == HIT && (accepts(e.b, j - 1, ligature) || covered(x.t, bases, g.id) != NONE) {
+            e.last_base = j.to_i64() - 1
+            break
+        }
+        j -= 1
+    }
+    e.last_base_until = i
+    if e.last_base < 0 { e.b.unsafe_to_concat_out(0, i + 1); return false }
+    let to = e.last_base.to_u64()
+    let base = e.b.info[to]
+    let row = covered(x.t, bases, base.id)
+    if row == NONE { e.b.unsafe_to_concat_out(to, i + 1); return false }
+    let classes = r16(x.t, s.at + 6)
+    let marks = o16(x.t, s.at, s.at + 8)
+    let matrix = o16(x.t, s.at, s.at + 10)
+    if ligature {
+        let lig = if row < r16(x.t, matrix) { o16(x.t, matrix, matrix + 2 + row.to_u64() * 2) } else { NIL }
+        let n = r16(x.t, lig)
+        if n == 0 { e.b.unsafe_to_concat_out(to, i + 1); return false }
+        let id = lig_id(base)
+        let comp = lig_comp(cur).to_u32()
+        row = if id != 0 && id == lig_id(cur) && comp > 0 { std.num.min(n, comp) - 1 } else { n - 1 }
+        matrix = lig
+    }
+    attach(x, mut e, marks, mark, matrix, row, classes, to)
+}
+
+@overflow(wrap)
+priv fn apply_mark_mark(x: Cx, mut e: Eng, s: Sub) -> bool {
+    let i = e.b.idx
+    let cur = e.b.cur()
+    let mark = covered(x.t, s.cov, cur.id)
+    if mark == NONE { return false }
+    let it = e.input
+    it.idx = i
+    it.props = e.lookup_props & ~IGNORE_FLAGS
+    if !it.prev(x, e) { e.b.unsafe_to_concat_out(it.stop, i + 1); return false }
+    let j = it.idx
+    let g = e.b.info[j]
+    if !is_mark(g) { e.b.unsafe_to_concat_out(j, i + 1); return false }
+    let id1 = lig_id(cur)
+    let id2 = lig_id(g)
+    let c1 = lig_comp(cur)
+    let c2 = lig_comp(g)
+    let good = if id1 == id2 { id1 == 0 || c1 == c2 } else { (id1 > 0 && c1 == 0) || (id2 > 0 && c2 == 0) }
+    let row = if good { covered(x.t, o16(x.t, s.at, s.at + 4), g.id) } else { NONE }
+    if row == NONE { e.b.unsafe_to_concat_out(j, i + 1); return false }
+    attach(x, mut e, o16(x.t, s.at, s.at + 8), mark, o16(x.t, s.at, s.at + 10), row, r16(x.t, s.at + 6), j)
+}
+
+@overflow(wrap)
+priv fn turn_chain(mut b: Buffer, i: u64, flat: bool, parent: u64, depth: u32) {
+    let p = b.pos[i]
+    if p.chain == 0 || (p.kind & ATTACH_CURSIVE) == 0 || depth > MAX_NESTING { return }
+    b.pos[i].chain = 0
+    let j = i.to_i64() + p.chain.to_i64()
+    if j < 0 || j >= b.len.to_i64() || j.to_u64() == parent { return }
+    if p.chain == -32768 { return }
+    let k = j.to_u64()
+    turn_chain(mut b, k, flat, parent, depth + 1)
+    if flat { b.pos[k].yo = sat_sub(0, b.pos[i].yo) } else { b.pos[k].xo = sat_sub(0, b.pos[i].xo) }
+    b.pos[k].chain = -p.chain
+    b.pos[k].kind = p.kind
+}
+
+@overflow(wrap)
+priv fn apply_cursive(x: Cx, mut e: Eng, s: Sub) -> bool {
+    let j = e.b.idx
+    let n = r16(x.t, s.at + 4)
+    let a = covered(x.t, s.cov, e.b.cur().id)
+    if a >= n { return false }
+    let entry_at = o16(x.t, s.at, s.at + 6 + a.to_u64() * 4)
+    if entry_at >= x.t.len() { return false }
+    let it = e.input
+    it.idx = j
+    if !it.prev(x, e) { e.b.unsafe_to_concat_out(it.stop, j + 1); return false }
+    let i = it.idx
+    let c = covered(x.t, s.cov, e.b.info[i].id)
+    let exit_at = if c < n { o16(x.t, s.at, s.at + 8 + c.to_u64() * 4) } else { NIL }
+    if exit_at >= x.t.len() { e.b.unsafe_to_concat_out(i, j + 1); return false }
+    e.b.unsafe_to_break(i, j + 1)
+    let out = anchor(x, exit_at)
+    let into = anchor(x, entry_at)
+    let p = e.b.pos[i]
+    let q = e.b.pos[j]
+    match e.b.dir {
+        4 => {
+            p.xa = sat_add(round_i(out.0), p.xo)
+            let d = sat_add(round_i(into.0), q.xo)
+            q.xa = sat_sub(q.xa, d)
+            q.xo = sat_sub(q.xo, d)
+        },
+        5 => {
+            let d = sat_add(round_i(out.0), p.xo)
+            p.xa = sat_sub(p.xa, d)
+            p.xo = sat_sub(p.xo, d)
+            q.xa = sat_add(round_i(into.0), q.xo)
+        },
+        6 => {
+            p.ya = sat_add(round_i(out.1), p.yo)
+            let d = sat_add(round_i(into.1), q.yo)
+            q.ya = sat_sub(q.ya, d)
+            q.yo = sat_sub(q.yo, d)
+        },
+        _ => {
+            let d = sat_add(round_i(out.1), p.yo)
+            p.ya = sat_sub(p.ya, d)
+            p.yo = sat_sub(p.yo, d)
+            q.ya = round_i(into.1)
+        },
+    }
+    e.b.pos[i] = p
+    e.b.pos[j] = q
+    let child = i
+    let parent = j
+    let dx = round_i(into.0 - out.0)
+    let dy = round_i(into.1 - out.1)
+    if (e.lookup_props & 1) == 0 {
+        child = j
+        parent = i
+        dx = sat_sub(0, dx)
+        dy = sat_sub(0, dy)
+    }
+    let flat = horizontal(e.b.dir)
+    turn_chain(mut e.b, child, flat, parent, 0)
+    let gap = parent.to_i64() - child.to_i64()
+    if gap != gap.to_i16().to_i64() {
+        e.b.pos[child].chain = 0
+    } else {
+        e.b.pos[child].chain = gap.to_i16()
+        e.b.pos[child].kind = ATTACH_CURSIVE
+        e.b.scratch |= S_ATTACHMENT
+        if flat { e.b.pos[child].yo = dy } else { e.b.pos[child].xo = dx }
+        if e.b.pos[parent].chain.to_i64() == -gap {
+            e.b.pos[parent].chain = 0
+            if flat { e.b.pos[parent].yo = 0 } else { e.b.pos[parent].xo = 0 }
+        }
+    }
+    e.b.idx += 1
+    true
+}
+
+@overflow(wrap)
+priv fn spread_offsets(mut b: Buffer, i: u64, flat: bool, forward: bool, depth: u32) {
+    let p = b.pos[i]
+    b.pos[i].chain = 0
+    let jj = i.to_i64() + p.chain.to_i64()
+    if jj < 0 || jj >= b.len.to_i64() || depth == 0 { return }
+    let j = jj.to_u64()
+    if b.pos[j].chain != 0 { spread_offsets(mut b, j, flat, forward, depth - 1) }
+    let q = b.pos[j]
+    if (p.kind & ATTACH_CURSIVE) != 0 {
+        if flat { b.pos[i].yo = sat_add(b.pos[i].yo, q.yo) } else { b.pos[i].xo = sat_add(b.pos[i].xo, q.xo) }
+        return
+    }
+    let xo = b.pos[i].xo
+    let yo = b.pos[i].yo
+    if flat { xo = sat_add(xo, q.xo) } else { yo = sat_add(yo, q.yo) }
+    let from = std.num.min(i, j) + (if forward { 0 } else { 1 })
+    let to = std.num.max(i, j) + (if forward { 0 } else { 1 })
+    let minus = (j < i) == forward
+    for k in from..to {
+        if minus { xo = sat_sub(xo, b.pos[k].xa); yo = sat_sub(yo, b.pos[k].ya) } else { xo = sat_add(xo, b.pos[k].xa); yo = sat_add(yo, b.pos[k].ya) }
+    }
+    b.pos[i].xo = xo
+    b.pos[i].yo = yo
+}
+priv fn finish_offsets(mut b: Buffer) {
+    if (b.scratch & S_ATTACHMENT) == 0 { return }
+    let flat = horizontal(b.dir)
+    let forward = !backward(b.dir)
+    for n in 0..b.len {
+        let i = if forward { n } else { b.len - 1 - n }
+        if b.pos[i].chain != 0 { spread_offsets(mut b, i, flat, forward, MAX_NESTING) }
+    }
+}

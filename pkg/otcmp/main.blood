@@ -1,0 +1,234 @@
+//! `otcmp shape FONT INDEX CORPUS [most]` shapes the corpus and random strings with both libraries at several
+//! places of the font's design space and with several features, and lists what differs.
+//! `otcmp speed FONT INDEX CORPUS` times them.
+namespace otcmp
+
+pub fn main() -> u8 { provide { std.sys.Host, sk.Lib } { run() } }
+
+struct Line { script: u32, lang: str, text: str }
+
+fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str("$s\n").view_of()) ?? () }
+
+fn run() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, sk.Lib } {
+    let what = std.sys.Env.arg(0) ?? ""
+    let path = std.sys.Env.arg(1) ?? ""
+    let index = ((std.sys.Env.arg(2) ?? "0").parse_u64() ?? 0).to_u32()
+    let bytes = std.sys.Fs.read(path) catch { _ => { say("NOFILE"); return 1 } }
+    let theirs = sk.Face.from_bytes(bytes.view_of(), index.to_i32())
+    match ot.Face.from_bytes(move bytes, index) {
+        .None => { say(if theirs.is_none() { "NEITHER" } else { "REFUSED" }); 0 },
+        .Some(ours) => {
+            if theirs.is_none() { say("ONLYOURS"); return 0 }
+            let corpus = read_corpus(std.sys.Env.arg(3) ?? "")
+            if what == "speed" { speed(ours, theirs, corpus) } else { shape(ours, theirs, corpus, (std.sys.Env.arg(4) ?? "3").parse_u64() ?? 3) }
+            0
+        },
+    }
+}
+
+fn read_corpus(path: str) -> Vec<Line> needs { std.sys.Fs } {
+    let all = std.sys.Fs.read_text(path) catch { _ => "" }
+    let out: Vec<Line> = []
+    for l in all.split("\n") {
+        if l.len() < 8 || l.starts_with("#") { continue }
+        let i = l.find(" ") ?? 0
+        let j = l.find_from(" ", i + 1) ?? i
+        let script = l[0..i]
+        let named = l[i + 1..j]
+        let lang: str = if named == "-" { "" } else { named.clone() }
+        out.push(Line { script: ot.tag(script), lang, text: unescape(l[j + 1..l.len()]) })
+    }
+    out
+}
+fn unescape(s: view str) -> str {
+    let out = ""
+    let code: u32 = 0
+    let inside = false
+    let digits: u32 = 0
+    for c: u32 in s.chars() {
+        if inside {
+            if c == ' ' || c == '}' {
+                if digits > 0 { out.push_scalar(code) } else if c == '}' { out.push("{}") }
+                code = 0
+                digits = 0
+                if c == '}' { inside = false }
+            } else {
+                let v = c
+                code = code * 16 + (if v >= 97 { v - 87 } else { v - 48 })
+                digits += 1
+            }
+        } else if c == '{' { inside = true } else { out.push_scalar(c) }
+    }
+    out
+}
+
+struct Tally { runs: u64, glyphs: u64, bad: u64, shown: u64 }
+
+fn hex_text(t: str) -> str {
+    let out = ""
+    for c: u32 in t.chars() { out.push(hex(c)); out.push(" ") }
+    out
+}
+fn list_ours(g: [ot.Glyph]) -> str {
+    let out = ""
+    for x in g { out.push("${x.id}=${x.cluster}+${x.ax}"); if x.dx != 0.0 || x.dy != 0.0 { out.push("@${x.dx},${x.dy}") }; out.push("|") }
+    out
+}
+fn list_theirs(g: [sk.Glyph]) -> str {
+    let out = ""
+    for x in g { out.push("${x.id}=${x.cluster}+${x.ax}"); if x.dx != 0.0 || x.dy != 0.0 { out.push("@${x.dx},${x.dy}") }; out.push("|") }
+    out
+}
+fn same(a: [ot.Glyph], b: [sk.Glyph]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let x = a[i]
+        let y = b[i]
+        if x.id != y.id || x.cluster != y.cluster || x.dx != y.dx || x.dy != y.dy || x.ax != y.ax || x.ay != y.ay { return false }
+    }
+    true
+}
+
+fn one(f: ot.Face, at: ot.Instance, g: sk.Face, mut s: ot.Shaper, l: Line, rtl: bool, features: [u32], place: str, mut t: Tally, most: u64) needs { std.sys.Stdio, sk.Lib } {
+    let n = l.text.len()
+    if n == 0 { return }
+    let size = f.units_per_em.to_f32()
+    let theirs = g.shape(size, l.text, 0, n, l.script, l.lang, rtl, features)
+    let fs: Vec<ot.Feature> = []
+    let i: u64 = 0
+    while i + 1 < features.len() { fs.push(ot.Feature { tag: features[i], value: features[i + 1] }); i += 2 }
+    let ours = s.shape(f, at, l.text, 0, n, ot.Options { size, script: l.script, lang: l.lang.clone(), dir: if rtl { ot.RTL } else { ot.LTR }, features: fs.view_of() })
+    t.runs += 1
+    t.glyphs += theirs.len()
+    if same(ours.view_of(), theirs.view_of()) { return }
+    t.bad += 1
+    if t.shown >= most { return }
+    t.shown += 1
+    say("DIFF $place script ${hex(l.script)} lang ${l.lang} rtl $rtl features ${features.len()} text ${hex_text(l.text)}")
+    say("  ours   ${list_ours(ours.view_of())}")
+    say("  theirs ${list_theirs(theirs.view_of())}")
+}
+
+fn is_rtl(script: u32) -> bool { ot.script_direction(script) == ot.RTL }
+
+/// The places of the design space to try: the default, the ends of every axis, and two between.
+fn places(f: ot.Face) -> Vec<Vec<(u32, f32)>> {
+    let out: Vec<Vec<(u32, f32)>> = [[]]
+    let axes = f.axes()
+    if axes.is_empty() { return out }
+    let low: Vec<(u32, f32)> = []
+    let high: Vec<(u32, f32)> = []
+    let mid: Vec<(u32, f32)> = []
+    for a in axes {
+        low.push((a.tag, a.min))
+        high.push((a.tag, a.max))
+        mid.push((a.tag, a.def + (a.max - a.def) * 0.37))
+        if axes.len() < 5 { out.push([(a.tag, a.def + (a.min - a.def) * 0.61)]) }
+    }
+    out.push(low)
+    out.push(high)
+    out.push(mid)
+    out
+}
+
+fn shape(f: ot.Face, g: sk.Face, corpus: Vec<Line>, most: u64) needs { std.sys.Stdio, sk.Lib } {
+    let t = Tally { runs: 0, glyphs: 0, bad: 0, shown: 0 }
+    let none: Vec<u32> = []
+    let sets: Vec<Vec<u32>> = [
+        [ot.tag("liga"), 0, ot.tag("kern"), 0], [ot.tag("smcp"), 1, ot.tag("onum"), 1, ot.tag("dlig"), 1], [ot.tag("frac"), 1, ot.tag("ss01"), 1, ot.tag("zero"), 1],
+        [ot.tag("aalt"), 2, ot.tag("salt"), 1], [ot.tag("tnum"), 1, ot.tag("calt"), 0, ot.tag("ss03"), 1, ot.tag("cv01"), 1], [ot.tag("vert"), 1, ot.tag("palt"), 1, ot.tag("hwid"), 1],
+    ]
+    let chars = characters(f)
+    let place: u64 = 0
+    for p in places(f) {
+        let tags: Vec<u32> = []
+        let values: Vec<f32> = []
+        for (a, v) in p { tags.push(a); values.push(v) }
+        let there = if p.is_empty() { g } else { g.with_axes(tags.view_of(), values.view_of()) }
+        let at = f.instance(p.view_of())
+        let s = ot.Shaper.new()
+        let name = "place$place"
+        for l in corpus {
+            let rtl = is_rtl(l.script)
+            one(f, at, there, mut s, l, rtl, none.view_of(), name, mut t, most)
+            if place != 0 { continue }
+            if l.script == ot.tag("Latn") || l.script == ot.tag("Arab") || l.script == ot.tag("Hani") || l.script == ot.tag("Zyyy") {
+                for k in sets { one(f, at, there, mut s, l, rtl, k.view_of(), name, mut t, most) }
+            }
+            one(f, at, there, mut s, l, !rtl, none.view_of(), name, mut t, most)
+        }
+        let r: u64 = 0x9e37_79b9 + place
+        let many: u64 = if place == 0 { 400 } else { 60 }
+        for i in 0..many {
+            let l = random_line(chars.view_of(), mut r)
+            one(f, at, there, mut s, l, is_rtl(l.script), none.view_of(), name, mut t, most)
+        }
+        place += 1
+    }
+    say("DONE runs ${t.runs} glyphs ${t.glyphs} bad ${t.bad}")
+}
+
+fn characters(f: ot.Face) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let u: u32 = 32
+    while u < 0x32000 {
+        if (u < 0xd800 || u > 0xdfff) && f.glyph(u) != 0 { out.push(u) }
+        u += 1
+    }
+    out
+}
+@overflow(wrap)
+fn roll(mut r: u64) -> u64 { r = r * 6364136223846793005 + 1442695040888963407; r >> 33 }
+/// Characters that sit near one another in the font's list, so mostly of one script.
+fn random_line(chars: [u32], mut r: u64) -> Line {
+    let out = ""
+    let script: u32 = 0
+    if chars.is_empty() { return Line { script, lang: "", text: "" } }
+    let from = roll(mut r) % chars.len()
+    let width = 8 + roll(mut r) % 90
+    for i in 0..3 + roll(mut r) % 14 {
+        let c = chars[(from + roll(mut r) % width) % chars.len()]
+        if roll(mut r) % 25 == 0 { c = 0x200d } else if roll(mut r) % 40 == 0 { c = 0x20 }
+        out.push_scalar(c)
+        let s = ot.script_of(c)
+        if script == 0 && s != ot.tag("Zyyy") && s != ot.tag("Zinh") && s != ot.tag("Zzzz") { script = s }
+    }
+    Line { script, lang: "", text: out }
+}
+
+fn speed(f: ot.Face, g: sk.Face, corpus: Vec<Line>) needs { std.sys.Stdio, sk.Lib } {
+    let at = f.default_instance()
+    let size: f32 = 16.0
+    for l in corpus {
+        // Words, as a page's layout asks for them.
+        let words: Vec<str> = []
+        for w in l.text.split(" ") { if w.len() > 0 { words.push(w.clone()) } }
+        let rtl = is_rtl(l.script)
+        let dir = if rtl { ot.RTL } else { ot.LTR }
+        let empty: Vec<u32> = []
+        let best: [u64; 2] = [~0u64, ~0u64]
+        let glyphs: u64 = 0
+        let s = ot.Shaper.new()
+        for round in 0..9 {
+            let t0 = std.perf.now_ns()
+            for k in 0..40 { for w in words { glyphs += g.shape(size, w, 0, w.len(), l.script, l.lang, rtl, empty.view_of()).len() } }
+            let t1 = std.perf.now_ns()
+            for k in 0..40 { for w in words { glyphs += s.shape(f, at, w, 0, w.len(), ot.Options { size, script: l.script, lang: l.lang.clone(), dir, features: [] }).len() } }
+            let t2 = std.perf.now_ns()
+            best[0] = std.num.min(best[0], t1 - t0)
+            best[1] = std.num.min(best[1], t2 - t1)
+        }
+        let n = words.len() * 40
+        say("SPEED ${hex(l.script)} theirs ${best[0] / n} ours ${best[1] / n} ns a word, ratio ${best[1].to_f32() / best[0].to_f32()}  ($glyphs)")
+    }
+}
+fn hex(v: u32) -> str {
+    let out = ""
+        let k: u32 = 8
+    while k > 0 {
+        k -= 1
+        let d = (v >> (k * 4)) & 15
+        if d != 0 || out.len() > 0 || k == 0 { out.push_scalar(if d < 10 { 48 + d } else { 87 + d }) }
+    }
+    out
+}

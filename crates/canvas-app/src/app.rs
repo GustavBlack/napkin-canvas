@@ -1090,7 +1090,13 @@ impl CanvasApp {
         if let Some(card) = before.card_mut(&id) {
             (card.w, card.h) = open.size_before;
         }
-        if text.is_none() && open.type_size.is_some() {
+        // A note pinned to an element and left with nothing but its tag asks for nothing.
+        let empty_pin = self
+            .board
+            .card(&id)
+            .is_some_and(|card| card.pin.is_some() && card.kind.is_tagged())
+            && canvas_model::only_tags(&typed);
+        if (text.is_none() && open.type_size.is_some()) || empty_pin {
             // A text card emptied of its text is deleted.
             self.remove_card(&id);
         } else if let Some(card) = self.board.card_mut(&id) {
@@ -1619,12 +1625,25 @@ impl CanvasApp {
         input.pin = Some(pin.clone());
         input.after = Some(pin.artboard_id.clone());
         match self.board.add_card(input, None) {
-            Ok(_) => {
+            Ok(note) => {
                 self.history.push(before);
                 self.record_undo_origin(UndoOrigin::Board);
                 self.save_board();
+                // The note is ready to be typed into, and in view: zoomed in on an element,
+                // the free place beside its artboard is usually off screen. Agents are not
+                // handed the note until it says something (`canvas_model::mentions`).
+                let (vw, vh) = self.viewport();
+                let camera = self.interaction.camera;
+                self.interaction.camera = canvas_model::widened(camera, vw, vh, note.rect())
+                    .unwrap_or_else(|| {
+                        canvas_model::nudged(camera, vw, vh, note.rect(), 70.0, 110.0, 28.0)
+                    });
+                self.last_camera_motion = Some(Instant::now());
+                self.begin_card_text(&note.id);
                 let at = format!("{}:{}", self.display_path(&pin.file), pin.line);
-                self.toast(format!("Pinned an @agent note to {} ({at})", pin.selector));
+                self.toast(format!(
+                    "Pinned to {at}. Type what to change, then click away."
+                ));
             }
             Err(error) => self.toast(format!("Cannot pin a note: {error}")),
         }

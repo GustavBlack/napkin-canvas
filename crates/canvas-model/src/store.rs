@@ -14,8 +14,8 @@ use std::sync::{Mutex, MutexGuard};
 use crate::geometry::areas;
 use crate::mentions;
 use crate::placement::{
-    DEFAULT_CARD_SIZE, ORIGIN, artboard_frame, artboard_grid_positions, auto_placement,
-    make_room_beside, next_sheet_number, placement, sheet_code,
+    DEFAULT_CARD_SIZE, ORIGIN, artboard_frame, artboard_grid_positions, artboard_row_position,
+    auto_placement, make_room_beside, next_sheet_number, placement, sheet_code,
 };
 use crate::types::{
     ArtboardEntry, Board, Card, CardAddInput, CardKind, CardUpdate, DrawInput, DrawItem,
@@ -704,19 +704,27 @@ impl Board {
                 .collect();
             let cell_w = frames.iter().map(|f| f.0).fold(0.0f64, f64::max);
             let cell_h = frames.iter().map(|f| f.1).fold(0.0f64, f64::max);
-            let spots = artboard_grid_positions(
-                self,
-                fresh.len(),
-                cell_w,
-                cell_h,
-                ARTBOARD_COLUMNS,
-                ARTBOARD_GAP,
-            );
+            // The first artboards on a board are laid out as one grid. Later ones carry on
+            // the rows already there, one at a time.
+            let mut grid = if self.cards.iter().any(|c| c.kind == CardKind::Artboard) {
+                Vec::new()
+            } else {
+                artboard_grid_positions(
+                    self,
+                    fresh.len(),
+                    cell_w,
+                    cell_h,
+                    ARTBOARD_COLUMNS,
+                    ARTBOARD_GAP,
+                )
+            }
+            .into_iter();
             let number = next_sheet_number(self);
             let group = (fresh.len() > 1).then(|| uuid::Uuid::new_v4().to_string());
-            for (index, ((slot, entry), (frame, spot))) in
-                fresh.iter().zip(frames.iter().zip(spots)).enumerate()
-            {
+            for (index, ((slot, entry), frame)) in fresh.iter().zip(&frames).enumerate() {
+                let spot = grid.next().unwrap_or_else(|| {
+                    artboard_row_position(self, *frame, ARTBOARD_COLUMNS, ARTBOARD_GAP)
+                });
                 let mut card = Card::new(
                     CardKind::Artboard,
                     Rect::new(spot.x, spot.y, frame.0, frame.1),

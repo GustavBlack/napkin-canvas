@@ -53,6 +53,9 @@ pub struct InlineTextEditor {
     pub preedit: Option<String>,
     /// Element box in artboard CSS px (for caret / overlay placement).
     pub rect: Rect,
+    /// The font file the element's text is set in ([`crate::ArtboardDoc::text_face`]), so the
+    /// editor can show it in a face the system does not know by name. Not part of equality.
+    pub face: Option<peniko::FontData>,
     undo_stack: Vec<EditSnap>,
     redo_stack: Vec<EditSnap>,
     last_edit_kind: Option<EditKind>,
@@ -95,6 +98,7 @@ impl InlineTextEditor {
             anchor: None,
             preedit: None,
             rect,
+            face: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             last_edit_kind: None,

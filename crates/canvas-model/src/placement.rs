@@ -1,6 +1,6 @@
 //! Non-overlapping card placement, `beside` positioning and sheet codes.
 
-use crate::types::{Board, Card, Point, Rect};
+use crate::types::{Board, Card, CardKind, Point, Rect};
 
 /// Size of a card that does not say its own.
 pub const DEFAULT_CARD_SIZE: (f64, f64) = (260.0, 170.0);
@@ -170,6 +170,29 @@ pub fn artboard_frame(viewport: [u32; 2]) -> (f64, f64) {
     let vh = f64::from(viewport[1].max(1));
     let scale = (ARTBOARD_CARD_WIDTH / vw).min(ARTBOARD_CARD_WIDTH * 9.0 / 8.0 / vh);
     ((vw * scale).round(), (vh * scale).round())
+}
+
+/// Where one more artboard of `size` goes on a board that already has some: at the end of
+/// their last row while that has fewer than `cols` in it and the place is free, otherwise at
+/// the start of a new row under all of them. Files an agent writes one at a time therefore
+/// fill rows, as a folder opened all at once does, whatever their sizes.
+pub fn artboard_row_position(board: &Board, size: (f64, f64), cols: usize, gap: f64) -> Point {
+    let (w, h) = size;
+    let artboards = || board.cards.iter().filter(|c| c.kind == CardKind::Artboard);
+    let Some(top) = artboards().map(|c| c.y).reduce(f64::max) else {
+        return placement(board, Rect::new(ORIGIN, ORIGIN, w, h));
+    };
+    // The last row: every artboard whose top is level with the lowest one's.
+    let row = || artboards().filter(|c| (c.y - top).abs() < 1.0);
+    let end = row().map(|c| c.x + c.w).fold(f64::NEG_INFINITY, f64::max) + gap;
+    if row().count() < cols.max(1) && first_hit(board, end, top, w, h).is_none() {
+        return Point::new(end, top);
+    }
+    let left = artboards().map(|c| c.x).fold(f64::INFINITY, f64::min);
+    let under = artboards()
+        .map(|c| c.y + c.h)
+        .fold(f64::NEG_INFINITY, f64::max);
+    placement(board, Rect::new(left, under + gap, w, h))
 }
 
 /// Top-left corners for `count` cards of `w`×`h` laid out `cols` across with `gap` between,

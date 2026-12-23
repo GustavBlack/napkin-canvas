@@ -321,6 +321,9 @@ struct ApiArgs {
     /// Bearer token for authenticating with a remote canvas server
     #[arg(long, env = "NAPKIN_TOKEN", value_name = "TOKEN")]
     token: Option<String>,
+    /// Print the JSON fields OP takes and exit, without calling the server
+    #[arg(long)]
+    fields: bool,
 }
 
 #[derive(Debug, Args)]
@@ -754,7 +757,7 @@ fn serve_banner(
         );
         let _ = writeln!(
             out,
-            "  any client:  {{\"command\": \"canvas\", \"args\": [\"mcp\", \"--agent\", \"Cursor\"], \"env\": {{\"NAPKIN_URL\": \"{web_url}\", \"NAPKIN_TOKEN\": \"<TOKEN>\"}}}}"
+            "  any client:  {{\"command\": \"napkin\", \"args\": [\"mcp\", \"--agent\", \"Cursor\"], \"env\": {{\"NAPKIN_URL\": \"{web_url}\", \"NAPKIN_TOKEN\": \"<TOKEN>\"}}}}"
         );
         let _ = writeln!(
             out,
@@ -775,7 +778,7 @@ fn serve_banner(
         );
         let _ = writeln!(
             out,
-            "  any client:  {{\"command\": \"canvas\", \"args\": [\"mcp\", \"--agent\", \"Cursor\"], \"env\": {{\"NAPKIN_URL\": \"{web_url}\"}}}}"
+            "  any client:  {{\"command\": \"napkin\", \"args\": [\"mcp\", \"--agent\", \"Cursor\"], \"env\": {{\"NAPKIN_URL\": \"{web_url}\"}}}}"
         );
         let _ = writeln!(out, "Or plain HTTP:  napkin api board.get --url {web_url}");
     }
@@ -1517,9 +1520,68 @@ fn is_loopback_url(url: &reqwest::Url) -> bool {
         .is_ok_and(|ip| ip.is_loopback())
 }
 
+/// What `op` takes, from the catalog the MCP bridge serves (`napkin api OP --fields`).
+fn api_fields(op: &str) -> CliResult<String> {
+    let ops = canvas_mcp::tools::TOOL_OPS;
+    let Some((tool, _)) = ops.iter().find(|(_, known)| *known == op) else {
+        let known: Vec<&str> = ops.iter().map(|(_, op)| *op).collect();
+        return Err(fail(format!(
+            "`{op}` is not an operation this build describes. Operations: {}",
+            known.join(", ")
+        )));
+    };
+    let tool = canvas_mcp::tool_definitions()
+        .into_iter()
+        .find(|def| def["name"] == *tool)
+        .unwrap_or_default();
+    let schema = &tool["inputSchema"];
+    let required: Vec<&str> = schema["required"]
+        .as_array()
+        .map(|names| names.iter().filter_map(|name| name.as_str()).collect())
+        .unwrap_or_default();
+    let mut out = format!("{op}\n  {}\n", tool["description"].as_str().unwrap_or(""));
+    // `project` and `agent` are the --project and --agent flags here, not body fields.
+    let fields: Vec<(&String, &serde_json::Value)> = schema["properties"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(name, _)| !matches!(name.as_str(), "project" | "agent"))
+        .collect();
+    if fields.is_empty() {
+        out.push_str("\nTakes no fields.\n");
+        return Ok(out);
+    }
+    out.push_str("\nFields of the JSON body:\n");
+    let width = fields.iter().map(|(name, _)| name.len()).max().unwrap_or(0);
+    for (name, field) in fields {
+        let kind = match field["enum"].as_array() {
+            Some(values) => values
+                .iter()
+                .filter_map(|value| value.as_str())
+                .collect::<Vec<_>>()
+                .join("|"),
+            None => field["type"].as_str().unwrap_or("any").to_string(),
+        };
+        let must = if required.contains(&name.as_str()) {
+            ", required"
+        } else {
+            ""
+        };
+        out.push_str(&format!(
+            "  {name:<width$}  ({kind}{must}) {}\n",
+            field["description"].as_str().unwrap_or("")
+        ));
+    }
+    Ok(out)
+}
+
 fn run_api(args: ApiArgs) -> CliResult {
     init_tracing("warn", true);
     let op = normalize_op(&args.op)?;
+    if args.fields {
+        print!("{}", api_fields(&op)?);
+        return Ok(());
+    }
     let body = read_body(args.body.as_deref())?;
     let url = api_url(&args.url, &op, &args.project)?;
     let timeout = api_timeout(&op, &body);

@@ -6,6 +6,11 @@
 //! content changes become [`WatchEvent`]s, so duplicate OS notifications, metadata touches and
 //! the canvas's own writes (see [`SelfWriteGuard`]) never echo back to subscribers.
 //!
+//! Notifications are not the only way in. The OS may drop them (FSEvents does under load), so
+//! while it is quiet the worker also looks over the workspace every [`SWEEP_INTERVAL`] for
+//! files whose size or modification time is not what it last read, and handles them as if they
+//! had been reported. A file an agent has just saved therefore always reaches the board.
+//!
 //! The worker is a plain thread, so [`WorkspaceWatcher::start`] works with or without a Tokio
 //! runtime; events fan out over a `tokio::sync::broadcast` channel.
 
@@ -35,6 +40,14 @@ pub const DEBOUNCE_WINDOW: Duration = Duration::from_millis(35);
 
 /// Upper bound on how long a continuous stream of notifications can postpone processing.
 pub const MAX_BATCH_DELAY: Duration = Duration::from_millis(250);
+
+/// How often the workspace is checked for changes no notification arrived for. A check lists
+/// the artboards and stats them and the files they use; nothing is read unless it changed.
+pub const SWEEP_INTERVAL: Duration = Duration::from_secs(2);
+
+/// A check may take at most one part in this many of the time between checks, so a slow disk
+/// or a very large workspace is looked over less often.
+const SWEEP_DUTY: u32 = 50;
 
 /// How long a [`SelfWriteGuard`] mark stays valid.
 pub const SELF_WRITE_TTL: Duration = Duration::from_secs(3);
@@ -179,6 +192,33 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// A worker over a folder with no OS watcher behind it: what is left when every notification
+/// is lost.
+#[cfg(test)]
+pub(crate) struct Unwatched {
+    worker: Worker,
+    events: broadcast::Receiver<WatchEvent>,
+}
+
+#[cfg(test)]
+impl Unwatched {
+    pub(crate) fn scan(root: &Path) -> Self {
+        let (tx, events) = broadcast::channel(EVENT_CAPACITY);
+        let worker = Worker {
+            state: Arc::new(Mutex::new(State::scan(root).expect("scan"))),
+            guard: SelfWriteGuard::default(),
+            events: tx,
+        };
+        Self { worker, events }
+    }
+
+    /// One look over the folder, and the events it led to.
+    pub(crate) fn sweep(&mut self) -> Vec<WatchEvent> {
+        self.worker.sweep();
+        std::iter::from_fn(|| self.events.try_recv().ok()).collect()
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Workspace state.
 // ---------------------------------------------------------------------------------------------
@@ -190,6 +230,16 @@ struct State {
     deps: HashMap<PathBuf, Vec<PathBuf>>,
     /// Referenced asset -> last seen SHA-256 (`None` = known to be missing).
     assets: HashMap<PathBuf, Option<String>>,
+    /// Artboard or asset -> what the file looked like just before it was last read.
+    stamps: HashMap<PathBuf, Stamp>,
+}
+
+/// Size and modification time of a file; `None` when it is not there (or is not a file).
+type Stamp = Option<(u64, std::time::SystemTime)>;
+
+fn stamp_of(path: &Path) -> Stamp {
+    let meta = fs::metadata(path).ok().filter(fs::Metadata::is_file)?;
+    Some((meta.len(), meta.modified().ok()?))
 }
 
 enum FileRead {
@@ -224,8 +274,10 @@ impl State {
             artboards: HashMap::new(),
             deps: HashMap::new(),
             assets: HashMap::new(),
+            stamps: HashMap::new(),
         };
         for path in collect_html_files(root)? {
+            state.stamps.insert(path.clone(), stamp_of(&path));
             if let FileRead::Present(bytes) = read_regular_file(&path) {
                 let revision = sha256_hex(&bytes);
                 state.insert(analyze_artboard(root, &path, &bytes, revision), 0);
@@ -265,8 +317,12 @@ impl State {
     fn sync_assets(&mut self) {
         let referenced = self.referenced_assets();
         self.assets.retain(|path, _| referenced.contains(path));
+        let root = &self.root;
+        self.stamps
+            .retain(|path, _| referenced.contains(path) || is_artboard_path(root, path));
         for path in referenced {
             if !self.assets.contains_key(&path) {
+                self.stamps.insert(path.clone(), stamp_of(&path));
                 let hash = match read_regular_file(&path) {
                     FileRead::Present(bytes) => Some(sha256_hex(&bytes)),
                     FileRead::Missing | FileRead::Unreadable => None,
@@ -328,6 +384,29 @@ impl State {
     }
 
     /// Referenced assets touched by a batch (the path itself or a directory containing it).
+    /// Artboards and assets that are not as they were when last read: new, gone, or with
+    /// another size or modification time. Costs one directory listing and one `stat` per file.
+    fn unnoticed(&self) -> BTreeSet<PathBuf> {
+        let on_disk: HashSet<PathBuf> = match collect_html_files(&self.root) {
+            Ok(found) => found.into_iter().collect(),
+            Err(err) => {
+                tracing::debug!(%err, "cannot list the workspace");
+                return BTreeSet::new();
+            }
+        };
+        let gone = self
+            .artboards
+            .keys()
+            .filter(|known| !on_disk.contains(*known));
+        on_disk
+            .iter()
+            .chain(self.assets.keys())
+            .filter(|path| self.stamps.get(*path) != Some(&stamp_of(path)))
+            .chain(gone)
+            .cloned()
+            .collect()
+    }
+
     fn asset_candidates(&self, paths: &BTreeSet<PathBuf>) -> BTreeSet<PathBuf> {
         let referenced = self.referenced_assets();
         let mut candidates = BTreeSet::new();
@@ -389,7 +468,16 @@ struct Worker {
 
 impl Worker {
     fn run(self, rx: mpsc::Receiver<Msg>) {
-        while let Ok(first) = rx.recv() {
+        let mut sweep_every = SWEEP_INTERVAL;
+        loop {
+            let first = match rx.recv_timeout(sweep_every) {
+                Ok(first) => first,
+                Err(RecvTimeoutError::Timeout) => {
+                    sweep_every = SWEEP_INTERVAL.max(self.sweep() * SWEEP_DUTY);
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => return,
+            };
             let mut batch = Batch::default();
             if !batch.absorb(first) {
                 return;
@@ -414,6 +502,24 @@ impl Worker {
             }
             self.process(batch);
         }
+    }
+
+    /// Handles whatever changed without a notification, and returns how long looking took.
+    fn sweep(&self) -> Duration {
+        let started = Instant::now();
+        let paths = lock(&self.state).unnoticed();
+        let took = started.elapsed();
+        if !paths.is_empty() {
+            tracing::debug!(
+                count = paths.len(),
+                "workspace changes the OS did not report"
+            );
+            self.process(Batch {
+                paths,
+                rescan: false,
+            });
+        }
+        took
     }
 
     fn process(&self, batch: Batch) {
@@ -463,11 +569,18 @@ impl Worker {
     }
 
     fn reconcile_artboard(&self, state: &mut State, path: &Path, out: &mut Vec<WatchEvent>) {
+        // Stamped before reading: a write that lands in between is seen by the next sweep.
+        let stamp = stamp_of(path);
         let read = if is_artboard_path(&state.root, path) {
             read_regular_file(path)
         } else {
             FileRead::Missing
         };
+        if matches!(read, FileRead::Missing) {
+            state.stamps.remove(path);
+        } else {
+            state.stamps.insert(path.to_path_buf(), stamp);
+        }
         let known = state.artboards.get(path).map(|board| board.order);
         match read {
             FileRead::Unreadable => {}
@@ -511,6 +624,7 @@ impl Worker {
     }
 
     fn reconcile_asset(&self, state: &mut State, path: &Path, out: &mut Vec<WatchEvent>) {
+        state.stamps.insert(path.to_path_buf(), stamp_of(path));
         let current = match read_regular_file(path) {
             FileRead::Present(bytes) => Some(sha256_hex(&bytes)),
             FileRead::Missing => None,

@@ -19,9 +19,9 @@ use skia_safe::{Canvas, ClipOp, Color4f, Font, PathBuilder, PathEffect, RRect};
 use crate::scene::{
     SceneState, SkRect, Weight, c4, centered_baseline, css_color, draw_pill, ellipsize, fill,
     screen_space, sk_rect, status_label, stroke, text_width, ui_font, with_alpha, world_to_screen,
-    world_to_screen_rect, wrap_plain,
+    world_to_screen_rect, wrap_tracked,
 };
-use crate::theme::{Theme, make_css_font};
+use crate::theme::{Theme, make_element_font};
 
 /// Side of a square resize handle, in screen px.
 pub const HANDLE_SIZE: f32 = 8.0;
@@ -634,7 +634,8 @@ impl<'a> Overlays<'_, 'a> {
             (sy * self.cam.z) as f32
         };
         let (ink, backdrop) = inline_editor_colors(styles);
-        let metrics = inline_editor_metrics(styles, editor.rect.h as f32, scale);
+        let metrics =
+            inline_editor_metrics(styles, editor.face.as_ref(), editor.rect.h as f32, scale);
         let size = metrics.font.size();
         let line_h = metrics.line_height;
         let text = editor.display_text();
@@ -652,10 +653,10 @@ impl<'a> Overlays<'_, 'a> {
         let font = &metrics.font;
         let (_, m) = font.metrics();
         let max_w = er.width().max(size);
-        let lines = wrap_plain(&text, font, max_w);
+        let lines = metrics.wrap(&text, max_w);
         let line_widths: Vec<f32> = lines
             .iter()
-            .map(|&(s, e)| text_width(font, &text[s..e]))
+            .map(|&(s, e)| metrics.width(&text[s..e]))
             .collect();
         let text_h = line_h * lines.len() as f32;
         let text_w = line_widths.iter().copied().fold(0.0_f32, f32::max);
@@ -675,7 +676,7 @@ impl<'a> Overlays<'_, 'a> {
         };
         let x_at = |i: usize, line: (usize, usize), off: usize| {
             let off = off.clamp(line.0, line.1);
-            line_left(i) + text_width(font, &text[line.0..off])
+            line_left(i) + metrics.width(&text[line.0..off])
         };
 
         // Selection highlight (buffer offsets shifted past any preedit).
@@ -702,7 +703,17 @@ impl<'a> Overlays<'_, 'a> {
 
         let paint = fill(ink);
         for (i, &(s, e)) in lines.iter().enumerate() {
-            canvas.draw_str(&text[s..e], (line_left(i), baseline(i)), font, &paint);
+            let (left, base) = (line_left(i), baseline(i));
+            if metrics.tracking == 0.0 {
+                canvas.draw_str(&text[s..e], (left, base), font, &paint);
+                continue;
+            }
+            // Letter-spaced text is set a character at a time, where `x_at` puts the caret.
+            let mut buf = [0u8; 4];
+            for (off, ch) in text[s..e].char_indices() {
+                let x = left + metrics.width(&text[s..s + off]);
+                canvas.draw_str(ch.encode_utf8(&mut buf), (x, base), font, &paint);
+            }
         }
 
         // IME composition underline.
@@ -789,7 +800,6 @@ fn card_radius(card: &Card) -> f32 {
     }
 }
 
-/// Semi-opaque editing surface with an accent outline.
 /// Horizontal alignment of text inside the inline editor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InlineTextAlign {
@@ -798,18 +808,35 @@ pub enum InlineTextAlign {
     Right,
 }
 
-/// Resolved Skia font, line height, and alignment shared by [`draw_world_overlays`] and
-/// pointer-to-caret hit-testing so clicks land on the exact rendered glyph.
+/// Resolved Skia font, line height, letter-spacing and alignment shared by
+/// [`draw_world_overlays`] and pointer-to-caret hit-testing so clicks land on the exact
+/// rendered glyph.
 pub struct InlineEditorMetrics {
     pub font: Font,
     pub line_height: f32,
     pub align: InlineTextAlign,
+    /// Px added after every character (CSS `letter-spacing`), at the font's scale.
+    pub tracking: f32,
+}
+
+impl InlineEditorMetrics {
+    /// Advance width of `s` as the element sets it.
+    pub fn width(&self, s: &str) -> f32 {
+        text_width(&self.font, s) + self.tracking * s.chars().count() as f32
+    }
+
+    /// Byte ranges of the lines `text` wraps into within `max_w`.
+    pub fn wrap(&self, text: &str, max_w: f32) -> Vec<(usize, usize)> {
+        wrap_tracked(text, &self.font, max_w, self.tracking)
+    }
 }
 
 /// Computes inline-editor typography at `scale` (1.0 for CSS-px hit-testing, or screen px per
-/// CSS px when drawing) from the element's computed CSS styles.
+/// CSS px when drawing) from the element's computed CSS styles, and from `face`, the font file
+/// its text is set in, when its first font family is not one the system has.
 pub fn inline_editor_metrics(
     styles: Option<&BTreeMap<String, String>>,
+    face: Option<&peniko::FontData>,
     fallback_rect_h: f32,
     scale: f32,
 ) -> InlineEditorMetrics {
@@ -857,10 +884,17 @@ pub fn inline_editor_metrics(
         Some("right" | "end" | "-webkit-right") => InlineTextAlign::Right,
         _ => InlineTextAlign::Left,
     };
+    // Computed `letter-spacing` is `normal` or a px length; tight display type is negative.
+    let tracking = styles
+        .and_then(|s| s.get("letter-spacing"))
+        .and_then(|v| v.trim().strip_suffix("px")?.trim().parse::<f32>().ok())
+        .filter(|px| px.is_finite())
+        .map_or(0.0, |px| px.clamp(-0.5 * css_size, 2.0 * css_size) * scale);
     InlineEditorMetrics {
-        font: make_css_font(family, weight, italic, size),
+        font: make_element_font(family, weight, italic, size, face),
         line_height,
         align,
+        tracking,
     }
 }
 
@@ -892,13 +926,13 @@ fn inline_editor_colors(styles: Option<&BTreeMap<String, String>>) -> (Color4f, 
         .and_then(|s| s.get("background-color"))
         .and_then(|v| css_color(v))
         .filter(|c| c.a > 0.65)
-        .map(|c| Color4f::new(c.r, c.g, c.b, 0.98))
+        .map(|c| Color4f::new(c.r, c.g, c.b, 1.0))
         .unwrap_or_else(|| {
             let luma = 0.2126 * ink.r + 0.7152 * ink.g + 0.0722 * ink.b;
             if luma < 0.52 {
-                Color4f::new(1.0, 1.0, 1.0, 0.98)
+                Color4f::new(1.0, 1.0, 1.0, 1.0)
             } else {
-                Color4f::new(0.08, 0.09, 0.11, 0.96)
+                Color4f::new(0.08, 0.09, 0.11, 1.0)
             }
         });
     (ink, bg)

@@ -16,10 +16,12 @@ pub use geometry::{
     fit, intersects, nudged, to_screen, to_world, widened, wire, zoom_at,
 };
 pub use history::{DEFAULT_HISTORY_CAPACITY, History};
-pub use mentions::{ANYONE, claim_open_mentions, extract_mentions, mark_answered, tag_names};
+pub use mentions::{
+    ANYONE, claim_open_mentions, extract_mentions, mark_answered, only_tags, tag_names,
+};
 pub use placement::{
-    artboard_frame, artboard_grid_positions, auto_placement, beside, make_room_beside,
-    next_sheet_number, placement, sheet_code,
+    artboard_frame, artboard_grid_positions, artboard_row_position, auto_placement, beside,
+    make_room_beside, next_sheet_number, placement, sheet_code,
 };
 pub use presence::{
     AGENT_PALETTE, DEFAULT_CLAIM_TTL_MS, MESSAGE_CAPACITY, PresenceHub, agent_color, now_ms,
@@ -525,6 +527,59 @@ mod tests {
                 ));
             }
         }
+
+        /// An agent writes its files one at a time, and they are of every size.
+        #[test]
+        fn artboards_arriving_one_at_a_time_fill_rows() {
+            let mut board = Board::default();
+            let sizes = [
+                [1920, 1080],
+                [1440, 900],
+                [390, 844],
+                [390, 844],
+                [1920, 1080],
+                [1080, 1350],
+            ];
+            for (i, viewport) in sizes.into_iter().enumerate() {
+                board.sync_artboards(&[ArtboardEntry {
+                    html_path: format!("/deck/{i}.html"),
+                    title: None,
+                    viewport: Some(viewport),
+                    revision: None,
+                    order: None,
+                }]);
+            }
+            let at: Vec<(f64, f64)> = board.cards.iter().map(|c| (c.x, c.y)).collect();
+            // Four across, each `ARTBOARD_GAP` after the one before, then a row under the
+            // tallest of them.
+            assert_eq!(
+                at,
+                [
+                    (40.0, 40.0),
+                    (584.0, 40.0),
+                    (1128.0, 40.0),
+                    (1442.0, 40.0),
+                    (40.0, 644.0),
+                    (584.0, 644.0),
+                ]
+            );
+
+            // A note in the way of the next place sends the artboard to a new row.
+            board
+                .cards
+                .push(card(CardKind::Note, 1100.0, 700.0, 260.0, 170.0));
+            let spot = artboard_row_position(&board, (480.0, 270.0), 4, 64.0);
+            assert_eq!(spot, Point::new(40.0, 644.0 + 540.0 + 64.0));
+            // And a board with no artboards starts where any card would.
+            let notes = Board {
+                cards: vec![card(CardKind::Note, 600.0, 100.0, 260.0, 170.0)],
+                ..Board::default()
+            };
+            assert_eq!(
+                artboard_row_position(&notes, (480.0, 270.0), 4, 64.0),
+                Point::new(40.0, 40.0)
+            );
+        }
     }
 
     mod mention_tests {
@@ -538,6 +593,27 @@ mod tests {
             let long = tagged_note("@abcdefghijklmnopqrstuvwxyz0123");
             assert_eq!(tag_names(&long), vec!["abcdefghijklmnopqrstuvwx"]);
             assert!(tag_names(&tagged_note("@1abc @_x no tags")).is_empty());
+        }
+
+        /// What a note holds between being pinned to an element and being written.
+        #[test]
+        fn a_tag_with_nothing_after_it_is_not_a_mention_yet() {
+            let mut board = Board::default();
+            board.cards.push(tagged_note("@agent "));
+            board.cards.push(tagged_note("@Opus @agent\n"));
+            assert!(extract_mentions(&board, None, true).is_empty());
+            assert!(claim_open_mentions(&mut board, "opus").is_empty());
+            assert_eq!(board.cards[0].picked, None, "nothing was picked up");
+
+            board.cards[0].text = Some("@agent make this two lines".into());
+            let found = claim_open_mentions(&mut board, "opus");
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].text, "@agent make this two lines");
+
+            // A title counts as saying something.
+            board.cards[1].title = Some("Tighten the cover".into());
+            assert_eq!(extract_mentions(&board, Some("opus"), false).len(), 3);
+            assert!(only_tags("") && only_tags(" @a @b ") && !only_tags("@a fix"));
         }
 
         #[test]

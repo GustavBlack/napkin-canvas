@@ -29,6 +29,7 @@ const STYLE_SUMMARY: &[&str] = &[
     "font-weight",
     "font-style",
     "line-height",
+    "letter-spacing",
     "text-align",
     "color",
     "background-color",

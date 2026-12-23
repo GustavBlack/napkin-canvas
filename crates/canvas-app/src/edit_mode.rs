@@ -29,7 +29,7 @@ use canvas_render::{
     ArtboardCache, InlineTextAlign, RenderError, inline_editor_metrics, reset_caret_blink,
 };
 use canvas_watch::SelfWriteGuard;
-use skia_safe::{Font, Image, Picture};
+use skia_safe::{Image, Picture};
 
 use crate::AppError;
 
@@ -773,6 +773,14 @@ impl ArtboardManager {
         let editor = source.and_then(|source| {
             InlineTextEditor::from_element(card_id, &path, source, element.rect)
         });
+        // The element as it is in the document now (a reload gives its nodes new ids).
+        let node_id = find_element_by_selector(doc, &element.selector)
+            .map_or(element.node_id, |found| found.node_id);
+        let face = doc.text_face(node_id);
+        let editor = editor.map(|mut editor| {
+            editor.face = face;
+            editor
+        });
         let base = doc.html.clone();
         if reloaded {
             self.update_meta_from_doc(card_id, Some(&path));
@@ -856,22 +864,23 @@ impl ArtboardManager {
         artboard_pt: Point,
         styles: Option<&BTreeMap<String, String>>,
     ) -> usize {
-        let metrics = inline_editor_metrics(styles, editor.rect.h as f32, 1.0);
+        let metrics =
+            inline_editor_metrics(styles, editor.face.as_ref(), editor.rect.h as f32, 1.0);
         let font = &metrics.font;
         let size = font.size();
         let text = &editor.buffer;
         let box_w = (editor.rect.w as f32).max(size);
-        let lines = wrap_text_lines(text, font, box_w);
+        let lines = metrics.wrap(text, box_w);
         let line_h = metrics.line_height;
         let row = (((artboard_pt.y - editor.rect.y) as f32 / line_h)
             .floor()
             .max(0.0) as usize)
             .min(lines.len().saturating_sub(1));
         let (start, end) = lines.get(row).copied().unwrap_or((0, text.len()));
-        let line_w = measure(font, &text[start..end]);
+        let line_w = metrics.width(&text[start..end]);
         let max_line_w = lines
             .iter()
-            .map(|&(s, e)| measure(font, &text[s..e]))
+            .map(|&(s, e)| metrics.width(&text[s..e]))
             .fold(0.0_f32, f32::max);
         let eff_w = box_w.max(max_line_w);
         let left_offset = match metrics.align {
@@ -884,7 +893,7 @@ impl ArtboardManager {
         let mut best_distance = x.abs();
         for (offset, ch) in text[start..end].char_indices() {
             let stop = start + offset + ch.len_utf8();
-            let distance = (measure(font, &text[start..stop]) - x).abs();
+            let distance = (metrics.width(&text[start..stop]) - x).abs();
             if distance < best_distance {
                 best = stop;
                 best_distance = distance;
@@ -1372,62 +1381,6 @@ pub fn parse_css_px(value: &str) -> Option<f32> {
     };
     let px = number.trim().parse::<f32>().ok()? * unit;
     (px.is_finite() && px > 0.0).then_some(px)
-}
-
-fn measure(font: &Font, s: &str) -> f32 {
-    if s.is_empty() {
-        0.0
-    } else {
-        font.measure_str(s, None).0
-    }
-}
-
-/// Greedy word wrap matching the inline-editor overlay: byte ranges of each line of `text`
-/// within `max_w` (hard breaks on `\n`, character breaks for words wider than a line).
-pub fn wrap_text_lines(text: &str, font: &Font, max_w: f32) -> Vec<(usize, usize)> {
-    let mut lines = Vec::new();
-    let mut para_start = 0;
-    let mut buf = [0u8; 4];
-    for para in text.split('\n') {
-        let para_end = para_start + para.len();
-        let mut line_start = para_start;
-        let mut break_at: Option<usize> = None;
-        let mut line_w = 0.0_f32;
-        let mut word_w = 0.0_f32;
-        for (offset, ch) in para.char_indices() {
-            let at = para_start + offset;
-            let next = at + ch.len_utf8();
-            let cw = measure(font, ch.encode_utf8(&mut buf));
-            if ch.is_whitespace() {
-                line_w += cw;
-                word_w = 0.0;
-                break_at = Some(next);
-                continue;
-            }
-            if line_w + cw > max_w {
-                match break_at {
-                    Some(b) if b > line_start => {
-                        lines.push((line_start, b));
-                        line_start = b;
-                        line_w = word_w;
-                    }
-                    _ if at > line_start => {
-                        lines.push((line_start, at));
-                        line_start = at;
-                        line_w = 0.0;
-                        word_w = 0.0;
-                    }
-                    _ => {}
-                }
-                break_at = None;
-            }
-            line_w += cw;
-            word_w += cw;
-        }
-        lines.push((line_start, para_end));
-        para_start = para_end + 1;
-    }
-    lines
 }
 
 #[cfg(test)]

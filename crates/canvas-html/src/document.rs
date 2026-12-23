@@ -355,6 +355,32 @@ impl ArtboardDoc {
         Ok(())
     }
 
+    /// The font file the text of element `node_id` (an [`ElementHit::node_id`]) is set in:
+    /// the face of the first run of glyphs in its own lines, or in those of the nearest
+    /// ancestor that lays its text out. An `@font-face` file of the workspace is not a font
+    /// the system can be asked for by name; this is the only way to draw with it.
+    ///
+    /// [`ElementHit::node_id`]: canvas_model::ElementHit
+    pub fn text_face(&self, node_id: usize) -> Option<peniko::FontData> {
+        use parley::layout::PositionedLayoutItem;
+        let doc = self.base_doc();
+        let mut node = doc.get_node(blitz_dom::NodeId::from_u64(node_id as u64))?;
+        loop {
+            let lines = node
+                .element_data()
+                .and_then(|element| element.inline_layout_data.as_ref());
+            if let Some(lines) = lines {
+                return lines.layout.lines().flat_map(|line| line.items()).find_map(
+                    |item| match item {
+                        PositionedLayoutItem::GlyphRun(glyphs) => Some(glyphs.run().font().clone()),
+                        _ => None,
+                    },
+                );
+            }
+            node = doc.get_node(node.parent?)?;
+        }
+    }
+
     pub fn base_doc(&self) -> &BaseDocument {
         &self.doc
     }

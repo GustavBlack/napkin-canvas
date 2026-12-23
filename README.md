@@ -231,7 +231,7 @@ Double-click an artboard, or select it and press `Enter`, to work inside it like
 | `Cmd+B` / `Cmd+I` | Toggle bold or italic on the selected element |
 | `Cmd+Shift+H` · `Delete` | Hide · remove the selected element |
 | `Cmd+Shift+C` | Copy the element's reference as `file:line`, ready to paste into an agent chat |
-| `M` | Drop an `@agent` note pinned to the selected element. The first agent to pick it up holds it |
+| `M` | Drop an `@agent` note pinned to the selected element, open for typing. Agents get it when you click away, and the first to pick it up holds it |
 | `Esc` | Step out one level: text edit, then element, then Edit mode |
 
 Every edit is a surgical byte-range patch on the `.html` file: the text run, the `style` attribute or the element itself. Untouched markup, attribute order, entities and indentation stay byte-identical. Undo restores the exact original bytes.
@@ -261,7 +261,7 @@ The canvas watches the workspace. When an agent writes `03-agents.html` or `toke
 | `agent_cursor` | Show where you are working and what you are doing (`inspecting`, `editing`, `rendering`, …). |
 | `agent_broadcast` | One-line status to every agent and the person's activity feed: "1A hero done, taking 1B". |
 | `events_wait` | Long-poll the live stream (`artboard_reloaded`, `selection`, `presence`, `broadcast`, `board`). Pass `since` from the previous `next`. |
-| `mentions` · `mention_wait` | Notes that tag `@agent` (any agent; the first to pick it up holds it, never two) or `@YourName`. `mention_wait` returns as soon as you are tagged. |
+| `mentions` · `mention_wait` | Notes that tag `@agent` (any agent; the first to pick it up holds it, never two) or `@YourName`. `mention_wait` returns as soon as you are tagged. A tag with nothing written beside it is not handed out: that is a note the person has pinned and is still typing. |
 | `mention_reply` · `mention_done` | Answer a tag with a reply note, or mark it done when the change itself is the answer. |
 
 ### A typical session
@@ -358,6 +358,7 @@ napkin api artboard.inspect '{"cardId": "1A", "selector": ".hero-title"}' --agen
 napkin api agent.claim '{"targetId": "1B", "note": "copy pass"}' --agent Codex
 napkin api events.wait '{"seconds": 30}'
 echo '{"text": "1A done"}' | napkin api agent.broadcast - --agent Claude
+napkin api agent.cursor --fields        # what an operation's JSON body takes
 
 # Without the CLI:
 curl -s -X POST 'http://127.0.0.1:4318/api/board.get?project=default' \

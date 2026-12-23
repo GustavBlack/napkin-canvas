@@ -95,7 +95,9 @@ fn collect_system_fonts(query_lower: Option<&str>) -> Vec<FontFamilyInfo> {
                 continue;
             };
             let name = family.name().trim();
-            if name.is_empty() {
+            // A leading dot marks a face the system keeps for itself (`.SF NS`, `.Al Bayan
+            // PUA`): CSS cannot ask for it by that name.
+            if name.is_empty() || name.starts_with('.') {
                 continue;
             }
             if let Some(q) = query_lower

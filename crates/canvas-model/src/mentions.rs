@@ -3,6 +3,10 @@
 //! A person tags an agent by writing `@Name` in a note or idea; `@agent` goes to whichever
 //! agent works on the board, and the first agent to pick it up keeps it, so two agents never
 //! answer it twice.
+//!
+//! A tag with nothing beside it asks for nothing, so it is not a mention yet: that is what a
+//! note holds between being pinned to an element and being written, and an agent waiting for
+//! work must not be handed it.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -45,6 +49,11 @@ pub fn tag_names(card: &Card) -> Vec<String> {
         .collect()
 }
 
+/// Whether `said` holds nothing but tags (or nothing at all).
+pub fn only_tags(said: &str) -> bool {
+    TAG_PATTERN.replace_all(said, "").trim().is_empty()
+}
+
 /// Whether the tag `name` on this card has been answered.
 pub fn is_answered(card: &Card, name: &str) -> bool {
     card.answered.iter().any(|done| same(done, name))
@@ -70,7 +79,11 @@ pub fn extract_mentions(board: &Board, agent: Option<&str>, include_done: bool) 
     let mut out = Vec::new();
     for card in board.cards.iter().filter(|card| card.kind.is_tagged()) {
         let names = tag_names(card);
-        if names.is_empty() {
+        let says_something = [&card.title, &card.text]
+            .into_iter()
+            .flatten()
+            .any(|said| !only_tags(said));
+        if names.is_empty() || !says_something {
             continue;
         }
         // What the note is about: what it is wired to, what shares its sheet, and the

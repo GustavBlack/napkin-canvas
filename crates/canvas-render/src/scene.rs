@@ -1896,6 +1896,17 @@ pub(crate) fn ellipsize(font: &Font, s: &str, max_w: f32) -> String {
 /// character breaks for words wider than a line). Lines exclude the `\n` separators and
 /// otherwise cover the text without gaps; trailing spaces stay on the line they end.
 pub(crate) fn wrap_plain(text: &str, font: &Font, max_w: f32) -> Vec<(usize, usize)> {
+    wrap_tracked(text, font, max_w, 0.0)
+}
+
+/// [`wrap_plain`] for text set with `tracking` px added after every character (CSS
+/// `letter-spacing`).
+pub(crate) fn wrap_tracked(
+    text: &str,
+    font: &Font,
+    max_w: f32,
+    tracking: f32,
+) -> Vec<(usize, usize)> {
     let mut lines = Vec::new();
     let mut para_start = 0;
     let mut buf = [0u8; 4];
@@ -1910,7 +1921,7 @@ pub(crate) fn wrap_plain(text: &str, font: &Font, max_w: f32) -> Vec<(usize, usi
         for (off, ch) in para.char_indices() {
             let at = para_start + off;
             let next = at + ch.len_utf8();
-            let cw = text_width(font, ch.encode_utf8(&mut buf));
+            let cw = text_width(font, ch.encode_utf8(&mut buf)) + tracking;
             if ch.is_whitespace() {
                 line_w += cw;
                 word_w = 0.0;

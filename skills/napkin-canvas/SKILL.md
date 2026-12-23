@@ -113,7 +113,10 @@ napkin inspect FILE [--selector CSS] [--x N --y N]       # Layout, spans, overfl
 napkin patch FILE --selector CSS --text "…" [--dry-run]  # Surgical 1-line edit
 napkin mcp [--url http://127.0.0.1:4318] [--agent Name]  # Stdio MCP bridge
 napkin api OP [JSON] [--agent Name]                      # Call any board/artboard op over HTTP
+napkin api OP --fields                                   # What OP's JSON body takes (no server needed)
 ```
+
+`napkin api` ops are the MCP tools with a dot in the name (`agent_cursor` → `agent.cursor`) and take the same fields, in camelCase: `napkin api agent.claim '{"targetId": "1A", "note": "copy pass"}' --agent Claude`.
 
 `shot`, `pdf`, `inspect`, and `patch` operate directly on files without a running server. The same operations are also exposed as plain JSON over HTTP (`POST http://127.0.0.1:4318/api/{op}`), making it easy to drive from Python, Node, or shell scripts.
 
@@ -125,7 +128,8 @@ Artboards render through Blitz (`stylo` CSS, `taffy` layout, `parley` text, `usv
 
 - **No JavaScript runs.** Render static HTML/CSS/SVG. If you need data-driven charts, diagrams, or procedural graphics, generate the SVG/HTML/PNG with Python, Node, or another tool and include it locally.
 - **`http(s)://` URLs are blocked during render.** Keep CSS, images, and fonts local (download assets to disk, inline SVGs, or use `font_install`). Blocked URLs appear in `artboard_inspect` → `netFailures`.
-- **Works natively (Skia-backed, parity with Chromium):** Flexbox, CSS Grid, CSS custom properties, `linear-gradient` / `radial-gradient` / `conic-gradient`, `border-radius`, `box-shadow` (including `inset`), `backdrop-filter` (`blur`, `saturate`, `brightness`), `background-clip: text`, `mix-blend-mode` (`screen`, `multiply`, `overlay`, `difference`, …), CSS `filter` (`blur`, `drop-shadow`, `hue-rotate`, `contrast`, `saturate`), `clip-path`, `mask-image`, `text-shadow`, 2D `transform`, `@font-face`, inline and linked SVG (`usvg`, including `<filter>` `feGaussianBlur` and `feTurbulence` noise), and local raster images (PNG/JPEG/WebP).
+- **Works natively (Skia-backed):** Flexbox, CSS Grid, CSS custom properties, `linear-gradient` / `radial-gradient` / `conic-gradient`, `border-radius`, `box-shadow` (including `inset`), `backdrop-filter` (`blur`, `saturate`, `brightness`), `background-clip: text`, `mix-blend-mode` (`screen`, `multiply`, `overlay`, `difference`, …), CSS `filter` (`blur`, `drop-shadow`, `hue-rotate`, `contrast`, `saturate`), `clip-path`, `mask-image`, `text-shadow`, 2D `transform`, `@font-face`, inline and linked SVG (`usvg`, including `<filter>` `feGaussianBlur` and `feTurbulence` noise), and local raster images (PNG/JPEG/WebP).
+- **Does not work yet:** CSS rules that style SVG content (set `fill`, `stroke` and the like as attributes on the SVG elements), 3D transforms, `position: sticky`, subgrid and CSS counters. This is not a browser: if a design has to match Chrome pixel for pixel, check it in Chrome.
 - **PDF note & WebGL:** In vector PDF export, text and vector shapes stay selectable vectors while `filter`, `mix-blend-mode`, `box-shadow`, and `feTurbulence` rasterize selectively (note: Skia's PDF backend drops the blur behind `backdrop-filter`, though PNG shots and the live canvas render it faithfully). For the smallest pure-vector PDFs, prefer plain gradients/paths (e.g. `recipes/backgrounds.svg`). There is no WebGL runtime — for static aurora/mesh/grain backdrops use CSS `radial-gradient` + `filter: blur()` + `conic-gradient` + SVG `feTurbulence` (or pre-rendered PNGs).
 
 ---

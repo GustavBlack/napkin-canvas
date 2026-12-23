@@ -561,6 +561,61 @@ mod tests {
         expect_quiet(&mut rx, "nothing else pending").await;
     }
 
+    /// The OS may drop notifications (FSEvents does under load). A file saved into the folder
+    /// must reach the board anyway.
+    #[test]
+    fn sweep_finds_what_no_notification_reported() {
+        let dir = TempDir::new("sweep");
+        let root = dir.path();
+        let mut unwatched = crate::watcher::Unwatched::scan(root);
+        assert!(unwatched.sweep().is_empty(), "an empty folder");
+
+        let tokens = root.join("tokens.css");
+        write(&tokens, "body { color: red }");
+        assert!(unwatched.sweep().is_empty(), "a stylesheet nothing uses");
+
+        let first = root.join("01-first.html");
+        write(&first, &slide("First", "one"));
+        match unwatched.sweep().as_slice() {
+            [WatchEvent::ArtboardAdded { artboard }] => {
+                assert_eq!(artboard.path, first);
+                assert_eq!(artboard.order, 1);
+            }
+            other => panic!("expected the new artboard, got {other:?}"),
+        }
+        assert!(unwatched.sweep().is_empty(), "reported once");
+
+        let edited = slide("First", "one, edited");
+        write(&first, &edited);
+        assert_eq!(
+            unwatched.sweep(),
+            [WatchEvent::ArtboardChanged {
+                path: first.clone(),
+                revision: sha256_hex(edited.as_bytes()),
+            }]
+        );
+
+        write(&tokens, "body { color: blue }");
+        assert_eq!(
+            unwatched.sweep(),
+            [WatchEvent::AssetChanged {
+                path: tokens.clone(),
+                affected_artboards: vec![first.clone()],
+            }]
+        );
+
+        // Saved again with the same bytes: read once more, nothing to tell.
+        write(&first, &edited);
+        assert!(unwatched.sweep().is_empty());
+
+        fs::remove_file(&first).unwrap();
+        assert_eq!(
+            unwatched.sweep(),
+            [WatchEvent::ArtboardRemoved { path: first }]
+        );
+        assert!(unwatched.sweep().is_empty());
+    }
+
     #[test]
     fn watcher_start_rejects_missing_root() {
         let tmp = TempDir::new("missing");

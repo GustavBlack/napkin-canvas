@@ -376,9 +376,22 @@ fn parse_css_weight(weight: Option<&str>) -> i32 {
 /// and `font-style` (cached per thread so inline-editor rendering never re-queries `FontMgr`).
 /// Prefers faces covering both Latin and Cyrillic, falling back to the system UI/serif/mono face.
 pub fn make_css_font(family: Option<&str>, weight: Option<&str>, italic: bool, size: f32) -> Font {
+    make_element_font(family, weight, italic, size, None)
+}
+
+/// [`make_css_font`] for an element whose text is set in the font file `face`. The system is
+/// asked first, so its own fonts keep their optical sizes; `face` is used when the first family
+/// named is not a system font, which is every `@font-face` file in a workspace.
+pub fn make_element_font(
+    family: Option<&str>,
+    weight: Option<&str>,
+    italic: bool,
+    size: f32,
+    face: Option<&peniko::FontData>,
+) -> Font {
     let w = parse_css_weight(weight);
     let key = (family.unwrap_or("").trim().to_string(), w, italic);
-    let typeface = CSS_TYPEFACE_CACHE.with(|cache| {
+    let (typeface, first_choice) = CSS_TYPEFACE_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if let Some(hit) = cache.get(&key) {
             return hit.clone();
@@ -394,12 +407,16 @@ pub fn make_css_font(family: Option<&str>, weight: Option<&str>, italic: bool, s
             },
         );
         let mut resolved = None;
+        // Whether the first family named is the one that resolved.
+        let mut first_choice = family.is_none_or(|list| list.trim().is_empty());
+        let mut tried = 0;
         if let Some(list) = family {
             for entry in list.split(',') {
                 let name = entry.trim().trim_matches(|c| c == '"' || c == '\'').trim();
                 if name.is_empty() {
                     continue;
                 }
+                tried += 1;
                 let lower = name.to_ascii_lowercase();
                 let candidates: &[&str] = match lower.as_str() {
                     "-apple-system" | "blinkmacsystemfont" | "system-ui" | "ui-sans-serif"
@@ -417,6 +434,7 @@ pub fn make_css_font(family: Option<&str>, weight: Option<&str>, italic: bool, s
                     resolved = Some(tf);
                 }
                 if resolved.is_some() {
+                    first_choice = tried == 1;
                     break;
                 }
             }
@@ -427,10 +445,54 @@ pub fn make_css_font(family: Option<&str>, weight: Option<&str>, italic: bool, s
         if cache.len() >= 128 {
             cache.clear();
         }
-        cache.insert(key, tf.clone());
-        tf
+        cache.insert(key, (tf.clone(), first_choice));
+        (tf, first_choice)
     });
-    chrome_font(typeface, size)
+    let own = face
+        .filter(|_| !first_choice)
+        .and_then(|face| face_typeface(face, w));
+    chrome_font(own.or(typeface), size)
+}
+
+/// The Skia typeface of a font file, at CSS weight `weight` when the file is a variable font.
+fn face_typeface(face: &peniko::FontData, weight: i32) -> Option<Typeface> {
+    let key = (face.data.id(), face.index, weight);
+    FACE_TYPEFACE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(hit) = cache.get(&key) {
+            return hit.clone();
+        }
+        let loaded = FontMgr::new()
+            .new_from_data(skia_safe::Data::new_copy(face.data.data()), face.index)
+            .map(|typeface| at_weight(typeface, weight));
+        if cache.len() >= 32 {
+            cache.clear();
+        }
+        cache.insert(key, loaded.clone());
+        loaded
+    })
+}
+
+fn at_weight(typeface: Typeface, weight: i32) -> Typeface {
+    use skia_safe::font_arguments::{VariationPosition, variation_position::Coordinate};
+    let wght = skia_safe::FourByteTag::from_chars('w', 'g', 'h', 't');
+    let Some(axis) = typeface
+        .variation_design_parameters()
+        .and_then(|axes| axes.into_iter().find(|axis| axis.tag == wght))
+    else {
+        return typeface;
+    };
+    let coordinates = [Coordinate {
+        axis: wght,
+        value: (weight as f32).clamp(axis.min, axis.max),
+    }];
+    let arguments =
+        skia_safe::FontArguments::new().set_variation_design_position(VariationPosition {
+            coordinates: &coordinates,
+        });
+    typeface
+        .clone_with_arguments(&arguments)
+        .unwrap_or(typeface)
 }
 
 fn resolve_typeface_exact(mgr: &FontMgr, families: &[&str], style: FontStyle) -> Option<Typeface> {
@@ -446,7 +508,12 @@ fn resolve_typeface_exact(mgr: &FontMgr, families: &[&str], style: FontStyle) ->
 }
 
 thread_local! {
-    static CSS_TYPEFACE_CACHE: RefCell<HashMap<(String, i32, bool), Option<Typeface>>> =
+    /// Family list, weight, italic -> the typeface, and whether the first family gave it.
+    #[allow(clippy::type_complexity)]
+    static CSS_TYPEFACE_CACHE: RefCell<HashMap<(String, i32, bool), (Option<Typeface>, bool)>> =
+        RefCell::new(HashMap::new());
+    /// Font file (blob id, face index), weight -> its typeface.
+    static FACE_TYPEFACE_CACHE: RefCell<HashMap<(u64, u32, i32), Option<Typeface>>> =
         RefCell::new(HashMap::new());
 }
 

@@ -3075,6 +3075,10 @@ async fn agent_cursor(ctx: &Ctx, input: CursorInput) -> Result<Value, ServerErro
             me.cursor = cursor;
         }
         if focus.is_some() {
+            // A note said about one card does not follow the agent onto the next.
+            if me.card_id.is_some() && me.card_id != focus && input.note.is_none() {
+                me.note = None;
+            }
             me.card_id = focus;
             me.element_selector = input.selector;
         }
@@ -3130,7 +3134,16 @@ async fn agent_claim(ctx: &Ctx, input: ClaimInput) -> Result<Value, ServerError>
                 ctx.focus(card, None);
             }
             let (_, claims) = ctx.hub.agents_and_claims();
-            Ok(json!({ "claim": claim, "claims": claims }))
+            let mut out = json!({ "claim": claim, "claims": claims });
+            // A name that is no card or area is claimed as written (a shared file such as
+            // `tokens.css`). Said out loud, so a mistyped code is not taken for a card.
+            if board.card(&target).is_none() {
+                out["warning"] = json!(format!(
+                    "No card or area is called {target}, so the name itself is claimed. \
+                     To claim a card, use a code or id from board.get."
+                ));
+            }
+            Ok(out)
         }
         Err(ModelError::ClaimHeld { .. }) => {
             let now = now_ms();

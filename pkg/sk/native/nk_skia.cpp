@@ -982,9 +982,12 @@ struct NkGlyph {
     float dx, dy, ax, ay;  // offset and advance, y down, in px at `size`
 };
 // Shapes text[start, end) of one face, script and direction; `text` around it is context.
+// `way` is 0 left to right, 1 right to left, 2 upright letters downwards: `ax` is then how far down each
+// goes, and `dx, dy` where its horizontal origin is, from the middle of the line at its top. A face
+// that says nothing about vertical text has letters `tall` px high with their baseline `up` px down.
 // Features: tag, value pairs. Returns the glyph count; read them with nk_take_bytes.
 NK int64_t nk_shape(Face* f, float size, const char* text, size_t n, uint32_t start, uint32_t end, uint32_t script,
-                    const char* lang, size_t nl, int32_t rtl, const uint32_t* feat, size_t nf) {
+                    const char* lang, size_t nl, int32_t way, const uint32_t* feat, size_t nf, float up, float tall) {
     hb_font_t* font = hb_of(f);
     if (size > 0) {
         hb_font_t* sized = hb_font_create_sub_font(font);
@@ -994,7 +997,7 @@ NK int64_t nk_shape(Face* f, float size, const char* text, size_t n, uint32_t st
     hb_buffer_t* b = hb_buffer_create();
     hb_buffer_set_cluster_level(b, HB_BUFFER_CLUSTER_LEVEL_MONOTONE_CHARACTERS);
     hb_buffer_add_utf8(b, text, static_cast<int>(n), start, static_cast<int>(end - start));
-    hb_buffer_set_direction(b, rtl ? HB_DIRECTION_RTL : HB_DIRECTION_LTR);
+    hb_buffer_set_direction(b, way == 2 ? HB_DIRECTION_TTB : way ? HB_DIRECTION_RTL : HB_DIRECTION_LTR);
     hb_buffer_set_script(b, script ? hb_script_from_iso15924_tag(script) : HB_SCRIPT_COMMON);
     if (nl) hb_buffer_set_language(b, hb_language_from_string(lang, static_cast<int>(nl)));
     std::vector<hb_feature_t> fs;
@@ -1009,6 +1012,17 @@ NK int64_t nk_shape(Face* f, float size, const char* text, size_t n, uint32_t st
     for (unsigned i = 0; i < count; i++)
         out[i] = {info[i].codepoint, info[i].cluster, pos[i].x_offset * k, -pos[i].y_offset * k,
                   pos[i].x_advance * k, -pos[i].y_advance * k};
+    if (way == 2) {
+        bool own = f->tf->getTableSize(SkSetFourByteTag('v', 'm', 't', 'x')) > 0;
+        for (auto& g : out) {
+            if (!own && g.ay != 0) {
+                g.ay = tall;
+                g.dy = up;
+            }
+            g.ax = g.ay;
+            g.ay = 0;
+        }
+    }
     hb_buffer_destroy(b);
     if (size > 0) hb_font_destroy(font);
     give(out.data(), out.size() * sizeof(NkGlyph));

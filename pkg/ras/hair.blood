@@ -1,0 +1,389 @@
+/// Lines one pixel wide, antialiased and not: SkScan_Hairline and SkScan_Antihair. `clip` is the box
+/// of the clip, nothing when all of it is known to be inside; a clip of many rectangles waits in the blitter.
+namespace ras
+
+const PIN_RECT: Rect = Rect { l: -32767.0, t: -32767.0, r: 32767.0, b: 32767.0 }
+
+@inline(always)
+priv fn dot6(x: f32) -> i32 { (x * 64.0).to_i32() }
+
+// Without antialiasing
+
+priv fn hair_line(mut b: Blitter, mut d: Bitmap, p: Point, q: Point, clip: Option<IRect>) {
+    let .Some(s) = cut_line(p, q, PIN_RECT) else { return }
+    let box = clip ?? NO_IRECT
+    if clip is .Some(c) {
+        let .Some(k) = cut_line(s.0, s.1, c.to_rect()) else { return }
+        s = k
+    }
+    let x0 = dot6(s.0.x)
+    let y0 = dot6(s.0.y)
+    let x1 = dot6(s.1.x)
+    let y1 = dot6(s.1.y)
+    b.clip = K_NONE
+    if clip is .Some(c) {
+        let r = IRect { l: imin(x0, x1), t: imin(y0, y1), r: imax(x0, x1) + 64, b: imax(y0, y1) + 64 }
+        let e = IRect { l: c.l * 64, t: c.t * 64, r: c.r * 64, b: c.b * 64 }
+        if !r.meets(e) { return }
+        if b.rgn.len() > 0 || !e.contains(r) { cut_to(mut b, c) }
+    }
+    let dx = x1 - x0
+    let dy = y1 - y0
+    if iabs(dx) > iabs(dy) {
+        if x0 > x1 {
+            std.mem.swap(mut x0, mut x1)
+            std.mem.swap(mut y0, mut y1)
+        }
+        let a = (x0 + 32) >> 6
+        let e = (x1 + 32) >> 6
+        if a != e {
+            let slope = dot6_div(dy, dx)
+            let y = (y0 << 10) + hair_step(slope, x0)
+            for x in a..e {
+                blit_h(mut b, mut d, x, y >> 16, 1)
+                y += slope
+            }
+        }
+    } else {
+        if y0 > y1 {
+            std.mem.swap(mut x0, mut x1)
+            std.mem.swap(mut y0, mut y1)
+        }
+        let a = (y0 + 32) >> 6
+        let e = (y1 + 32) >> 6
+        if a != e {
+            let slope = dot6_div(dx, dy)
+            let x = (x0 << 10) + hair_step(slope, y0)
+            for y in a..e {
+                blit_h(mut b, mut d, x >> 16, y, 1)
+                x += slope
+            }
+        }
+    }
+    b.clip = K_NONE
+}
+@overflow(wrap)
+priv fn hair_step(slope: i32, from: i32) -> i32 { slope * ((32 - from) & 63) >> 6 }
+
+// Antialiased
+
+const H_LEVEL: u8 = 0
+const H_LEVELISH: u8 = 1
+const H_UPRIGHT: u8 = 2
+const H_UPRIGHTISH: u8 = 3
+@inline(always)
+priv fn fix_byte(f: i32) -> u32 { ((f >> 8) & 255).to_u32() }
+
+/// From `from` to `to` along the main axis with `at` on the other one, all in coverage `k` of 64.
+@overflow(wrap)
+priv fn hair_span(mut b: Blitter, mut d: Bitmap, kind: u8, from: i32, to: i32, at0: i32, slope: i32, k: u32) -> i32 {
+    let at = at0 + 32768
+    if kind == H_LEVEL || kind == H_UPRIGHT {
+        let c = at >> 16
+        let a = fix_byte(at)
+        let low = a * k >> 6
+        let high = (255 - a) * k >> 6
+        if kind == H_LEVEL {
+            if low != 0 { blit_cover(mut b, mut d, from, c, to - from, low) }
+            if high != 0 { blit_cover(mut b, mut d, from, c - 1, to - from, high) }
+        } else {
+            if low != 0 { blit_v(mut b, mut d, c, from, to - from, low) }
+            if high != 0 { blit_v(mut b, mut d, c - 1, from, to - from, high) }
+        }
+        return at0
+    }
+    for i in from..to {
+        let c = at >> 16
+        let a = fix_byte(at)
+        if kind == H_LEVELISH { blit_two_down(mut b, mut d, i, c - 1, (255 - a) * k >> 6, a * k >> 6) } else {
+            blit_two(mut b, mut d, c - 1, i, (255 - a) * k >> 6, a * k >> 6)
+        }
+        at += slope
+    }
+    at - 32768
+}
+@overflow(wrap)
+priv fn soft_line(mut b: Blitter, mut d: Bitmap, ax: i32, ay: i32, bx: i32, by: i32, clip: Option<IRect>) {
+    if iabs(bx - ax) > 32704 || iabs(by - ay) > 32704 {
+        let hx = (ax >> 1) + (bx >> 1)
+        let hy = (ay >> 1) + (by >> 1)
+        soft_line(mut b, mut d, ax, ay, hx, hy, clip)
+        return soft_line(mut b, mut d, hx, hy, bx, by, clip)
+    }
+    let flat = iabs(bx - ax) > iabs(by - ay)
+    // `m` runs along the line, `n` across it
+    let m0 = if flat { ax } else { ay }
+    let n0 = if flat { ay } else { ax }
+    let m1 = if flat { bx } else { by }
+    let n1 = if flat { by } else { bx }
+    if m0 > m1 {
+        std.mem.swap(mut m0, mut m1)
+        std.mem.swap(mut n0, mut n1)
+    }
+    if m0 == m1 { return }
+    let from = m0 >> 6
+    let to = (m1 + 63) >> 6
+    let at = n0 << 10
+    let slope: i32 = 0
+    let kind = if flat { H_LEVEL } else { H_UPRIGHT }
+    if n0 != n1 {
+        slope = ((n1 - n0) << 16) / (m1 - m0)
+        at += (slope * (32 - (m0 & 63)) + 32) >> 6
+        kind = if flat { H_LEVELISH } else { H_UPRIGHTISH }
+    }
+    let k0 = 64 - (m0 & 63)
+    let k1 = m1 & 63
+    if to - from == 1 {
+        k0 = m1 - m0
+        k1 = 0
+    }
+    b.clip = K_NONE
+    if clip is .Some(c) {
+        let l = if flat { c.l } else { c.t }
+        let r = if flat { c.r } else { c.b }
+        if from >= r || to <= l { return }
+        if from < l {
+            at += slope * (l - from)
+            from = l
+            k0 = 64
+            if to - from == 1 {
+                k0 = ((m1 - 1) & 63) + 1
+                k1 = 0
+            }
+        }
+        if to > r {
+            to = r
+            k1 = 0
+        }
+        if from == to { return }
+        let end = at + (to - from - 1) * slope
+        let lo = if slope >= 0 { at } else { end }
+        let hi = if slope >= 0 { end } else { at }
+        let low = ((lo - 32768) >> 16) - 1
+        let high = ((hi + 32768 + 65535) >> 16) + 1
+        let t = if flat { c.t } else { c.l }
+        let e = if flat { c.b } else { c.r }
+        if low >= e || high <= t { return }
+        if !(t <= low && e >= high) {
+            b.clip = K_RECT
+            b.box = c
+        }
+    }
+    at = hair_span(mut b, mut d, kind, from, from + 1, at, slope, k0.to_u32())
+    from += 1
+    let full = to - from - (if k1 > 0 { 1 } else { 0 })
+    if full > 0 { at = hair_span(mut b, mut d, kind, from, from + full, at, slope, 64) }
+    if k1 > 0 { at = hair_span(mut b, mut d, kind, to - 1, to, at, slope, k1.to_u32()) }
+    b.clip = K_NONE
+}
+priv fn soft_hair(mut b: Blitter, mut d: Bitmap, p: Point, q: Point, clip: Option<IRect>) {
+    let .Some(s) = cut_line(p, q, PIN_RECT) else { return }
+    if clip is .Some(c) {
+        let .Some(k) = cut_line(s.0, s.1, c.to_rect().outset(1.0, 1.0)) else { return }
+        s = k
+    }
+    let x0 = dot6(s.0.x)
+    let y0 = dot6(s.0.y)
+    let x1 = dot6(s.1.x)
+    let y1 = dot6(s.1.y)
+    let .Some(c) = clip else { return soft_line(mut b, mut d, x0, y0, x1, y1, .None) }
+    let r = IRect {
+        l: (imin(x0, x1) >> 6) - 1, t: (imin(y0, y1) >> 6) - 1,
+        r: ((imax(x0, x1) + 63) >> 6) + 1, b: ((imax(y0, y1) + 63) >> 6) + 1,
+    }
+    if !c.meets(r) { return }
+    let n = b.rgn.len()
+    if n == 0 { return soft_line(mut b, mut d, x0, y0, x1, y1, if c.contains(r) { .None } else { c.intersect(r) }) }
+    for i in 0..n { if b.rgn[i].intersect(r) is .Some(e) { soft_line(mut b, mut d, x0, y0, x1, y1, .Some(e)) } }
+}
+@inline
+priv fn any_hair(mut b: Blitter, mut d: Bitmap, p: Point, q: Point, clip: Option<IRect>, aa: bool) {
+    if aa { soft_hair(mut b, mut d, p, q, clip) } else { hair_line(mut b, mut d, p, q, clip) }
+}
+
+// Curves and paths
+
+/// Where the clip is, for deciding per curve: nothing when the whole path is inside.
+@derive(Copy)
+priv struct HairClip {
+    clip: Option<IRect>
+    /// Inside this no clipping is needed; only a clip of one rectangle has it.
+    inner: Option<Rect>
+    outer: Rect
+}
+/// What clip a curve with these points needs; `false` when it cannot be seen.
+priv fn hair_cull(k: HairClip, p: [Point]) -> (bool, Option<IRect>) {
+    if k.clip is .None || k.inner is .None { return (true, k.clip) }
+    let r = Rect { l: p[0].x, t: p[0].y, r: p[0].x, b: p[0].y }
+    for q in p { grow_to(mut r, q) }
+    if !(k.outer.l < r.r && r.l < k.outer.r && k.outer.t < r.b && r.t < k.outer.b) { return (false, .None) }
+    if k.inner is .Some(i) { if r.r <= i.r && r.l >= i.l && r.b <= i.b && r.t >= i.t { return (true, .None) } }
+    (true, k.clip)
+}
+priv fn hair_quad(mut b: Blitter, mut d: Bitmap, p: [Point; 3], k: HairClip, aa: bool) {
+    let dx = ceil_int(fabs((p[0].x + p[2].x) / 2.0 - p[1].x)).to_u32()
+    let dy = ceil_int(fabs((p[0].y + p[2].y) / 2.0 - p[1].y)).to_u32()
+    let far = if dx > dy { dx + (dy >> 1) } else { dy + (dx >> 1) }
+    let level = (33 - std.u32.leading_zeros(far)) >> 1
+    if level > 5 { level = 5 }
+    let (seen, clip) = hair_cull(k, p)
+    if !seen { return }
+    let n = 1u64 << level
+    let o: [Point; 33] = [ORIGIN; 33]
+    o[0] = p[0]
+    let c = p[0]
+    let e = psub(p[1], c)
+    e = padd(e, e)
+    let a = padd(psub(p[2], padd(p[1], p[1])), c)
+    let dt = 1.0 / n.to_f32()
+    let t: f32 = 0.0
+    for i in 1..n {
+        t += dt
+        o[i] = padd(pmul(padd(pmul(a, t), e), t), c)
+        if !pfinite(o[i]) { return }
+    }
+    o[n] = p[2]
+    for i in 0..n { any_hair(mut b, mut d, o[i], o[i + 1], clip, aa) }
+}
+priv fn hair_cubic(mut b: Blitter, mut d: Bitmap, p: [Point; 4], clip: Option<IRect>, aa: bool) {
+    let u: f32 = 1.0 / 3.0
+    let v: f32 = 2.0 / 3.0
+    let p13 = padd(pmul(p[3], u), pmul(p[0], v))
+    let p23 = padd(pmul(p[0], u), pmul(p[3], v))
+    let e = psub(p[1], p13)
+    let f = psub(p[2], p23)
+    let off = fmax(fmax(fabs(e.x), fabs(f.x)), fmax(fabs(e.y), fabs(f.y)))
+    let tol: f32 = 0.125
+    let level: u64 = 0
+    while level < 9 && !(off < tol) {
+        tol *= 4.0
+        level += 1
+    }
+    if level == 0 { return any_hair(mut b, mut d, p[0], p[3], clip, aa) }
+    let n = 1u64 << level
+    let a = psub(padd(p[3], pmul(psub(p[1], p[2]), 3.0)), p[0])
+    let g = pmul(padd(psub(p[2], padd(p[1], p[1])), p[0]), 3.0)
+    let c = pmul(psub(p[1], p[0]), 3.0)
+    let o: [Point; 513] = [ORIGIN; 513]
+    o[0] = p[0]
+    let dt = 1.0 / n.to_f32()
+    let t: f32 = 0.0
+    for i in 1..n {
+        t += dt
+        o[i] = padd(pmul(padd(pmul(padd(pmul(a, t), g), t), c), t), p[0])
+        if !pfinite(o[i]) { return }
+    }
+    o[n] = p[3]
+    for i in 0..n { any_hair(mut b, mut d, o[i], o[i + 1], clip, aa) }
+}
+priv fn hair_any_cubic(mut b: Blitter, mut d: Bitmap, p: [Point; 4], k: HairClip, aa: bool) {
+    let (seen, clip) = hair_cull(k, p)
+    if !seen { return }
+    let e = psub(p[3], p[0])
+    let nice = dot(psub(p[1], p[0]), e) >= 0.0 && dot(psub(p[2], p[0]), e) >= 0.0 && dot(psub(p[1], p[3]), psub(p[0], p[3])) >= 0.0 && dot(psub(p[2], p[3]), psub(p[0], p[3])) >= 0.0
+    if nice { return hair_cubic(mut b, mut d, p, clip, aa) }
+    let (r, n) = cubic_max_curvature(p)
+    let t: [f32; 3] = [0.0; 3]
+    let m: u64 = 0
+    for i in 0..n {
+        if 0.0 < r[i] && r[i] < 1.0 {
+            t[m] = r[i]
+            m += 1
+        }
+    }
+    let c = chop_cubic_at(p, t, m)
+    for i in 0..(m + 1) { hair_cubic(mut b, mut d, [c[3 * i], c[3 * i + 1], c[3 * i + 2], c[3 * i + 3]], clip, aa) }
+}
+/// Makes room for a cap at the ends that have one.
+priv fn hair_ends(mut p: [Point; 4], n: u64, out: f32, first: bool, last: bool) {
+    if first {
+        let t = ORIGIN
+        let c: u64 = 1
+        while c < n {
+            t = psub(p[0], p[c])
+            if !pzero(t) { break }
+            c += 1
+        }
+        if pzero(t) {
+            t = pt(1.0, 0.0)
+            c = 1
+        } else { t = with_len(t, 1.0).0 }
+        for i in 0..c { p[i] = padd(p[i], pmul(t, out)) }
+    }
+    if last {
+        let t = ORIGIN
+        let c: u64 = 1
+        while c < n {
+            t = psub(p[n - 1], p[n - 1 - c])
+            if !pzero(t) { break }
+            c += 1
+        }
+        if pzero(t) {
+            t = pt(-1.0, 0.0)
+            c = 1
+        } else { t = with_len(t, 1.0).0 }
+        for i in 0..c { p[n - 1 - i] = padd(p[n - 1 - i], pmul(t, out)) }
+    }
+}
+priv fn hair_path(mut b: Blitter, mut d: Bitmap, p: Path, cap: i32, area: IRect, aa: bool) {
+    if p.verbs.len() == 0 || !p_finite(p) { return }
+    let round = loose_bounds(p).round_out().outset(if cap == CAP_BUTT { 1 } else { 2 }, if cap == CAP_BUTT { 1 } else { 2 })
+    if !area.meets(round) { return }
+    let k = HairClip { clip: .None, inner: .None, outer: NO_RECT }
+    if b.rgn.len() > 0 || !area.contains(round) {
+        let r = area.to_rect()
+        k.clip = .Some(area)
+        k.outer = r.outset(1.0, 1.0)
+        let i = r.outset(-1.0, -1.0)
+        if i.l > i.r || i.t > i.b { i = NO_RECT }
+        if b.rgn.len() == 0 && !b.has_aa { k.inner = .Some(i) }
+    }
+    let out: f32 = if cap == CAP_SQUARE { 0.5 } else { PI32 / 8.0 }
+    let butt = cap == CAP_BUTT
+    let first = ORIGIN
+    let last = ORIGIN
+    let closed = false
+    let after_move = false
+    let at: u64 = 0
+    let w: u64 = 0
+    let n = p.verbs.len()
+    for i in 0..n {
+        let v = p.verbs[i]
+        let ends = i + 1 == n || p.verbs[i + 1] == V_MOVE || p.verbs[i + 1] == V_CLOSE
+        if v == V_MOVE {
+            first = p.pts[at]
+            last = first
+            at += 1
+            closed = false
+            if !butt {
+                let j = i + 1
+                while j < n && p.verbs[j] != V_MOVE && p.verbs[j] != V_CLOSE { j += 1 }
+                closed = j < n && p.verbs[j] == V_CLOSE
+            }
+            after_move = true
+            continue
+        }
+        let q: [Point; 4] = [ORIGIN; 4]
+        if v == V_CLOSE {
+            q[0] = last
+            q[1] = first
+            if !butt && after_move { hair_ends(mut q, 2, out, true, ends) }
+            any_hair(mut b, mut d, q[0], q[1], k.clip, aa)
+            after_move = false
+            continue
+        }
+        let m = verb_points(v) + 1
+        for j in 0..m { q[j] = p.pts[at - 1 + j] }
+        at += m - 1
+        if !butt && (!closed || same_points(q[0..m])) { hair_ends(mut q, m, out, after_move, ends) }
+        if v == V_LINE { any_hair(mut b, mut d, q[0], q[1], k.clip, aa) } else if v == V_QUAD { hair_quad(mut b, mut d, [q[0], q[1], q[2]], k, aa) } else if v == V_CONIC {
+            let o: [Point; 65] = [ORIGIN; 65]
+            let c = quads_of_conic(Conic { p: [q[0], q[1], q[2]], w: p.weights[w] }, 0.25, mut o)
+            w += 1
+            for j in 0..c { hair_quad(mut b, mut d, [o[2 * j], o[2 * j + 1], o[2 * j + 2]], k, aa) }
+        } else { hair_any_cubic(mut b, mut d, q, k, aa) }
+        last = q[m - 1]
+        if !butt && after_move { first = q[0] }
+        after_move = false
+    }
+}

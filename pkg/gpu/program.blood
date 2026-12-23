@@ -1,0 +1,245 @@
+/// What runs on the graphics card, in Metal's language. The structs are those of `list.blood`.
+///
+/// Edges are worked out, not sampled: every pixel gets the share of it that a shape covers, from the
+/// shape's own numbers. Positions are in device px everywhere.
+namespace gpu
+
+const PROGRAM: str = r###"
+#include <metal_stdlib>
+using namespace metal;
+
+struct Frame { float2 size; float2 origin; };
+
+struct Shape {
+    packed_float4 outer, inner, outer_r, inner_r;
+    packed_float4 color;
+    packed_float4 turn;
+    packed_float4 to_paint;
+    packed_float2 paint_at;
+    packed_float2 mask;
+    packed_float4 info;
+    packed_float4 part;
+    uint kind;
+    uint clip;
+    packed_float2 spare;
+};
+struct Clip { packed_float4 rect; uint first; uint count; uint2 spare; };
+struct Hole { packed_float4 rect, radii, turn; packed_float2 mask; uint kind; uint spare; };
+struct Stop { packed_float4 color; float at; packed_float3 spare; };
+
+constant uint PAINT = 7, MASKED = 8, EVEN_ODD = 16, HARD = 32, NEAREST = 64, ALPHA_LAST = 128, CENTERS = 1024;
+
+static float4 on_screen(float2 at, constant Frame& f) {
+    float2 q = (at - f.origin) / f.size * 2 - 1;
+    return float4(q.x, -q.y, 0, 1);
+}
+// The share of the pixel around `p` inside of `r`.
+static float in_box(float2 p, float4 r) {
+    float2 s = saturate(min(p + 0.5, r.zw) - max(p - 0.5, r.xy));
+    return s.x * s.y;
+}
+static float in_round_box(float2 p, float4 r, float4 radii) {
+    float2 c = (r.xy + r.zw) * 0.5;
+    float2 side = p.x < c.x ? radii.xw : radii.yz;
+    float k = p.y < c.y ? side.x : side.y;
+    if (k > 0) {
+        float2 q = abs(p - c) - (r.zw - r.xy) * 0.5 + k;
+        if (q.x > 0 && q.y > 0) return saturate(0.5 + k - length(q));
+    }
+    return in_box(p, r);
+}
+// Into the frame that `turn` turns and moves to the device.
+static float2 into(float2 p, float4 turn) {
+    float2 d = p - turn.zw;
+    return float2(d.x * turn.x + d.y * turn.y, d.y * turn.x - d.x * turn.y);
+}
+static float wound(float v, uint kind) {
+    v = abs(v);
+    if (kind & EVEN_ODD) {
+        v = fmod(v, 2);
+        v = v > 1 ? 2 - v : v;
+    }
+    v = min(v, 1.0);
+    return kind & HARD ? step(0.5, v) : v;
+}
+static float let_through(uint id, float2 at, constant Clip* clips, constant Hole* holes, texture2d<float> sums) {
+    constant Clip& c = clips[id];
+    float k = in_box(at, c.rect);
+    for (uint i = c.first; i < c.first + c.count && k > 0; i++) {
+        constant Hole& h = holes[i];
+        float a;
+        if (h.kind & MASKED) {
+            bool in = all(at > h.rect.xy) && all(at < h.rect.zw);
+            a = in ? wound(sums.read(uint2(at + float2(h.mask))).r, h.kind) : 0;
+        } else a = in_round_box(into(at, h.turn), h.rect, h.radii);
+        k *= h.kind & 1 ? 1 - a : a;
+    }
+    return k;
+}
+
+struct ShapeOut { float4 position [[position]]; uint id [[flat]]; };
+
+vertex ShapeOut shape_corner(uint v [[vertex_id]], uint i [[instance_id]], constant Frame& f [[buffer(0)]],
+                             constant Shape* shapes [[buffer(1)]], constant Clip* clips [[buffer(2)]]) {
+    constant Shape& s = shapes[i];
+    float2 k = float2(v & 1, v >> 1);
+    float4 r = float4(s.outer) + float4(-1, -1, 1, 1);
+    float2 p;
+    if (s.turn.y == 0) {
+        float4 c = clips[s.clip].rect;
+        float2 lo = max(r.xy + s.turn.zw, floor(c.xy)), hi = min(r.zw + s.turn.zw, ceil(c.zw));
+        p = mix(lo, max(lo, hi), k);
+    } else {
+        float2 q = mix(r.xy, r.zw, k);
+        p = float2(q.x * s.turn.x - q.y * s.turn.y, q.x * s.turn.y + q.y * s.turn.x) + s.turn.zw;
+    }
+    return { on_screen(p, f), i };
+}
+
+static float4 gradient(float2 q, constant Shape& s, constant Stop* stops) {
+    uint paint = s.kind & PAINT;
+    float t;
+    if (paint == 2) t = q.x;
+    else if (paint == 3) t = length(q) * s.part.x + s.part.y;
+    else {
+        float turn = atan2(q.y, q.x) / (2 * M_PI_F);
+        t = (turn < 0 ? turn + 1 : turn) * s.part.x + s.part.y;
+    }
+    uint tile = (s.kind >> 8) & 3;
+    if (tile == 3 && (t < 0 || t > 1)) return 0;
+    if (tile == 1) t = fract(t);
+    if (tile == 2) { t = fmod(abs(t), 2); t = t > 1 ? 2 - t : t; }
+    constant Stop* at = stops + uint(s.info.x);
+    uint n = uint(s.info.y), i = 0;
+    while (i < n && t >= at[i].at) i++;
+    float4 c;
+    if (i == 0) c = at[0].color;
+    else if (i == n) c = at[n - 1].color;
+    else c = mix(float4(at[i - 1].color), float4(at[i].color), (t - at[i - 1].at) / (at[i].at - at[i - 1].at));
+    if (s.kind & ALPHA_LAST) c.rgb *= c.a;
+    return c;
+}
+static float4 picture(float2 q, constant Shape& s, texture2d<float> image) {
+    constexpr sampler clamped(filter::linear, mip_filter::linear, address::clamp_to_edge);
+    constexpr sampler again(filter::linear, mip_filter::linear, address::repeat);
+    constexpr sampler back(filter::linear, mip_filter::linear, address::mirrored_repeat);
+    constexpr sampler none(filter::linear, mip_filter::linear, address::clamp_to_zero);
+    q = clamp(q, float2(s.part.xy), float2(s.part.zw));
+    if (s.kind & NEAREST) q = floor(q) + 0.5;
+    float2 uv = q * float2(s.info.xy);
+    switch ((s.kind >> 8) & 3) {
+        case 0: return image.sample(clamped, uv, level(s.info.z));
+        case 1: return image.sample(again, uv, level(s.info.z));
+        case 2: return image.sample(back, uv, level(s.info.z));
+        default: return image.sample(none, uv, level(s.info.z));
+    }
+}
+
+fragment float4 shape_pixel(ShapeOut in [[stage_in]], constant Frame& f [[buffer(0)]],
+                            constant Shape* shapes [[buffer(1)]], constant Clip* clips [[buffer(2)]],
+                            constant Hole* holes [[buffer(3)]], constant Stop* stops [[buffer(4)]],
+                            texture2d<float> image [[texture(0)]], texture2d<float> sums [[texture(1)]]) {
+    constant Shape& s = shapes[in.id];
+    float2 at = in.position.xy + f.origin;
+    float k;
+    if (s.kind & MASKED) k = in_box(at, s.outer) * wound(sums.read(uint2(at + float2(s.mask))).r, s.kind);
+    else {
+        float2 p = into(at, s.turn);
+        k = in_round_box(p, s.outer, s.outer_r);
+        if (s.inner.x < s.inner.z) k = max(0.0, k - in_round_box(p, s.inner, s.inner_r));
+        if (s.kind & HARD) k = step(0.5, k);
+        if (s.kind & CENTERS) k = all(p >= s.outer.xy) && all(p < s.outer.zw) ? 1 : 0;
+    }
+    k *= let_through(s.clip, at, clips, holes, sums);
+    uint paint = s.kind & PAINT;
+    if (paint == 0) return s.color * k;
+    float2 q = float2(dot(float2(s.to_paint.xz), at), dot(float2(s.to_paint.yw), at)) + float2(s.paint_at);
+    if (paint == 5) return s.color * picture(q, s, image).a * k;
+    return (paint == 1 ? picture(q, s, image) : gradient(q, s, stops)) * s.color.a * k;
+}
+
+struct Glyph { packed_float2 at; uint size; uint from; uint color; uint clip; uint kind; uint spare; };
+struct GlyphOut { float4 position [[position]]; float2 texel; float4 color [[flat]]; uint clip [[flat]]; uint kind [[flat]]; };
+
+vertex GlyphOut glyph_corner(uint v [[vertex_id]], uint i [[instance_id]], constant Frame& f [[buffer(0)]],
+                             constant Glyph* glyphs [[buffer(1)]], constant Clip* clips [[buffer(2)]]) {
+    constant Glyph& g = glyphs[i];
+    float2 at = g.at;
+    float4 c = clips[g.clip].rect;
+    float2 lo = max(at, floor(c.xy)), hi = min(at + float2(g.size & 0xffff, g.size >> 16), ceil(c.zw));
+    float2 p = mix(lo, max(lo, hi), float2(v & 1, v >> 1));
+    return { on_screen(p, f), p - at + float2(g.from & 0xffff, g.from >> 16), unpack_unorm4x8_to_float(g.color), g.clip, g.kind };
+}
+fragment float4 glyph_pixel(GlyphOut in [[stage_in]], constant Frame& f [[buffer(0)]],
+                            constant Clip* clips [[buffer(2)]], constant Hole* holes [[buffer(3)]],
+                            texture2d<float> coverage [[texture(0)]], texture2d<float> sums [[texture(1)]],
+                            texture2d<float> colors [[texture(2)]]) {
+    float k = let_through(in.clip, in.position.xy + f.origin, clips, holes, sums);
+    uint2 t = uint2(in.texel);
+    if (in.kind == 1) return colors.read(t) * in.color.a * k;
+    return in.color * coverage.read(t).r * k;
+}
+
+// Many equal dots, round or square.
+struct Dots { float4 color; float2x2 m; float2 t; float half_size; uint round; uint clip; };
+struct DotOut { float4 position [[position]]; float2 at [[flat]]; };
+
+vertex DotOut dot_corner(uint v [[vertex_id]], uint i [[instance_id]], constant Frame& f [[buffer(0)]],
+                         constant packed_float2* points [[buffer(1)]], constant Dots& d [[buffer(5)]]) {
+    float2 at = d.m * float2(points[i]) + d.t;
+    return { on_screen(at + (float2(v & 1, v >> 1) * 2 - 1) * (d.half_size + 1), f), at };
+}
+fragment float4 dot_pixel(DotOut in [[stage_in]], constant Frame& f [[buffer(0)]], constant Clip* clips [[buffer(2)]],
+                          constant Hole* holes [[buffer(3)]], constant Dots& d [[buffer(5)]],
+                          texture2d<float> sums [[texture(1)]]) {
+    float2 at = in.position.xy + f.origin;
+    float4 r = float4(in.at - d.half_size, in.at + d.half_size);
+    float k = in_round_box(at, r, d.round ? d.half_size : 0);
+    return d.color * k * let_through(d.clip, at, clips, holes, sums);
+}
+
+// ---- Masks: what paths cover, worked out in a texture of their own before the drawing begins.
+// `box` is the part of the device a piece may touch, `shift` moves it to its place in the texture.
+
+struct Piece { packed_float2 a, b; packed_float4 box; packed_float2 shift; float half_width; float spare; };
+struct PieceOut { float4 position [[position]]; uint id [[flat]]; };
+
+static PieceOut piece_at(float2 lo, float2 hi, uint v, uint i, constant Frame& f, constant Piece& p) {
+    float2 q = mix(lo, max(lo, hi), float2(v & 1, v >> 1));
+    return { on_screen(q + float2(p.shift), f), i };
+}
+// A piece of a pen's stroke: all that is within `half_width` of the line from `a` to `b`. The
+// farthest reach of all pieces counts, so that they join without seams.
+vertex PieceOut pen_corner(uint v [[vertex_id]], uint i [[instance_id]], constant Frame& f [[buffer(0)]],
+                           constant Piece* pieces [[buffer(1)]]) {
+    constant Piece& p = pieces[i];
+    float w = p.half_width + 1;
+    return piece_at(max(min(p.a, p.b) - w, p.box.xy), min(max(p.a, p.b) + w, p.box.zw), v, i, f, p);
+}
+fragment float4 pen_pixel(PieceOut in [[stage_in]], constant Piece* pieces [[buffer(1)]]) {
+    constant Piece& p = pieces[in.id];
+    float2 at = in.position.xy - float2(p.shift);
+    float2 d = float2(p.b) - float2(p.a), q = at - float2(p.a);
+    float len = dot(d, d);
+    float away = length(q - d * (len > 0 ? saturate(dot(q, d) / len) : 0));
+    return saturate(min(away + 0.5, p.half_width) - max(away - 0.5, -p.half_width));
+}
+// One edge of an outline: what lies to its right gets its height, downwards positive. Summed up,
+// a pixel has the winding number of the outline times the share that is covered.
+vertex PieceOut edge_corner(uint v [[vertex_id]], uint i [[instance_id]], constant Frame& f [[buffer(0)]],
+                            constant Piece* pieces [[buffer(1)]]) {
+    constant Piece& p = pieces[i];
+    float2 lo = max(floor(min(p.a, p.b)), p.box.xy);
+    return piece_at(lo, float2(p.box.z, min(ceil(max(p.a.y, p.b.y)), p.box.w)), v, i, f, p);
+}
+static float half_square(float v) { return v <= 0 ? 0 : v >= 1 ? v - 0.5 : v * v * 0.5; }
+fragment float4 edge_pixel(PieceOut in [[stage_in]], constant Piece* pieces [[buffer(1)]]) {
+    constant Piece& p = pieces[in.id];
+    float2 at = in.position.xy - float2(p.shift) - 0.5;
+    float y0 = clamp(p.a.y, at.y, at.y + 1), y1 = clamp(p.b.y, at.y, at.y + 1);
+    float slope = (p.b.x - p.a.x) / (p.b.y - p.a.y);
+    float v0 = at.x + 1 - (p.a.x + (y0 - p.a.y) * slope), v1 = at.x + 1 - (p.a.x + (y1 - p.a.y) * slope);
+    float share = abs(v1 - v0) < 1e-3 ? saturate((v0 + v1) * 0.5) : (half_square(v1) - half_square(v0)) / (v1 - v0);
+    return (y1 - y0) * share;
+}
+"###

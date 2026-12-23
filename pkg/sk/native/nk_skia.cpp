@@ -449,6 +449,11 @@ NK int32_t nk_surface_read(SkSurface* s, int32_t x, int32_t y, int32_t w, int32_
     auto info = SkImageInfo::Make(w, h, kRGBA_8888_SkColorType, kUnpremul_SkAlphaType);
     return s->readPixels(info, out, w * 4, x, y);
 }
+// As the GPU has them: blue, green, red, alpha, premultiplied.
+NK int32_t nk_surface_bgra(SkSurface* s, int32_t x, int32_t y, int32_t w, int32_t h, uint8_t* out, size_t n) {
+    if (n < static_cast<size_t>(w) * h * 4) return 0;
+    return s->readPixels(SkImageInfo::Make(w, h, kBGRA_8888_SkColorType, kPremul_SkAlphaType), out, w * 4, x, y);
+}
 
 NK int32_t nk_save(SkCanvas* c) { return c->save(); }
 NK void nk_restore(SkCanvas* c) { c->restore(); }
@@ -618,6 +623,10 @@ NK int32_t nk_image_read(SkImage* i, int32_t x, int32_t y, int32_t w, int32_t h,
     if (n < static_cast<size_t>(w) * h * 4) return 0;
     auto info = SkImageInfo::Make(w, h, kRGBA_8888_SkColorType, kUnpremul_SkAlphaType);
     return i->readPixels(nullptr, info, out, w * 4, x, y);
+}
+NK int32_t nk_image_bgra(SkImage* i, int32_t x, int32_t y, int32_t w, int32_t h, uint8_t* out, size_t n) {
+    if (n < static_cast<size_t>(w) * h * 4) return 0;
+    return i->readPixels(nullptr, SkImageInfo::Make(w, h, kBGRA_8888_SkColorType, kPremul_SkAlphaType), out, w * 4, x, y);
 }
 NK SkImage* nk_image_mipmapped(SkImage* i) { return i->withDefaultMipmaps().release(); }
 NK SkImage* nk_image_scaled(SkImage* i, int32_t w, int32_t h, int32_t s) {

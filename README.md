@@ -44,7 +44,7 @@ The same set on the board, with the agent's cursor on the card it is checking:
 
 ## Who it is for
 
-You already run a coding agent (Claude Code, Codex, Cursor, T3 Code) and you design with your eye, not your hands. You know what looks right when you see it. You do not want to draw it, and you do not want to open a browser tab per file to judge it.
+You already run a coding agent (Claude Code, Codex, OpenCode, Cursor, T3 Code or any other) and you design with your eye, not your hands. You know what looks right when you see it. You do not want to draw it, and you do not want to open a browser tab per file to judge it.
 
 A design tool such as Paper is built around a designer's hands, with agents as helpers. Napkin Canvas is the reverse: the agents are the hands and you are the eye. If you draw designs yourself, a design tool will suit you better.
 
@@ -169,7 +169,7 @@ open "/Applications/Napkin Canvas.app"
 
 ![The home screen: every board as a card with a picture of its artboards](docs/home-screen.png)
 
-It opens on the home screen: your boards as cards, and on the first run an example deck and the commands that connect Claude Code or Codex. Drop a folder on its Dock icon, or use **Open With** in Finder, to open that folder as a board.
+It opens on the home screen: your boards as cards, and on the first run an example deck and a **Copy** button for the message that connects an agent: paste it into any agent's chat and it adds the canvas to its own settings. Drop a folder on its Dock icon, or use **Open With** in Finder, to open that folder as a board.
 
 The app is the same `napkin` binary with an icon. It is signed for the Mac it was built on and not notarized, so it is not something to send to other people: macOS will refuse to open a downloaded copy.
 
@@ -317,11 +317,11 @@ This section is written for the agent, not the person. If you are an agent and s
 
 | Step | MCP tool | Shell |
 |---|---|---|
-| 1. Say who you are | `agent_join` | `napkin api agent.join '{}' --agent Claude` |
+| 1. Say who you are | `agent_join` | `napkin api agent.join '{}' --agent NAME` |
 | 2. Write or edit a file | your own file tools | your own file tools |
 | 3. Check the layout | `artboard_inspect` | `napkin inspect FILE --selector .title` |
 | 4. Look at it | `artboard_shot` | `napkin shot FILE -o /tmp/shot.png` |
-| 5. Wait to be told what to change | `mention_wait` | `napkin api mention.wait '{"seconds": 100}' --agent Claude` |
+| 5. Wait to be told what to change | `mention_wait` | `napkin api mention.wait '{"seconds": 100}' --agent NAME` |
 | 6. Change one element | `artboard_patch`, then `mention_reply` | `napkin patch FILE --selector .title --text "…"` |
 
 Do step 4 after every visual change, before you say you are done. Step 3 returns `overflows` (content that spills or is clipped) and `netFailures` (files that did not load): both should be empty.
@@ -344,19 +344,18 @@ Do step 4 after every visual change, before you say you are done. Step 3 returns
 
 **What trips agents up.**
 
-- **Cards have codes, not file names.** Tools take `cardId`: the code on the card's face (`1A`, `1B`) or its id. `02-landing.html` is refused. Call `artboard_list` once after writing a file; it maps `relPath` to `code`.
-- **`agent_claim` and `agent_release` call the same thing `targetId`.**
-- **Ask for small answers.** `artboard_inspect` with no `selector` returns every element (about 19,000 characters for a simple page): pass `selector` or `limit`, or use `artboard_tree` to get your bearings. `fonts_list` with no `query` returns every font on the machine (about 29,000 characters). `artboard_shot` with `scale: 0.5` is enough for a first look at a whole slide.
+- **Name a card by its code or its file.** Tools take `cardId`: the code on the card's face (`1A`, `1B`), the artboard's file name (`02-landing.html`), or its id. A name that matches nothing comes back with the list of cards that are there. `agent_claim` and `agent_release` take the same names but call the field `targetId`.
+- **Long answers are cut, and say so.** `artboard_inspect` on a whole artboard returns the first 40 elements without their computed styles (ask with a `selector`, or `styles: true`, to get them), and `fonts_list` the first 60 families (the board's own first). When an answer is cut it has `truncated: true`, the `total`, and a `hint`. Pass `selector`, `query` or `limit` to get what you need, or `artboard_tree` for the outline of a page. `artboard_shot` with `scale: 0.5` is enough for a first look at a whole slide.
 - **No JavaScript runs.** A chart has to be inline SVG or an image you generate first.
 - **Nothing is fetched from the web during render.** A Google Fonts `<link>` or a remote image shows up in `netFailures` and does not draw. Use `font_install` for fonts and save images next to the file.
 - **It is not Chrome.** Flexbox, grid, custom properties, gradients, shadows, masks, filters and 2D transforms work. 3D transforms, `position: sticky`, subgrid, CSS counters and CSS rules that style SVG content do not. Look at the screenshot and do not assume.
 - **One file per save, then look.** Write an artboard, check that its card is there, look at it, then start the next. If a card is not there a few seconds after the save, do not save again: read `board_get` and report what you see.
-- **Use one name.** Pass the same `agent` name on every call. It labels your cursor and your claims, and it is how the person tags you (`@Claude`). `@agent` means any agent: the first to pick the note up holds it.
+- **Use one name.** Pass the same `agent` name on every call. It labels your cursor and your claims, and it is how the person tags you (`@Codex`, `@Opencode`). Over MCP you get a name without asking: the bridge takes it from your client. `@agent` means any agent: the first to pick the note up holds it.
 - **Claim before you edit a shared board, release after.** A claim held by someone else fails and names the holder. Never edit a file another agent has claimed.
 - **A stale revision means someone else edited the file.** `artboard_patch` refuses and says so. Inspect again, then retry.
 - **MCP is optional.** The 36 tool definitions take roughly 16,000 tokens of context. If that is too much, drop the MCP server and use `napkin api`, `napkin shot`, `napkin inspect` and `napkin patch`: nothing is available only through MCP. `napkin api OP --fields` prints what an operation takes.
 
-**Load the skill.** [`skills/napkin-canvas/SKILL.md`](skills/napkin-canvas/SKILL.md) is the longer version of this section: every tool, what renders and what does not, and the PDF options. Copy the folder to where your agent keeps skills, for example `cp -R skills/napkin-canvas ~/.claude/skills/` for Claude Code.
+**Load the skill.** [`skills/napkin-canvas/SKILL.md`](skills/napkin-canvas/SKILL.md) is the longer version of this section: every tool, what renders and what does not, and the PDF options. Copy the folder to where your agent keeps skills (`cp -R skills/napkin-canvas ~/.claude/skills/` for Claude Code), or read the file: it is one page and assumes no particular agent.
 
 **Working on this repository** and not with it? Read [AGENTS.md](AGENTS.md).
 
@@ -364,7 +363,7 @@ Do step 4 after every visual change, before you say you are done. Step 3 returns
 
 ## Multi-agent collaboration
 
-Several agents (Claude Code, Codex, Cursor, T3 Code, or your own scripts) can work on one local canvas together with the person driving it. The model is **file-first**: agents do the real work by editing files with their usual tools, and use the canvas to see, coordinate and get tagged.
+Several agents (Claude Code, Codex, OpenCode, Cursor, T3 Code, or your own scripts) can work on one local canvas together with the person driving it. The model is **file-first**: agents do the real work by editing files with their usual tools, and use the canvas to see, coordinate and get tagged.
 
 ### 1. Edit files directly (no MCP call needed)
 
@@ -411,7 +410,17 @@ Ground rules for agents (also sent to every MCP client in the server's `initiali
 
 ## Connecting agents (MCP)
 
-Start a server first: either the app (`napkin open DIR`) or the headless `napkin serve DIR`. Then point each agent's MCP client at `napkin mcp`, giving every agent its own `--agent` name.
+Start a server first: either the app (`napkin open DIR`) or the headless `napkin serve DIR`. Then add one local (stdio) MCP server to your agent. Its command is the same for every agent:
+
+```bash
+napkin mcp
+```
+
+**Any agent.** The shortest way is to let the agent do it. On the app's home screen, **Copy for any agent** copies a message with that command; paste it into the agent's chat and it adds the server to its own settings. Or say it yourself: "add a local MCP server named napkin with the command `napkin mcp`". Nothing here is specific to one agent, and an agent that cannot use MCP at all can run the same operations as shell commands ([HTTP API](#http-api)).
+
+The agent's name on the board comes from its MCP client (`claude-code` becomes `Claude`, `opencode` becomes `Opencode`). Pass `--agent NAME` to choose it yourself, which you need when two sessions of the same agent share a board.
+
+If you would rather write the setting by hand:
 
 **Claude Code**
 
@@ -446,6 +455,16 @@ or in `~/.codex/config.toml`:
 command = "napkin"
 args = ["mcp", "--agent", "Codex"]
 env = { NAPKIN_URL = "http://127.0.0.1:4318" }
+```
+
+**OpenCode**, in `opencode.json`:
+
+```json
+{
+  "mcp": {
+    "napkin": { "type": "local", "command": ["napkin", "mcp"] }
+  }
+}
 ```
 
 **Cursor, T3 Code and any other stdio MCP client**

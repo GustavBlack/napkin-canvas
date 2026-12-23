@@ -358,22 +358,42 @@ fn write_example(place: &Path) -> std::io::Result<PathBuf> {
     Ok(folder)
 }
 
-/// The commands that connect agents to whichever board is open. `program` is how a terminal
-/// finds this program.
+/// What connects an agent to whichever board is open: one message that any agent can be given.
+/// `program` is how a terminal finds this program.
 pub(crate) fn connect_commands(program: &str, port: u16) -> Vec<HomeConnect> {
     let url = match port {
         0 | canvas_server::DEFAULT_PORT => String::new(),
         port => format!(" --url http://127.0.0.1:{port}"),
     };
-    [
-        ("Claude Code", "claude", "Claude"),
-        ("Codex", "codex", "Codex"),
-    ]
-    .map(|(client, cli, agent)| HomeConnect {
-        client,
-        command: format!("{cli} mcp add napkin -- {program} mcp{url} --agent {agent}"),
-    })
-    .to_vec()
+    vec![HomeConnect {
+        client: "Any agent",
+        command: agent_message(program, &url),
+    }]
+}
+
+/// The message a person pastes into an agent's chat. It names no agent: each one knows where
+/// its own MCP settings are, and the bridge takes the agent's name from the client.
+fn agent_message(program: &str, url: &str) -> String {
+    let elsewhere = if url.is_empty() {
+        String::new()
+    } else {
+        format!(" Add `{}` to each of them.", url.trim_start())
+    };
+    format!(
+        "Connect to Napkin Canvas with this MCP server command: {program} mcp{url}\n\
+         \n\
+         Napkin Canvas is the board I look at your designs on. Add that command to your own MCP \
+         settings as a local (stdio) server named napkin. If it only loads after a restart, tell \
+         me. Then call its agent_join tool and follow the instructions the server gives you.\n\
+         \n\
+         If you cannot add MCP servers, use the shell instead: `{program} api OP JSON` runs any \
+         operation (`{program} api artboard.list`), and `{program} shot`, `{program} inspect` \
+         and `{program} patch` work on one file.{elsewhere}\n\
+         \n\
+         You design by writing ordinary .html files into the board's folder; each file appears \
+         on the board as an artboard. `{program} boards` lists the folders, the one opened last \
+         first. Look at a screenshot of your work before you tell me it is done."
+    )
 }
 
 /// How a terminal can run this program: `napkin` when that is what the shell finds, else its
@@ -1184,9 +1204,11 @@ impl Home {
     }
 
     fn copy_connect(&mut self, index: usize) {
-        if let Some(HomeConnect { client, command }) = self.connect.get(index).cloned() {
-            let done = format!("Copied. Run it once in a terminal to connect {client}: {command}");
-            self.copy(command, done);
+        if let Some(connect) = self.connect.get(index).cloned() {
+            self.copy(
+                connect.command,
+                "Copied. Paste it into your agent's chat and it connects itself.",
+            );
         }
     }
 
@@ -1702,17 +1724,26 @@ mod tests {
         );
 
         let commands = connect_commands("napkin", canvas_server::DEFAULT_PORT);
+        // First the message for any agent: it names none, and its first line, which is what
+        // the row shows, carries the command.
+        assert_eq!((commands.len(), commands[0].client), (1, "Any agent"));
         assert_eq!(
-            commands[0].command,
-            "claude mcp add napkin -- napkin mcp --agent Claude"
+            commands[0].command.lines().next(),
+            Some("Connect to Napkin Canvas with this MCP server command: napkin mcp")
         );
-        assert_eq!(
-            commands[1].command,
-            "codex mcp add napkin -- napkin mcp --agent Codex"
+        for name in ["Claude", "Codex", "--agent", "--url"] {
+            assert!(!commands[0].command.contains(name), "{name}");
+        }
+        let elsewhere = connect_commands("napkin", 4420);
+        assert!(
+            elsewhere[0]
+                .command
+                .starts_with("Connect to Napkin Canvas with this MCP server command: napkin mcp --url http://127.0.0.1:4420\n")
         );
-        assert_eq!(
-            connect_commands("napkin", 4420)[0].command,
-            "claude mcp add napkin -- napkin mcp --url http://127.0.0.1:4420 --agent Claude"
+        assert!(
+            elsewhere[0]
+                .command
+                .contains("Add `--url http://127.0.0.1:4420` to each of them.")
         );
     }
 }

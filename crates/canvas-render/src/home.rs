@@ -87,10 +87,22 @@ pub struct HomeField<'a> {
     pub selection: Option<(usize, usize)>,
 }
 
-/// An agent and the command that connects it.
+/// `Any agent` as it reads in the middle of a label: `any agent`. Names (`Claude Code`) keep
+/// their capital.
+fn lower_first(name: &str) -> String {
+    match name.split_once(' ') {
+        Some((first, rest)) if rest.chars().all(|c| !c.is_uppercase()) => {
+            format!("{} {rest}", first.to_lowercase())
+        }
+        _ => name.to_owned(),
+    }
+}
+
+/// Who can be connected, and the message to paste into its chat that connects it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HomeConnect {
     pub client: &'static str,
+    /// What Copy puts on the clipboard. Its first line is what the row shows.
     pub command: String,
 }
 
@@ -463,7 +475,7 @@ impl Painter<'_, '_> {
         self.text(label, x0, cy, &font, self.muted());
         let mut x = x0 + fallback_text::width(&font, label) + 12.0;
         for (index, connect) in self.view.connect.iter().enumerate() {
-            let label = format!("Copy for {}", connect.client);
+            let label = format!("Copy for {}", lower_first(connect.client));
             let bw = Self::button_width(&label);
             if x + bw > x0 + w {
                 return;
@@ -755,15 +767,17 @@ impl Painter<'_, '_> {
             self.text(connect.client, x + 14.0, cy, &label_font, c4(theme.text));
             let copy = SkRect::from_xywh(x + w - 10.0 - 56.0, cy - 14.0, 56.0, 28.0);
             let room = copy.left() - 12.0 - (x + 112.0);
-            let command = fallback_text::cut_end(&mono, &connect.command, room);
+            let first_line = connect.command.lines().next().unwrap_or_default();
+            let command = fallback_text::cut_end(&mono, first_line, room);
             self.text(&command, x + 112.0, cy, &mono, self.muted());
             let id = format!("{HOME_CONNECT_PREFIX}{index}");
             self.button(copy, "Copy", &id, Look::Plain, out);
             y += 46.0;
         }
         let small = ui_font(12.0, Weight::Regular);
-        let note = "Run it once in a terminal. After that, the agent works on whichever board is \
-                    open.";
+        let note = "Paste it into your agent's chat (Claude Code, Codex, OpenCode, Cursor or any \
+                    other) and it connects itself. After that, the agent works on whichever \
+                    board is open.";
         for (from, to) in wrap_plain(note, &small, w) {
             self.text(note[from..to].trim_end(), x, y + 20.0, &small, self.muted());
             y += 18.0;
@@ -886,12 +900,10 @@ mod tests {
     }
 
     fn connect() -> Vec<HomeConnect> {
-        ["Claude Code", "Codex"]
-            .map(|client| HomeConnect {
-                client,
-                command: "claude mcp add napkin -- napkin mcp --agent Claude".into(),
-            })
-            .to_vec()
+        vec![HomeConnect {
+            client: "Any agent",
+            command: "Connect to Napkin Canvas: napkin mcp\nThe rest of the message.".into(),
+        }]
     }
 
     fn view<'a>(
@@ -1010,13 +1022,7 @@ mod tests {
         for theme in [Theme::DARK, Theme::LIGHT] {
             for viewport in [(1440.0, 900.0), (420.0, 640.0), (10.0, 10.0)] {
                 let targets = paint(&view(&theme, viewport, &[], &connect));
-                for id in [
-                    HOME_EXAMPLE,
-                    HOME_NEW,
-                    HOME_OPEN_FOLDER,
-                    "home:connect:0",
-                    "home:connect:1",
-                ] {
+                for id in [HOME_EXAMPLE, HOME_NEW, HOME_OPEN_FOLDER, "home:connect:0"] {
                     assert!(targets.iter().any(|t| t.id == id), "{id} at {viewport:?}");
                 }
                 assert!(!targets.iter().any(|t| t.id == HOME_FILTER));

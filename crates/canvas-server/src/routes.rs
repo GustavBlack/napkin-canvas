@@ -1447,7 +1447,10 @@ async fn card_delete(ctx: &Ctx, input: DeleteInput) -> Result<Value, ServerError
             let before = board.clone();
             let gone = board.delete_cards(&ids, kind);
             if gone.is_empty() && !ids.is_empty() && kind.is_none() {
-                return Err(ModelError::CardNotFound(ids.join(", ")));
+                return Err(ModelError::CardNotFound {
+                    name: ids.join(", "),
+                    known: "Nothing was deleted.".to_owned(),
+                });
             }
             tracing::info!(
                 project,
@@ -2579,6 +2582,9 @@ struct InspectInput {
     x: Option<f64>,
     y: Option<f64>,
     limit: Option<usize>,
+    /// Whether each element carries its computed styles. They are more than half of an
+    /// element, so a whole-artboard answer leaves them out unless asked.
+    styles: Option<bool>,
 }
 
 fn point(x: Option<f64>, y: Option<f64>) -> Result<Option<(f64, f64)>, ServerError> {
@@ -2599,11 +2605,30 @@ async fn artboard_inspect(ctx: &Ctx, input: InspectInput) -> Result<Value, Serve
         .worker
         .inspect(path, viewport, input.selector.clone(), at, input.limit)
         .await?;
+    let narrowed = at.is_some()
+        || input
+            .selector
+            .as_deref()
+            .is_some_and(|selector| !selector.trim().is_empty());
     let selector = input
         .selector
         .or_else(|| out.hit.as_ref().map(|hit| hit.selector.clone()));
     ctx.focus(&card, selector);
-    Ok(merged(json!({ "cardId": card.id, "code": card.code }), out))
+    let mut out = merged(json!({ "cardId": card.id, "code": card.code }), out);
+    if !input.styles.unwrap_or(narrowed) {
+        for element in out["elements"].as_array_mut().into_iter().flatten() {
+            if let Some(element) = element.as_object_mut() {
+                element.remove("styles");
+            }
+        }
+        const NOTE: &str = "Computed styles are left out of a whole-artboard answer: pass a \
+                            selector, or styles: true.";
+        out["hint"] = match out["hint"].as_str() {
+            Some(cut) => json!(format!("{cut} {NOTE}")),
+            None => json!(NOTE),
+        };
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Deserialize)]
@@ -2830,7 +2855,13 @@ async fn export_pdf(ctx: &Ctx, input: PdfInput) -> Result<Value, ServerError> {
 struct FontsListInput {
     query: Option<String>,
     source: Option<String>,
+    limit: Option<usize>,
 }
+
+/// Font families `fonts.list` returns when the caller gives no limit. A Mac has several
+/// hundred; the ones cached for this board come first, so they are never the ones cut.
+const DEFAULT_FONTS_LIMIT: usize = 60;
+const MAX_FONTS_LIMIT: usize = 2000;
 
 async fn fonts_list(ctx: &Ctx, input: FontsListInput) -> Result<Value, ServerError> {
     let source = input
@@ -2855,9 +2886,20 @@ async fn fonts_list(ctx: &Ctx, input: FontsListInput) -> Result<Value, ServerErr
     })
     .await
     .map_err(|error| ServerError::internal(format!("Font listing task failed: {error}")))?;
-    let fonts: Vec<Value> = listed
+    let mut listed: Vec<_> = listed
         .into_iter()
         .filter(|font| source == "all" || font.source == source)
+        .collect();
+    // Stable: families stay in name order within each source.
+    listed.sort_by_key(|font| font.source != "cached");
+    let total = listed.len();
+    let limit = input
+        .limit
+        .unwrap_or(DEFAULT_FONTS_LIMIT)
+        .clamp(1, MAX_FONTS_LIMIT);
+    let fonts: Vec<Value> = listed
+        .into_iter()
+        .take(limit)
         .map(|font| {
             let mut obj = Map::new();
             obj.insert("family".into(), json!(font.family));
@@ -2873,12 +2915,20 @@ async fn fonts_list(ctx: &Ctx, input: FontsListInput) -> Result<Value, ServerErr
             Value::Object(obj)
         })
         .collect();
-    let total = fonts.len();
-    Ok(json!({
+    let mut out = json!({
         "fonts": fonts,
         "total": total,
+        "truncated": total > fonts.len(),
         "fontsDir": path_string(&fonts_dir),
-    }))
+    });
+    if total > fonts.len() {
+        out["hint"] = json!(format!(
+            "Showing {} of {total} families, cached ones first. Pass query to look for a family \
+             by name, or limit (up to {MAX_FONTS_LIMIT}) for more.",
+            fonts.len()
+        ));
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Deserialize)]

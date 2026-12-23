@@ -512,8 +512,8 @@ pub struct ElementHit {
 pub enum ModelError {
     #[error("Invalid project name {0:?}: use only letters, digits, `_` and `-`")]
     InvalidName(String),
-    #[error("No card with the code or id {0} on this board")]
-    CardNotFound(String),
+    #[error("No card with the code, id or file name {name} on this board. {known}")]
+    CardNotFound { name: String, known: String },
     #[error("No area named {name} on this board. {known}")]
     AreaNotFound { name: String, known: String },
     #[error("No arrow with the id {0} on this board")]

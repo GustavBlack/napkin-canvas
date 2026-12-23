@@ -767,7 +767,7 @@ mod tests {
             assert!(all.iter().all(|m| m.done));
             assert!(matches!(
                 mark_answered(&mut board, "nope", "bob"),
-                Err(ModelError::CardNotFound(_))
+                Err(ModelError::CardNotFound { .. })
             ));
         }
     }
@@ -980,8 +980,50 @@ mod tests {
             assert_eq!((art.w, art.h), (250.0, 540.0));
             assert!(matches!(
                 board.add_card(CardAddInput::new(CardKind::Note).after("nope"), None),
-                Err(ModelError::CardNotFound(_))
+                Err(ModelError::CardNotFound { .. })
             ));
+        }
+
+        #[test]
+        fn an_artboard_answers_to_its_file_name() {
+            let mut board = Board::default();
+            let mut add = |code: &str, path: &str| {
+                let mut art = CardAddInput::new(CardKind::Artboard);
+                art.code = Some(code.to_owned());
+                art.html_path = Some(path.to_owned());
+                board.add_card(art, None).unwrap()
+            };
+            let landing = add("1A", "/work/tide/02-landing.html");
+            let cover_a = add("1B", "/work/tide/a/cover.html");
+            add("1C", "/work/tide/b/cover.html");
+            let code = landing.code.clone().unwrap();
+
+            // By code, by id, and by the file in every way an agent might write it.
+            for name in [
+                code.as_str(),
+                landing.id.as_str(),
+                "02-landing.html",
+                " 02-landing.html ",
+                "tide/02-landing.html",
+                "/work/tide/02-landing.html",
+            ] {
+                assert_eq!(board.find_card(name).unwrap().id, landing.id, "{name}");
+            }
+            // Two artboards are `cover.html`: the bare name picks neither, a longer one does.
+            assert!(board.find_card("cover.html").is_err());
+            assert_eq!(board.find_card("a/cover.html").unwrap().id, cover_a.id);
+            // Part of a file name is not that file.
+            assert!(board.find_card("landing.html").is_err());
+
+            // The error names what would have worked.
+            let error = board.find_card("03-nope.html").unwrap_err().to_string();
+            assert!(error.contains("03-nope.html"), "{error}");
+            assert!(
+                error.contains(&format!("{code} (02-landing.html)")),
+                "{error}"
+            );
+            let empty = Board::default().find_card("1A").unwrap_err().to_string();
+            assert!(empty.contains("no cards with a code yet"), "{empty}");
         }
 
         #[test]
@@ -1015,7 +1057,7 @@ mod tests {
             assert_eq!(find_card(&board, &c.id).unwrap().id, c.id);
             assert!(matches!(
                 find_card(&board, "9Z"),
-                Err(ModelError::CardNotFound(_))
+                Err(ModelError::CardNotFound { .. })
             ));
             assert_eq!(find_area(&board, "hero ideas").unwrap().id, area.id);
             assert_eq!(find_area(&board, &area.id).unwrap().id, area.id);
@@ -1128,7 +1170,7 @@ mod tests {
             assert_eq!(moved.updated_by.as_deref(), Some("codex"));
             assert!(matches!(
                 store.update_card("deck", CardUpdate::default(), None),
-                Err(ModelError::CardNotFound(_))
+                Err(ModelError::CardNotFound { .. })
             ));
         }
 

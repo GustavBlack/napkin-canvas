@@ -169,7 +169,7 @@ impl IntoResponse for ServerError {
 impl From<ModelError> for ServerError {
     fn from(error: ModelError) -> Self {
         match error {
-            ModelError::CardNotFound(_)
+            ModelError::CardNotFound { .. }
             | ModelError::AreaNotFound { .. }
             | ModelError::EdgeNotFound(_) => Self::NotFound(error.to_string()),
             ModelError::ClaimHeld {

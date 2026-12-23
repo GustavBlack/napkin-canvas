@@ -21,8 +21,8 @@ Use it for **any** visual artifact: UI screens, landing pages, slides and decks,
 
 ## Before You Start: What Trips Agents Up
 
-- **Cards have codes, not file names.** Tools take `cardId`: the code on the card's face (`1A`, `1B`) or its id. A file name such as `02-landing.html` is refused. Call `artboard_list` once after writing a file; it maps `relPath` to `code`. `agent_claim` and `agent_release` call the same thing `targetId`.
-- **Ask for small answers.** `artboard_inspect` with no `selector` returns every element (about 19,000 characters for a simple page): pass `selector` or `limit`, or orient with `artboard_tree`. `fonts_list` with no `query` returns every font on the machine (about 29,000 characters). `artboard_shot` with `scale: 0.5` is enough for a first look at a whole slide.
+- **Name a card by its code or its file.** Tools take `cardId`: the code on the card's face (`1A`, `1B`), the artboard's file name (`02-landing.html`), or its id. A name that matches nothing comes back with the list of cards that are there. `agent_claim` and `agent_release` take the same names but call the field `targetId`.
+- **Long answers are cut, and say so.** `artboard_inspect` on a whole artboard returns the first 40 elements without their computed styles (ask with a `selector`, or `styles: true`, to get them), and `fonts_list` the first 60 families (the board's own first). A cut answer has `truncated: true`, the `total`, and a `hint`. Pass `selector`, `query` or `limit` for what you need, or orient with `artboard_tree`. `artboard_shot` with `scale: 0.5` is enough for a first look at a whole slide.
 - **One file per save, then look.** Write an artboard, check that its card is there, look at a shot of it, then start the next. If a card is missing a few seconds after the save, do not save again: read `board_get` and report what you see.
 - **MCP is optional.** The tool definitions take roughly 16,000 tokens of context. Every operation is also a shell command (see CLI Fallback below), so an agent short on context can work without the MCP server.
 

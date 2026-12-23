@@ -787,6 +787,57 @@ async fn artboards_inspect_patch_shot_and_pdf() {
         all["total"].as_u64().unwrap() >= 4 && all["truncated"] == true,
         "{all}"
     );
+    // A cut answer says how to get the rest; a whole one says nothing.
+    let hint = all["hint"].as_str().unwrap();
+    assert!(
+        hint.contains("first 2 of") && hint.contains("selector"),
+        "{hint}"
+    );
+    assert!(inspected["hint"].is_null() && inspected["truncated"] == false);
+    // Computed styles come with a narrowed question, and with a whole artboard only when
+    // asked for: they are most of an element.
+    assert_eq!(h1["styles"]["display"], "block", "{h1}");
+    assert!(all["elements"][0]["styles"].is_null() && hint.contains("styles: true"));
+    let styled = h
+        .ok(
+            "artboard.inspect",
+            None,
+            json!({ "cardId": "1A", "limit": 2, "styles": true }),
+        )
+        .await;
+    assert!(styled["elements"][0]["styles"].is_object(), "{styled}");
+    let bare = h
+        .ok(
+            "artboard.inspect",
+            None,
+            json!({ "cardId": "1A", "selector": "h1", "styles": false }),
+        )
+        .await;
+    assert!(bare["elements"][0]["styles"].is_null() && bare["hint"].is_string());
+    // The file name works wherever the code does, and a wrong name lists the right ones.
+    let by_file = h
+        .ok(
+            "artboard.inspect",
+            None,
+            json!({ "cardId": "01-cover.html", "selector": "h1" }),
+        )
+        .await;
+    assert_eq!(by_file["cardId"], cover["id"]);
+    let shot = h
+        .ok("artboard.shot", None, json!({ "cardId": "01-cover.html" }))
+        .await;
+    assert_eq!(shot["cardId"], cover["id"]);
+    let (status, body) = h
+        .call("artboard.shot", None, json!({ "cardId": "07-nope.html" }))
+        .await;
+    assert_eq!(status, 404);
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("1A (01-cover.html)"),
+        "{body}"
+    );
     // Hit-test a point inside the paragraph (y 100..140).
     let hit = h
         .ok(
@@ -2120,9 +2171,12 @@ fn server_error_bodies_and_statuses() {
             .contains("claimed by Fable")
     );
     assert_eq!(
-        ServerError::from(canvas_model::ModelError::CardNotFound("1Z".into()))
-            .status()
-            .as_u16(),
+        ServerError::from(canvas_model::ModelError::CardNotFound {
+            name: "1Z".into(),
+            known: "Cards here: 1A.".into(),
+        })
+        .status()
+        .as_u16(),
         404
     );
     assert_eq!(
@@ -2559,11 +2613,20 @@ async fn fonts_list_system_cached_and_source_filtering() {
 
     // Default source ("all") returns system + cached fonts and fontsDir.
     let all = h.ok("fonts.list", Some("Fable"), json!({})).await;
-    assert!(all["total"].as_u64().unwrap() >= 1);
-    assert_eq!(
-        all["fonts"].as_array().unwrap().len(),
-        all["total"].as_u64().unwrap() as usize
-    );
+    let total = all["total"].as_u64().unwrap() as usize;
+    assert!(total >= 1);
+    // No limit asked for: at most 60 families, and the board's cached ones lead.
+    let listed = all["fonts"].as_array().unwrap();
+    assert_eq!(listed.len(), total.min(60));
+    assert_eq!(all["truncated"], total > 60);
+    assert_eq!(all["hint"].is_string(), total > 60, "{all}");
+    assert_eq!(listed[0]["source"], "cached", "{all}");
+    let two = h.ok("fonts.list", None, json!({ "limit": 2 })).await;
+    assert_eq!(two["fonts"].as_array().unwrap().len(), total.min(2));
+    assert_eq!(two["total"].as_u64().unwrap() as usize, total);
+    let every = h.ok("fonts.list", None, json!({ "limit": 2000 })).await;
+    assert_eq!(every["fonts"].as_array().unwrap().len(), total);
+    assert_eq!(every["truncated"], false);
     assert_eq!(all["fontsDir"], fonts_dir.to_string_lossy().as_ref());
 
     // source: "system" only returns system fonts.

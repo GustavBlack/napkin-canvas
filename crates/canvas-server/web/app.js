@@ -2350,7 +2350,7 @@
     if (!cardId) return;
     state.edit.busy = true;
     try {
-      const data = await apiPost("artboard.inspect", { cardId, limit: 400 });
+      const data = await apiPost("artboard.inspect", { cardId, limit: 400, styles: true });
       if (state.edit.cardId !== cardId) return;
       state.edit.inspect = data;
       if (keepSelector && Array.isArray(data.elements)) {

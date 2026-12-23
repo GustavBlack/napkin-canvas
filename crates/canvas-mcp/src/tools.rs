@@ -284,7 +284,7 @@ fn viewport(description: &str) -> Value {
 }
 
 const VIEWPORT: &str = "Design viewport: a preset (slide 1920x1080, hd 1280x720, desktop 1440x900, tablet 820x1180, phone 390x844, a4 1240x1754, square 1080x1080) or [w, h] in CSS px. Default slide.";
-const CARD_REF: &str = "Card id, or the code on its face such as 1B.";
+const CARD_REF: &str = "The card: the code on its face such as 1B, its id, or for an artboard its file name such as 02-landing.html.";
 const KINDS: &[&str] = &[
     "artboard", "image", "note", "idea", "shape", "ink", "text", "area",
 ];
@@ -628,7 +628,8 @@ fn describe(name: &str) -> Spec {
                 ("selector", id("CSS-like selector to match.")),
                 ("x", number("Hit-test x in artboard CSS px (with y).")),
                 ("y", number("Hit-test y in artboard CSS px (with x).")),
-                ("limit", integer(1, 500, "Max elements returned.")),
+                ("limit", integer(1, 500, "Max elements returned. Default 40 for a whole artboard, 200 with a selector or a point; the answer says when it was cut (truncated, total, hint).")),
+                ("styles", boolean("Include each element's computed styles. Default true with a selector or a point, false for a whole artboard, where they would be more than half of the answer.")),
             ],
             &["cardId"],
         )
@@ -698,6 +699,7 @@ fn describe(name: &str) -> Spec {
             vec![
                 ("query", string("Case-insensitive substring filter on font family name.")),
                 ("source", one_of(&["all", "system", "cached"], "Font source to list; default all.")),
+                ("limit", integer(1, 2000, "Max families returned; default 60, the board's cached families first. The answer says when it was cut (truncated, total, hint).")),
             ],
             &[],
         )
@@ -800,7 +802,7 @@ fn describe(name: &str) -> Spec {
             "Claim a card",
             "Take an advisory lock on a card, artboard or area (targetId: id, code or area name) before editing it, so parallel agents never overwrite each other: the person sees a lock chip with your name and agents_list shows it. Fails with the current holder if someone else has it: pick other work, or agent_broadcast to coordinate. Leases expire after ttlSeconds (default 300); claim again to renew, agent_release when done.",
             vec![
-                ("targetId", id("Card id, code or area name.")),
+                ("targetId", id("What you are claiming: a card by code such as 1B, id or artboard file name; or an area by name.")),
                 ("note", text(200, "What you are doing with it.")),
                 ("ttlSeconds", integer(10, 3600, "Lease length in seconds; default 300.")),
             ],
@@ -810,7 +812,7 @@ fn describe(name: &str) -> Spec {
         "agent_release" => spec(
             "Release a claim",
             "Release your claim on targetId, or all your claims when it is omitted. Do it as soon as you finish so others can pick the work up.",
-            vec![("targetId", id("Card id, code or area name."))],
+            vec![("targetId", id("The card (code, id or artboard file name) or area name to release."))],
             &[],
         )
         .idempotent(),

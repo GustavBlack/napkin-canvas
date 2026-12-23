@@ -45,8 +45,9 @@ pub fn safe_name(name: &str) -> Result<String, ModelError> {
     }
 }
 
-/// Index of the card named the way people and agents name it: by id, or by the code on its
-/// face (any case).
+/// Index of the card named the way people and agents name it: by id, by the code on its
+/// face (any case), or, for an artboard, by its file (`02-landing.html`, `deck/02-landing.html`
+/// or the whole path) when only one artboard on the board is that file.
 pub(crate) fn card_index(board: &Board, id_or_code: &str) -> Result<usize, ModelError> {
     board
         .cards
@@ -59,10 +60,56 @@ pub(crate) fn card_index(board: &Board, id_or_code: &str) -> Result<usize, Model
                     .is_some_and(|code| code.eq_ignore_ascii_case(id_or_code))
             })
         })
-        .ok_or_else(|| ModelError::CardNotFound(id_or_code.to_string()))
+        .or_else(|| artboard_index_by_file(board, id_or_code))
+        .ok_or_else(|| card_not_found(board, id_or_code))
 }
 
-/// The card with this id, or with this code on its face (any case).
+/// The one artboard whose file path ends with `file`, compared a whole path component at a
+/// time, so `landing.html` does not name `02-landing.html`.
+fn artboard_index_by_file(board: &Board, file: &str) -> Option<usize> {
+    let file = std::path::Path::new(file.trim());
+    file.file_name()?;
+    let mut matches = board.cards.iter().enumerate().filter(|(_, card)| {
+        card.html_path
+            .as_deref()
+            .is_some_and(|path| std::path::Path::new(path).ends_with(file))
+    });
+    let (index, _) = matches.next()?;
+    matches.next().is_none().then_some(index)
+}
+
+/// The error for a name no card answers to, with the names that would have worked.
+pub(crate) fn card_not_found(board: &Board, name: &str) -> ModelError {
+    const SHOWN: usize = 24;
+    let named: Vec<String> = board
+        .cards
+        .iter()
+        .filter_map(|card| {
+            let code = card.code.as_deref()?;
+            let file = card
+                .html_path
+                .as_deref()
+                .and_then(|path| std::path::Path::new(path).file_name())
+                .map(|file| format!(" ({})", file.to_string_lossy()));
+            Some(format!("{code}{}", file.unwrap_or_default()))
+        })
+        .collect();
+    let known = match named.len() {
+        0 => "It has no cards with a code yet.".to_owned(),
+        n if n > SHOWN => format!(
+            "Cards here: {} and {} more.",
+            named[..SHOWN].join(", "),
+            n - SHOWN
+        ),
+        _ => format!("Cards here: {}.", named.join(", ")),
+    };
+    ModelError::CardNotFound {
+        name: name.to_owned(),
+        known,
+    }
+}
+
+/// The card with this id, with this code on its face (any case), or showing this file.
 pub fn find_card<'a>(board: &'a Board, id_or_code: &str) -> Result<&'a Card, ModelError> {
     card_index(board, id_or_code).map(|index| &board.cards[index])
 }
@@ -117,9 +164,7 @@ fn check_link(board: &Board, from: &str, to: &str) -> Result<(), ModelError> {
         return Err(ModelError::SelfLoop);
     }
     for id in [from, to] {
-        let card = board
-            .card(id)
-            .ok_or_else(|| ModelError::CardNotFound(id.to_string()))?;
+        let card = board.card(id).ok_or_else(|| card_not_found(board, id))?;
         check_endpoint(card)?;
     }
     Ok(())

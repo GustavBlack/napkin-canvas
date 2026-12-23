@@ -31,8 +31,10 @@ compiles or downloads Skia and takes a few minutes.
 
 - The whole test suite is about 400 tests and takes several minutes on every core. Add `-j 6` if
   someone is using the machine.
-- `wait_tools_send_progress_keepalives` (in `canvas-mcp`) is timing-sensitive and can fail on a
-  loaded machine. Run it alone before treating a failure as real.
+- Two tests are timing-sensitive and can fail on a loaded machine:
+  `wait_tools_send_progress_keepalives` (in `canvas-mcp`) and
+  `shot_cache_hit_and_invalidation_on_css_and_patch` (in `canvas-server`). Run a failing one alone
+  before treating it as real.
 - CI (`.github/workflows/ci.yml`) runs `cargo fmt --all --check`, the workspace tests and the smoke
   test on macOS, and the headless build and smoke test on Linux. All three must pass.
 

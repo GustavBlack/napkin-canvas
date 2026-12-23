@@ -33,8 +33,12 @@ use crate::ServerError;
 pub const MAX_CACHED_DOCS: usize = 48;
 /// Most encoded PNG screenshots cached per worker shard.
 pub const MAX_CACHED_SHOTS: usize = 32;
-/// Elements returned by `inspect` when the caller gives no limit.
+/// Elements returned by `inspect` when the caller narrows the question (a selector or a
+/// point) and gives no limit.
 pub const DEFAULT_INSPECT_LIMIT: usize = 200;
+/// Elements returned when the caller asks for the whole artboard and gives no limit. A page
+/// has a hundred or more, each a few hundred bytes; an agent that wants them all says so.
+pub const DEFAULT_INSPECT_ALL_LIMIT: usize = 40;
 /// Most elements one `inspect` returns.
 pub const MAX_INSPECT_LIMIT: usize = 500;
 /// Smallest and largest screenshot pixel scale.
@@ -65,6 +69,9 @@ pub struct InspectOutput {
     /// Matching elements before `limit` was applied.
     pub total: usize,
     pub truncated: bool,
+    /// When `truncated`: how to get the rest, or less.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
     pub overflows: Vec<OverflowIssue>,
     pub net_failures: Vec<NetFailure>,
 }
@@ -753,10 +760,22 @@ impl DocWorker {
             },
         };
         let total = elements.len();
+        let whole_artboard = point.is_none() && selector.is_none();
         let limit = limit
-            .unwrap_or(DEFAULT_INSPECT_LIMIT)
+            .unwrap_or(if whole_artboard {
+                DEFAULT_INSPECT_ALL_LIMIT
+            } else {
+                DEFAULT_INSPECT_LIMIT
+            })
             .clamp(1, MAX_INSPECT_LIMIT);
         elements.truncate(limit);
+        let hint = (total > elements.len()).then(|| {
+            format!(
+                "Showing the first {} of {total} elements. Pass selector to narrow it, limit \
+                 (up to {MAX_INSPECT_LIMIT}) for more, or use artboard.tree for the outline.",
+                elements.len()
+            )
+        });
         let overflows = diagnose_overflows(doc);
         let net_failures = doc.net_failures();
         Ok(InspectOutput {
@@ -766,6 +785,7 @@ impl DocWorker {
             title: doc.title(),
             hit,
             truncated: total > elements.len(),
+            hint,
             total,
             elements,
             overflows,

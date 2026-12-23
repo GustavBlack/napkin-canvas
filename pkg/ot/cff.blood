@@ -1,0 +1,463 @@
+/// PostScript outlines: `CFF ` and `CFF2` with their charstrings.
+namespace ot
+
+/// An INDEX: `n` byte strings one after another.
+@derive(Copy)
+struct Index { n: u64, offsets: u64, size: u64, data: u64, end: u64 }
+priv const NO_INDEX: Index = Index { n: 0, offsets: 0, size: 0, data: 0, end: 0 }
+
+@overflow(wrap)
+priv fn index_at(d: [u8], at: u64, two: bool) -> Index {
+    if at >= d.len() { return NO_INDEX }
+    let head: u64 = if two { 4 } else { 2 }
+    let n = if two { r32l(d, at) } else { r16l(d, at) }
+    if n == 0 { return Index { end: at + head, ..NO_INDEX } }
+    let size = r8(d, at + head).to_u64()
+    if size < 1 || size > 4 || at + head + 1 + (n + 1) * size > d.len() { return NO_INDEX }
+    let offsets = at + head + 1
+    let data = offsets + (n + 1) * size - 1
+    Index { n, offsets, size, data, end: data + index_offset(d, offsets, size, n) }
+}
+@inline
+@overflow(wrap)
+priv fn index_offset(d: [u8], offsets: u64, size: u64, i: u64) -> u64 {
+    let p = offsets + i * size
+    match size { 1 => r8(d, p).to_u64(), 2 => r16l(d, p), 3 => r24(d, p).to_u64(), _ => r32l(d, p) }
+}
+/// Where string `i` starts and ends; an empty one when it is broken.
+@overflow(wrap)
+fn Index.item(x: Index, d: [u8], i: u64) -> (u64, u64) {
+    if i >= x.n { return (0, 0) }
+    let a = x.data + index_offset(d, x.offsets, x.size, i)
+    let b = x.data + index_offset(d, x.offsets, x.size, i + 1)
+    if a > b || b > d.len() { return (0, 0) }
+    (a, b)
+}
+
+/// What the charstrings of one font of a CID-keyed font share.
+@derive(Copy)
+struct Private { subrs: Index, zone: u32 }
+struct Cff { valid: bool, two: bool, strings: Index, shared: Index, select: u64, charset: u64, store: u64, privates: Vec<Private> }
+fn Cff.none() -> Cff { Cff { valid: false, two: false, strings: NO_INDEX, shared: NO_INDEX, select: NIL, charset: 0, store: NIL, privates: [] } }
+
+struct Dict { strings: u64, private_at: u64, private_len: u64, charset: u64, fonts: u64, select: u64, store: u64, subrs: u64, zone: u32, cid: bool }
+@overflow(wrap)
+priv fn read_dict(d: [u8], from: u64, to: u64) -> Dict {
+    let out = Dict { strings: 0, private_at: 0, private_len: 0, charset: 0, fonts: 0, select: 0, store: 0, subrs: 0, zone: 0, cid: false }
+    let a: u64 = 0
+    let b: u64 = 0
+    let p = from
+    let end = std.num.min(to, d.len())
+    while p < end {
+        let c = r8(d, p)
+        p += 1
+        if c >= 32 || c == 28 || c == 29 || c == 30 {
+            let v: i32 = 0
+            if c == 28 { v = i16_at(d, p); p += 2 } else if c == 29 { v = i32_at(d, p); p += 4 } else if c == 30 {
+                while p < end { let x = r8(d, p); p += 1; if (x & 15) == 15 || (x >> 4) == 15 { break } }
+            } else if c <= 246 { v = c.to_i32() - 139 } else if c <= 250 { v = (c.to_i32() - 247) * 256 + r8(d, p).to_i32() + 108; p += 1 } else if c <= 254 {
+                v = -(c.to_i32() - 251) * 256 - r8(d, p).to_i32() - 108
+                p += 1
+            }
+            b = a
+            a = v.to_u32().to_u64()
+            continue
+        }
+        if c == 12 { c = 256 + r8(d, p); p += 1 }
+        match c {
+            15 => { out.charset = a },
+            17 => { out.strings = a },
+            18 => { out.private_at = a; out.private_len = b },
+            19 => { out.subrs = a },
+            22 => { out.zone = a.to_u32() },
+            24 => { out.store = a },
+            286 => { out.cid = true },
+            292 => { out.fonts = a },
+            293 => { out.select = a },
+            _ => {},
+        }
+        // In a private dict of CFF2 a blend leaves its values for the operator behind it.
+        if c != 23 { a = 0; b = 0 }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn private_of(d: [u8], v: Dict, two: bool) -> Private {
+    if v.private_len == 0 { return Private { subrs: NO_INDEX, zone: 0 } }
+    let p = read_dict(d, v.private_at, v.private_at + v.private_len)
+    Private { subrs: if p.subrs == 0 { NO_INDEX } else { index_at(d, v.private_at + p.subrs, two) }, zone: p.zone }
+}
+
+@overflow(wrap)
+priv fn open_cff(d: [u8], glyphs: u32, two: bool) -> Cff {
+    let out = Cff.none()
+    out.two = two
+    if r8(d, 0) != (if two { 2 } else { 1 }) { return out }
+    let top = Dict { strings: 0, private_at: 0, private_len: 0, charset: 0, fonts: 0, select: 0, store: 0, subrs: 0, zone: 0, cid: false }
+    if two {
+        let at = r8(d, 2).to_u64()
+        let n = r16l(d, 3)
+        top = read_dict(d, at, at + n)
+        out.shared = index_at(d, at + n, true)
+        if top.store != 0 { out.store = top.store + 2 }
+    } else {
+        let names = index_at(d, r8(d, 2).to_u64(), false)
+        let tops = index_at(d, names.end, false)
+        if tops.n == 0 { return out }
+        let (a, b) = tops.item(d, 0)
+        top = read_dict(d, a, b)
+        let words = index_at(d, tops.end, false)
+        out.shared = index_at(d, words.end, false)
+        out.charset = top.charset
+    }
+    out.strings = index_at(d, top.strings, two)
+    if out.strings.n == 0 || out.strings.n != glyphs.to_u64() { return out }
+    if two || top.cid {
+        let fonts = index_at(d, top.fonts, two)
+        if fonts.n == 0 || fonts.n > 65536 { return out }
+        if top.select != 0 { out.select = top.select } else if !two { return out }
+        for i in 0..fonts.n {
+            let (a, b) = fonts.item(d, i)
+            out.privates.push(private_of(d, read_dict(d, a, b), two))
+        }
+    } else {
+        out.privates.push(private_of(d, top, false))
+    }
+    out.valid = true
+    out
+}
+
+@overflow(wrap)
+priv fn font_of(d: [u8], select: u64, g: u32) -> u64 {
+    if select == NIL { return 0 }
+    match r8(d, select) {
+        0 => r8(d, select + 1 + g.to_u64()).to_u64(),
+        3 => {
+            let n = r16l(d, select + 1)
+            if n == 0 { return 0 }
+            let lo: u64 = 0
+            let hi = n - 1
+            while lo < hi {
+                let mid = (lo + hi) >> 1
+                if g < r16(d, select + 3 + mid * 3) { hi = mid } else if g >= r16(d, select + 6 + mid * 3) { lo = mid + 1 } else { return r8(d, select + 5 + mid * 3).to_u64() }
+            }
+            r8(d, select + 5 + (n - 1) * 3).to_u64()
+        },
+        _ => 0,
+    }
+}
+
+priv const STANDARD_SIDS: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+    33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64,
+    65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 0, 111, 112, 113, 114, 0, 115, 116, 117, 118, 119, 120, 121, 122, 0, 123,
+    0, 124, 125, 126, 127, 128, 129, 130, 131, 0, 132, 133, 0, 134, 135, 136, 137, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 138, 0, 139, 0, 0, 0, 0, 140, 141, 142, 143, 0, 0, 0, 0, 0, 144, 0, 0, 0, 145, 0, 0, 146, 147, 148, 149, 0, 0, 0, 0,
+]
+/// The glyph of a code of Adobe's standard encoding, 0 for none.
+@overflow(wrap)
+priv fn standard_glyph(d: [u8], c: Cff, code: i32) -> u32 {
+    if code < 0 || code > 255 { return 0 }
+    let sid = STANDARD_SIDS[code.to_u64()].to_u32()
+    if sid == 0 { return 0 }
+    if c.charset <= 2 { return if c.charset == 0 && code <= 228 { sid } else { 0 } }
+    let at = c.charset
+    let n = c.strings.n
+    let kind = r8(d, at)
+    if kind == 0 {
+        for g in 1..n { if r16(d, at + 1 + (g - 1) * 2) == sid { return g.to_u32() } }
+        return 0
+    }
+    let step: u64 = if kind == 1 { 3 } else { 4 }
+    let p = at + 1
+    let g: u64 = 1
+    while g < n && p < d.len() {
+        let first = r16(d, p)
+        let more = if kind == 1 { r8(d, p + 2) } else { r16(d, p + 2) }
+        if sid >= first && sid <= first + more { return (g + (sid - first).to_u64()).to_u32() }
+        g += more.to_u64() + 1
+        p += step
+    }
+    0
+}
+
+/// Draws charstrings. The stack and the frames of called subroutines are kept between glyphs.
+struct Machine { st: Vec<f64>, n: u64, x: f64, y: f64, bad: bool, blend: Vec<f32> }
+fn Machine.new() -> Machine { Machine { st: [], n: 0, x: 0.0, y: 0.0, bad: false, blend: [] } }
+
+@inline(always)
+@overflow(wrap)
+fn Machine.push(mut m: Machine, v: f64) { if m.n < 513 { m.st[m.n] = v; m.n += 1 } else { m.bad = true } }
+@inline(always)
+fn Machine.arg(m: Machine, i: u64) -> f64 { if i < m.n { m.st[i] } else { 0.0 } }
+@inline
+@overflow(wrap)
+fn Machine.pop(mut m: Machine) -> f64 {
+    if m.n == 0 { m.bad = true; return 0.0 }
+    m.n -= 1
+    m.st[m.n]
+}
+fn Machine.line(mut m: Machine, mut o: Outline, dx: f64, dy: f64) {
+    if !o.open { o.begin(m.x, m.y) }
+    m.x += dx
+    m.y += dy
+    o.line(m.x.to_f32(), m.y.to_f32())
+}
+fn Machine.curve(mut m: Machine, mut o: Outline, ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) {
+    if !o.open { o.begin(m.x, m.y) }
+    let x1 = m.x + ax
+    let y1 = m.y + ay
+    let x2 = x1 + bx
+    let y2 = y1 + by
+    m.x = x2 + cx
+    m.y = y2 + cy
+    o.cubic(x1.to_f32(), y1.to_f32(), x2.to_f32(), y2.to_f32(), m.x.to_f32(), m.y.to_f32())
+}
+
+/// Curves that start and end along the axes, in turn.
+@overflow(wrap)
+priv fn swinging(mut m: Machine, mut o: Outline, flat: bool) {
+    let n = m.n
+    let curves = n / 4
+    let more = if (n & 7) >= 4 { (n & 3) != 0 } else { (n & 1) != 0 }
+    let level = flat
+    for k in 0..curves {
+        let i = k * 4
+        let last = if more && k + 1 == curves { m.arg(i + 4) } else { 0.0 }
+        let (a, b, c, d) = (m.arg(i), m.arg(i + 1), m.arg(i + 2), m.arg(i + 3))
+        if level { m.curve(mut o, a, 0.0, b, c, last, d) } else { m.curve(mut o, 0.0, a, b, c, d, last) }
+        level = !level
+    }
+}
+
+@overflow(wrap)
+priv fn draw_cff(f: Face, at: Instance, g: u32, mut m: Machine, mut o: Outline, seac: bool) -> bool {
+    let c = f.cff
+    if !c.valid || g.to_u64() >= c.strings.n { return false }
+    let d = f.t(if c.two { T_CFF2 } else { T_CFF })
+    let font = font_of(d, c.select, g)
+    let own = if font < c.privates.len() { c.privates[font] } else { Private { subrs: NO_INDEX, zone: 0 } }
+    let zone = own.zone
+    let blended = false
+    let ranged = false
+    let regions: u64 = 0
+    if m.st.is_empty() { for _ in 0..513 { m.st.push(0.0) } }
+    m.n = 0
+    m.bad = false
+    let (p, end) = c.strings.item(d, g.to_u64())
+    let backs: [u64; 20] = [0; 20]
+    let depth: u64 = 0
+    let stems: u64 = 0
+    let hinted = false
+    let hint_len: u64 = 0
+    let ops: u32 = 200000
+    let blends: i64 = 1 << 24
+    while true {
+        if ops <= 1 || m.bad { return false }
+        ops -= 1
+        if p >= end {
+            if !c.two { return false }
+            if depth == 0 { return true }
+            depth -= 1
+            p = backs[depth * 2]
+            end = backs[depth * 2 + 1]
+            continue
+        }
+        let op = d[p].to_u32()
+        p += 1
+        let n = m.n
+        if op >= 32 {
+            // Numbers come in runs.
+            let was = n
+            while true {
+                let v: f64 = 0.0
+                if op <= 246 { v = (op.to_i32() - 139).to_f64() } else if op == 255 {
+                    if p + 4 > end { break }
+                    v = i32_at(d, p).to_f64() / 65536.0
+                    p += 4
+                } else {
+                    if p >= end { return false }
+                    let low = d[p].to_i32()
+                    p += 1
+                    v = (if op <= 250 { (op.to_i32() - 247) * 256 + low + 108 } else { -(op.to_i32() - 251) * 256 - low - 108 }).to_f64()
+                }
+                if n >= m.st.len() { return false }
+                m.st[n] = v
+                n += 1
+                if p >= end { break }
+                op = d[p].to_u32()
+                if op < 32 { break }
+                p += 1
+            }
+            m.n = n
+            ops -= std.num.min(ops - 1, (n - was).to_u32())
+            continue
+        }
+        match op {
+            28 => { if p + 2 > end { return false }; m.push(i16_at(d, p).to_f64()); p += 2; continue },
+            10 | 29 => {
+                let subrs = if op == 10 { own.subrs } else { c.shared }
+                let bias: i64 = if subrs.n < 1240 { 107 } else if subrs.n < 33900 { 1131 } else { 32768 }
+                let k = m.pop().to_i64() + bias
+                if k < 0 || k.to_u64() >= subrs.n || depth >= 10 || m.bad { return false }
+                backs[depth * 2] = p
+                backs[depth * 2 + 1] = end
+                depth += 1
+                let (a, b) = subrs.item(d, k.to_u64())
+                p = a
+                end = b
+                continue
+            },
+            11 => {
+                if depth == 0 { return false }
+                depth -= 1
+                p = backs[depth * 2]
+                end = backs[depth * 2 + 1]
+                continue
+            },
+            14 => {
+                if !c.two && n >= 4 {
+                    let base = standard_glyph(d, c, m.arg(n - 2).to_i32())
+                    let accent = standard_glyph(d, c, m.arg(n - 1).to_i32())
+                    if seac || base == 0 || accent == 0 { return false }
+                    let dx = m.arg(n - 4)
+                    let dy = m.arg(n - 3)
+                    o.close()
+                    m.x = 0.0
+                    m.y = 0.0
+                    if !draw_cff(f, at, base, mut m, mut o, true) { return false }
+                    o.close()
+                    m.x = dx
+                    m.y = dy
+                    if !draw_cff(f, at, accent, mut m, mut o, true) { return false }
+                }
+                return true
+            },
+            1 | 3 | 18 | 23 => { stems += n / 2 },
+            19 | 20 => {
+                if !hinted { stems += n / 2; hint_len = (stems + 7) >> 3; hinted = true }
+                if p + hint_len <= end { p += hint_len } else { continue }
+            },
+            21 => { let dy = m.pop(); let dx = m.pop(); m.x += dx; m.y += dy; o.close() },
+            22 => { let dx = m.pop(); m.x += dx; o.close() },
+            4 => { let dy = m.pop(); m.y += dy; o.close() },
+            5 => { let i: u64 = 0; while i + 2 <= n { m.line(mut o, m.arg(i), m.arg(i + 1)); i += 2 } },
+            6 | 7 => { for i in 0..n { if ((i & 1) == 0) == (op == 6) { m.line(mut o, m.arg(i), 0.0) } else { m.line(mut o, 0.0, m.arg(i)) } } },
+            8 | 24 => {
+                let i: u64 = 0
+                if op == 24 && n < 8 { m.n = 0; continue }
+                let stop = if op == 24 { n - 2 } else { n }
+                while i + 6 <= stop { m.curve(mut o, m.arg(i), m.arg(i + 1), m.arg(i + 2), m.arg(i + 3), m.arg(i + 4), m.arg(i + 5)); i += 6 }
+                if op == 24 { m.line(mut o, m.arg(i), m.arg(i + 1)) }
+            },
+            25 => {
+                if n >= 8 {
+                    let i: u64 = 0
+                    while i + 2 <= n - 6 { m.line(mut o, m.arg(i), m.arg(i + 1)); i += 2 }
+                    m.curve(mut o, m.arg(i), m.arg(i + 1), m.arg(i + 2), m.arg(i + 3), m.arg(i + 4), m.arg(i + 5))
+                }
+            },
+            26 | 27 => {
+                let i = n & 1
+                let side = if i == 1 { m.arg(0) } else { 0.0 }
+                while i + 4 <= n {
+                    if op == 26 { m.curve(mut o, side, m.arg(i), m.arg(i + 1), m.arg(i + 2), 0.0, m.arg(i + 3)) } else { m.curve(mut o, m.arg(i), side, m.arg(i + 1), m.arg(i + 2), m.arg(i + 3), 0.0) }
+                    side = 0.0
+                    i += 4
+                }
+            },
+            30 => swinging(mut m, mut o, false),
+            31 => swinging(mut m, mut o, true),
+            15 => {
+                if c.two {
+                    let k = m.pop()
+                    if ranged || blended || k < 0.0 { return false }
+                    zone = k.to_u32()
+                    ranged = true
+                }
+            },
+            16 => {
+                if c.two {
+                    if !blended {
+                        blended = true
+                        m.blend.clear()
+                        if c.store != NIL && zone.to_u64() < r16l(d, c.store + 6) {
+                            let v = o32(d, c.store, c.store + 8 + zone.to_u64() * 4)
+                            regions = r16l(d, v + 4)
+                            for i in 0..regions {
+                                let r = r16l(d, v + 6 + i * 2)
+                                m.blend.push(if r < at.cff.len() { at.cff[r] } else { 0.0 })
+                            }
+                        }
+                    }
+                    let k = m.pop()
+                    if k < 0.0 || m.bad { return false }
+                    let count = k.to_u64()
+                    let total = (regions + 1) * count
+                    if count > 513 || total > m.n { return false }
+                    let from = m.n - total
+                    if at.varied {
+                        for i in 0..count {
+                            let v: f64 = 0.0
+                            for r in 0..regions { v += m.blend[r].to_f64() * m.st[from + count + i * regions + r] }
+                            m.st[from + i] += v
+                        }
+                    }
+                    blends -= (regions * count).to_i64()
+                    m.n = from + count
+                    continue
+                }
+            },
+            12 => {
+                if p >= end { m.n = 0; continue }
+                let e = d[p].to_u32()
+                p += 1
+                if !flex(e, mut m, mut o) { return false }
+            },
+            _ => {},
+        }
+        m.n = 0
+    }
+    false
+}
+@overflow(wrap)
+priv fn flex(e: u32, mut m: Machine, mut o: Outline) -> bool {
+    let n = m.n
+    let y = m.y
+    match e {
+        34 => {
+            if n != 7 { return false }
+            m.curve(mut o, m.arg(0), 0.0, m.arg(1), m.arg(2), m.arg(3), 0.0)
+            m.curve(mut o, m.arg(4), 0.0, m.arg(5), y - m.y, m.arg(6), 0.0)
+        },
+        35 => {
+            if n != 13 { return false }
+            m.curve(mut o, m.arg(0), m.arg(1), m.arg(2), m.arg(3), m.arg(4), m.arg(5))
+            m.curve(mut o, m.arg(6), m.arg(7), m.arg(8), m.arg(9), m.arg(10), m.arg(11))
+        },
+        36 => {
+            if n != 9 { return false }
+            m.curve(mut o, m.arg(0), m.arg(1), m.arg(2), m.arg(3), m.arg(4), 0.0)
+            m.curve(mut o, m.arg(5), 0.0, m.arg(6), m.arg(7), m.arg(8), y - (m.y + m.arg(7)))
+        },
+        37 => {
+            if n != 11 { return false }
+            let dx: f64 = 0.0
+            let dy: f64 = 0.0
+            for i in 0..5u64 { dx += m.arg(i * 2); dy += m.arg(i * 2 + 1) }
+            let x = m.x
+            m.curve(mut o, m.arg(0), m.arg(1), m.arg(2), m.arg(3), m.arg(4), m.arg(5))
+            if dx.abs() > dy.abs() {
+                m.curve(mut o, m.arg(6), m.arg(7), m.arg(8), m.arg(9), m.arg(10), y - (m.y + m.arg(7) + m.arg(9)))
+            } else {
+                m.curve(mut o, m.arg(6), m.arg(7), m.arg(8), m.arg(9), x - (m.x + m.arg(6) + m.arg(8)), m.arg(10))
+            }
+        },
+        _ => {},
+    }
+    true
+}

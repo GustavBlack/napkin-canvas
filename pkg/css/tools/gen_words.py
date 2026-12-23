@@ -87,7 +87,7 @@ plaintext isolate-override embed bidi-override
 bounding-box visiblepainted visiblefill visiblestroke painted
 aria-hidden on off each-line hanging inline-start inline-end block-start block-end small-caption alternate alternate-reverse
 last-baseline symbolic visiblestroke box fixed-position weight none-font
-align clear wrap start text x-start x-end y-start y-end auto-flow border padding content separate ellipsis important infinite bgcolor face cellpadding cellspacing valign hspace vspace nowrap noshade rows cols bordercolor compact marginwidth marginheight frameborder value reversed checkbox radio submit reset range file summary tel email number password date month week time
+geometricprecision crispedges align clear wrap start text x-start x-end y-start y-end auto-flow border padding content separate ellipsis important infinite bgcolor face cellpadding cellspacing valign hspace vspace nowrap noshade rows cols bordercolor compact marginwidth marginheight frameborder value reversed checkbox radio submit reset range file summary tel email number password date month week time
 """.split()
 
 TAGS = """
@@ -125,8 +125,8 @@ text-decoration-line text-decoration-style text-decoration-color text-decoration
 object-fit object-position content counter-reset counter-increment counter-set
 -webkit-box-orient -webkit-box-align -webkit-box-pack
 fill! fill-opacity! fill-rule! clip-rule! stroke! stroke-width! stroke-opacity! stroke-linecap! stroke-linejoin! stroke-miterlimit! stroke-dasharray! stroke-dashoffset!
-text-anchor! paint-order! marker-start! marker-mid! marker-end! color-interpolation-filters!
-stop-color stop-opacity flood-color flood-opacity lighting-color dominant-baseline! baseline-shift vector-effect
+text-anchor! paint-order! marker-start! marker-mid! marker-end! color-interpolation! shape-rendering! color-interpolation-filters!
+stop-color stop-opacity flood-color flood-opacity lighting-color dominant-baseline! baseline-shift vector-effect transform-box mask-type
 x y cx cy r rx ry d
 """.split()
 

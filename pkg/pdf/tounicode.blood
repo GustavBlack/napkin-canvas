@@ -1,0 +1,249 @@
+/// Text for the glyphs a font's `ToUnicode` table leaves out.
+namespace pdf
+
+/// More code points than any table of Skia's maps; a damaged one could ask for billions.
+priv const MAX_MAPPED_CODES: u64 = 1_114_112
+
+/// The text of one character code: `units[from..to]` of its table, in UTF-16.
+@derive(Copy, Eq)
+priv struct CodeText {
+    code: u32
+    from: u64
+    to: u64
+}
+
+/// A `ToUnicode` CMap taken apart: what comes before and after its mappings, how many hex
+/// digits a code is written with, and the UTF-16 text of each code.
+priv struct ToUnicode {
+    prefix_end: u64
+    suffix_start: u64
+    code_digits: u64
+    /// In code order, each code once.
+    map: Vec<CodeText>
+    units: Vec<u16>
+}
+
+/// The number all of `hex` writes, up to 32 bits.
+priv fn hex_number(hex: [u8]) -> Option<u32> {
+    if hex.len() == 0 { return .None }
+    let v: u64 = 0
+    for c in hex {
+        v = v * 16 + hex_digit(c)?
+        if v > std.u32.MAX.to_u64() { return .None }
+    }
+    .Some(v.to_u32())
+}
+
+priv fn hex_digit(c: u8) -> Option<u64> {
+    if is_digit(c) { return .Some((c - '0').to_u64()) }
+    let l = c | 32
+    if l >= 'a' && l <= 'f' { .Some((l - 'a').to_u64() + 10) } else { .None }
+}
+
+/// Where the digits of the `<...>` at `i` start and end; the token ends one byte later.
+priv fn hex_token(b: [u8], i: u64) -> Option<(u64, u64)> {
+    let from = skip_pdf_ws(b, i)
+    if !byte_is(b, from, '<') { return .None }
+    let end = b.find_byte(from + 1, b.len(), '>')
+    if end < b.len() { .Some((from + 1, end)) } else { .None }
+}
+
+/// Appends the UTF-16 units `hex` writes with four digits each.
+priv fn push_hex_units(mut out: Vec<u16>, hex: [u8]) -> Option<()> {
+    if hex.len() == 0 || hex.len() % 4 != 0 { return .None }
+    let i: u64 = 0
+    while i < hex.len() {
+        out.push(hex_number(hex[i..i + 4])?.to_u16())
+        i += 4
+    }
+    .Some(())
+}
+
+/// The mappings between `i` and `end` of a `beginbfchar` or, with `ranges`, a `beginbfrange` section.
+priv fn read_mappings(s: [u8], from: u64, end: u64, ranges: bool, mut t: ToUnicode) -> Option<()> {
+    let i = skip_pdf_ws(s, from)
+    while i < end {
+        let (a, b) = hex_token(s, i)?
+        t.code_digits = b - a
+        let low = hex_number(s[a..b])?
+        let high = low
+        let next = b + 1
+        if ranges {
+            let (c, d) = hex_token(s, next)?
+            high = hex_number(s[c..d])?
+            next = d + 1
+        }
+        let (c, d) = hex_token(s, next)?
+        if high < low || high - low > 0xffff || t.map.len() + (high - low).to_u64() >= MAX_MAPPED_CODES { return .None }
+        let first = t.units.len()
+        push_hex_units(mut t.units, s[c..d])?
+        let len = t.units.len() - first
+        t.map.push(CodeText { code: low, from: first, to: first + len })
+        for step in 1..(high - low).to_u64() + 1 {
+            let last = t.units[first + len - 1].to_u64() + step
+            if last > 0xffff { return .None }
+            let at = t.units.len()
+            for k in 0..len - 1 { t.units.push(t.units[first + k]) }
+            t.units.push(last.to_u16())
+            t.map.push(CodeText { code: low + step.to_u32(), from: at, to: at + len })
+        }
+        i = skip_pdf_ws(s, d + 1)
+    }
+    .Some(())
+}
+
+priv fn parse_tounicode(s: [u8]) -> Option<ToUnicode> {
+    let t = ToUnicode { prefix_end: NO_OBJECT, suffix_start: 0, code_digits: 0, map: [], units: [] }
+    while find(s, b"beginbf", t.suffix_start) is .Some(begin) {
+        if t.prefix_end == NO_OBJECT {
+            // The count before the keyword belongs to the section too.
+            let p = begin
+            while p > 0 && is_pdf_ws(s[p - 1]) { p -= 1 }
+            while p > 0 && is_digit(s[p - 1]) { p -= 1 }
+            t.prefix_end = p
+        }
+        if at(s, begin, b"beginbfrange") {
+            let end = find(s, b"endbfrange", begin)?
+            read_mappings(s, begin + 12, end, true, mut t)?
+            t.suffix_start = end + 10
+        } else if at(s, begin, b"beginbfchar") {
+            let end = find(s, b"endbfchar", begin)?
+            read_mappings(s, begin + 11, end, false, mut t)?
+            t.suffix_start = end + 9
+        } else {
+            return .None
+        }
+    }
+    if t.prefix_end == NO_OBJECT { return .None }
+    // Of two texts for one code the later one counts.
+    t.map.sort_by { a, b => a.code.cmp(b.code) }
+    let kept: u64 = 0
+    for i in 0..t.map.len() {
+        if kept > 0 && t.map[kept - 1].code == t.map[i].code { kept -= 1 }
+        t.map[kept] = t.map[i]
+        kept += 1
+    }
+    t.map.truncate(kept)
+    .Some(t)
+}
+
+/// Whether a `ToUnicode` entry says nothing useful: U+0000, or one private-use character.
+priv fn is_gap(units: [u16]) -> bool {
+    if units.len() == 1 { return units[0] == 0 || (units[0] >= 0xe000 && units[0] <= 0xf8ff) }
+    if units.len() != 2 || !std.utf16.is_high_surrogate(units[0]) || !std.utf16.is_low_surrogate(units[1]) { return false }
+    let c = std.utf16.surrogate_scalar(units[0], units[1])
+    (c >= 0xf0000 && c <= 0xffffd) || (c >= 0x100000 && c <= 0x10fffd)
+}
+
+/// The glyph each character code of a simple (Type 3) font draws, read from the `/gXX` names
+/// Skia gives the glyphs in `/Encoding /Differences`.
+priv fn type3_glyphs(src: [u8], doc: Repairs, font: [u8]) -> Option<Map<u32, u32>> {
+    let encoding = entry(font, 0, b"/Encoding")?
+    if parse_indirect_ref(font, encoding.start) is .Some((id, _)) {
+        let o = current_obj(doc, id)?
+        return glyph_names(value_of(piece_bytes(src, o.body), b"/Differences")?)
+    }
+    glyph_names(value_of(font[encoding.start..encoding.end], b"/Differences")?)
+}
+
+priv fn glyph_names(differences: [u8]) -> Option<Map<u32, u32>> {
+    let n = differences.len()
+    if n < 2 || differences[0] != '[' || differences[n - 1] != ']' { return .None }
+    let b = differences[1..n - 1]
+    let glyphs: Map<u32, u32> = Map.new()
+    let code: u32 = 0
+    let i = skip_pdf_ws(b, 0)
+    while i < b.len() {
+        let end = i
+        while end < b.len() && !is_pdf_ws(b[end]) { end += 1 }
+        let token = b[i..end]
+        if token[0] == '/' {
+            if byte_is(token, 1, 'g') {
+                if hex_number(token[2..]) is .Some(glyph) { glyphs.insert(code, glyph) }
+            }
+            if code == std.u32.MAX { return .None }
+            code += 1
+        } else {
+            code = parse_direct_u32(.Some(token))?
+        }
+        i = skip_pdf_ws(b, end)
+    }
+    .Some(glyphs)
+}
+
+/// The font's PostScript name. A Type 3 font is named by its descriptor, a composite font by
+/// `/BaseFont`.
+priv fn font_name(src: [u8], doc: Repairs, font: [u8], type3: bool) -> Option<str> {
+    if type3 {
+        let descriptor = current_obj(doc, ref_at(font, b"/FontDescriptor")?)?
+        return text_of(value_of(piece_bytes(src, descriptor.body), b"/FontName")?[1..])
+    }
+    text_of(value_of(font, b"/BaseFont")?[1..])
+}
+
+/// Writes the CMap `old` with the mappings of `t`.
+priv fn write_tounicode(old: [u8], t: ToUnicode) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(old.len() + t.map.len() * 16)
+    out.push_bytes(old[..t.prefix_end])
+    let i: u64 = 0
+    while i < t.map.len() {
+        let end = std.num.min(i + 100, t.map.len())
+        out.push_u64(end - i)
+        out.push_str(" beginbfchar\n")
+        for k in i..end {
+            let e = t.map[k]
+            out.push_byte('<')
+            out.push_hex(e.code.to_u64(), t.code_digits, .Upper)
+            out.push_str("> <")
+            for u in e.from..e.to { out.push_hex(t.units[u].to_u64(), 4, .Upper) }
+            out.push_str(">\n")
+        }
+        out.push_str("endbfchar\n")
+        i = end
+    }
+    let (from, _) = trimmed(old, t.suffix_start, old.len())
+    out.push_bytes(old[from..])
+    out
+}
+
+/// Fills the gaps in every font's `ToUnicode` table with what `text_for` knows of the glyph, given
+/// the font's PostScript name and the glyph's number.
+priv fn fill_tounicode_gaps(src: [u8], mut doc: Repairs, text_for: (str, u32) -> Option<str>) {
+    let done: Set<u64> = Set.new()
+    for id in 0..doc.index.len() {
+        let .Some(o) = source_obj(doc, id) else { continue }
+        if o.has_stream || !name_is(dict_of(src, o), b"/Type", b"/Font") { continue }
+        let .Some(font_obj) = current_obj(doc, id) else { continue }
+        let font = piece_bytes(src, font_obj.body)
+        let .Some(table_id) = ref_at(font, b"/ToUnicode") else { continue }
+        if !done.insert(table_id) { continue }
+        let type3 = name_is(font, b"/Subtype", b"/Type3")
+        let .Some(name) = font_name(src, doc, font, type3) else { continue }
+        let glyphs: Map<u32, u32> = Map.new()
+        if type3 {
+            let .Some(read) = type3_glyphs(src, doc, font) else { continue }
+            glyphs = read
+        }
+        let .Some(table) = current_obj(doc, table_id) else { continue }
+        if table.stream is .Absent { continue }
+        let table_dict = piece_bytes(src, table.body)
+        let .Some(content) = decoded(table_dict, piece_bytes(src, table.stream)) else { continue }
+        let .Some(parsed) = parse_tounicode(content) else { continue }
+        let filled = false
+        for i in 0..parsed.map.len() {
+            let e = parsed.map[i]
+            if !is_gap(parsed.units[e.from..e.to]) { continue }
+            // Composite fonts are written with the glyph number as the code.
+            let glyph: Option<u32> = if type3 { glyphs.lookup(e.code) } else { .Some(e.code) }
+            let .Some(g) = glyph else { continue }
+            if text_for(name, g) is .Some(text) {
+                let from = parsed.units.len()
+                std.utf16.utf8_to_utf16_into(text, mut parsed.units)
+                parsed.map[i] = CodeText { code: e.code, from, to: parsed.units.len() }
+                filled = true
+            }
+        }
+        if !filled { continue }
+        if with_content(table_id, table_dict, write_tounicode(content, parsed)) is .Some(new) { put_obj(mut doc, new) }
+    }
+}

@@ -1,0 +1,703 @@
+namespace css
+
+// Rules and at-rules.
+
+@derive(Copy)
+priv struct Scope {
+    /// The selector list declarations here belong to, or `NONE` outside style rules.
+    parent: u32
+    layer: u32
+    depth: u32
+}
+
+/// Reads a whole stylesheet.
+priv fn read_sheet(mut d: Db, sheet: Sheet, imports: Map<str, str>) {
+    if !sheet.media.is_empty() {
+        let m = tokenize(mut d, sheet.media)
+        d.at = m.0
+        d.end = m.1
+        if !media_list(mut d) {
+            return
+        }
+    }
+    let open: Vec<str> = [sheet.base.clone()]
+    read_text(mut d, sheet.text, sheet.base, 0, imports, mut open)
+}
+
+priv fn read_text(mut d: Db, text: str, base: str, layer: u32, imports: Map<str, str>, mut open: Vec<str>) {
+    let s: [u8] = text
+    let from: u64 = if s.starts_with(b"\xef\xbb\xbf") { 3 } else { 0 }
+    let r = tokenize(mut d, s[from..s.len()])
+    let at = d.at
+    let end = d.end
+    let old = d.base
+    d.bases.push(base.clone())
+    d.base = d.bases.len().to_u32() - 1
+    d.at = r.0
+    d.end = r.1
+    leading(mut d, layer, imports, mut open)
+    rules(mut d, Scope { parent: NONE, layer, depth: 0 })
+    d.at = at
+    d.end = end
+    d.base = old
+}
+
+/// `@charset`, `@layer` statements and `@import`, which count only in front of everything else.
+priv fn leading(mut d: Db, layer: u32, imports: Map<str, str>, mut open: Vec<str>) {
+    while !done(d) {
+        let t = peek(d)
+        if t.kind is .Cdo | .Cdc | .Semi {
+            d.at += 1
+            continue
+        }
+        if t.kind != .At || !(t.word is .Charset | .Import | .Layer) {
+            return
+        }
+        let end = statement_end(d)
+        let block = end < d.end && d.toks[end.to_u64()].kind == .Open
+        if block {
+            return
+        }
+        let old = d.end
+        d.at += 1
+        d.end = end
+        if t.word == .Import {
+            import(mut d, layer, imports, mut open) catch { Bad {} => {} }
+        } else if t.word == .Layer {
+            layer_statement(mut d, layer)
+        }
+        d.end = old
+        d.at = std.num.min(end + 1, old)
+    }
+}
+
+/// Where the at-rule at the cursor has its `;` or `{`.
+priv fn statement_end(d: Db) -> u32 {
+    let i = d.at
+    while i < d.end {
+        let t = d.toks[i.to_u64()]
+        if t.kind == .Semi || (t.kind == .Open && t.ch == '{') {
+            return i
+        }
+        i += t.skip + 1
+    }
+    d.end
+}
+
+priv struct ImportRule {
+    url: str
+    layer: u32
+    applies: bool
+}
+priv fn import_prelude(mut d: Db, layer: u32) -> ImportRule fails { Bad } {
+    let url = ""
+    let t = peek(d)
+    if t.kind == .Str {
+        d.at += 1
+        url = absolute(d.bases[d.base.to_u64()], std.text.from_utf8_lossy(tok_text(d, t)))
+    } else {
+        let v = url_value(mut d)?
+        if v is .Url(i) {
+            url = d.names[i.to_u64()].clone()
+        }
+    }
+    let into = layer
+    if eat_kw(mut d, .Layer) {
+        into = new_layer(mut d, layer)
+    } else if fn_here(d) == .Layer {
+        let w = enter(mut d)
+        into = layer_name(mut d, layer)?
+        close(mut d, w)?
+    }
+    let applies = true
+    if fn_here(d) == .Supports {
+        let w = enter(mut d)
+        let n = peek(d)
+        applies = if n.kind == .Ident && peek_at(d, 1).kind == .Colon { supports_declaration(mut d) } else { condition(mut d, true) == .Yes }
+        leave(mut d, w)
+    }
+    ImportRule { url, layer: into, applies: applies && media_list(mut d) }
+}
+priv fn import(mut d: Db, layer: u32, imports: Map<str, str>, mut open: Vec<str>) fails { Bad } {
+    let r = import_prelude(mut d, layer)?
+    if !r.applies || open.contains(r.url) || open.len() > 16 {
+        return
+    }
+    if imports.get_view(r.url) is .Some(text) {
+        open.push(r.url.clone())
+        read_text(mut d, text, r.url, r.layer, imports, mut open)
+        let _ = open.try_pop()
+    }
+}
+
+/// Absolute URLs a sheet `@import`s, for the caller to read (and to call this on again).
+pub fn imports(sheet: Sheet) -> Vec<str> {
+    let out: Vec<str> = []
+    if !sheet.text.contains("@") {
+        return out
+    }
+    let d = Db { env: Env { width: 0.0, height: 0.0 }, bases: [sheet.base.clone()] }
+    let r = tokenize(mut d, sheet.text)
+    d.at = r.0
+    d.end = r.1
+    while !done(d) {
+        let t = peek(d)
+        if t.kind is .Cdo | .Cdc | .Semi {
+            d.at += 1
+            continue
+        }
+        if t.kind != .At || !(t.word is .Charset | .Import | .Layer) {
+            break
+        }
+        let end = statement_end(d)
+        if end < d.end && d.toks[end.to_u64()].kind == .Open {
+            break
+        }
+        let old = d.end
+        d.at += 1
+        d.end = end
+        if t.word == .Import {
+            match (try import_prelude(mut d, 0)) {
+                .Ok(i) => if !out.contains(i.url) {
+                    out.push(i.url.clone())
+                }
+                .Err(_) => {}
+            }
+        }
+        d.end = old
+        d.at = std.num.min(end + 1, old)
+    }
+    out
+}
+
+// Layers. Number 0 holds what is in no layer.
+
+priv fn new_layer(mut d: Db, parent: u32) -> u32 {
+    d.layers.push(LayerNode { name: "", parent, rank: 0 })
+    d.layers.len().to_u32() - 1
+}
+priv fn sub_layer(mut d: Db, parent: u32, name: str) -> u32 {
+    for i in 1..d.layers.len() {
+        if d.layers[i].parent == parent && d.layers[i].name == name {
+            return i.to_u32()
+        }
+    }
+    d.layers.push(LayerNode { name: name.clone(), parent, rank: 0 })
+    d.layers.len().to_u32() - 1
+}
+/// `a.b.c` at the cursor.
+priv fn layer_name(mut d: Db, parent: u32) -> u32 fails { Bad } {
+    let at = parent
+    loop {
+        let t = peek(d)
+        if t.kind != .Ident || is_wide(t.word) {
+            fail Bad {}
+        }
+        d.at += 1
+        let name = std.text.from_utf8_lossy(tok_text(d, t))
+        at = sub_layer(mut d, at, name)
+        if !(is_delim(peek(d), '.') && (peek(d).flags & F_SPACE) == 0) {
+            break at
+        }
+        d.at += 1
+    }
+}
+priv fn layer_statement(mut d: Db, parent: u32) {
+    loop {
+        let _ = layer_name(mut d, parent) catch { Bad {} => { return } }
+        if !eat_comma(mut d) {
+            return
+        }
+    }
+}
+/// Sub-layers come before what their layer holds itself, siblings in order of appearance.
+priv fn rank_layers(mut d: Db) {
+    let n = d.layers.len()
+    if n < 2 {
+        return
+    }
+    let next: u32 = 0
+    // Layers are listed parents first, so a stack of (layer, its next child to look at) is enough.
+    let stack: Vec<(u32, u64)> = [(0, 1)]
+    while stack.len() > 0 {
+        let top = stack[stack.len() - 1]
+        let i = top.1
+        while i < n && d.layers[i].parent != top.0 {
+            i += 1
+        }
+        if i < n {
+            stack[stack.len() - 1] = (top.0, i + 1)
+            stack.push((i.to_u32(), i + 1))
+        } else {
+            d.layers[top.0.to_u64()].rank = next
+            next += 1
+            let _ = stack.try_pop()
+        }
+    }
+}
+
+// Blocks.
+
+priv fn end_run(mut d: Db, s: Scope, from: u32) {
+    let to = d.decls.len().to_u32()
+    if s.parent == NONE || from == to {
+        return
+    }
+    let l = d.sel_lists[s.parent.to_u64()]
+    let important = false
+    for i in from..to {
+        important = important || d.decls[i.to_u64()].important
+    }
+    d.rules.push(Rule { sels: l.at, sel_count: l.n, decls: from, decl_end: to, layer: s.layer, important })
+}
+
+/// The contents of the window: rules, and declarations when inside a style rule.
+priv fn rules(mut d: Db, s: Scope) {
+    if s.depth > 64 {
+        d.at = d.end
+        return
+    }
+    let from = d.decls.len().to_u32()
+    while !done(d) {
+        let t = peek(d)
+        if t.kind == .Semi && s.parent != NONE {
+            d.at += 1
+            continue
+        }
+        if (t.kind is .Cdo | .Cdc) && s.parent == NONE {
+            d.at += 1
+            continue
+        }
+        if t.kind == .At {
+            end_run(mut d, s, from)
+            at_rule(mut d, s)
+            from = d.decls.len().to_u32()
+            continue
+        }
+        if s.parent != NONE && t.kind == .Ident && peek_at(d, 1).kind == .Colon {
+            let start = d.at
+            let old = d.end
+            let end = start
+            let braces = false
+            while end < old && d.toks[end.to_u64()].kind != .Semi {
+                let k = d.toks[end.to_u64()]
+                braces = braces || (k.kind == .Open && k.ch == '{')
+                end += k.skip + 1
+            }
+            end = std.num.min(end, old)
+            d.end = end
+            let ok = (try declaration(mut d)) is .Ok(_)
+            d.end = old
+            if ok || !braces || is_custom_name(tok_text(d, t)) {
+                d.at = std.num.min(end + 1, old)
+                continue
+            }
+            d.at = start
+        }
+        end_run(mut d, s, from)
+        style_rule(mut d, s)
+        from = d.decls.len().to_u32()
+    }
+    end_run(mut d, s, from)
+}
+
+priv fn style_rule(mut d: Db, s: Scope) {
+    let open = d.at
+    while open < d.end {
+        let t = d.toks[open.to_u64()]
+        if t.kind == .Open && t.ch == '{' {
+            break
+        }
+        if t.kind == .Semi && s.parent != NONE {
+            d.at = open + 1
+            return
+        }
+        open += t.skip + 1
+    }
+    if open >= d.end {
+        d.at = d.end
+        return
+    }
+    let old = d.end
+    d.end = open
+    let list = selector_list(mut d, if s.parent == NONE { .Plain } else { .Nested }, s.parent, false, 0) catch { Bad {} => NONE }
+    d.at = open
+    d.end = old
+    if list == NONE {
+        step(mut d)
+        return
+    }
+    let w = enter(mut d)
+    rules(mut d, Scope { parent: list, layer: s.layer, depth: s.depth + 1 })
+    leave(mut d, w)
+}
+
+priv fn at_rule(mut d: Db, s: Scope) {
+    let t = peek(d)
+    let stop = statement_end(d)
+    let old = d.end
+    let block = stop < old && d.toks[stop.to_u64()].kind == .Open
+    d.at += 1
+    d.end = stop
+    let into = s.layer
+    let read = false
+    if block {
+        match t.word {
+            .Media => { read = media_list(mut d) }
+            .Supports => { read = condition(mut d, true) == .Yes && done(d) }
+            .Layer => {
+                if done(d) {
+                    into = new_layer(mut d, s.layer)
+                    read = true
+                } else {
+                    match (try layer_name(mut d, s.layer)) {
+                        .Ok(l) => {
+                            into = l
+                            read = done(d)
+                        }
+                        .Err(_) => {}
+                    }
+                }
+            }
+            .FontFace => {
+                d.at = stop
+                d.end = old
+                let w = enter(mut d)
+                font_face(mut d)
+                leave(mut d, w)
+                return
+            }
+            .Property => {
+                let name = peek(d)
+                d.at = stop
+                d.end = old
+                let w = enter(mut d)
+                if name.kind == .Ident && is_custom_name(tok_text(d, name)) {
+                    property_rule(mut d, name)
+                }
+                leave(mut d, w)
+                return
+            }
+            _ => {}
+        }
+    } else if t.word == .Layer {
+        layer_statement(mut d, s.layer)
+    }
+    d.at = stop
+    d.end = old
+    if !block {
+        d.at = std.num.min(stop + 1, old)
+        return
+    }
+    if read {
+        let w = enter(mut d)
+        rules(mut d, Scope { parent: s.parent, layer: into, depth: s.depth + 1 })
+        leave(mut d, w)
+    } else {
+        step(mut d)
+    }
+}
+
+/// Moves the window to the next `name: value` of a block of descriptors, past the colon; answers
+/// the name and what to restore.
+priv fn next_descriptor(mut d: Db) -> Option<(Tok, u32)> {
+    while !done(d) {
+        let old = d.end
+        let end = d.at
+        while end < old && d.toks[end.to_u64()].kind != .Semi {
+            end += d.toks[end.to_u64()].skip + 1
+        }
+        end = std.num.min(end, old)
+        let n = peek(d)
+        if n.kind == .Ident && peek_at(d, 1).kind == .Colon && d.at + 2 < end {
+            d.at += 2
+            d.end = end
+            return .Some((n, old))
+        }
+        d.at = std.num.min(end + 1, old)
+    }
+    .None
+}
+priv fn end_descriptor(mut d: Db, old: u32) {
+    d.at = std.num.min(d.end + 1, old)
+    d.end = old
+}
+
+priv fn font_face(mut d: Db) {
+    let f = FontFace { family: "", sources: [] }
+    while next_descriptor(mut d) is .Some(x) {
+        font_descriptor(mut d, mut f, x.0.word) catch { Bad {} => {} }
+        end_descriptor(mut d, x.1)
+    }
+    if !f.family.is_empty() && f.sources.len() > 0 {
+        d.fonts.push(move f)
+    }
+}
+priv fn font_descriptor(mut d: Db, mut f: FontFace, w: W) fails { Bad } {
+    match w {
+        .FontFamily => {
+            let v = font_family(mut d)?
+            need_end(d)?
+            match item(d, v, 0) {
+                .Str(i) => { f.family = d.names[i.to_u64()].clone() }
+                .Kw(g) => { f.family = word_text(g) }
+                _ => {}
+            }
+        }
+        .Src => {
+            let list: Vec<FontSource> = []
+            loop {
+                match (try font_source(mut d)) {
+                    .Ok(s) => if s is .Some(x) {
+                        list.push(x.clone())
+                    }
+                    .Err(_) => {}
+                }
+                while !done(d) && peek(d).kind != .Comma {
+                    step(mut d)
+                }
+                if !eat_comma(mut d) {
+                    break
+                }
+            }
+            if list.len() == 0 {
+                fail Bad {}
+            }
+            f.sources = list
+        }
+        .FontWeight => {
+            if kw_here(d) == .Auto {
+                f.weight_min = 1.0
+                f.weight_max = 1000.0
+                return
+            }
+            let a = font_weight(mut d)?
+            let b = if done(d) { a } else { font_weight(mut d)? }
+            if a is .Num(x) && b is .Num(y) {
+                f.weight_min = std.f32.min(x, y)
+                f.weight_max = std.f32.max(x, y)
+            }
+        }
+        .FontStretch | .FontWidth => {
+            let a = font_stretch(mut d)?
+            let b = if done(d) { a } else { font_stretch(mut d)? }
+            if a is .Num(x) && b is .Num(y) {
+                f.stretch_min = std.f32.min(x, y)
+                f.stretch_max = std.f32.max(x, y)
+            }
+        }
+        .FontStyle => {
+            f.slant = match take_kw(mut d) {
+                .Normal => .Normal
+                .Italic => .Italic
+                .Oblique => .Oblique
+                _ => fail Bad {}
+            }
+        }
+        .UnicodeRange => { f.ranges = unicode_ranges(d)? }
+        .FontFeatureSettings => { f.features = settings_of(d, tag_list(mut d, true)?) }
+        .FontVariationSettings => { f.variations = settings_of(d, tag_list(mut d, false)?) }
+        .AscentOverride => { f.ascent = percent_or_normal(mut d)? }
+        .DescentOverride => { f.descent = percent_or_normal(mut d)? }
+        .LineGapOverride => { f.line_gap = percent_or_normal(mut d)? }
+        .SizeAdjust => { f.size_adjust = percent_or_normal(mut d)? ?? 1.0 }
+        _ => {}
+    }
+}
+priv fn percent_or_normal(mut d: Db) -> Option<f32> fails { Bad } {
+    if eat_kw(mut d, .Normal) {
+        return .None
+    }
+    let t = peek(d)
+    if t.kind != .Percent || t.num < 0.0 {
+        fail Bad {}
+    }
+    .Some(t.num)
+}
+priv fn font_source(mut d: Db) -> Option<FontSource> fails { Bad } {
+    if fn_here(d) == .Local {
+        let w = enter(mut d)
+        let v = font_family(mut d) catch { Bad {} => {
+            leave(mut d, w)
+            fail Bad {}
+        } }
+        leave(mut d, w)
+        if item(d, v, 0) is .Str(i) {
+            return .Some(.Local(d.names[i.to_u64()].clone()))
+        }
+        return .None
+    }
+    let v = url_value(mut d)?
+    let format = ""
+    while peek(d).kind == .Function {
+        let f = fn_here(d)
+        let w = enter(mut d)
+        let t = peek(d)
+        if f == .Format && (t.kind is .Str | .Ident) {
+            format = std.text.ascii_lower_str(std.text.from_utf8_lossy(tok_text(d, t)))
+        }
+        leave(mut d, w)
+    }
+    let .Url(i) = v else { fail Bad {} }
+    .Some(.Url { url: d.names[i.to_u64()].clone(), format })
+}
+
+/// `U+0-7F, U+4??` out of the text itself: its tokens fall apart in unhelpful places.
+priv fn unicode_ranges(d: Db) -> Vec<(u32, u32)> fails { Bad } {
+    let from = d.toks[d.at.to_u64()].start.to_u64()
+    let to = if d.end.to_u64() < d.toks.len() { d.toks[d.end.to_u64()].start.to_u64() } else { d.src.len() }
+    let s: [u8] = d.src.view_of()[from..std.num.max(from, to)]
+    let out: Vec<(u32, u32)> = []
+    let i: u64 = 0
+    loop {
+        while i < s.len() && is_blank(s[i]) {
+            i += 1
+        }
+        if i + 2 >= s.len() || lower_byte(s[i]) != 'u' || s[i + 1] != '+' {
+            fail Bad {}
+        }
+        i += 2
+        let lo: u32 = 0
+        let hi: u32 = 0
+        let n: u32 = 0
+        while i < s.len() && n < 6 {
+            if s[i] == '?' {
+                lo = lo * 16
+                hi = hi * 16 + 15
+            } else if hex_digit(s[i]) is .Some(x) {
+                lo = lo * 16 + x
+                hi = hi * 16 + x
+            } else {
+                break
+            }
+            i += 1
+            n += 1
+        }
+        if n == 0 {
+            fail Bad {}
+        }
+        if i + 1 < s.len() && s[i] == '-' && hex_digit(s[i + 1]) is .Some(_) {
+            i += 1
+            hi = 0
+            n = 0
+            while i < s.len() && n < 6 && hex_digit(s[i]) is .Some(x) {
+                hi = hi * 16 + x
+                i += 1
+                n += 1
+            }
+        }
+        if hi < lo || lo > 0x10ffff {
+            fail Bad {}
+        }
+        out.push((lo, std.num.min(hi, 0x10ffff)))
+        while i < s.len() && is_blank(s[i]) {
+            i += 1
+        }
+        if i >= s.len() || s[i] != ',' {
+            break
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn property_rule(mut d: Db, name: Tok) {
+    let r = PropertyRule { name: intern_tok(mut d, name), syntax: "", inherits: false, has_initial: false, from: 0, to: 0 }
+    let has_inherits = false
+    while next_descriptor(mut d) is .Some(x) {
+        let t = peek(d)
+        match x.0.word {
+            .Syntax => if t.kind == .Str {
+                r.syntax = std.text.from_utf8_lossy(tok_text(d, t))
+            }
+            .Inherits => {
+                r.inherits = std.slice.eq(tok_text(d, t), b"true")
+                has_inherits = true
+            }
+            .InitialValue => {
+                r.has_initial = true
+                r.from = d.at
+                r.to = d.end
+            }
+            _ => {}
+        }
+        end_descriptor(mut d, x.1)
+    }
+    if r.syntax.is_empty() || !has_inherits || (!r.has_initial && r.syntax != "*") {
+        return
+    }
+    for i in 0..d.registered.len() {
+        if d.registered[i].name == r.name {
+            let _ = std.mem.replace(mut d.registered[i], move r)
+            return
+        }
+    }
+    d.registered.push(move r)
+}
+
+/// Reads the text of a `style` attribute and answers its declarations.
+priv fn read_attribute(mut d: Db, text: str) -> (u32, u32) {
+    let r = tokenize(mut d, text)
+    let from = d.decls.len().to_u32()
+    d.at = r.0
+    d.end = r.1
+    while !done(d) {
+        if peek(d).kind == .Semi {
+            d.at += 1
+            continue
+        }
+        let old = d.end
+        let end = d.at
+        while end < old && d.toks[end.to_u64()].kind != .Semi {
+            end += d.toks[end.to_u64()].skip + 1
+        }
+        d.end = std.num.min(end, old)
+        declaration(mut d) catch { Bad {} => {} }
+        d.at = std.num.min(d.end + 1, old)
+        d.end = old
+    }
+    (from, d.decls.len().to_u32())
+}
+
+/// The name a keyword is written as.
+priv fn word_text(w: W) -> str {
+    for i in 0..WORD_COUNT {
+        if WORD_CODES[i] == w {
+            return WORD_NAMES[i].clone()
+        }
+    }
+    ""
+}
+
+priv fn settings_of(d: Db, v: V) -> Vec<Setting> {
+    let out: Vec<Setting> = []
+    if v is .Kw(_) {
+        return out
+    }
+    for i in 0..count(v) {
+        let one = item(d, v, i)
+        if item(d, one, 0) is .Str(s) && item(d, one, 1) is .Num(n) {
+            put_setting(mut out, tag_of_name(d.names[s.to_u64()]), n)
+        }
+    }
+    out
+}
+priv fn tag_of_name(s: str) -> u32 {
+    if s.len() != 4 {
+        return 0
+    }
+    tag4(s.byte(0), s.byte(1), s.byte(2), s.byte(3))
+}
+priv fn tag4(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    (a.to_u32() << 24) | (b.to_u32() << 16) | (c.to_u32() << 8) | d.to_u32()
+}
+/// The last value of a tag wins.
+priv fn put_setting(mut out: Vec<Setting>, tag: u32, value: f32) {
+    for i in 0..out.len() {
+        if out[i].tag == tag {
+            out[i].value = value
+            return
+        }
+    }
+    out.push(Setting { tag, value })
+}

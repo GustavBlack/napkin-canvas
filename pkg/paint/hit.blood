@@ -1,0 +1,161 @@
+/// Hit testing and box quads, on the same order, clips and transforms as drawing.
+namespace paint
+
+/// Boxes under a point, topmost first, in paint order and through transforms, clips,
+/// `pointer-events` and `visibility`.
+pub fn hit(s: css.Styles, l: layout.Layout, x: f32, y: f32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if l.boxes.is_empty() { return out }
+    let p = plan(s, l, true)
+    let found: Vec<u32> = []
+    hit_steps(s, l, p, 0, p.steps.len(), x, y, mut found)
+    let seen: Vec<bool> = Vec.filled(l.boxes.len(), false)
+    let i = found.len()
+    while i > 0 {
+        i -= 1
+        let id = found[i]
+        if !seen[id.to_u64()] {
+            seen[id.to_u64()] = true
+            out.push(id)
+        }
+    }
+    out
+}
+
+priv fn takes_hits(s: css.Styles, l: layout.Layout, id: u32) -> bool {
+    let b = l.boxes[id.to_u64()]
+    if b.anonymous { return false }
+    let st = style_of(s, b)
+    st.pointer_events && st.text.visibility == .Visible
+}
+
+priv fn hit_steps(s: css.Styles, l: layout.Layout, p: Plan, from: u64, to: u64, x: f32, y: f32, mut out: Vec<u32>) {
+    let i = from
+    while i < to {
+        let step = p.steps[i]
+        match step.op {
+            .ClipIn => {
+                if !in_rounded(overflow_shape(s, l, step.id), x, y) {
+                    // Nothing in here can be under the point.
+                    let depth: u32 = 1
+                    while depth > 0 && i + 1 < to {
+                        i += 1
+                        let op = p.steps[i].op
+                        if op == .ClipIn { depth += 1 }
+                        if op == .ClipOut { depth -= 1 }
+                    }
+                }
+            }
+            .GroupIn => {
+                hit_group(s, l, p, step.id, i + 1, step.more.to_u64(), x, y, mut out)
+                i = step.more.to_u64()
+            }
+            .Decor | .Inside => {
+                if takes_hits(s, l, step.id) {
+                    let f = box_frame(s, l.boxes[step.id.to_u64()])
+                    if in_rounded(area_shape(f, .Border), x, y) { out.push(step.id) }
+                }
+            }
+            .Lines => hit_lines(s, l, p, step.id, step.more, x, y, mut out)
+            _ => {}
+        }
+        i += 1
+    }
+}
+
+priv fn hit_group(s: css.Styles, l: layout.Layout, p: Plan, id: u32, from: u64, to: u64, x: f32, y: f32, mut out: Vec<u32>) {
+    let b = l.boxes[id.to_u64()]
+    let qx = x
+    let qy = y
+    if own_plane(s, b) is .Some(m) {
+        let .Some(back) = m.inverse() else { return }
+        let .Some(q) = back.map(x, y) else { return }
+        qx = q.0
+        qy = q.1
+    }
+    if !in_clip_path(s, b, qx, qy) { return }
+    hit_steps(s, l, p, from, to, qx, qy, mut out)
+}
+
+/// Whether a point is inside `clip-path`. Shapes only Skia can read (`path()`, `url()`) count as
+/// their reference box.
+priv fn in_clip_path(s: css.Styles, b: layout.Box, x: f32, y: f32) -> bool {
+    if b.anonymous { return true }
+    let st = style_of(s, b)
+    let r = clip_reference(b, st.clip_box)
+    match st.clip_path {
+        .None | .Url(_) | .Path { .. } => true
+        .Inset { sides, radii } => in_rounded(inset_shape(s, sides, radii, r), x, y)
+        .Circle { .. } | .Ellipse { .. } => {
+            let .Some(o) = oval_of(s, st.clip_path, r) else { return true }
+            if !(o[2] > 0.0 && o[3] > 0.0) { return false }
+            let u = (x - o[0]) / o[2]
+            let v = (y - o[1]) / o[3]
+            u * u + v * v <= 1.0
+        }
+        .Polygon { even_odd, points } => {
+            let n = points.len()
+            if n < 3 { return false }
+            let wind: i32 = 0
+            let j = n - 1
+            for i in 0..n {
+                let ax = r.x + px(s, points[j].x, r.w)
+                let ay = r.y + px(s, points[j].y, r.h)
+                let bx = r.x + px(s, points[i].x, r.w)
+                let by = r.y + px(s, points[i].y, r.h)
+                if (ay <= y) != (by <= y) && x < ax + (y - ay) / (by - ay) * (bx - ax) { wind += if by > ay { 1 } else { -1 } }
+                j = i
+            }
+            if even_odd { wind % 2 != 0 } else { wind != 0 }
+        }
+    }
+}
+
+/// Inline boxes and text, which may stick out of the box that holds the lines.
+priv fn hit_lines(s: css.Styles, l: layout.Layout, p: Plan, id: u32, more: u32, x: f32, y: f32, mut out: Vec<u32>) {
+    let b = l.boxes[id.to_u64()]
+    let para = l.text[b.text.to_u64()]
+    let (ox, oy) = text_origin(b)
+    if more == layout.NONE {
+        for r in para.runs {
+            if !holds(layout.Rect { x: ox + r.x, y: oy + r.y - r.ascent, w: r.width, h: r.ascent + r.descent }, x, y) { continue }
+            if owner_of(para, r) != layout.NONE { continue }
+            let at = id
+            while at != layout.NONE && l.boxes[at.to_u64()].anonymous { at = l.boxes[at.to_u64()].parent }
+            if at != layout.NONE && takes_hits(s, l, at) { out.push(at) }
+        }
+    }
+    let first = out.len()
+    for f in para.fragments {
+        if apart_of(l, p, f.id) != more || !takes_hits(s, l, f.id) { continue }
+        let q = piece_of(s, l.boxes[f.id.to_u64()], f, ox, oy)
+        if in_rounded(rounded(frame_rect(q.frame), q.frame.radii), x, y) { out.push(f.id) }
+    }
+    // Inner boxes are over outer ones.
+    let inner: Vec<u32> = []
+    for i in first..out.len() { inner.push(out[i]) }
+    inner.sort()
+    out.truncate(first)
+    for k in inner { out.push(k) }
+}
+
+/// A box's border box after its own and its ancestors' transforms: top left, top right, bottom
+/// right, bottom left.
+pub fn quad(s: css.Styles, l: layout.Layout, id: u32) -> [f32; 8] {
+    let r = l.boxes[id.to_u64()].border
+    let o: [f32; 8] = [r.x, r.y, r.x + r.w, r.y, r.x + r.w, r.y + r.h, r.x, r.y + r.h]
+    let at = id
+    while at != layout.NONE {
+        let b = l.boxes[at.to_u64()]
+        if own_plane(s, b) is .Some(m) {
+            for i in 0..4 {
+                if m.map(o[i * 2], o[i * 2 + 1]) is .Some(q) {
+                    o[i * 2] = q.0
+                    o[i * 2 + 1] = q.1
+                }
+            }
+        }
+        at = b.parent
+    }
+    o
+}

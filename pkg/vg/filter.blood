@@ -1,0 +1,565 @@
+/// Filter chains and the graph inside an SVG `<filter>`, as one Skia image filter.
+namespace vg
+
+/// Result of a primitive: what it draws, in which colour space, and where.
+@derive(Copy)
+struct Step {
+    f: sk.Filter
+    linear: bool
+    r: sk.Rect
+}
+
+/// What the primitives of one `<filter>` share.
+struct Graph {
+    source: Step
+    alpha: Step
+    extent: sk.Rect
+    box: sk.Rect
+    in_box: bool
+    /// Where user space starts: the corner of the box for an HTML element, 0 in an SVG.
+    ox: f32
+    oy: f32
+    steps: Vec<Step> = []
+    names: Vec<str> = []
+}
+
+priv fn crop_of(r: sk.Rect) -> [f32; 4] { [r.x, r.y, r.w, r.h] }
+
+priv fn nothing(crop: [f32]) -> sk.Filter needs { sk.Lib } { solid(sk.TRANSPARENT, crop) }
+/// One colour everywhere in the crop.
+priv fn solid(c: sk.Color, crop: [f32]) -> sk.Filter needs { sk.Lib } {
+    let m: [f32; 20] = [
+        0.0, 0.0, 0.0, 0.0, c.r,
+        0.0, 0.0, 0.0, 0.0, c.g,
+        0.0, 0.0, 0.0, 0.0, c.b,
+        0.0, 0.0, 0.0, 0.0, c.a,
+    ]
+    sk.Filter.color(sk.ColorFilter.matrix(m), sk.NO_FILTER, crop)
+}
+
+priv fn to_space(s: Step, linear: bool) -> sk.Filter needs { sk.Lib } {
+    if s.linear == linear { return s.f }
+    sk.Filter.color(if linear { sk.ColorFilter.srgb_to_linear() } else { sk.ColorFilter.linear_to_srgb() }, s.f, [])
+}
+priv fn channel_to_linear(v: f32) -> f32 {
+    if v <= 0.04045 { v / 12.92 } else { std.f32.pow((v + 0.055) / 1.055, 2.4) }
+}
+priv fn color_in(c: css.Color, alpha: f32, linear: bool) -> sk.Color {
+    if !linear { return to_sk(c, alpha) }
+    sk.Color { r: channel_to_linear(c.r), g: channel_to_linear(c.g), b: channel_to_linear(c.b), a: c.a * alpha }
+}
+priv fn argb(c: sk.Color) -> u32 {
+    let byte = [std.f32.clamp(c.a, 0.0, 1.0), std.f32.clamp(c.r, 0.0, 1.0), std.f32.clamp(c.g, 0.0, 1.0), std.f32.clamp(c.b, 0.0, 1.0)]
+    let out: u32 = 0
+    for v in byte { out = (out << 8) | (v * 255.0 + 0.5).to_u32() }
+    out
+}
+
+// ---- the filter property
+
+/// A computed `filter` list on something whose box is given; `.None` when it hides the element.
+priv fn filters_of(x: Cx, ops: Vec<css.FilterOp>, box: Option<sk.Rect>, e: Env, mut f: txt.Fonts) -> Option<sk.Filter> needs { sk.Lib } {
+    let cur = sk.NO_FILTER
+    for op in ops {
+        match op {
+            .Url(i) => {
+                let u: view str = x.s.urls[i.to_u64()]
+                let at = find_ref(x, u)
+                if at == dom.NONE || !is_svg(x, at) || tag_of(x, at) != "filter" { continue }
+                let .Some(g) = filter_graph(x, at, box, 0.0, 0.0, cur, Env { vw: e.vw, vh: e.vh, depth: e.depth }, mut f) else { return .None }
+                cur = g
+            }
+            _ => { cur = filter_function(op, cur) }
+        }
+    }
+    .Some(cur)
+}
+
+/// One of CSS's filter functions after `i`.
+priv fn filter_function(op: css.FilterOp, i: sk.Filter) -> sk.Filter needs { sk.Lib } {
+    match op {
+        .Blur(s) => if s > 0.0 { sk.Filter.blur(s, s, sk.TILE_DECAL, i, []) } else { i }
+        .DropShadow(s) => sk.Filter.drop_shadow(s.dx, s.dy, s.blur, s.blur, to_sk(s.color, 1.0), i, [])
+        .Brightness(k) => color_scale(k, 0.0, 1.0, i)
+        .Contrast(k) => color_scale(k, 0.5 - 0.5 * k, 1.0, i)
+        .Invert(k) => color_scale(1.0 - 2.0 * std.f32.min(k, 1.0), std.f32.min(k, 1.0), 1.0, i)
+        .Opacity(k) => color_scale(1.0, 0.0, std.f32.min(k, 1.0), i)
+        .Saturate(k) => color_matrix(saturation(k), i, [])
+        .Grayscale(k) => {
+            let a = 1.0 - std.f32.min(k, 1.0)
+            let m: [f32; 20] = [
+                0.2126 + 0.7874 * a, 0.7152 - 0.7152 * a, 0.0722 - 0.0722 * a, 0.0, 0.0,
+                0.2126 - 0.2126 * a, 0.7152 + 0.2848 * a, 0.0722 - 0.0722 * a, 0.0, 0.0,
+                0.2126 - 0.2126 * a, 0.7152 - 0.7152 * a, 0.0722 + 0.9278 * a, 0.0, 0.0,
+                0.0, 0.0, 0.0, 1.0, 0.0,
+            ]
+            color_matrix(m, i, [])
+        }
+        .Sepia(k) => {
+            let a = 1.0 - std.f32.min(k, 1.0)
+            let m: [f32; 20] = [
+                0.393 + 0.607 * a, 0.769 - 0.769 * a, 0.189 - 0.189 * a, 0.0, 0.0,
+                0.349 - 0.349 * a, 0.686 + 0.314 * a, 0.168 - 0.168 * a, 0.0, 0.0,
+                0.272 - 0.272 * a, 0.534 - 0.534 * a, 0.131 + 0.869 * a, 0.0, 0.0,
+                0.0, 0.0, 0.0, 1.0, 0.0,
+            ]
+            color_matrix(m, i, [])
+        }
+        .HueRotate(d) => color_matrix(hue_rotation(d), i, [])
+        .Url(_) => i
+    }
+}
+priv fn color_matrix(m: [f32; 20], i: sk.Filter, crop: [f32]) -> sk.Filter needs { sk.Lib } { sk.Filter.color(sk.ColorFilter.matrix(m), i, crop) }
+priv fn color_scale(k: f32, add: f32, alpha: f32, i: sk.Filter) -> sk.Filter needs { sk.Lib } {
+    let m: [f32; 20] = [
+        k, 0.0, 0.0, 0.0, add,
+        0.0, k, 0.0, 0.0, add,
+        0.0, 0.0, k, 0.0, add,
+        0.0, 0.0, 0.0, alpha, 0.0,
+    ]
+    color_matrix(m, i, [])
+}
+priv fn saturation(s: f32) -> [f32; 20] {
+    [
+        0.213 + 0.787 * s, 0.715 - 0.715 * s, 0.072 - 0.072 * s, 0.0, 0.0,
+        0.213 - 0.213 * s, 0.715 + 0.285 * s, 0.072 - 0.072 * s, 0.0, 0.0,
+        0.213 - 0.213 * s, 0.715 - 0.715 * s, 0.072 + 0.928 * s, 0.0, 0.0,
+        0.0, 0.0, 0.0, 1.0, 0.0,
+    ]
+}
+priv fn hue_rotation(degrees: f32) -> [f32; 20] {
+    let r = degrees * std.f32.PI / 180.0
+    let c = std.f32.cos(r)
+    let s = std.f32.sin(r)
+    [
+        0.213 + c * 0.787 - s * 0.213, 0.715 - c * 0.715 - s * 0.715, 0.072 - c * 0.072 + s * 0.928, 0.0, 0.0,
+        0.213 - c * 0.213 + s * 0.143, 0.715 + c * 0.285 + s * 0.140, 0.072 - c * 0.072 - s * 0.283, 0.0, 0.0,
+        0.213 - c * 0.213 - s * 0.787, 0.715 - c * 0.715 + s * 0.715, 0.072 + c * 0.928 + s * 0.072, 0.0, 0.0,
+        0.0, 0.0, 0.0, 1.0, 0.0,
+    ]
+}
+
+// ---- <filter>
+
+/// The graph of a `<filter>` applied after `input`; `.None` when it leaves nothing of the element.
+priv fn filter_graph(x: Cx, id: u32, box: Option<sk.Rect>, ox: f32, oy: f32, input: sk.Filter, e: Env, mut f: txt.Fonts) -> Option<sk.Filter> needs { sk.Lib } {
+    let env = env_at(x, id, e)
+    let area = box ?? sk.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let region_in_box = word(x, id, "filterUnits") != "userSpaceOnUse"
+    if region_in_box && box.is_none() { return .None }
+    let r = extent(x, id, region_in_box, area, env)
+    if !region_in_box {
+        r.x += ox
+        r.y += oy
+    }
+    if !(r.w > 0.0) || !(r.h > 0.0) { return .None }
+    let source = Step { f: sk.Filter.crop(r, input), linear: false, r }
+    let only_alpha: [f32; 20] = [
+        0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 1.0, 0.0,
+    ]
+    let g = Graph {
+        source,
+        alpha: Step { f: color_matrix(only_alpha, source.f, []), linear: false, r },
+        extent: r,
+        box: area,
+        in_box: word(x, id, "primitiveUnits") == "objectBoundingBox",
+        ox,
+        oy,
+    }
+    let k = first_child(x, id)
+    while k != dom.NONE {
+        if is_svg(x, k) {
+            if primitive(x, k, g, env, mut f) is .Some(s) {
+                g.steps.push(s)
+                g.names.push(word(x, k, "result").to_owned())
+            }
+        }
+        k = next_of(x, k)
+    }
+    let n = g.steps.len()
+    if n == 0 { return .None }
+    .Some(to_space(g.steps[n - 1], false))
+}
+
+/// The input an attribute names: an earlier result, a source, or by default what came before.
+priv fn input_of(x: Cx, id: u32, name: str, g: Graph) -> Step {
+    let want = word(x, id, name)
+    if want == "SourceGraphic" { return g.source }
+    if want == "SourceAlpha" { return g.alpha }
+    let n = g.steps.len()
+    if !want.is_empty() {
+        for i in 0..n {
+            if g.names[n - 1 - i] == want { return g.steps[n - 1 - i] }
+        }
+    }
+    if n == 0 { g.source } else { g.steps[n - 1] }
+}
+
+/// The primitive's subregion, from its own attributes over `base`, inside the filter's region.
+priv fn subregion(x: Cx, id: u32, base: sk.Rect, g: Graph, e: Env) -> sk.Rect {
+    let r = base
+    let b = g.box
+    if attr(x, id, "x") is .Some(v) {
+        if length(v) is .Some(l) { r.x = if g.in_box { b.x + l.v * b.w } else { g.ox + resolve(x, id, l, .X, e) } }
+    }
+    if attr(x, id, "y") is .Some(v) {
+        if length(v) is .Some(l) { r.y = if g.in_box { b.y + l.v * b.h } else { g.oy + resolve(x, id, l, .Y, e) } }
+    }
+    if attr(x, id, "width") is .Some(v) {
+        if length(v) is .Some(l) { r.w = if g.in_box { l.v * b.w } else { resolve(x, id, l, .X, e) } }
+    }
+    if attr(x, id, "height") is .Some(v) {
+        if length(v) is .Some(l) { r.h = if g.in_box { l.v * b.h } else { resolve(x, id, l, .Y, e) } }
+    }
+    meet(r, g.extent)
+}
+
+priv fn union_of(a: sk.Rect, b: sk.Rect) -> sk.Rect { join(.Some(a), .Some(b)) ?? a }
+
+/// Two numbers in one attribute, the second as the first when left out.
+priv fn pair_of(x: Cx, id: u32, name: str, otherwise: f32) -> (f32, f32) {
+    let v = numbers(word(x, id, name))
+    if v.is_empty() { return (otherwise, otherwise) }
+    (v[0], if v.len() > 1 { v[1] } else { v[0] })
+}
+
+/// `.None` for what is not a primitive.
+priv fn primitive(x: Cx, id: u32, g: Graph, e: Env, mut f: txt.Fonts) -> Option<Step> needs { sk.Lib } {
+    let st = svg_style_of(x, id)
+    let linear = st.linear_filters
+    let sx = if g.in_box { g.box.w } else { 1.0 }
+    let sy = if g.in_box { g.box.h } else { 1.0 }
+    let a = input_of(x, id, "in", g)
+    let tag = tag_of(x, id)
+    match tag {
+        "feFlood" | "feTurbulence" | "feImage" => {
+            let r = subregion(x, id, g.extent, g, e)
+            let crop: [f32; 4] = crop_of(r)
+            match tag {
+                "feFlood" => .Some(Step { f: solid(to_sk(st.flood_color, st.flood_opacity), crop), linear: false, r })
+                "feTurbulence" => .Some(Step { f: turbulence(x, id, r, g), linear, r })
+                _ => .Some(Step { f: image_step(x, id, r, e, mut f), linear: false, r })
+            }
+        }
+        "feGaussianBlur" => {
+            let r = subregion(x, id, a.r, g, e)
+            let s = pair_of(x, id, "stdDeviation", 0.0)
+            let input = to_space(a, linear)
+            let crop: [f32; 4] = crop_of(r)
+            if s.0 < 0.0 || s.1 < 0.0 || (s.0 == 0.0 && s.1 == 0.0) { return .Some(Step { f: sk.Filter.crop(r, input), linear, r }) }
+            let mode = match word(x, id, "edgeMode") {
+                "duplicate" => sk.TILE_CLAMP
+                "wrap" => sk.TILE_REPEAT
+                _ => sk.TILE_DECAL
+            }
+            .Some(Step { f: sk.Filter.blur(s.0 * sx, s.1 * sy, mode, input, crop), linear, r })
+        }
+        "feOffset" => {
+            let r = subregion(x, id, a.r, g, e)
+            let crop: [f32; 4] = crop_of(r)
+            .Some(Step { f: sk.Filter.offset(attr_number(x, id, "dx", 0.0) * sx, attr_number(x, id, "dy", 0.0) * sy, a.f, crop), linear: a.linear, r })
+        }
+        "feDropShadow" => {
+            let r = subregion(x, id, a.r, g, e)
+            let s = pair_of(x, id, "stdDeviation", 2.0)
+            let crop: [f32; 4] = crop_of(r)
+            let c = color_in(st.flood_color, st.flood_opacity, linear)
+            let dx = attr_number(x, id, "dx", 2.0) * sx
+            let dy = attr_number(x, id, "dy", 2.0) * sy
+            .Some(Step { f: sk.Filter.drop_shadow(dx, dy, std.f32.max(0.0, s.0 * sx), std.f32.max(0.0, s.1 * sy), c, to_space(a, linear), crop), linear, r })
+        }
+        "feMerge" => {
+            let list: Vec<sk.Filter> = []
+            let r: Option<sk.Rect> = .None
+            let k = first_child(x, id)
+            while k != dom.NONE {
+                if is_svg(x, k) && tag_of(x, k) == "feMergeNode" {
+                    let s = input_of(x, k, "in", g)
+                    list.push(to_space(s, linear))
+                    r = join(r, .Some(s.r))
+                }
+                k = next_of(x, k)
+            }
+            let q = subregion(x, id, r ?? g.extent, g, e)
+            let crop: [f32; 4] = crop_of(q)
+            if list.is_empty() { return .Some(Step { f: nothing(crop), linear, r: q }) }
+            .Some(Step { f: sk.Filter.merge(list, crop), linear, r: q })
+        }
+        "feBlend" | "feComposite" => {
+            let b = input_of(x, id, "in2", g)
+            let r = subregion(x, id, union_of(a.r, b.r), g, e)
+            let crop: [f32; 4] = crop_of(r)
+            let top = to_space(a, linear)
+            let back = to_space(b, linear)
+            if tag == "feBlend" { return .Some(Step { f: sk.Filter.blend(blend_word(word(x, id, "mode")), back, top, crop), linear, r }) }
+            let mode = match word(x, id, "operator") {
+                "in" => sk.SRC_IN
+                "out" => sk.SRC_OUT
+                "atop" => sk.SRC_ATOP
+                "xor" => sk.XOR
+                "lighter" => sk.PLUS
+                "arithmetic" => {
+                    let k1 = attr_number(x, id, "k1", 0.0)
+                    let k2 = attr_number(x, id, "k2", 0.0)
+                    let k3 = attr_number(x, id, "k3", 0.0)
+                    let k4 = attr_number(x, id, "k4", 0.0)
+                    return .Some(Step { f: sk.Filter.arithmetic(k1, k2, k3, k4, back, top, crop), linear, r })
+                }
+                _ => sk.SRC_OVER
+            }
+            .Some(Step { f: sk.Filter.blend(mode, back, top, crop), linear, r })
+        }
+        "feColorMatrix" => {
+            let r = subregion(x, id, a.r, g, e)
+            let crop: [f32; 4] = crop_of(r)
+            .Some(Step { f: color_matrix(matrix_of(x, id), to_space(a, linear), crop), linear, r })
+        }
+        "feComponentTransfer" => {
+            let r = subregion(x, id, a.r, g, e)
+            let crop: [f32; 4] = crop_of(r)
+            .Some(Step { f: sk.Filter.color(transfer(x, id), to_space(a, linear), crop), linear, r })
+        }
+        "feMorphology" => {
+            let r = subregion(x, id, a.r, g, e)
+            let crop: [f32; 4] = crop_of(r)
+            let q = pair_of(x, id, "radius", 0.0)
+            let input = to_space(a, linear)
+            if q.0 < 0.0 || q.1 < 0.0 || (q.0 == 0.0 && q.1 == 0.0) { return .Some(Step { f: sk.Filter.crop(r, input), linear, r }) }
+            let grown = if word(x, id, "operator") == "dilate" { sk.Filter.dilate(q.0 * sx, q.1 * sy, input, crop) } else { sk.Filter.erode(q.0 * sx, q.1 * sy, input, crop) }
+            .Some(Step { f: grown, linear, r })
+        }
+        "feDisplacementMap" => {
+            let b = input_of(x, id, "in2", g)
+            let r = subregion(x, id, union_of(a.r, b.r), g, e)
+            let crop: [f32; 4] = crop_of(r)
+            let k = attr_number(x, id, "scale", 0.0) * (if g.in_box { std.f32.sqrt((sx * sx + sy * sy) / 2.0) } else { 1.0 })
+            let moved = sk.Filter.displace(channel(word(x, id, "xChannelSelector")), channel(word(x, id, "yChannelSelector")), k, to_space(b, linear), to_space(a, linear), crop)
+            .Some(Step { f: moved, linear, r })
+        }
+        "feConvolveMatrix" => {
+            let r = subregion(x, id, a.r, g, e)
+            let crop: [f32; 4] = crop_of(r)
+            .Some(Step { f: convolve(x, id, to_space(a, linear), crop), linear, r })
+        }
+        "feTile" => {
+            let r = subregion(x, id, g.extent, g, e)
+            .Some(Step { f: sk.Filter.crop(r, sk.Filter.tile(a.r, r, a.f)), linear: a.linear, r })
+        }
+        "feDiffuseLighting" | "feSpecularLighting" => {
+            let r = subregion(x, id, a.r, g, e)
+            let crop: [f32; 4] = crop_of(r)
+            .Some(Step { f: lighting(x, id, tag == "feSpecularLighting", color_in(st.lighting_color, 1.0, linear), to_space(a, linear), g, crop, e), linear, r })
+        }
+        _ => .None
+    }
+}
+
+priv fn channel(w: str) -> i32 {
+    match w {
+        "R" => 0
+        "G" => 1
+        "B" => 2
+        _ => 3
+    }
+}
+
+priv fn blend_word(w: str) -> i32 {
+    match w {
+        "multiply" => sk.MULTIPLY
+        "screen" => sk.SCREEN
+        "overlay" => sk.OVERLAY
+        "darken" => sk.DARKEN
+        "lighten" => sk.LIGHTEN
+        "color-dodge" => sk.COLOR_DODGE
+        "color-burn" => sk.COLOR_BURN
+        "hard-light" => sk.HARD_LIGHT
+        "soft-light" => sk.SOFT_LIGHT
+        "difference" => sk.DIFFERENCE
+        "exclusion" => sk.EXCLUSION
+        "hue" => sk.HUE
+        "saturation" => sk.SATURATION
+        "color" => sk.COLOR
+        "luminosity" => sk.LUMINOSITY
+        _ => sk.SRC_OVER
+    }
+}
+
+/// The noise is drawn in the primitive's own colour space, so its values are not converted.
+priv fn turbulence(x: Cx, id: u32, r: sk.Rect, g: Graph) -> sk.Filter needs { sk.Lib } {
+    let crop: [f32; 4] = crop_of(r)
+    let q = pair_of(x, id, "baseFrequency", 0.0)
+    if q.0 < 0.0 || q.1 < 0.0 { return nothing(crop) }
+    let octaves = std.num.min(attr_number(x, id, "numOctaves", 1.0).to_i32(), 9)
+    if octaves <= 0 { return nothing(crop) }
+    let stitch = word(x, id, "stitchTiles") == "stitch"
+    let fractal = word(x, id, "type") == "fractalNoise"
+    let shader = sk.Shader.noise(fractal, q.0, q.1, octaves, attr_number(x, id, "seed", 0.0), if stitch { r.w.to_i32() } else { 0 }, if stitch { r.h.to_i32() } else { 0 })
+    if shader.is_none() { return nothing(crop) }
+    if g.ox == 0.0 && g.oy == 0.0 { return sk.Filter.shader(shader, crop) }
+    let from: [f32; 4] = [r.x - g.ox, r.y - g.oy, r.w, r.h]
+    sk.Filter.offset(g.ox, g.oy, sk.Filter.shader(shader, from), crop)
+}
+
+priv fn matrix_of(x: Cx, id: u32) -> [f32; 20] {
+    let same: [f32; 20] = [
+        1.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 1.0, 0.0,
+    ]
+    let v = numbers(word(x, id, "values"))
+    match word(x, id, "type") {
+        "saturate" => if v.len() == 1 { saturation(v[0]) } else { same }
+        "hueRotate" => if v.len() == 1 { hue_rotation(v[0]) } else { same }
+        "luminanceToAlpha" => [
+            0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 0.0,
+            0.2125, 0.7154, 0.0721, 0.0, 0.0,
+        ]
+        _ => {
+            if v.len() != 20 { return same }
+            for i in 0u64..20 { same[i] = v[i] }
+            same
+        }
+    }
+}
+
+priv fn transfer(x: Cx, id: u32) -> sk.ColorFilter needs { sk.Lib } {
+    let a = transfer_table(x, id, "feFuncA")
+    let r = transfer_table(x, id, "feFuncR")
+    let g = transfer_table(x, id, "feFuncG")
+    let b = transfer_table(x, id, "feFuncB")
+    sk.ColorFilter.table(a, r, g, b)
+}
+/// 256 entries for one channel; the last such child counts.
+priv fn transfer_table(x: Cx, id: u32, tag: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.from_fn(256) { i => i.to_u8() }
+    let at = dom.NONE
+    let k = first_child(x, id)
+    while k != dom.NONE {
+        if is_svg(x, k) && tag_of(x, k) == tag { at = k }
+        k = next_of(x, k)
+    }
+    if at == dom.NONE { return out }
+    let kind = word(x, at, "type")
+    let v = numbers(word(x, at, "tableValues"))
+    let n = v.len()
+    let slope = attr_number(x, at, "slope", 1.0)
+    let intercept = attr_number(x, at, "intercept", 0.0)
+    let amplitude = attr_number(x, at, "amplitude", 1.0)
+    let exponent = attr_number(x, at, "exponent", 1.0)
+    let offset = attr_number(x, at, "offset", 0.0)
+    for i in 0u64..256 {
+        let c = i.to_f32() / 255.0
+        let y = match kind {
+            "table" if n > 0 => {
+                let p = c * (n - 1).to_f32()
+                let j = std.num.min(p.to_u64(), n - 1)
+                let v1 = v[j]
+                v1 + (p - j.to_f32()) * (v[std.num.min(j + 1, n - 1)] - v1)
+            }
+            "discrete" if n > 0 => v[std.num.min(i * n / 255, n - 1)]
+            "linear" => slope * c + intercept
+            "gamma" => amplitude * std.f32.pow(c, exponent) + offset
+            _ => { return out }
+        }
+        out[i] = std.f32.clamp(y * 255.0, 0.0, 255.0).to_u8()
+    }
+    out
+}
+
+priv fn convolve(x: Cx, id: u32, input: sk.Filter, crop: [f32]) -> sk.Filter needs { sk.Lib } {
+    let q = if attr(x, id, "order").is_some() { pair_of(x, id, "order", 3.0) } else { (3.0f32, 3.0f32) }
+    let w = q.0.to_i32()
+    let h = q.1.to_i32()
+    let v = numbers(word(x, id, "kernelMatrix"))
+    if w < 1 || h < 1 || w > 255 || h > 255 || v.len() != (w * h).to_u64() { return nothing(crop) }
+    let sum: f32 = 0.0
+    for k in v { sum += k }
+    let divisor = attr_number(x, id, "divisor", 0.0)
+    if divisor == 0.0 { divisor = if sum == 0.0 { 1.0 } else { sum } }
+    let ox = attr_number(x, id, "targetX", (w / 2).to_f32()).to_i32()
+    let oy = attr_number(x, id, "targetY", (h / 2).to_f32()).to_i32()
+    if ox < 0 || oy < 0 || ox >= w || oy >= h { return nothing(crop) }
+    let n = v.len()
+    let kernel: Vec<f32> = Vec.from_fn(n) { i => v[n - 1 - i] }
+    let mode = match word(x, id, "edgeMode") {
+        "wrap" => sk.TILE_REPEAT
+        "none" => sk.TILE_DECAL
+        _ => sk.TILE_CLAMP
+    }
+    let keep = word(x, id, "preserveAlpha") == "true"
+    sk.Filter.convolve(w, h, kernel, 1.0 / divisor, attr_number(x, id, "bias", 0.0) * 255.0, ox, oy, mode, !keep, input, crop)
+}
+
+priv fn lighting(x: Cx, id: u32, specular: bool, color: sk.Color, input: sk.Filter, g: Graph, crop: [f32], e: Env) -> sk.Filter needs { sk.Lib } {
+    let k = first_child(x, id)
+    while k != dom.NONE && !(is_svg(x, k) && (tag_of(x, k) == "feDistantLight" || tag_of(x, k) == "fePointLight" || tag_of(x, k) == "feSpotLight")) {
+        k = next_of(x, k)
+    }
+    if k == dom.NONE { return nothing(crop) }
+    let l: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 90.0]
+    let kind = sk.LIGHT_DISTANT
+    if tag_of(x, k) == "feDistantLight" {
+        let a = attr_number(x, k, "azimuth", 0.0) * std.f32.PI / 180.0
+        let b = attr_number(x, k, "elevation", 0.0) * std.f32.PI / 180.0
+        l[0] = std.f32.cos(a) * std.f32.cos(b)
+        l[1] = std.f32.sin(a) * std.f32.cos(b)
+        l[2] = std.f32.sin(b)
+    } else {
+        let p = light_point(x, k, "x", "y", "z", g)
+        l[0] = p.0
+        l[1] = p.1
+        l[2] = p.2
+        kind = sk.LIGHT_POINT
+        if tag_of(x, k) == "feSpotLight" {
+            kind = sk.LIGHT_SPOT
+            let t = light_point(x, k, "pointsAtX", "pointsAtY", "pointsAtZ", g)
+            l[3] = t.0
+            l[4] = t.1
+            l[5] = t.2
+            l[6] = std.f32.clamp(attr_number(x, k, "specularExponent", 1.0), 1.0, 128.0)
+            let cone = attr_number(x, k, "limitingConeAngle", 0.0)
+            l[7] = if cone == 0.0 || std.f32.abs(cone) > 90.0 { 90.0 } else { std.f32.abs(cone) }
+        }
+    }
+    let constant = std.f32.max(0.0, attr_number(x, id, if specular { "specularConstant" } else { "diffuseConstant" }, 1.0))
+    let shininess = std.f32.clamp(attr_number(x, id, "specularExponent", 1.0), 1.0, 128.0)
+    sk.Filter.light(kind, specular, l, argb(color), attr_number(x, id, "surfaceScale", 1.0), constant, shininess, input, crop)
+}
+priv fn light_point(x: Cx, id: u32, a: str, b: str, c: str, g: Graph) -> (f32, f32, f32) {
+    let px = attr_number(x, id, a, 0.0)
+    let py = attr_number(x, id, b, 0.0)
+    let pz = attr_number(x, id, c, 0.0)
+    if !g.in_box { return (g.ox + px, g.oy + py, pz) }
+    let k = std.f32.sqrt((g.box.w * g.box.w + g.box.h * g.box.h) / 2.0)
+    (g.box.x + px * g.box.w, g.box.y + py * g.box.h, pz * k)
+}
+
+/// `feImage`: a picture file fitted into the subregion, or an element drawn at its corner.
+priv fn image_step(x: Cx, id: u32, r: sk.Rect, e: Env, mut f: txt.Fonts) -> sk.Filter needs { sk.Lib } {
+    let crop: [f32; 4] = crop_of(r)
+    if e.depth >= MAX_DEPTH || !(r.w > 0.0) || !(r.h > 0.0) { return nothing(crop) }
+    let link: str = (href(x, id) ?? "").to_owned()
+    let pic = {
+        let rec = sk.Recorder.new()
+        let c = rec.begin(r.x, r.y, r.w, r.h)
+        c.clip_rect(r.x, r.y, r.w, r.h)
+        if link.trim_view().starts_with("#") {
+            let at = find_ref(x, link)
+            if at != dom.NONE && is_svg(x, at) && draws(tag_of(x, at)) {
+                c.translate(r.x, r.y)
+                node(c, x, at, svg_style_of(x, parent_of(x, at)), env_at(x, at, e), mut f)
+            }
+        } else {
+            draw_link(c, x, id, link, r, 1.0, e, mut f)
+        }
+        rec.finish()
+    }
+    defer pic.free()
+    sk.Filter.picture(pic, r)
+}

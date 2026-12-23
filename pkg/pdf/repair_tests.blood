@@ -1,0 +1,283 @@
+namespace pdf
+
+/// Every form that paints with a pattern, with the maps it is drawn through (from the
+/// form's own space to the space of the page, soft mask or pattern cell it belongs to).
+priv fn pattern_form_placements(pdf: [u8]) -> Vec<(u64, [f64; 6])> {
+    let out: Vec<(u64, [f64; 6])> = []
+    let .Some(doc) = read_for_repair(pdf) else { return out }
+    for o in doc.objs {
+        let dict = dict_of(pdf, o)
+        if o.has_stream || !name_is(dict, b"/Type", b"/Page") { continue }
+        if ref_at(dict, b"/Contents") is .Some(content) { walk_forms(pdf, doc, content, dict, IDENTITY, mut out) }
+    }
+    out
+}
+
+priv fn walk_forms(pdf: [u8], doc: Repairs, stream: u64, holder: [u8], to_base: [f64; 6], mut out: Vec<(u64, [f64; 6])>) {
+    let .Some(o) = source_obj(doc, stream) else { return }
+    let .Some(res) = resources(holder) else { return }
+    let .Some(content) = decoded(dict_of(pdf, o), pdf[o.stream_from..o.stream_to]) else { return }
+    let ctm = IDENTITY
+    let saved: Vec<[f64; 6]> = []
+    let v: Vec<f64> = []
+    let name: (u64, u64) = (0, 0)
+    let i: u64 = 0
+    while true {
+        let (token, start, end) = next_token(content, i)
+        i = end
+        match token {
+            .End => break,
+            .Bad => {
+                assert false
+                break
+            },
+            .Number(n) => v.push(n),
+            .Name => { name = (start, end) },
+            .Other => {},
+            .Operator => {
+                let op = content[start..end]
+                if op.eq(b"q") {
+                    saved.push(ctm)
+                } else if op.eq(b"Q") {
+                    ctm = saved.try_pop() ?? IDENTITY
+                } else if op.eq(b"cm") {
+                    let k = v.len() - 6
+                    ctm = mul([v[k], v[k + 1], v[k + 2], v[k + 3], v[k + 4], v[k + 5]], ctm)
+                } else if op.eq(b"Do") {
+                    let id = res.xobjects.lookup_bytes(content[name.0 + 1..name.1]) ?? 0
+                    if is_form(pdf, doc, id) {
+                        let .Some(form) = source_obj(doc, id) else { return }
+                        let dict = dict_of(pdf, form)
+                        let placement = mul(matrix_of(dict) ?? IDENTITY, mul(ctm, to_base))
+                        if resources(dict) is .Some(inner) {
+                            if !inner.patterns.is_empty() { out.push((id, placement)) }
+                        }
+                        walk_forms(pdf, doc, id, dict, placement, mut out)
+                    }
+                }
+                v.clear()
+            },
+        }
+    }
+}
+
+/// Whether aligning the forms of `pdf` succeeds without changing anything.
+priv fn is_aligned(pdf: [u8]) -> bool {
+    let .Some(doc) = read_for_repair(pdf) else { return false }
+    align_form_spaces(pdf, mut doc).is_some() && doc.changed.is_empty()
+}
+
+// A gradient and a photo-like background under `opacity`, and a background under a mask: the three
+// things Quartz misplaces.
+test "a form that paints with a pattern is drawn in the page's own coordinates" {
+    provide { std.sys.Host } {
+        let raw = fixture("layers")?
+        let moved: u64 = 0
+        for (_, m) in pattern_form_placements(raw) {
+            if !is_identity(m) { moved += 1 }
+        }
+        assert moved > 0
+        let repaired = repair(raw.clone(), no_text)
+        assert repaired != raw
+        let after = pattern_form_placements(repaired)
+        assert !after.is_empty()
+        for (_, m) in after { assert is_identity(m) }
+        assert is_aligned(repaired)
+    }
+}
+
+/// Soft-mask groups that paint with a pattern and reach past a 960×540 pt page.
+priv fn oversized_pattern_masks(pdf: [u8]) -> u64 {
+    let .Some(doc) = read_for_repair(pdf) else { return 0 }
+    let masks: Set<u64> = Set.new()
+    for o in doc.objs { collect_smask_form_ids(dict_of(pdf, o), mut masks) }
+    let n: u64 = 0
+    for o in doc.objs {
+        if !masks.contains(o.id) { continue }
+        let dict = dict_of(pdf, o)
+        let .Some(res) = resources(dict) else { continue }
+        let b = number_array(value_of(dict, b"/BBox") ?? b"", 4) ?? [0.0; 6]
+        let fits = b[0] >= 0.0 && b[1] >= 0.0 && b[2] <= 960.0 && b[3] <= 540.0
+        if !res.patterns.is_empty() && !fits { n += 1 }
+    }
+    n
+}
+
+// A gradient with transparency inside a layer: Skia writes it as a tiling cell that sets
+// a soft mask holding a gradient, in the layer's 150 dpi space.
+test "a soft mask that paints with a pattern fits the page" {
+    provide { std.sys.Host } {
+        let raw = fixture("glass")?
+        assert oversized_pattern_masks(raw) > 0
+        let repaired = repair(raw, no_text)
+        assert oversized_pattern_masks(repaired) == 0
+
+        // The cell that holds the mask and the gradient has no matrix of its own: Quartz
+        // places what is inside a cell this large as if the matrix were not there.
+        let .Some(doc) = read_for_repair(repaired) else {
+            assert false
+            return
+        }
+        let cells: u64 = 0
+        for o in doc.objs {
+            let dict = dict_of(repaired, o)
+            if !o.has_stream || !name_is(dict, b"/PatternType", b"1") { continue }
+            let .Some(res) = resources(dict) else { continue }
+            if res.patterns.is_empty() { continue }
+            cells += 1
+            assert is_identity(matrix_of(dict) ?? [0.0; 6])
+        }
+        assert cells > 0
+        for (_, m) in pattern_form_placements(repaired) { assert is_identity(m) }
+        assert is_aligned(repaired)
+    }
+}
+
+/// `at` as Skia prints it once it has wrapped, with 512 in place of 2^32.
+priv fn wrapped_position(at: u64) -> u64 { (at % 512) | 0xffffffff00000000 }
+
+test "positions that wrapped around are put back" {
+    provide { std.sys.Host } {
+        let pdf = fixture("layers")?
+        let .Some(parts) = split_pdf(pdf) else {
+            assert false
+            return
+        }
+        assert pdf.len() > 3 * 512
+        let table: Vec<str> = Vec.filled(parts.count, "0000000000 65535 f \n")
+        for o in parts.objects { table[o.id] = "${wrapped_position(o.from)} 00000 n \n" }
+        let xref = parts.objects[parts.objects.len() - 1].to
+        let wrapped = std.bytes.Bytes.new()
+        wrapped.push_bytes(pdf[..xref])
+        wrapped.push_str("xref\n0 ${parts.count}\n")
+        for line in table { wrapped.push_str(line) }
+        wrapped.push_bytes(pdf[parts.trailer_from..parts.trailer_to])
+        wrapped.push_str("startxref\n${wrapped_position(xref)}\n%%EOF\n")
+        assert split_pdf(wrapped).is_none()
+
+        let .Some(x) = unwrapped_xref(wrapped, 512) else {
+            assert false
+            return
+        }
+        assert x.xref_at == xref
+        wrapped.truncate(x.xref_at)
+        finish_pdf(mut wrapped, x.offsets, x.trailer)
+        let .Some(restored) = split_pdf(wrapped) else {
+            assert false
+            return
+        }
+        assert restored.objects == parts.objects
+        assert restored.count == parts.count
+        assert trim(wrapped.view_range(restored.trailer_from, restored.trailer_to)).eq(trim(pdf[parts.trailer_from..parts.trailer_to]))
+
+        // A position no object stands at is not guessed.
+        assert unwrapped_xref(with_first(wrapped, b"\n2 0 obj", b"\n2 0 xbj"), 512).is_none()
+        // A file Skia could count is not touched.
+        assert restore_offsets(pdf.clone()) == pdf
+    }
+}
+
+test "a page without layers is left as Skia wrote it" {
+    provide { std.sys.Host } {
+        let raw = fixture("plain")?
+        assert is_aligned(raw)
+        assert repair(raw.clone(), no_text) == raw
+    }
+}
+
+/// How many codes of the file's `ToUnicode` tables have no useful text, and how many mean a colon.
+priv fn gaps_and_colons(pdf: [u8]) -> (u64, u64) {
+    let (gaps, colons): (u64, u64) = (0, 0)
+    let .Some(doc) = read_for_repair(pdf) else { return (0, 0) }
+    for o in doc.objs {
+        if !o.has_stream { continue }
+        let .Some(content) = decoded(dict_of(pdf, o), pdf[o.stream_from..o.stream_to]) else { continue }
+        let .Some(t) = parse_tounicode(content) else { continue }
+        for e in t.map {
+            if is_gap(t.units[e.from..e.to]) { gaps += 1 }
+            if e.to == e.from + 1 && t.units[e.from] == 0x3a { colons += 1 }
+        }
+    }
+    (gaps, colons)
+}
+
+// San Francisco swaps in a raised colon between digits, a glyph its character map does
+// not list: without the repair `12:30` copies out of the PDF as `12 30`.
+test "a glyph reached only by substitution keeps its text" {
+    provide { std.sys.Host } {
+        let raw = fixture("colon")?
+        assert gaps_and_colons(raw).0 > 0
+        let asked: Vec<str> = []
+        let repaired = repair(raw.clone(), { (font: str, _glyph: u32) -> Option<str> =>
+            asked.push(font.clone())
+            .Some(":")
+        })
+        assert asked.len() > 0 && asked[0].contains("SFNS")
+        let (gaps, colons) = gaps_and_colons(repaired)
+        assert gaps == 0
+        assert colons > 0
+        // Nothing changes where nobody knows the glyph.
+        assert repair(raw.clone(), no_text) == raw
+    }
+}
+
+test "maps compose in the order they are applied" {
+    let scale: [f64; 6] = [2.0, 0.0, 0.0, 2.0, 0.0, 0.0]
+    let shift: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 10.0, 0.0]
+    // Scale then shift: (1, 0) → (2, 0) → (12, 0).
+    assert mul(scale, shift) == [2.0, 0.0, 0.0, 2.0, 10.0, 0.0]
+    // Shift then scale: (1, 0) → (11, 0) → (22, 0).
+    assert mul(shift, scale) == [2.0, 0.0, 0.0, 2.0, 20.0, 0.0]
+    let m: [f64; 6] = [0.48, 0.1, -0.2, -0.48, 529.0, 91.0]
+    assert is_identity(mul(m, invert(m) ?? scale))
+    assert invert([1.0, 2.0, 2.0, 4.0, 0.0, 0.0]).is_none()
+}
+
+test "dictionary entries are found at the top level only" {
+    let d = b"<</Type /XObject /Resources <</Pattern <</P5 5 0 R>> /XObject <</X6 6 0 R /X7 7 0 R>>>> /BBox [0 0 834 835] /Length 12>>"
+    assert (value_of(d, b"/BBox") ?? b"").eq(b"[0 0 834 835]")
+    assert value_of(d, b"/Pattern").is_none()
+    let .Some(res) = resources(d) else {
+        assert false
+        return
+    }
+    assert res.patterns.lookup_bytes(b"P5") == .Some(5)
+    assert res.xobjects.len() == 2
+    assert matrix_of(d) == .Some(IDENTITY)
+}
+
+test "resources are added beside the ones already there" {
+    let added: Vec<Added> = [Added { kind: .Pattern, name: "NK9", id: 9 }, Added { kind: .XObject, name: "NK8", id: 8 }]
+    for (d, had) in [("<</Resources <</Pattern <</P5 5 0 R>>>> /Length 1>>", true), ("<</Length 1>>", false)] {
+        let out = apply_edits(d, resource_edits(d, added) ?? [])
+        let .Some(res) = resources(out) else {
+            assert false
+            return
+        }
+        assert res.patterns.lookup_bytes(b"NK9") == .Some(9)
+        assert res.xobjects.lookup_bytes(b"NK8") == .Some(8)
+        assert res.patterns.lookup_bytes(b"P5").is_some() == had
+    }
+}
+
+test "a ToUnicode table is read from single entries and ranges" {
+    let cmap = b"/CIDInit /ProcSet findresource begin\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n2 beginbfchar\n<D1> <0000>\n<EF> <003A>\nendbfchar\n1 beginbfrange\n<5B> <5D> <0030>\nendbfrange\nendcmap\nend\n"
+    let .Some(t) = parse_tounicode(cmap) else {
+        assert false
+        return
+    }
+    assert t.code_digits == 2
+    let read: Vec<(u32, u16)> = []
+    for e in t.map {
+        assert e.to == e.from + 1
+        read.push((e.code, t.units[e.from]))
+    }
+    assert read == [(0x5b, 0x30), (0x5c, 0x31), (0x5d, 0x32), (0xd1, 0), (0xef, 0x3a)]
+    let head = "endcodespacerange\n"
+    assert at(cmap, t.prefix_end - head.len(), head)
+    assert at(cmap, skip_pdf_ws(cmap, t.suffix_start), b"endcmap")
+    assert is_gap([0])
+    assert is_gap([0xe088])
+    assert !is_gap([0x2d])
+    assert !is_gap([0x66, 0x69])
+}

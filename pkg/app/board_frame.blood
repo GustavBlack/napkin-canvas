@@ -1,0 +1,248 @@
+/// Drawing the board, with its artboards as GPU textures that worker threads paint.
+namespace app
+
+/// How long the camera counts as moving after its last step: until then textures are drawn as they
+/// are, and no sharper ones are asked for.
+priv const CAMERA_SETTLE_NS: u64 = 140_000_000
+/// Least time between two layouts of an artboard being typed into.
+priv const PREVIEW_NS: u64 = 16_000_000
+
+/// What the last frame spent its time on, for the QA socket.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct FrameStats {
+    sync_ms: f64 = 0.0
+    textures_ms: f64 = 0.0
+    submitted: Vec<u32> = []
+    uploaded: u64 = 0
+    detail_jobs: u64 = 0
+    details: u64 = 0
+    acquire_ms: f64 = 0.0
+    draw_ms: f64 = 0.0
+    fast_camera: bool = false
+    textures: u64 = 0
+    texture_mb: u64 = 0
+}
+
+priv fn ms(ns: u64) -> f64 { (ns.to_f64() / 10_000.0).round() / 100.0 }
+
+fn BoardView.is_fast_camera(v: BoardView, now: u64) -> bool {
+    if v.it.is_animating() { return true }
+    if v.camera_moved_ns is .Some(at) { now.saturating_sub(at) < CAMERA_SETTLE_NS } else { false }
+}
+
+/// Brings everything a frame shows up to date, and draws one.
+pub fn BoardView.redraw(mut v: BoardView, mut frames: Frames, mut ui: render.Ui) needs { AppServices } {
+    let began = mac.now_ns()
+    v.drain_events(mut ui)
+    v.sync_manager()
+    if v.manager.preview_dirty && began - v.previewed_ns >= PREVIEW_NS {
+        let _ = v.manager.refresh_inline_preview()
+        v.previewed_ns = began
+    }
+    v.wall_ms = model.now_ms() - began / 1_000_000
+    v.stats.sync_ms = ms(mac.now_ns() - began)
+    v.draw(mut frames, mut ui)
+}
+
+/// Draws a frame of what is known. Called from the live-resize handler too, which has no other
+/// services.
+pub fn BoardView.draw(mut v: BoardView, mut frames: Frames, mut ui: render.Ui) needs { mac.Sys, mac.Waker, sk.Lib } {
+    let now = mac.now_ns()
+    ui.now_ms = now / 1_000_000
+    let gliding = v.advance(now)
+    if v.toast is .Some(t) && now - t.since_ns >= TOAST_NS { v.toast = .None }
+    let fast = v.is_fast_camera(now)
+    let waiting = v.collect_textures(frames.gpu)
+    v.request_textures(fast)
+    v.stats.textures_ms = ms(mac.now_ns() - now)
+    v.stats.fast_camera = fast
+    let .Some(frame) = frames.begin() else { return mac.request_redraw() }
+    let targets = v.paint(frame.canvas, mut ui, fast)
+    frames.finish(move frame)
+    v.targets = targets
+    v.stats.acquire_ms = ms(frames.waited_ns)
+    v.stats.draw_ms = ms(frames.drew_ns)
+    v.update_cursor()
+    if gliding || waiting || v.it.is_animating() { mac.request_redraw() }
+}
+
+/// Moves a flung camera on by the time since the last frame; whether it still glides.
+fn BoardView.advance(mut v: BoardView, now: u64) -> bool {
+    let dt = if v.last_frame_ns == 0 { 0.0 } else { (now - v.last_frame_ns).to_f64() / 1_000_000_000.0 }
+    v.last_frame_ns = now
+    if dt > 0.0 && dt < 0.1 {
+        let rate = (1.0 / dt).to_f32()
+        v.fps = if v.fps <= 0.0 { rate } else { v.fps * 0.85 + rate * 0.15 }
+    }
+    let gliding = v.it.tick_momentum(std.f64.min(dt, 0.1))
+    if gliding { v.camera_moved_ns = .Some(now) }
+    gliding
+}
+
+/// Uploads what the workers finished, a few per frame. Whether more is waiting.
+fn BoardView.collect_textures(mut v: BoardView, gpu: sk.Gpu) -> bool needs { sk.Lib } {
+    let uploaded: u64 = 0
+    while uploaded < render.MAX_UPLOADS_PER_FRAME {
+        let .Some(done) = std.sync.Shared.with(v.links.pool, { p => p.try_recv() }) else { break }
+        uploaded += 1
+        let mipmapped = done.kind is .Texture(_)
+        let image: Option<sk.Image> = if done.image is .Some(painted) { .Some(render.upload_texture(gpu, painted, mipmapped)) } else { .None }
+        let _ = match done.kind {
+            .Texture(edge) => v.textures.finish(done.id, done.picture_id, edge, image)
+            .Detail(ticket) => v.details.finish(done.id, ticket, image)
+        }
+    }
+    v.stats.uploaded = uploaded
+    std.sync.Shared.with(v.links.pool, { p => p.has_results() })
+}
+
+/// Asks the workers for the images this camera needs.
+fn BoardView.request_textures(mut v: BoardView, fast: bool) needs { mac.Sys, sk.Lib } {
+    let (w, h) = viewport()
+    let seen = render.visible_world_rect(v.it.camera, (w.to_f32(), h.to_f32()))
+    let device_scale = (v.it.camera.z * mac.scale_factor()).to_f32()
+    let editing = if v.manager.inline_editor is .Some(e) { e.artboard_id.clone() } else { "" }
+    let requests: Vec<render.TextureRequest> = []
+    let sharp: Vec<render.DetailRequest> = []
+    for card in v.board.cards {
+        if !(card.kind is .Artboard) { continue }
+        let .Ok(picture) = (try v.manager.pictures.get(card.id)) else { continue }
+        let r = card.rect()
+        let visible = r.x < seen.right() && r.right() > seen.x && r.y < seen.bottom() && r.bottom() > seen.y
+        let page = card.viewport_or_default()
+        let device_w = card.w.to_f32() * device_scale
+        let thumbnail: Option<i32> = if (try v.manager.thumbnails.get(card.id)) is .Ok(image) { .Some(image.width()) } else { .None }
+        requests.push(render.TextureRequest {
+            id: card.id.clone(), picture_id: picture.id(), viewport: page,
+            edge: if visible { render.texture_edge_for(device_w, page, thumbnail) } else { .None },
+        })
+        if !visible { continue }
+        // Past the largest texture, the part on screen gets an image of its own. The artboard being
+        // edited is drawn live instead.
+        let sharpest = render.texture_size(page, render.TEXTURE_EDGES[render.TEXTURE_EDGES.len() - 1]).0.to_f32()
+        let need: render.DetailNeed = .Nothing
+        if device_w * render.SHARP_ENOUGH > sharpest && editing != card.id {
+            need = if fast { .Keep } else { .Sharp { source: part_on_screen(r, seen, page), scale: device_w / std.num.max(page[0], 1).to_f32() } }
+        }
+        sharp.push(render.DetailRequest { id: card.id.clone(), picture_id: picture.id(), need })
+    }
+    v.stats.submitted.clear()
+    for job in v.textures.frame(requests) {
+        let asked = requests[job.index]
+        v.stats.submitted.push(job.edge)
+        let whole = sk.Rect { x: 0.0, y: 0.0, w: asked.viewport[0].to_f32(), h: asked.viewport[1].to_f32() }
+        v.submit(asked.id, whole, render.texture_size(asked.viewport, job.edge), .Texture(job.edge))
+    }
+    v.stats.detail_jobs = 0
+    for job in v.details.frame(sharp) {
+        v.stats.detail_jobs += 1
+        v.submit(sharp[job.index].id, job.source, job.size, .Detail(job.ticket))
+    }
+    v.stats.details = v.details.len()
+    v.stats.textures = v.textures.len()
+    v.stats.texture_mb = v.textures.bytes() / (1024 * 1024)
+}
+
+fn BoardView.submit(v: BoardView, id: str, source: sk.Rect, size: (i32, i32), kind: render.RasterKind) needs { sk.Lib } {
+    if (try v.manager.pictures.get(id)) is .Ok(picture) { std.sync.Shared.with(v.links.pool, { p => p.submit(id, picture, source, size, kind) }) }
+}
+
+/// What is on screen of an artboard at `r`, in its CSS px, grown to whole pixels so that a still
+/// camera always asks for the same rectangle.
+priv fn part_on_screen(r: model.Rect, seen: model.Rect, page: [u32; 2]) -> sk.Rect {
+    let per_world = page[0].to_f64() / std.f64.max(r.w, 0.000001)
+    let left = ((std.f64.max(seen.x, r.x) - r.x) * per_world).floor()
+    let top = ((std.f64.max(seen.y, r.y) - r.y) * per_world).floor()
+    let right = std.f64.min(((std.f64.min(seen.right(), r.right()) - r.x) * per_world).ceil(), page[0].to_f64())
+    let bottom = std.f64.min(((std.f64.min(seen.bottom(), r.bottom()) - r.y) * per_world).ceil(), page[1].to_f64())
+    sk.Rect { x: left.to_f32(), y: top.to_f32(), w: (right - left).to_f32(), h: (bottom - top).to_f32() }
+}
+
+fn BoardView.paint(v: BoardView, c: sk.Canvas, mut ui: render.Ui, fast: bool) -> Vec<render.HudHitTarget> needs { mac.Sys, sk.Lib } {
+    let images: Map<str, sk.Image> = Map.new()
+    let details: Map<str, render.ArtboardDetail> = Map.new()
+    for card in v.board.cards {
+        if !(card.kind is .Artboard) { continue }
+        if v.textures.image(card.id) is .Some(texture) {
+            images.insert(card.id.clone(), texture)
+        } else if (try v.manager.thumbnails.get(card.id)) is .Ok(small) {
+            images.insert(card.id.clone(), small)
+        }
+        if v.details.detail(card.id) is .Some(detail) { details.insert(card.id.clone(), detail) }
+    }
+    // Being dragged, the element is outlined where it would land.
+    let outlined = v.it.selected_element.clone()
+    if v.it.element_drag_preview() is .Some(rect) && outlined.is_some() {
+        if outlined.take() is .Some(el) {
+            el.rect = rect
+            outlined = .Some(el)
+        }
+    }
+    let fresh = std.num.max((v.wall_ms + ui.now_ms).saturating_sub(BROADCAST_MS), v.dismissed_ms + 1)
+    let first = v.broadcasts.len()
+    while first > 0 && v.broadcasts[first - 1].timestamp_ms >= fresh { first -= 1 }
+    let status = v.status_text() ?? ""
+    let typed_text = if v.card_editor is .Some(open) { open.editor.display_text() } else { "" }
+    let (w, h) = viewport()
+    let state = render.SceneState {
+        board: v.board,
+        camera: v.it.camera,
+        viewport: (w.to_f32(), h.to_f32()),
+        theme: render.Theme.for_mode(v.theme),
+        tool: active_tool(v.it.tool),
+        selected_cards: v.it.selected_cards,
+        hovered_card: if v.it.hovered_card is .Some(id) { .Some(id) } else { .None },
+        active_artboard_id: if v.it.active_artboard_id is .Some(id) { .Some(id) } else { .None },
+        hovered_element: if v.it.hovered_element is .Some(el) { .Some(el) } else { .None },
+        selected_element: if outlined is .Some(el) { .Some(el) } else { .None },
+        inline_editor: if v.manager.inline_editor is .Some(e) { .Some(e) } else { .None },
+        note_edit: if v.card_editor is .Some(open) { .Some(note_edit_of(open, typed_text)) } else { .None },
+        marquee: v.it.marquee_rect(),
+        draft_wire: if v.it.drag is .Some(.WireConnect { from_card_id, current_world }) { .Some((from_card_id, current_world)) } else { .None },
+        draft_ink: if v.it.drag is .Some(.DrawInk { points, .. }) { .Some(points) } else { .None },
+        draft_shape: if v.it.drag is .Some(.CreateShape { start_world, current_world, figure }) { .Some((figure, start_world, current_world)) } else { .None },
+        ink_color: v.it.tool_color(),
+        shape_figure: v.it.shape_figure,
+        agents: v.agents,
+        claims: v.claims,
+        broadcasts: v.broadcasts[first..],
+        artboard_pictures: v.manager.pictures,
+        artboard_images: images,
+        artboard_details: .Some(details),
+        card_images: v.manager.card_images,
+        project_name: v.name,
+        fps: v.fps,
+        status_toast: if status.is_empty() { .None } else { .Some(status) },
+        fast_camera: fast,
+        pdf_menu_open: v.pdf_menu,
+        pdf_selected_only: v.pdf_selected_only,
+        boards_menu: if v.menu is .Some(open) { .Some(open.menu) } else { .None },
+    }
+    render.draw_canvas_scene(c, state, mut ui)
+}
+
+priv fn note_edit_of(open: CardEditor, text: str) -> render.NoteEdit from { open, text } {
+    render.NoteEdit {
+        card_id: open.editor.artboard_id, text, caret: open.editor.display_cursor(), selection: open.editor.selected_range(),
+        composing: open.editor.preedit_range(),
+    }
+}
+
+/// When the next frame is due if nothing happens: the caret blinks, the camera settles, a message or
+/// broadcast goes away, or typed text is laid out.
+pub fn BoardView.next_deadline(v: BoardView, now: u64) -> Option<u64> {
+    let times: Vec<u64> = []
+    if v.is_typing() { times.push(now + CARET_NS) }
+    if v.camera_moved_ns is .Some(at) { times.push(at + CAMERA_SETTLE_NS) }
+    if v.manager.preview_dirty { times.push(v.previewed_ns + PREVIEW_NS) }
+    if v.toast is .Some(t) { times.push(t.since_ns + TOAST_NS) }
+    if v.broadcasts.len() > 0 {
+        let latest = v.broadcasts[v.broadcasts.len() - 1].timestamp_ms
+        if latest > v.dismissed_ms { times.push(now + (latest + BROADCAST_MS).saturating_sub(v.wall_ms + now / 1_000_000) * 1_000_000) }
+    }
+    // What is past was drawn already, or a frame is on its way.
+    let due: Option<u64> = .None
+    for at in times { if at > now && !(due is .Some(sooner) && sooner <= at) { due = .Some(at) } }
+    due
+}

@@ -32,6 +32,8 @@ pub struct CanvasServer {
     pub state: AppState
     priv http: web.Server
     priv asked: std.sync.Channel<ClientJob>
+    /// Never sent to: it keeps the queue open while there is no client.
+    priv open: std.sync.Sink<ClientJob>
 }
 
 /// Opens the store and (with a workspace) the watcher, mirrors the workspace's artboards onto the
@@ -55,7 +57,9 @@ needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random } fa
         .Ok(http) => {
             // One flag stops the connections, the waits and the background work.
             std.mem.replace(mut state.stop, http.stop_handle()).release()
-            CanvasServer { state: move state, http: move http, asked: std.sync.Channel.unbounded<ClientJob>() }
+            let asked = std.sync.Channel.unbounded<ClientJob>()
+            let open = asked.sink()
+            CanvasServer { state: move state, http: move http, asked: move asked, open: move open }
         }
         .Err(why) => {
             state.release()
@@ -88,7 +92,8 @@ pub fn Stopper.release(move s: Stopper) {
 
 /// Releases a server, served or not.
 pub fn CanvasServer.close(move s: CanvasServer) needs { std.sys.Net } {
-    let CanvasServer { state, http, asked } = move s
+    let CanvasServer { state, http, asked, open } = move s
+    std.sync.Sink.release(move open)
     std.sync.Channel.close_drain(move asked) { move job => drop_client_job(move job) }
     http.close()
     state.release()
@@ -103,8 +108,33 @@ pub fn CanvasServer.serve(s: CanvasServer) needs { ServeServices } {
     }
 }
 
-/// Everything but the rendering.
-priv fn CanvasServer.serve_requests(s: CanvasServer)
+/// Renders for a server on a thread that has other work, such as the one drawing the window. Fork
+/// [[server.CanvasServer.serve_requests]] and give this a turn on every pass of the event loop:
+///
+/// ```
+/// let running = fork { server.serve_requests() }
+/// let renderer = server.renderer()
+/// while renderer.turn(server, 0) { ... draw, read input, client.poll() ... }
+/// renderer.finish()
+/// ```
+pub struct Renderer { priv worker: DocWorker }
+
+pub fn CanvasServer.renderer(s: CanvasServer) -> Renderer needs { sk.Lib } { Renderer { worker: DocWorker.new(s.state.worker) } }
+
+/// Draws one page someone waits for, if there is one within `wait_ms` (0 only looks). False once
+/// the server has stopped.
+pub fn Renderer.turn(mut r: Renderer, s: CanvasServer, wait_ms: u64) -> bool needs { sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    r.worker.turn(s.state.worker, 0, s.state.guard, wait_ms)
+}
+
+pub fn Renderer.finish(move r: Renderer) needs { sk.Lib } {
+    let Renderer { worker } = move r
+    worker.finish()
+}
+
+/// Everything but the rendering, until stopped: for a forked task, with a [[server.Renderer]]
+/// taking turns elsewhere.
+pub fn CanvasServer.serve_requests(s: CanvasServer)
 needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
     let watched = s.state.watching.len_linear() > 0
     // Listening before the watcher runs, so its first change is not missed.
@@ -169,11 +199,11 @@ pub fn start_server(config: ServerConfig, ready: |CanvasServer| -> ()) needs { S
     ready(server)
     scope {
         let front = fork { server.serve_requests() }
-        let worker = DocWorker.new(server.state.worker)
-        while worker.turn(server.state.worker, 0, server.state.guard) {
+        let renderer = server.renderer()
+        while renderer.turn(server, TURN_MS) {
             if (std.sys.Signals.try_recv(signals) ?? .None).is_some() { server.state.stop.stop() }
         }
-        worker.finish()
+        renderer.finish()
         std.tasks.Task.join_ok(move front)
     }
     signals.close() ?? ()

@@ -38,7 +38,7 @@ serif sans-serif monospace cursive fantasy system-ui ui-serif ui-sans-serif ui-m
 common-ligatures no-common-ligatures discretionary-ligatures no-discretionary-ligatures historical-ligatures no-historical-ligatures contextual no-contextual
 small-caps all-small-caps petite-caps all-petite-caps unicase titling-caps
 lining-nums oldstyle-nums proportional-nums tabular-nums diagonal-fractions stacked-fractions ordinal slashed-zero
-jis78 jis83 jis90 jis04 simplified traditional full-width proportional-width historical-forms sub super
+jis78 jis83 jis90 jis04 simplified traditional full-width proportional-width historical-forms sub super stylistic styleset character-variant swash ornaments annotation
 justify match-parent -webkit-center -webkit-left -webkit-right -webkit-match-parent
 uppercase lowercase capitalize full-size-kana
 pre pre-wrap pre-line break-spaces preserve preserve-breaks preserve-spaces
@@ -216,7 +216,6 @@ font-width font-stretch
 -webkit-text-emphasis-color text-emphasis-color
 -webkit-text-emphasis-position text-emphasis-position
 -webkit-text-decoration-skip-ink text-decoration-skip-ink
-line-clamp -webkit-line-clamp
 -webkit-background-clip background-clip
 -webkit-background-origin background-origin
 -webkit-background-size background-size

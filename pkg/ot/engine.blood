@@ -1,0 +1,783 @@
+/// Matching and applying GSUB and GPOS lookups.
+namespace ot
+
+priv const BASE_GLYPH: u16 = 2
+priv const LIGATURE: u16 = 4
+priv const MARK: u16 = 8
+priv const SUBSTITUTED: u16 = 0x10
+priv const LIGATED: u16 = 0x20
+priv const MULTIPLIED: u16 = 0x40
+priv const PRESERVED: u16 = 0x70
+
+priv const IGNORE_MARKS: u32 = 8
+priv const IGNORE_FLAGS: u32 = 14
+priv const USE_MARK_SET: u32 = 0x10
+priv const MARK_CLASS: u32 = 0xff00
+
+priv const MAX_NESTING: u32 = 64
+priv const MAX_CONTEXT: u64 = 64
+
+/// What a lookup reads: its table, GDEF and the place in the design space.
+@derive(Copy)
+struct Cx {
+    t: [u8]
+    /// 0 for GSUB, 1 for GPOS
+    which: u32
+    /// Where the lookup list is, how many lookups it has, and the slot of the first in `Eng.looks`.
+    list: u64
+    count: u32
+    slot: u32
+    gdef: [u8]
+    /// GDEF's mark glyph sets and variation store.
+    sets: u64
+    store: u64
+    scalars: [f32]
+    varied: bool
+}
+
+/// `of` is 0 until it is read, then 1 for a lookup of GSUB and 2 for one of GPOS.
+@derive(Copy)
+struct Look { of: u32, reverse: bool, props: u32, first: u32, n: u32, digest: Digest }
+
+/// One subtable, found through any extension: where it and its coverage are.
+@derive(Copy)
+struct Sub {
+    kind: u32
+    at: u64
+    cov: u64
+    digest: Digest
+    /// Its class tables, or for ligatures the digest of all second glyphs.
+    classes: [u64; 3]
+}
+
+priv const M_ANY: u32 = 0
+priv const M_NONE: u32 = 1
+priv const M_GLYPH: u32 = 2
+priv const M_CLASS: u32 = 3
+priv const M_COVERAGE: u32 = 4
+
+/// Walks the run and compares glyphs with the values at `arr`.
+@derive(Copy)
+struct Iter {
+    idx: u64
+    end: u64
+    props: u32
+    mask: u32
+    zwnj: bool
+    zwj: bool
+    hidden: bool
+    per_syllable: bool
+    syl: u8
+    how: u32
+    data: u64
+    arr: u64
+    /// Where a failed match stopped.
+    stop: u64
+}
+priv const NO_ITER: Iter = Iter {
+    idx: 0, end: 0, props: 0, mask: 0, zwnj: false, zwj: false, hidden: false, per_syllable: false, syl: 0,
+    how: 0, data: 0, arr: 0, stop: 0,
+}
+
+/// All a shaping run changes.
+struct Eng {
+    b: Buffer
+    looks: Vec<Look>
+    subs: Vec<Sub>
+    /// GDEF properties of every glyph.
+    props: Vec<u16>
+    classes: bool
+    mark_cov: u64
+    lookup_mask: u32
+    lookup_props: u32
+    auto_zwnj: bool
+    auto_zwj: bool
+    per_syllable: bool
+    random: bool
+    nesting: u32
+    last_base: i64
+    last_base_until: u64
+    input: Iter
+    context: Iter
+    /// The places matched, 65 for each level of nesting.
+    at: Vec<u32>
+    level: u64
+    /// Glyphs and advances looked up lately: the key above, the answer below.
+    chars: Vec<u64>
+    advances: Vec<u64>
+    /// Bounds looked up lately, by the low bits of the glyph, and what outlines are read into for them.
+    boxes: Vec<(u32, Option<Extents>)>
+    pen: Outline
+    ptem: f32
+    /// Class tables written out, a byte for each of `spread_n` glyphs, and where each comes from.
+    spread: Vec<u8>
+    spread_n: u64
+    spread_of: Vec<u64>
+    covers_of: Vec<Kept>
+    /// What rule sets may go on with, by where they are.
+    sets_of: Vec<(u64, u64)>
+    /// How much may still be read to prepare lookups; a damaged font can name the same large list many times over.
+    work: u64
+    /// For the subtables of `morx`, and of `kerx` or `kern`.
+    chains: Vec<Option<AatSub>>
+    kerns: Vec<Option<AatSub>>
+    /// The glyphs that have been in the run, kept when there are `many`.
+    met: Vec<u32>
+    met_digest: Digest
+    many: bool
+}
+
+@inline(always)
+priv fn is_mark(i: Info) -> bool { (i.props & MARK) != 0 }
+@inline(always)
+priv fn is_ignorable(i: Info) -> bool { (i.uni & U_IGNORABLE) != 0 && (i.props & SUBSTITUTED) == 0 }
+@inline(always)
+priv fn lig_id(i: Info) -> u8 { i.lig >> 5 }
+@inline(always)
+priv fn lig_comp(i: Info) -> u8 { if (i.lig & 0x10) != 0 { 0 } else { i.lig & 15 } }
+@inline(always)
+priv fn lig_comps(i: Info) -> u32 { if (i.props & LIGATURE) != 0 && (i.lig & 0x10) != 0 { (i.lig & 15).to_u32() } else { 1 } }
+@inline(always)
+priv fn lig_comps_in_ligation(i: Info) -> u32 { if (i.props & MULTIPLIED) != 0 && lig_comp(i) != 0 { 0 } else { lig_comps(i) } }
+@inline(always)
+@overflow(wrap)
+priv fn mark_lig(id: u8, comp: u32) -> u8 { (id << 5) | (comp & 15).to_u8() }
+
+/// Whether a lookup with these flags looks at the glyph at all.
+@inline(always)
+@overflow(wrap)
+priv fn seen(x: Cx, mark_cov: u64, i: Info, props: u32) -> bool {
+    let gp = i.props.to_u32()
+    if (gp & props & IGNORE_FLAGS) != 0 { return false }
+    if (gp & 8) == 0 || (props & (USE_MARK_SET | MARK_CLASS)) == 0 { return true }
+    if (props & USE_MARK_SET) != 0 { return covered(x.gdef, mark_cov, i.id) != NONE }
+    (props & MARK_CLASS) == (gp & MARK_CLASS)
+}
+
+priv const SKIP_NO: u32 = 0
+priv const SKIP_YES: u32 = 1
+priv const SKIP_MAYBE: u32 = 2
+
+@inline(always)
+priv fn may_skip(x: Cx, mark_cov: u64, it: Iter, i: Info) -> u32 {
+    if !seen(x, mark_cov, i, it.props) { return SKIP_YES }
+    if is_ignorable(i) && (it.zwnj || !is_zwnj(i)) && (it.zwj || !is_zwj(i)) && (it.hidden || (i.uni & U_HIDDEN) == 0) { return SKIP_MAYBE }
+    SKIP_NO
+}
+
+/// Where a coverage table lists a glyph; answers about long tables are kept.
+@inline
+@overflow(wrap)
+fn Eng.covers(mut e: Eng, x: Cx, at: u64, g: u32) -> u32 {
+    if r16(x.t, at + 2) <= 8 { return covered(x.t, at, g) }
+    let key = (at << 24) | (x.which.to_u64() << 23) | g.to_u64()
+    let slot = (key * 0x9e37_79b9_7f4a_7c15) >> 52
+    let k = e.covers_of[slot]
+    if k.key == key { return k.index }
+    let i = covered(x.t, at, g)
+    e.covers_of[slot] = Kept { key, index: i }
+    i
+}
+@derive(Copy)
+struct Kept { key: u64, index: u32 }
+
+/// The class of a glyph; `at` is from `Eng.spread_class`.
+@inline(always)
+@overflow(wrap)
+fn Eng.class(e: Eng, t: [u8], at: u64, g: u32) -> u32 {
+    let k = at >> SPREAD_SHIFT
+    if k != 0 && g.to_u64() < e.spread_n { e.spread[(k - 1) * e.spread_n + g.to_u64()].to_u32() } else { class_of(t, at & ((1 << SPREAD_SHIFT) - 1), g) }
+}
+priv const SPREAD_SHIFT: u64 = 50
+priv const SPREAD_BYTES: u64 = 1 << 20
+/// Writes a class table out, unless there is no room or it has too many classes. Gives where the table
+/// is, with the number of its copy above that.
+@overflow(wrap)
+fn Eng.spread_class(mut e: Eng, x: Cx, at: u64) -> u64 {
+    if at >= x.t.len() || e.spread_n == 0 { return at }
+    let key = (x.which.to_u64() << SPREAD_SHIFT) | at
+    for i in 0..e.spread_of.len() { if e.spread_of[i] == key { return at | (i + 1) << SPREAD_SHIFT } }
+    if e.spread.len() + e.spread_n > SPREAD_BYTES { return at }
+    let w = Vec.filled(e.spread_n, 0u16)
+    spread_classes(x.t, at, mut w)
+    for c in w { if c > 255 { return at } }
+    for c in w { e.spread.push(c.to_u8()) }
+    e.spread_of.push(key)
+    at | e.spread_of.len() << SPREAD_SHIFT
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn equals(e: Eng, t: [u8], how: u32, data: u64, g: u32, value: u32) -> bool {
+    if how == M_GLYPH { g == value } else if how == M_CLASS { e.class(t, data, g) == value } else if how == M_COVERAGE { value != 0 && covered(t, data + value.to_u64(), g) != NONE } else { true }
+}
+
+priv const HIT: u32 = 0
+priv const MISS: u32 = 1
+priv const SKIP: u32 = 2
+
+@inline(always)
+@overflow(wrap)
+priv fn try_match(x: Cx, e: Eng, it: Iter, i: Info) -> u32 {
+    let skip = may_skip(x, e.mark_cov, it, i)
+    if skip == SKIP_YES { return SKIP }
+    let hit = if (i.mask & it.mask) == 0 || (it.per_syllable && it.syl != 0 && it.syl != i.syl) { false } else if it.how == M_NONE { skip == SKIP_NO } else { equals(e, x.t, it.how, it.data, i.id, r16(x.t, it.arr)) }
+    if hit { HIT } else if skip == SKIP_NO { MISS } else { SKIP }
+}
+
+@inline
+@overflow(wrap)
+fn Iter.next(mut it: Iter, x: Cx, e: Eng) -> bool {
+    while it.idx + 1 < it.end {
+        it.idx += 1
+        let r = try_match(x, e, it, e.b.info[it.idx])
+        if r == HIT { it.arr += 2; return true }
+        if r == MISS { it.stop = it.idx + 1; return false }
+    }
+    it.stop = it.end
+    false
+}
+@inline
+@overflow(wrap)
+fn Iter.prev(mut it: Iter, x: Cx, e: Eng) -> bool {
+    while it.idx > 0 {
+        it.idx -= 1
+        let r = try_match(x, e, it, e.b.out_at(it.idx))
+        if r == HIT { it.arr += 2; return true }
+        if r == MISS { it.stop = std.num.max(1u64, it.idx) - 1; return false }
+    }
+    it.stop = 0
+    false
+}
+
+@inline
+fn Eng.iter(e: Eng, context: bool, idx: u64, how: u32, data: u64, arr: u64) -> Iter {
+    let it = if context { e.context } else { e.input }
+    it.idx = idx
+    it.end = e.b.len
+    it.how = how
+    it.data = data
+    it.arr = arr
+    if it.per_syllable { it.syl = if e.b.idx < e.b.len { e.b.info[e.b.idx].syl } else { 0 } }
+    it
+}
+
+@overflow(wrap)
+fn Eng.set_props(mut e: Eng, x: Cx, props: u32) {
+    let p = props
+    e.mark_cov = NIL
+    if (p & USE_MARK_SET) != 0 {
+        let set = (p >> 16).to_u64()
+        if x.sets < x.gdef.len() && r16(x.gdef, x.sets) == 1 && set < r16l(x.gdef, x.sets + 2) { e.mark_cov = o32(x.gdef, x.sets, x.sets + 4 + set * 4) } else { p &= ~USE_MARK_SET }
+    }
+    e.lookup_props = p
+    let gpos = x.which == 1
+    e.input = Iter {
+        end: e.b.len, props: p, mask: e.lookup_mask, zwnj: gpos, zwj: e.auto_zwj, hidden: gpos,
+        per_syllable: !gpos && e.per_syllable, how: M_NONE, ..NO_ITER
+    }
+    e.context = Iter { mask: NONE, zwnj: gpos || e.auto_zwnj, zwj: true, ..e.input }
+}
+
+// ---- finding lookups
+
+@overflow(wrap)
+priv fn sub_coverage(t: [u8], kind: u32, at: u64) -> u64 {
+    let gpos = kind >= 0x100
+    let type = (kind >> 4) & 15
+    let format = kind & 15
+    if format == 3 && (type == 7 && gpos || type == 5 && !gpos) { return o16(t, at, at + 6) }
+    if format == 3 && (type == 8 && gpos || type == 6 && !gpos) { return o16(t, at, at + 4 + r16l(t, at + 2) * 2 + 2) }
+    o16(t, at, at + 2)
+}
+
+/// Reads a lookup's subtables the first time it is used.
+@overflow(wrap)
+fn Eng.find(mut e: Eng, x: Cx, index: u32) -> Look {
+    let slot = (x.slot + index).to_u64()
+    // Lookups name others by number, and in a damaged font that may be one there is not.
+    if index >= r16(x.t, x.list) || slot >= e.looks.len() { return Look { of: x.which + 1, reverse: false, props: 0, first: 0, n: 0, digest: EMPTY_DIGEST } }
+    if e.looks[slot].of == x.which + 1 { return e.looks[slot] }
+    let t = x.t
+    let at = o16(t, x.list, x.list + 2 + index.to_u64() * 2)
+    let type = r16(t, at)
+    let flag = r16(t, at + 2)
+    let n = r16l(t, at + 4)
+    let look = Look { of: x.which + 1, reverse: false, props: flag, first: e.subs.len().to_u32(), n: 0, digest: EMPTY_DIGEST }
+    if (flag & USE_MARK_SET) != 0 { look.props = flag + (r16(t, at + 6 + n * 2) << 16) }
+    let ext: u32 = if x.which == 0 { 7 } else { 9 }
+    for i in 0..n {
+        let s = o16(t, at, at + 6 + i * 2)
+        if s >= t.len() { if at + 6 + i * 2 >= t.len() { break } else { continue } }
+        let ty = type
+        if ty == ext {
+            if r16(t, s) != 1 { continue }
+            ty = r16(t, s + 2)
+            s = o32(t, s, s + 4)
+            if ty == ext || s >= t.len() { continue }
+        }
+        let format = r16(t, s)
+        if format == 0 || format > 3 || ty == 0 || ty > 8 { continue }
+        let kind = x.which * 0x100 + ty * 16 + format
+        let cov = sub_coverage(t, kind, s)
+        let d = EMPTY_DIGEST
+        let n = r16l(t, cov + 2) + 1
+        if n > e.work { d = FULL_DIGEST } else { e.work -= n; coverage_digest(t, cov, mut d) }
+        if kind == 0x81 { look.reverse = true }
+        look.digest.join(d)
+        let classes: [u64; 3] = [0; 3]
+        if kind == 0x52 || kind == 0x172 { classes[0] = e.spread_class(x, o16(t, s, s + 4)) }
+        if kind == 0x62 || kind == 0x182 { for k in 0..3u64 { classes[k] = e.spread_class(x, o16(t, s, s + 4 + k * 2)) } }
+        if kind == 0x122 { for k in 0..2u64 { classes[k] = e.spread_class(x, o16(t, s, s + 8 + k * 2)) } }
+        if kind == 0x41 { let d = second_glyphs(t, s, mut e.work); classes = [d.a, d.b, d.c] }
+        e.subs.push(Sub { kind, at: s, cov, digest: d, classes })
+        look.n += 1
+    }
+    e.looks[slot] = look
+    look
+}
+
+@inline
+fn Eng.run_subs(mut e: Eng, x: Cx, look: Look) -> bool {
+    for k in look.first..look.first + look.n {
+        let g = e.b.info[e.b.idx].id
+        if !e.subs[k.to_u64()].digest.has(g) { continue }
+        let s = e.subs[k.to_u64()]
+        if apply_sub(x, mut e, s) { return true }
+    }
+    false
+}
+
+fn Eng.recurse(mut e: Eng, x: Cx, index: u32) -> bool {
+    if e.nesting == 0 { e.b.ok = false; return false }
+    e.b.ops -= 1
+    if e.b.ops < 0 { e.b.ok = false; return false }
+    if index >= x.count || e.b.idx >= e.b.len { return false }
+    e.nesting -= 1
+    e.level += 65
+    let props = e.lookup_props
+    let look = e.find(x, index)
+    e.set_props(x, look.props)
+    let r = e.run_subs(x, look)
+    e.set_props(x, props)
+    e.level -= 65
+    e.nesting += 1
+    r
+}
+
+/// Runs one lookup over the whole buffer.
+fn Eng.run(mut e: Eng, x: Cx, look: Look) {
+    if e.b.len == 0 || e.lookup_mask == 0 { return }
+    e.last_base = -1
+    e.last_base_until = 0
+    e.set_props(x, look.props)
+    if look.reverse {
+        e.b.idx = e.b.len - 1
+        loop {
+            let i = e.b.info[e.b.idx]
+            if look.digest.has(i.id) && (i.mask & e.lookup_mask) != 0 && seen(x, e.mark_cov, i, e.lookup_props) { let _ = e.run_subs(x, look) }
+            if e.b.idx == 0 { break }
+            e.b.idx -= 1
+        }
+        return
+    }
+    if x.which == 0 { e.b.clear_output() }
+    e.b.idx = 0
+    while e.b.ok {
+        let j = e.b.idx
+        let n = e.b.len
+        while j < n {
+            let i = e.b.info[j]
+            if look.digest.has(i.id) && (i.mask & e.lookup_mask) != 0 && seen(x, e.mark_cov, i, e.lookup_props) { break }
+            j += 1
+        }
+        if j > e.b.idx && !e.b.next_n(j - e.b.idx) { break }
+        if e.b.idx >= e.b.len { break }
+        if !e.run_subs(x, look) { e.b.next() }
+    }
+    if x.which == 0 { let _ = e.b.sync() }
+}
+
+// ---- matching
+
+/// Matches the glyphs after the current one; the places go to `e.at`. Returns where it ended.
+@overflow(wrap)
+priv fn match_input(x: Cx, mut e: Eng, n: u64, arr: u64, how: u32, data: u64, mut end: u64, mut comps: u32) -> bool {
+    let cur = e.b.cur()
+    let lv = e.level
+    if n == 1 {
+        end = e.b.idx + 1
+        e.at[lv] = e.b.idx.to_u32()
+        comps = lig_comps(cur)
+        return true
+    }
+    if n > MAX_CONTEXT { return false }
+    let it = e.iter(false, e.b.idx, how, data, arr)
+    let first_id = lig_id(cur)
+    let first_comp = lig_comp(cur)
+    let total: u32 = 0
+    // 0 not looked at, 1 may not skip, 2 may skip
+    let base: u32 = 0
+    for i in 1..n {
+        if !it.next(x, e) { end = it.stop; return false }
+        e.at[lv + i] = it.idx.to_u32()
+        let g = e.b.info[it.idx]
+        let id = lig_id(g)
+        let comp = lig_comp(g)
+        if first_id != 0 && first_comp != 0 {
+            if first_id != id || first_comp != comp {
+                if base == 0 {
+                    let found = false
+                    let j = e.b.out_len
+                    while j > 0 {
+                        let o = e.b.out_at(j - 1)
+                        if lig_id(o) != first_id { break }
+                        j -= 1
+                        if lig_comp(o) == 0 { found = true; break }
+                    }
+                    base = if found && may_skip(x, e.mark_cov, it, e.b.out_at(j)) == SKIP_YES { 2 } else { 1 }
+                }
+                if base == 1 { return false }
+            }
+        } else if id != 0 && comp != 0 && id != first_id {
+            return false
+        }
+        total += lig_comps_in_ligation(g)
+    }
+    end = it.idx + 1
+    comps = total + lig_comps(cur)
+    e.at[lv] = e.b.idx.to_u32()
+    true
+}
+
+@overflow(wrap)
+priv fn match_back(x: Cx, e: Eng, n: u64, arr: u64, how: u32, data: u64, mut start: u64) -> bool {
+    let from = e.b.back_len()
+    if n == 0 { start = from; return true }
+    let it = e.iter(true, from, how, data, arr)
+    for _ in 0..n { if !it.prev(x, e) { start = it.stop; return false } }
+    start = it.idx
+    true
+}
+@overflow(wrap)
+priv fn match_ahead(x: Cx, e: Eng, n: u64, arr: u64, how: u32, data: u64, from: u64, mut end: u64) -> bool {
+    if n == 0 { end = from; return true }
+    let it = e.iter(true, from - 1, how, data, arr)
+    for _ in 0..n { if !it.next(x, e) { end = it.stop; return false } }
+    end = it.idx + 1
+    true
+}
+
+/// Applies the lookups of a matched rule at the places they name.
+@overflow(wrap)
+priv fn apply_records(x: Cx, mut e: Eng, matched: u64, n: u64, recs: u64, match_end: u64) {
+    let lv = e.level
+    let count = matched.to_i64()
+    let back = e.b.back_len()
+    let shift = back.to_i64() - e.b.idx.to_i64()
+    let end = shift + match_end.to_i64()
+    for j in 0..matched { e.at[lv + j] = (e.at[lv + j].to_i64() + shift).to_u32() }
+    for i in 0..n {
+        if !e.b.ok { break }
+        let k = r16l(x.t, recs + i * 4)
+        if k.to_i64() >= count { continue }
+        let was = e.b.back_len() + e.b.ahead_len()
+        let place = e.at[lv + k].to_u64()
+        if place >= was { continue }
+        if !e.b.move_to(place) { break }
+        if e.b.ops <= 0 { break }
+        if !e.recurse(x, r16(x.t, recs + i * 4 + 2)) { continue }
+        let delta = (e.b.back_len() + e.b.ahead_len()).to_i64() - was.to_i64()
+        if delta == 0 { continue }
+        end += delta
+        if end < place.to_i64() {
+            delta += place.to_i64() - end
+            end = place.to_i64()
+        }
+        let next = k.to_i64() + 1
+        if delta > 0 {
+            if delta + count > MAX_CONTEXT.to_i64() { break }
+        } else {
+            delta = std.num.max(delta, next - count)
+            next -= delta
+        }
+        let move_n = count - next
+        if move_n > 0 { e.at.copy_within(lv + (next + delta).to_u64(), lv + next.to_u64(), move_n.to_u64()) }
+        next += delta
+        count += delta
+        for j in k + 1..next.to_u64() { e.at[lv + j] = e.at[lv + j - 1] + 1 }
+        while next < count {
+            let p = lv + next.to_u64()
+            e.at[p] = (e.at[p].to_i64() + delta).to_u32()
+            next += 1
+        }
+    }
+    let _ = e.b.move_to(std.num.max(end, 0i64).to_u64())
+}
+
+priv fn apply_rule(x: Cx, mut e: Eng, n: u64, arr: u64, records: u64, recs: u64, how: u32, data: u64) -> bool {
+    if n > MAX_CONTEXT { return false }
+    let end: u64 = 0
+    let comps: u32 = 0
+    if !match_input(x, mut e, n, arr, how, data, mut end, mut comps) {
+        e.b.unsafe_to_concat(e.b.idx, end)
+        return false
+    }
+    e.b.unsafe_to_break(e.b.idx, end)
+    apply_records(x, mut e, n, records, recs, end)
+    true
+}
+
+/// A chained rule: the glyphs before, at and after the current one, and where their classes are.
+@derive(Copy)
+struct Chain { back_n: u64, back: u64, n: u64, input: u64, ahead_n: u64, ahead: u64, recs_n: u64, recs: u64, how: u32, back_data: u64, data: u64, ahead_data: u64 }
+
+priv fn apply_chain(x: Cx, mut e: Eng, c: Chain) -> bool {
+    if c.n > MAX_CONTEXT { return false }
+    let start = e.b.out_len
+    let stop = e.b.idx
+    let end: u64 = 0
+    let comps: u32 = 0
+    let hit = match_input(x, mut e, c.n, c.input, c.how, c.data, mut end, mut comps)
+    if hit {
+        stop = end
+        hit = match_ahead(x, e, c.ahead_n, c.ahead, c.how, c.ahead_data, end, mut stop)
+    }
+    if !hit {
+        e.b.unsafe_to_concat(e.b.idx, stop)
+        return false
+    }
+    if !match_back(x, e, c.back_n, c.back, c.how, c.back_data, mut start) {
+        e.b.unsafe_to_concat_out(start, stop)
+        return false
+    }
+    e.b.unsafe_to_break_out(start, stop)
+    apply_records(x, mut e, c.n, c.recs_n, c.recs, end)
+    true
+}
+
+/// The next two glyphs a rule could look at, to pass over rules that cannot match.
+@derive(Copy)
+struct Peek { state: u32, first: u32, second: u32, stop1: u64, stop2: u64 }
+priv const PEEK_SLOW: u32 = 0
+priv const PEEK_END: u32 = 1
+priv const PEEK_ONE: u32 = 2
+priv const PEEK_TWO: u32 = 3
+/// The first is known, the second may be passed over: only good for telling that no rule can match.
+priv const PEEK_FIRST: u32 = 4
+
+/// Whether one of a set's rules may go on with class `k`, by a word of 64 bits for the set.
+@overflow(wrap)
+fn Eng.may_go_on(mut e: Eng, x: Cx, set: u64, chained: bool, k: u32) -> bool {
+    let key = (set << 1) | x.which.to_u64()
+    let slot = (key * 0x9e37_79b9_7f4a_7c15) >> 55
+    if e.sets_of[slot].0 != key { e.sets_of[slot] = (key, second_classes(x.t, set, chained)) }
+    (e.sets_of[slot].1 >> (k & 63)) & 1 != 0
+}
+@overflow(wrap)
+priv fn second_classes(t: [u8], set: u64, chained: bool) -> u64 {
+    let out: u64 = 0
+    for i in 0..r16l(t, set) {
+        let r = o16(t, set, set + 2 + i * 2)
+        let at = if chained { r + 2 + r16l(t, r) * 2 } else { r }
+        if r >= t.len() || r16(t, at) <= 1 { return ~0u64 }
+        out |= 1u64 << (r16(t, at + (if chained { 2u64 } else { 4 })) & 63)
+    }
+    out
+}
+priv fn peek(x: Cx, e: Eng) -> Peek {
+    let it = e.iter(true, e.b.idx, M_ANY, 0, NIL)
+    let p = Peek { state: PEEK_SLOW, first: 0, second: 0, stop1: 0, stop2: 0 }
+    if !it.next(x, e) { p.state = PEEK_END; p.stop1 = it.stop; return p }
+    let a = e.b.info[it.idx]
+    if may_skip(x, e.mark_cov, it, a) != SKIP_NO { return p }
+    p.first = a.id
+    p.stop1 = it.idx + 1
+    p.state = PEEK_ONE
+    if it.next(x, e) {
+        let b = e.b.info[it.idx]
+        if may_skip(x, e.mark_cov, it, b) != SKIP_NO { p.state = PEEK_FIRST; return p }
+        p.second = b.id
+        p.stop2 = it.idx + 1
+        p.state = PEEK_TWO
+    }
+    p
+}
+
+@overflow(wrap)
+priv fn rule_at(x: Cx, mut e: Eng, r: u64, how: u32, data: u64) -> bool {
+    let n = r16l(x.t, r)
+    let skip = if n > 0 { n - 1 } else { 0 }
+    if n == 0 { return match_empty(x, mut e, r16l(x.t, r + 2), r + 4) }
+    apply_rule(x, mut e, n, r + 4, r16l(x.t, r + 2), r + 4 + skip * 2, how, data)
+}
+/// A rule of no glyphs at all matches and does nothing: none of its records has a place.
+priv fn match_empty(x: Cx, mut e: Eng, n: u64, recs: u64) -> bool {
+    apply_records(x, mut e, 0, n, recs, e.b.idx + 1)
+    true
+}
+
+@overflow(wrap)
+priv fn rule_set(x: Cx, mut e: Eng, set: u64, how: u32, data: u64) -> bool {
+    let n = r16l(x.t, set)
+    if n == 0 { return false }
+    let p = if n <= 4 { Peek { state: PEEK_SLOW, first: 0, second: 0, stop1: 0, stop2: 0 } } else { peek(x, e) }
+    if how == M_CLASS && p.state >= PEEK_ONE && !e.may_go_on(x, set, false, e.class(x.t, data, p.first)) { e.b.unsafe_to_concat(e.b.idx, p.stop1); return false }
+    if p.state == PEEK_FIRST { p.state = PEEK_SLOW }
+    if p.state == PEEK_SLOW {
+        for i in 0..n {
+            let r = o16(x.t, set, set + 2 + i * 2)
+            if r < x.t.len() && rule_at(x, mut e, r, how, data) { return true }
+        }
+        return false
+    }
+    let concat = false
+    let stop: u64 = 0
+    let last_value = NONE
+    let last_ok = false
+    let v1 = if how == M_CLASS && p.state >= PEEK_ONE { e.class(x.t, data, p.first) } else { p.first }
+    let v2 = if how == M_CLASS && p.state == PEEK_TWO { e.class(x.t, data, p.second) } else { p.second }
+    for i in 0..n {
+        let r = o16(x.t, set, set + 2 + i * 2)
+        if r >= x.t.len() { continue }
+        let inputs = r16(x.t, r)
+        if p.state == PEEK_END {
+            if inputs > 1 { concat = true; stop = p.stop1; continue }
+        } else if inputs > 1 {
+            if r16(x.t, r + 4) != v1 { if !concat { concat = true; stop = p.stop1 }; continue }
+            if p.state == PEEK_TWO && inputs > 2 && r16(x.t, r + 6) != v2 { concat = true; stop = p.stop2; continue }
+        }
+        if rule_at(x, mut e, r, how, data) {
+            if concat && p.state != PEEK_END { e.b.unsafe_to_concat(e.b.idx, stop) }
+            return true
+        }
+    }
+    if concat { e.b.unsafe_to_concat(e.b.idx, stop) }
+    false
+}
+
+@overflow(wrap)
+priv fn chain_at(t: [u8], r: u64, how: u32, back_data: u64, data: u64, ahead_data: u64) -> Chain {
+    let back_n = r16l(t, r)
+    let i = r + 2 + back_n * 2
+    let n = r16l(t, i)
+    let l = i + 2 + (if n > 0 { n - 1 } else { 0 }) * 2
+    let ahead_n = r16l(t, l)
+    let q = l + 2 + ahead_n * 2
+    Chain { back_n, back: r + 2, n, input: i + 2, ahead_n, ahead: l + 2, recs_n: r16l(t, q), recs: q + 2, how, back_data, data, ahead_data }
+}
+
+@overflow(wrap)
+priv fn chain_set(x: Cx, mut e: Eng, set: u64, how: u32, back_data: u64, data: u64, ahead_data: u64) -> bool {
+    let n = r16l(x.t, set)
+    if n == 0 { return false }
+    let p = if n <= 4 { Peek { state: PEEK_SLOW, first: 0, second: 0, stop1: 0, stop2: 0 } } else { peek(x, e) }
+    if how == M_CLASS && p.state >= PEEK_ONE && !e.may_go_on(x, set, true, e.class(x.t, data, p.first)) { e.b.unsafe_to_concat(e.b.idx, p.stop1); return false }
+    if p.state == PEEK_FIRST { p.state = PEEK_SLOW }
+    let concat = false
+    let stop: u64 = 0
+    let classes = how == M_CLASS && p.state >= PEEK_ONE
+    let i1 = if classes { e.class(x.t, data, p.first) } else { p.first }
+    let a1 = if classes { e.class(x.t, ahead_data, p.first) } else { p.first }
+    let two = how == M_CLASS && p.state == PEEK_TWO
+    let i2 = if two { e.class(x.t, data, p.second) } else { p.second }
+    let a2 = if two { e.class(x.t, ahead_data, p.second) } else { p.second }
+    for i in 0..n {
+        let r = o16(x.t, set, set + 2 + i * 2)
+        if r >= x.t.len() { continue }
+        if p.state != PEEK_SLOW {
+            // Only as much of the rule is read as it takes to see that it does not fit.
+            let i = r + 2 + r16l(x.t, r) * 2
+            let n = r16l(x.t, i)
+            if n == 0 { continue }
+            let l = i + n * 2
+            let ahead_n = if n <= 2 { r16l(x.t, l) } else { 0 }
+            if p.state == PEEK_END {
+                if n > 1 || ahead_n > 0 { concat = true; stop = p.stop1; continue }
+            } else {
+                let ok1 = if n > 1 { r16(x.t, i + 2) == i1 } else { ahead_n == 0 || r16(x.t, l + 2) == a1 }
+                if !ok1 { if !concat { concat = true; stop = p.stop1 }; continue }
+                if p.state == PEEK_TWO {
+                    let ok2 = if n > 2 { r16(x.t, i + 4) == i2 } else { ahead_n <= 2 - n || r16(x.t, l + 2 + (2 - n) * 2) == a2 }
+                    if !ok2 { concat = true; stop = p.stop2; continue }
+                }
+            }
+        }
+        let c = chain_at(x.t, r, how, back_data, data, ahead_data)
+        if c.n == 0 { continue }
+        if apply_chain(x, mut e, c) {
+            if concat && p.state != PEEK_END { e.b.unsafe_to_concat(e.b.idx, stop) }
+            return true
+        }
+    }
+    if concat { e.b.unsafe_to_concat(e.b.idx, stop) }
+    false
+}
+
+@overflow(wrap)
+priv fn apply_context(x: Cx, mut e: Eng, s: Sub, format: u32) -> bool {
+    let g = e.b.cur().id
+    let i = e.covers(x, s.cov, g)
+    if i == NONE { return false }
+    if format == 1 {
+        if i >= r16(x.t, s.at + 4) { return false }
+        return rule_set(x, mut e, o16(x.t, s.at, s.at + 6 + i.to_u64() * 2), M_GLYPH, 0)
+    }
+    if format == 2 {
+        let classes = s.classes[0]
+        let k = e.class(x.t, classes, g)
+        if k >= r16(x.t, s.at + 6) { return false }
+        return rule_set(x, mut e, o16(x.t, s.at, s.at + 8 + k.to_u64() * 2), M_CLASS, classes)
+    }
+    let n = r16l(x.t, s.at + 2)
+    apply_rule(x, mut e, n, s.at + 8, r16l(x.t, s.at + 4), s.at + 6 + n * 2, M_COVERAGE, s.at)
+}
+@overflow(wrap)
+priv fn apply_chained(x: Cx, mut e: Eng, s: Sub, format: u32) -> bool {
+    let g = e.b.cur().id
+    let i = e.covers(x, s.cov, g)
+    if i == NONE { return false }
+    if format == 1 {
+        if i >= r16(x.t, s.at + 4) { return false }
+        return chain_set(x, mut e, o16(x.t, s.at, s.at + 6 + i.to_u64() * 2), M_GLYPH, 0, 0, 0)
+    }
+    if format == 2 {
+        let back = s.classes[0]
+        let input = s.classes[1]
+        let ahead = s.classes[2]
+        let k = e.class(x.t, input, g)
+        if k >= r16(x.t, s.at + 10) { return false }
+        return chain_set(x, mut e, o16(x.t, s.at, s.at + 12 + k.to_u64() * 2), M_CLASS, back, input, ahead)
+    }
+    let back_n = r16l(x.t, s.at + 2)
+    let i0 = s.at + 4 + back_n * 2
+    let n = r16l(x.t, i0)
+    let l = i0 + 2 + n * 2
+    let ahead_n = r16l(x.t, l)
+    let q = l + 2 + ahead_n * 2
+    if n == 0 { return false }
+    apply_chain(x, mut e, Chain {
+        back_n, back: s.at + 4, n, input: i0 + 4, ahead_n, ahead: l + 2, recs_n: r16l(x.t, q), recs: q + 2,
+        how: M_COVERAGE, back_data: s.at, data: s.at, ahead_data: s.at,
+    })
+}
+
+fn apply_sub(x: Cx, mut e: Eng, s: Sub) -> bool {
+    match s.kind {
+        0x11 | 0x12 => apply_single(x, mut e, s),
+        0x21 => apply_multiple(x, mut e, s),
+        0x31 => apply_alternate(x, mut e, s),
+        0x41 => apply_ligatures(x, mut e, s),
+        0x51 | 0x52 | 0x53 | 0x171 | 0x172 | 0x173 => apply_context(x, mut e, s, s.kind & 15),
+        0x61 | 0x62 | 0x63 | 0x181 | 0x182 | 0x183 => apply_chained(x, mut e, s, s.kind & 15),
+        0x81 => apply_reverse(x, mut e, s),
+        0x111 | 0x112 => apply_single_pos(x, mut e, s),
+        0x121 => apply_pairs(x, mut e, s),
+        0x122 => apply_pair_classes(x, mut e, s),
+        0x131 => apply_cursive(x, mut e, s),
+        0x141 => apply_mark(x, mut e, s, false),
+        0x151 => apply_mark(x, mut e, s, true),
+        0x161 => apply_mark_mark(x, mut e, s),
+        _ => false,
+    }
+}

@@ -9,22 +9,6 @@ namespace pdfw
 @derive(Copy, Eq, Show)
 pub struct FontFile { priv at: u32 }
 pub const NO_FONT_FILE: FontFile = FontFile { at: 0 }
-/// A face, good as long as the document.
-@derive(Copy, Eq, Show)
-pub struct Face { priv at: u32 }
-pub const NO_FACE: Face = Face { at: 0 }
-pub fn Face.is_none(f: Face) -> bool { f.at == 0 }
-
-@derive(Copy, Show)
-pub struct Font {
-    face: Face
-    size: f32
-    scale_x: f32 = 1.0
-    /// How far a point one px up leans to the left; an oblique has a negative one.
-    skew_x: f32 = 0.0
-    embolden: bool = false
-}
-
 // What a face is written as
 /// Outlines of the font itself, as TrueType or CFF, whichever it has.
 priv const F_OWN: u8 = 0
@@ -67,7 +51,14 @@ priv struct FaceEntry {
     /// Characters by glyph, for glyphs nothing is said about; worked out when needed.
     chars: Vec<u32>
 }
+/// What was said about a face.
+priv struct KnownFace { name: str, file: FontFile, settings: Vec<(u32, f32)>, kind: u8 }
+/// How many px an em of a colour glyph gets, by the size it is used at.
+priv const PICTURE_SIZES: [i32; 3] = [64, 160, 320]
 priv struct Fonts {
+    known: Map<u32, KnownFace> = Map.new()
+    /// Places in `faces` plus 1, by the number of the face and the size of its pictures.
+    by: Map<(u32, i32), u64> = Map.new()
     files: Vec<ot.Face> = []
     faces: Vec<FaceEntry> = []
     /// What is said about the next glyphs.
@@ -80,21 +71,41 @@ pub fn Canvas.add_font(mut c: Canvas, move font: ot.Face) -> FontFile {
     c.fonts.files.push(font)
     FontFile { at: c.fonts.files.len().to_u32() }
 }
-/// A font drawn with its own outlines, or, when it has none, with those `missing` asks for. `name` is
-/// its PostScript name, `settings` are its axes.
-pub fn Canvas.add_face(mut c: Canvas, name: str, file: FontFile, settings: [(u32, f32)]) -> Face { new_face(mut c, name, file, settings, false) }
-/// A font whose glyphs the caller draws: see `missing`. The file gives widths and characters.
-pub fn Canvas.add_picture_face(mut c: Canvas, name: str, file: FontFile) -> Face { new_face(mut c, name, file, [], true) }
-priv fn new_face(mut c: Canvas, name: str, file: FontFile, settings: [(u32, f32)], pictures: bool) -> Face {
-    if file.at == 0 || file.at.to_u64() > c.fonts.files.len() { return NO_FACE }
+/// The face is made of that file. `name` is its PostScript name, `settings` are its axes. With
+/// `pictures` the caller draws the glyphs, and the file gives only widths and characters; it also does
+/// when the file has no outlines. `wanted` asks for them.
+pub fn Canvas.give_face(mut c: Canvas, f: gfx.Face, name: str, file: FontFile, settings: [(u32, f32)], pictures: bool) {
+    let known = file.at > 0 && file.at.to_u64() <= c.fonts.files.len()
+    let kind = if pictures { F_PICTURES } else if known && has_outlines(c.fonts.files[file.at.to_u64() - 1]) { F_OWN } else { F_GIVEN }
+    c.fonts.known.insert(f.id, KnownFace { name: name.clone(), file: if known { file } else { NO_FONT_FILE }, settings: settings.to_vec(), kind })
+}
+/// How large the pictures of a face are for glyphs of `size` drawn with `m`; 0 when it has none.
+priv fn picture_size(c: Canvas, f: gfx.Face, size: f32, m: gfx.Matrix) -> i32 {
+    if c.fonts.known.get_view(f.id) is .Some(k) { if k.kind != F_PICTURES { return 0 } }
+    let shown = size * std.f32.hypot(m.sx, m.ky) / 72.0 * c.dpi
+    if shown <= PICTURE_SIZES[0].to_f32() { PICTURE_SIZES[0] } else if shown <= PICTURE_SIZES[1].to_f32() { PICTURE_SIZES[1] } else { PICTURE_SIZES[2] }
+}
+/// Its place in the document's fonts plus 1, 0 when nothing is known of it.
+priv fn face_at(mut c: Canvas, f: gfx.Face, px: i32) -> u64 {
+    if c.fonts.by.lookup((f.id, px)) is .Some(at) { return at }
+    let (name, file, kind) = ("", NO_FONT_FILE, F_OWN)
+    let settings: Vec<(u32, f32)> = []
+    if c.fonts.known.get_view(f.id) is .Some(k) {
+        name = k.name.clone()
+        file = k.file
+        kind = k.kind
+        settings = k.settings.clone()
+    }
+    if file.at == 0 { return 0 }
     let i = file.at.to_u64() - 1
     let at = c.fonts.files[i].instance(settings)
     let units = std.num.max(c.fonts.files[i].units_per_em, 1).to_f32()
-    let kind = if pictures { F_PICTURES } else if has_outlines(c.fonts.files[i]) { F_OWN } else { F_GIVEN }
-    push_face(mut c, FaceEntry {
+    let made = push_face(mut c, FaceEntry {
         kind, name: plain_name(name), file: i, at, units, upem: if kind == F_OWN { units } else { 1000.0 }, used: [], texts: [], first: [], more: Map.new(),
         given: Map.new(), widths: Map.new(), ids: [], bold: 0.0, bolder: [0, 0, 0], chars: [],
     })
+    c.fonts.by.insert((f.id, px), made)
+    made
 }
 /// How much Skia widens glyphs for a bold the font does not have, in ems: from a 24th at 9 px to a
 /// 32nd at 36 px.
@@ -115,12 +126,12 @@ priv fn bolder(mut c: Canvas, face: u64, size: f32) -> u64 {
         kind: c.fonts.faces[face].kind, name: "${c.fonts.faces[face].name}-Bolder", file, at: c.fonts.files[file].instance_at(move design), units: c.fonts.faces[face].units,
         upem: c.fonts.faces[face].upem, used: [], texts: [], first: [], more: Map.new(), given, widths, ids: [], bold: BOLDS[level], bolder: [0, 0, 0], chars: [],
     })
-    c.fonts.faces[face].bolder[level] = made.at
-    made.at.to_u64() - 1
+    c.fonts.faces[face].bolder[level] = made.to_u32()
+    made - 1
 }
-priv fn push_face(mut c: Canvas, move e: FaceEntry) -> Face {
+priv fn push_face(mut c: Canvas, move e: FaceEntry) -> u64 {
     c.fonts.faces.push(e)
-    Face { at: c.fonts.faces.len().to_u32() }
+    c.fonts.faces.len()
 }
 priv fn has_outlines(f: ot.Face) -> bool {
     (f.table(ot.tag("glyf")).len() > 0 && f.table(ot.tag("loca")).len() > 0) || f.table(ot.tag("CFF ")).len() > 0 || f.table(ot.tag("CFF2")).len() > 0
@@ -130,27 +141,22 @@ priv fn plain_name(s: str) -> str {
     for ch in s.chars() { if ch > 32 && ch < 127 && ch != '/' && ch != '(' && ch != ')' && ch != '<' && ch != '>' && ch != '[' && ch != ']' && ch != '{' && ch != '}' && ch != '%' && ch != '#' { out.push_scalar(ch) } }
     if out.is_empty() { "Font".clone() } else { out }
 }
-/// Glyphs of a run the document cannot make by itself: hand each to `set_glyph_path` or
-/// `set_glyph_picture` before `draw_glyphs`.
-pub fn Canvas.missing(c: Canvas, f: Face, ids: [u16]) -> Vec<u16> {
-    let out: Vec<u16> = []
-    if f.at == 0 || f.at.to_u64() > c.fonts.faces.len() { return out }
-    let i = f.at.to_u64() - 1
-    if c.fonts.faces[i].kind == F_OWN { return out }
-    for g in ids { if !c.fonts.faces[i].given.contains(g.to_u32()) && !out.contains(g) { out.push(g) } }
-    out
+/// Answers `Want.Glyph` with an outline. `p` is for a font size of 1, y downwards as a canvas has it;
+/// `width` is the advance.
+pub fn Canvas.give_glyph_path(mut c: Canvas, f: gfx.Face, px: i32, id: u16, p: gfx.Path, width: f32) {
+    give(mut c, f, px, id, .Shape(p.transformed(gfx.Matrix.scale(1.0, -1.0))), width)
 }
-/// `p` is for a font size of 1, y downwards as a canvas has it; `width` is the advance.
-pub fn Canvas.set_glyph_path(mut c: Canvas, f: Face, id: u16, p: gfx.Path, width: f32) { give(mut c, f, id, .Shape(p.transformed(gfx.Matrix.scale(1.0, -1.0))), width) }
-/// `box` is where the picture goes at a font size of 1, y downwards.
-pub fn Canvas.set_glyph_picture(mut c: Canvas, f: Face, id: u16, image: Image, box: gfx.Rect, width: f32) {
-    give(mut c, f, id, .Picture { image, box: gfx.Rect { l: box.l, t: -box.b, r: box.r, b: -box.t } }, width)
+/// Answers `Want.Glyph` with a picture of `w` by `h` pixels; `box` is where it goes at a font size of 1, y
+/// downwards.
+pub fn Canvas.give_glyph_picture(mut c: Canvas, f: gfx.Face, px: i32, id: u16, w: u32, h: u32, rgba: [u8], box: gfx.Rect, width: f32) {
+    let image = pixels(mut c, w, h, rgba, true)
+    give(mut c, f, px, id, .Picture { image, box: gfx.Rect { l: box.l, t: -box.b, r: box.r, b: -box.t } }, width)
 }
-priv fn give(mut c: Canvas, f: Face, id: u16, move g: Given, width: f32) {
-    if f.at == 0 || f.at.to_u64() > c.fonts.faces.len() { return }
-    let i = f.at.to_u64() - 1
-    c.fonts.faces[i].given.insert(id.to_u32(), g)
-    c.fonts.faces[i].widths.insert(id.to_u32(), if width.is_finite() { width } else { 0.0 })
+priv fn give(mut c: Canvas, f: gfx.Face, px: i32, id: u16, move g: Given, width: f32) {
+    let at = face_at(mut c, f, px)
+    if at == 0 { return }
+    c.fonts.faces[at - 1].given.insert(id.to_u32(), g)
+    c.fonts.faces[at - 1].widths.insert(id.to_u32(), if width.is_finite() { width } else { 0.0 })
 }
 
 /// Says which characters the next `draw_glyphs` stands for: `at` is the byte of `text` each glyph
@@ -245,34 +251,45 @@ priv fn without_order_marks(s: view str) -> str {
 }
 
 /// `xy` holds the origin of every glyph, relative to `x, y`.
-pub fn Canvas.draw_glyphs(mut c: Canvas, ids: [u16], xy: [f32], x: f32, y: f32, f: Font, given: Paint) {
-    let p = Paint { color: toned(c, given.color), ..given }
+/// Text without a colour cannot be seen but can be found and copied, if its characters are known: put it
+/// over something that shows them.
+pub fn Canvas.draw_glyphs(mut c: Canvas, ids: [u16], xy: [f32], x: f32, y: f32, f: gfx.Font, given: gfx.Paint) {
+    let p = taken(mut c, given)
+    if given.shader.is_none() && unseen(p) && !c.fonts.note.is_empty() { p = Paint { style: HIDDEN, ..colored(gfx.BLACK) } }
+    put_glyphs(mut c, ids, xy, x, y, f, p)
+}
+priv fn put_glyphs(mut c: Canvas, ids: [u16], xy: [f32], x: f32, y: f32, f: gfx.Font, given: Paint) {
+    let p = given
     let note = ""
     let note_at: Vec<u32> = []
     std.mem.swap(mut note, mut c.fonts.note)
     std.mem.swap(mut note_at, mut c.fonts.note_at)
     let n = ids.len()
-    if n == 0 || xy.len() != n * 2 || f.face.at == 0 || f.face.at.to_u64() > c.fonts.faces.len() || !(f.size > 0.0) || !(f.scale_x > 0.0) { return }
+    if n == 0 || xy.len() != n * 2 || !(f.size > 0.0) || !(f.scale_x > 0.0) { return }
     if c.box.is_empty() || !c.m.is_finite() || unseen(p) { return }
     if is_exotic(p.blend) {
-        c.save_layer(Paint { blend: p.blend, ..Paint.alpha(1.0) })
+        open_layer(mut c, Paint { blend: p.blend, ..faded(1.0) })
         c.fonts.note = note
         c.fonts.note_at = note_at
-        c.draw_glyphs(ids, xy, x, y, f, Paint { blend: SRC_OVER, ..p })
+        put_glyphs(mut c, ids, xy, x, y, f, Paint { blend: gfx.SRC_OVER, ..p })
         c.restore()
         return
     }
     settle(mut c)
     // Where it can reach: glyphs keep within an em or two of their origin.
-    let plain = f.face.at.to_u64() - 1
-    let at = if f.embolden && p.style == FILL { bolder(mut c, plain, f.size) } else { plain }
+    let px = picture_size(c, f.face, f.size, c.m)
+    let own = face_at(mut c, f.face, px)
+    if own == 0 { return }
+    own -= 1
+    let bold = f.embolden != 0
+    let at = if bold && p.style == gfx.FILL { bolder(mut c, own, f.size) } else { own }
     // A line around the letter grows by as much as the letter would.
-    if f.embolden && (p.style == STROKE || p.style == FILL_AND_STROKE) { p.width += f.size * BOLDS[bold_level(f.size)] }
-    if at != plain && c.fonts.faces[at].kind == F_GIVEN {
+    if bold && (p.style == gfx.STROKE || p.style == gfx.FILL_AND_STROKE) { p.width += f.size * BOLDS[bold_level(f.size)] }
+    if at != own && c.fonts.faces[at].kind == F_GIVEN {
         for g in ids {
             let id = g.to_u32()
             if c.fonts.faces[at].given.contains(id) { continue }
-            if c.fonts.faces[plain].given.get_view(id) is .Some(.Shape(p)) {
+            if c.fonts.faces[own].given.get_view(id) is .Some(.Shape(p)) {
                 let copy = p.transformed(gfx.IDENTITY)
                 c.fonts.faces[at].given.insert(id, .Shape(copy))
             }
@@ -286,7 +303,7 @@ pub fn Canvas.draw_glyphs(mut c: Canvas, ids: [u16], xy: [f32], x: f32, y: f32, 
     let file = c.fonts.faces[at].file
     let (over, under) = height_of(c.fonts.files[file])
     let wide = f.size * std.f32.max(1.0, f.scale_x)
-    let more = if p.style == FILL { 0.0 } else { p.width }
+    let more = if p.style == gfx.FILL { 0.0 } else { p.width }
     let local = gfx.Rect { l: room.l + x - wide * 1.0 - more, t: room.t + y - f.size * over - more, r: room.r + x + wide * 2.5 + more, b: room.b + y + f.size * under + more }
     let box = c.m.map_rect(local)
     if !box.is_finite() { return }
@@ -368,14 +385,14 @@ pub fn Canvas.draw_glyphs(mut c: Canvas, ids: [u16], xy: [f32], x: f32, y: f32, 
         out.push_str(">] TJ\n")
     }
     if ink_of(c, p.shader) is .Some(ink) {
-        if p.style == FILL && !pictures {
+        if p.style == gfx.FILL && !pictures {
             fill_with(mut c, Shape { path: .None, text: out, fonts }, ink, p, box, seen)
             return
         }
     }
     sync_clips(mut c, box)
     set_state(mut c.top, mut c.f, p.color.a, p.blend)
-    let mode: i32 = if pictures { 0 } else if p.style == STROKE { 1 } else if p.style == FILL_AND_STROKE { 2 } else if p.style == HIDDEN { 3 } else { 0 }
+    let mode: i32 = if pictures { 0 } else if p.style == gfx.STROKE { 1 } else if p.style == gfx.FILL_AND_STROKE { 2 } else if p.style == HIDDEN { 3 } else { 0 }
     if mode != 1 && mode != 3 { set_fill(mut c.top, p.color) }
     if mode == 1 || mode == 2 {
         let whole = even_scale(here(c)) ?? std.f32.sqrt(std.f32.abs(m.sx * m.sy - m.kx * m.ky))
@@ -548,7 +565,7 @@ priv fn write_pictures(mut c: Canvas, e: FaceEntry) {
         let names: Vec<u8> = []
         let widths: Vec<u8> = []
         let res: Vec<u32> = []
-        let box = NO_RECT
+        let box = gfx.NO_RECT
         for i in from..to {
             let w = e.used[i].width
             let body: Vec<u8> = []

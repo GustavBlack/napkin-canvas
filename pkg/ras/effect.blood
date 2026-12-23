@@ -1,0 +1,216 @@
+/// Filters that work out every pixel from others: blends, arithmetic, thickening, displacement,
+/// convolution and light. Skia writes them as little programs for its raster pipeline, and the same
+/// steps in the same order are stages here.
+namespace ras
+
+/// A shot to be read by a program: FilterResult::asShader
+@derive(Copy)
+priv struct View {
+    s: Shot
+    sampling: i32
+    a: u32
+}
+/// `often` when the same pixel is read again and again, `jumps` when not at the centres of pixels.
+priv fn viewed(mut f: Fx, s: Shot, sampling0: i32, often: bool, jumps: bool, box: gfx.IRect) -> Option<View> {
+    if no_shot(s) { return .None }
+    let whole = is_shift(s.m)
+    let a = study(f.st, s, gfx.IDENTITY, box, Q_SHADER)
+    let sampling = sampling0
+    let resolve = often && (s.foreign || (s.tint != 0 && !simple_tint(f.tints[s.tint.to_u64() - 1])))
+    // Skia does not look at the shot's own sampling when it has to draw it anyhow
+    if !resolve { if one_sampling(s.sampling, whole, sampling0, !jumps) is .Some(k) { sampling = k } else { resolve = true } }
+    resolve = resolve || a & A_CROP != 0
+    if sampling == gfx.LINEAR && !jumps && (resolve || whole) { sampling = gfx.NEAREST }
+    if !resolve { return .Some(View { s, sampling, a }) }
+    let o = settled(mut f, s, box, false)
+    if no_shot(o) { return .None }
+    .Some(View { s: o, sampling, a: study(f.st, o, gfx.IDENTITY, box, Q_SHADER) })
+}
+priv fn simple_tint(f: gfx.ColorFilter) -> bool {
+    if f.steps.len() != 1 { return false }
+    if f.steps[0] is .Blend { mode, .. } { mode <= gfx.SCREEN } else { false }
+}
+const EVERYWHERE: gfx.Rect = gfx.Rect { l: -30000.0, t: -30000.0, r: 30000.0, b: 30000.0 }
+/// The colour of a view at the place in the first two registers, or nothing.
+priv fn put_view(mut c: Code, st: Store, tints: Vec<gfx.ColorFilter>, view: Option<View>) {
+    let .Some(v) = view else { return put_stage(mut c, S_COLOR, [0.0, 0.0, 0.0, 0.0]) }
+    let look = shot_look(st, v.s, v.sampling, v.a)
+    if look.framed {
+        put_matrix(mut c, look.post.invert() ?? gfx.IDENTITY)
+        put_framed(mut c, st, look, EVERYWHERE)
+    } else { put_image(mut c, st, look, look.local.invert() ?? gfx.IDENTITY, EVERYWHERE, false) }
+    if v.s.tint != 0 { put_tint(mut c, tints[v.s.tint.to_u64() - 1], false) }
+}
+/// Begins a program on the workshop's canvas, which is open.
+priv fn start_effect(mut f: Fx) {
+    start_pipe(mut f.tool.blit)
+    put_stage(mut f.tool.blit.pipe.code, S_SEED, [])
+    put_matrix(mut f.tool.blit.pipe.code, f.tool.m.invert() ?? gfx.IDENTITY)
+}
+priv fn run_effect(mut f: Fx, box: gfx.IRect) -> Shot {
+    end_pipe(mut f.tool.blit, fx_paint(gfx.SRC), 1.0, false)
+    let r = gfx.IRect { l: 0, t: 0, r: f.tool.dev.w, b: f.tool.dev.h }
+    hard_irect(mut f.tool.blit, mut f.tool.dev, f.st, r)
+    snap(mut f, box, E_CLEAR)
+}
+
+/// SkBlendImageFilter: `mode` below 0 is arithmetic.
+priv fn mixed(mut f: Fx, box: gfx.IRect, back: Shot, top: Shot, mode: i32, k: [f32; 4]) -> Shot {
+    if hollow(box) { return Shot {} }
+    let under = viewed(mut f, back, gfx.LINEAR, false, false, box)
+    let over = viewed(mut f, top, gfx.LINEAR, false, false, box)
+    if under is .None && over is .None && (mode >= 0 || k[3] == 0.0) { return Shot {} }
+    let lone = under is .None || over is .None
+    let only_under = lone && under is .Some(_) && (mode == gfx.DST || mode == gfx.SRC_OVER || mode == gfx.DST_OVER || mode == gfx.DST_OUT || mode == gfx.SRC_ATOP || mode == gfx.XOR || mode == gfx.PLUS || mode == gfx.SCREEN)
+    let only_over = lone && over is .Some(_) && (mode == gfx.SRC || mode == gfx.SRC_OVER || mode == gfx.DST_OVER || mode == gfx.SRC_OUT || mode == gfx.DST_ATOP || mode == gfx.XOR || mode == gfx.PLUS || mode == gfx.SCREEN)
+    if !open(mut f, box, E_CLEAR) { return Shot {} }
+    let m = f.tool.m
+    let all = f.tool.blit.rc.box.to_rect()
+    if mode < 0 {
+        start_effect(mut f)
+        put_stage(mut f.tool.blit.pipe.code, S_HOLD, [])
+        put_view(mut f.tool.blit.pipe.code, f.st, f.tints, under)
+        put_stage(mut f.tool.blit.pipe.code, S_PARK, [])
+        put_stage(mut f.tool.blit.pipe.code, S_GO, [0.0, 0.0])
+        put_view(mut f.tool.blit.pipe.code, f.st, f.tints, over)
+        put_stage(mut f.tool.blit.pipe.code, S_ARITH, [k[0], k[1], k[2], k[3], 0.0])
+    } else {
+        start_pipe(mut f.tool.blit)
+        if !only_over { put_seen(mut f.tool.blit.pipe.code, f.st, f.tints, under, m, all) }
+        if !only_over && !only_under { put_stage(mut f.tool.blit.pipe.code, S_PARK, []) }
+        if !only_under { put_seen(mut f.tool.blit.pipe.code, f.st, f.tints, over, m, all) }
+        if !only_over && !only_under { put_stage(mut f.tool.blit.pipe.code, if blends_low(mode) { S_MEET } else { S_MEET_WILD }, [mode.to_f32()]) }
+    }
+    run_effect(mut f, box)
+}
+/// A view that knows where it is drawn, which blends may use: `m` is the canvas's matrix.
+priv fn put_seen(mut c: Code, st: Store, tints: Vec<gfx.ColorFilter>, view: Option<View>, m: gfx.Matrix, area: gfx.Rect) {
+    let .Some(v) = view else { return put_stage(mut c, S_COLOR, [0.0, 0.0, 0.0, 0.0]) }
+    let look = shot_look(st, v.s, v.sampling, v.a)
+    put_stage(mut c, S_SEED, [])
+    if look.framed {
+        put_matrix(mut c, m.concat(look.post).invert() ?? gfx.IDENTITY)
+        put_framed(mut c, st, look, area)
+    } else { put_image(mut c, st, look, m.concat(look.local).invert() ?? gfx.IDENTITY, area, true) }
+    if v.s.tint != 0 { put_tint(mut c, tints[v.s.tint.to_u64() - 1], false) }
+}
+
+/// Along one side, the greatest or the least of what is up to `radius` pixels away: morphology_pass
+priv fn thickened(mut f: Fx, want: gfx.IRect, s: Shot, more: bool, across: bool, radius: i32) -> Shot {
+    let o = s
+    let sample = if across { want.outset(radius, 0) } else { want.outset(0, radius) }
+    let done: i32 = 0
+    let flip: f32 = if more { 1.0 } else { -1.0 }
+    while radius > done {
+        if no_shot(o) { return o }
+        let step = if done == 0 { imin(14, radius) } else { imin(radius - done, done) }
+        let box = want
+        if done + step < radius { box = if across { sample.outset(-step, 0) } else { sample.outset(0, -step) } }
+        if hollow(box) { return Shot {} }
+        let v = viewed(mut f, o, gfx.LINEAR, true, false, sample)
+        if !open(mut f, box, E_CLEAR) { return Shot {} }
+        start_effect(mut f)
+        put_stage(mut f.tool.blit.pipe.code, S_HOLD, [])
+        let first: f32 = 1.0
+        for i in (if done == 0 { 0 } else { step })..(step + 1) {
+            for side in 0..2i32 {
+                if i == 0 && side == 1 { continue }
+                let d = (if side == 0 { i } else { -i }).to_f32()
+                put_stage(mut f.tool.blit.pipe.code, S_GO, if across { [d, 0.0] } else { [0.0, d] })
+                put_view(mut f.tool.blit.pipe.code, f.st, f.tints, v)
+                put_stage(mut f.tool.blit.pipe.code, S_MOST, [flip, first])
+                first = 0.0
+            }
+        }
+        put_stage(mut f.tool.blit.pipe.code, S_MOST_OUT, [flip])
+        o = run_effect(mut f, box)
+        sample = box
+        done += step
+    }
+    o
+}
+/// SkDisplacementMapImageFilter
+priv fn shoved(mut f: Fx, box: gfx.IRect, how: Shot, s: Shot, reach: gfx.IRect, x: i32, y: i32, v: gfx.Point) -> Shot {
+    let by = viewed(mut f, how, gfx.LINEAR, false, false, box)
+    let what = viewed(mut f, s, gfx.NEAREST, false, true, reach)
+    if what is .None || !open(mut f, box, E_CLEAR) { return Shot {} }
+    start_effect(mut f)
+    put_stage(mut f.tool.blit.pipe.code, S_HOLD, [])
+    put_view(mut f.tool.blit.pipe.code, f.st, f.tints, by)
+    put_stage(mut f.tool.blit.pipe.code, S_SHOVE, [x.to_f32(), y.to_f32(), v.x, v.y])
+    put_view(mut f.tool.blit.pipe.code, f.st, f.tints, what)
+    run_effect(mut f, box)
+}
+/// SkMatrixConvolutionImageFilter
+priv fn weighed(mut f: Fx, box: gfx.IRect, s: Shot, k: gfx.Kernel) -> Shot {
+    if hollow(box) { return Shot {} }
+    let v = viewed(mut f, s, gfx.LINEAR, true, false, weigh_reads(k, box))
+    if !open(mut f, box, E_CLEAR) { return Shot {} }
+    let n = k.w.to_u64() * k.h.to_u64()
+    let lo = k.k[0]
+    let hi = k.k[0]
+    for i in 1..n {
+        if k.k[i] < lo { lo = k.k[i] }
+        if k.k[i] > hi { hi = k.k[i] }
+    }
+    let gain = hi - lo
+    if near_zero(gain) { gain = 1.0 }
+    start_effect(mut f)
+    put_stage(mut f.tool.blit.pipe.code, S_HOLD, [])
+    for i in 0..n {
+        let x = (i % k.w.to_u64()).to_i32()
+        let y = (i / k.w.to_u64()).to_i32()
+        let q = k.k[i]
+        // Skia keeps large kernels in bytes
+        if n >= 28 { q = (round_int(255.0 * (q - lo) / gain) & 255).to_f32() * (1.0 / 255.0) * gain + lo }
+        put_stage(mut f.tool.blit.pipe.code, S_GO, [(x - k.ox).to_f32(), (y - k.oy).to_f32()])
+        put_view(mut f.tool.blit.pipe.code, f.st, f.tints, v)
+        put_stage(mut f.tool.blit.pipe.code, S_SUM, [q, if i == 0 { 1.0 } else { 0.0 }, if x == k.ox && y == k.oy { 1.0 } else { 0.0 }, if k.alpha { 1.0 } else { 0.0 }])
+    }
+    put_stage(mut f.tool.blit.pipe.code, S_SUM_OUT, [k.gain, k.bias / 255.0, if k.alpha { 1.0 } else { 0.0 }])
+    run_effect(mut f, box)
+}
+/// SkLightingImageFilter
+priv fn lit(mut f: Fx, t: Task, s: Shot, l: gfx.Light) -> Shot {
+    let m = t.map.m
+    let need = t.want.outset(1, 1)
+    let edge = need
+    if !s.area.contains(need) {
+        if s.area.l == t.want.l { edge.l = t.want.l }
+        if s.area.t == t.want.t { edge.t = t.want.t }
+        if s.area.r == t.want.r { edge.r = t.want.r }
+        if s.area.b == t.want.b { edge.b = t.want.b }
+    }
+    let v = viewed(mut f, s, gfx.LINEAR, true, false, edge)
+    if !open(mut f, t.want, E_CLEAR) { return Shot {} }
+    let depth = map_height(m, l.surface_scale)
+    start_effect(mut f)
+    put_stage(mut f.tool.blit.pipe.code, S_HOLD, [])
+    let e = edge.to_rect().outset(-0.5, -0.5)
+    for i in 0..9i32 {
+        put_stage(mut f.tool.blit.pipe.code, S_GO_IN, [(i / 3 - 1).to_f32(), (i % 3 - 1).to_f32(), e.l, e.t, e.r, e.b])
+        put_view(mut f.tool.blit.pipe.code, f.st, f.tints, v)
+        f.tool.blit.pipe.code.ops.push(Stage { op: S_TAP, n: i.to_u32() })
+    }
+    put_stage(mut f.tool.blit.pipe.code, S_FACE, [-depth])
+    let at = if l.kind == gfx.LIGHT_DISTANT { ORIGIN } else { m.map(pt(l.at[0], l.at[1])) }
+    let z = if l.kind == gfx.LIGHT_DISTANT { 0.0 } else { map_height(m, l.at[2]) }
+    let to = if l.kind == gfx.LIGHT_DISTANT { [l.at[0], l.at[1], l.at[2]] } else if l.kind == gfx.LIGHT_POINT { [0.0f32, 0.0, 0.0] } else { [l.at[3] - l.at[0], l.at[4] - l.at[1], l.at[5] - l.at[2]] }
+    let d = m.map_vector(pt(to[0], to[1]))
+    let dz = map_height(m, to[2])
+    let len = std.f32.sqrt(d.x * d.x + d.y * d.y + dz * dz)
+    let k = if len != 0.0 { 1.0 / len } else { 0.0 }
+    let spot = l.kind == gfx.LIGHT_SPOT
+    let cone = if spot { std.f64.cos((l.at[7] * (PI32 / 180.0)).to_f64()).to_f32() } else { 0.0 }
+    let c = l.k / 255.0
+    put_stage(mut f.tool.blit.pipe.code, S_LIGHT, [
+        depth, if l.specular { l.shininess } else { 0.0 }, if l.specular { 1.0 } else { 0.0 }, if spot { 1.0 } else if l.kind == gfx.LIGHT_POINT { 0.0 } else { -1.0 }, at.x, at.y, z,
+        if spot { l.at[6] } else { 0.0 }, k * d.x, k * d.y, k * dz, cone, (l.color >> 16 & 255).to_f32() * c, (l.color >> 8 & 255).to_f32() * c, (l.color & 255).to_f32() * c,
+    ])
+    run_effect(mut f, t.want)
+}
+/// Heights take the mean of what the matrix does to both sides.
+priv fn map_height(m: gfx.Matrix, z: f32) -> f32 {
+    let v = m.map_vector(pt(z, z))
+    midpoint(v.x, v.y)
+}

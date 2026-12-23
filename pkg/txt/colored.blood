@@ -1,0 +1,234 @@
+/// Glyphs in colours of their own (`COLR`). CoreText says they are empty, so Skia leaves them out and
+/// gives no outlines of what they are made of;
+/// here `ot` reads how they are made up, and a paragraph takes the steps along to where it is painted.
+namespace txt
+
+/// How to draw one glyph of a colour font.
+pub struct Colored {
+    face: u64
+    id: u16
+    paint: ot.Paint
+    /// The outlines its steps name, in font units: `PaintOp.glyph` is an index into them.
+    shapes: Vec<Shape>
+}
+pub struct Shape {
+    verbs: Vec<u8>
+    points: Vec<f32>
+}
+priv struct ColorFace {
+    face: ot.Face
+    at: ot.Instance
+}
+pub struct ColorCache {
+    /// By the key of the face: index into `list`, `NONE` for a font without `COLR`.
+    of: Map<u64, u32> = Map.new()
+    list: Vec<ColorFace> = []
+}
+
+priv const COLOR_TABLES: [str; 15] = ["head", "maxp", "hhea", "hmtx", "cmap", "COLR", "CPAL", "fvar", "avar", "loca", "glyf", "gvar", "HVAR", "CFF ", "CFF2"]
+
+priv fn color_face(mut c: ColorCache, face: sk.Face) -> u32 needs { sk.Lib } {
+    if c.of.lookup(face.key()) is .Some(i) { return i }
+    let k = NONE
+    if face.has_table("COLR") {
+        let tags: Vec<u32> = []
+        let tables: Vec<Vec<u8>> = []
+        for name in COLOR_TABLES {
+            if !face.has_table(name) { continue }
+            tags.push(sk.tag(name))
+            tables.push(face.table(sk.tag(name)))
+        }
+        if ot.Face.from_bytes(font_file(tags, tables), 0) is .Some(x) {
+            k = c.list.len().to_u32()
+            let at = x.instance(face.position())
+            c.list.push(ColorFace { face: move x, at: move at })
+        }
+    }
+    c.of.insert(face.key(), k)
+    k
+}
+
+/// Finds the glyphs of `p` that have colours.
+priv fn find_colored(mut p: Prepared, mut f: Fonts) needs { sk.Lib } {
+    let any = false
+    for u in p.used { any = any || color_face(mut f.colors, u.face) != NONE }
+    if !any { return }
+    for it in p.items {
+        if !(it.kind is .Text) || it.inst == NONE { continue }
+        let face = p.used[it.inst.to_u64()].face
+        let k = color_face(mut f.colors, face)
+        if k == NONE { continue }
+        for g in p.glyph_at[it.start.to_u64()]..p.glyph_at[it.end.to_u64()] {
+            let id = p.glyphs[g.to_u64()].id
+            if steps_of(p.colored, face.key(), id) != NONE { continue }
+            let paint = ot.Paint.new()
+            let from = f.colors.list[k.to_u64()]
+            if from.face.paint(from.at, id.to_u32(), 0, 0xff000000, mut paint) {
+                let shapes = shapes_of(from, mut paint)
+                p.colored.push(Colored { face: face.key(), id, paint: move paint, shapes: move shapes })
+            }
+        }
+    }
+}
+/// The outlines that `p` names, whose steps then say which of them.
+priv fn shapes_of(f: ColorFace, mut p: ot.Paint) -> Vec<Shape> {
+    let out: Vec<Shape> = []
+    let at: Map<u32, u32> = Map.new()
+    let o = ot.Outline.new()
+    for i in 0..p.ops.len() {
+        if p.ops[i].kind != ot.CLIP_GLYPH && p.ops[i].kind != ot.FILL_GLYPH { continue }
+        let g = p.ops[i].glyph
+        if at.lookup(g) is .Some(k) {
+            p.ops[i].glyph = k
+            continue
+        }
+        p.ops[i].glyph = out.len().to_u32()
+        at.insert(g, out.len().to_u32())
+        let _ = f.face.outline(f.at, g, mut o)
+        out.push(Shape { verbs: o.verbs.clone(), points: o.points.clone() })
+    }
+    out
+}
+priv fn steps_of(list: Vec<Colored>, face: u64, id: u16) -> u32 {
+    for i in 0..list.len() { if list[i].face == face && list[i].id == id { return i.to_u32() } }
+    NONE
+}
+
+/// Draws the glyphs of `r` that have colours, and says which: empty when there are none. `flat`:
+/// all in the colour of `paint`, as a shadow or a mask.
+pub fn Paragraph.draw_colored(p: Paragraph, r: Run, c: sk.Canvas, x: f32, y: f32, paint: sk.Paint, flat: bool) -> Vec<u32> needs { sk.Lib } {
+    let done: Vec<u32> = []
+    let any = false
+    for k in p.colored { any = any || k.face == r.face.key() }
+    if !any { return done }
+    for g in r.glyphs..r.glyphs + r.count {
+        let k = steps_of(p.colored, r.face.key(), p.ids[g.to_u64()])
+        if k == NONE { continue }
+        done.push(g)
+        if paint.style == sk.STROKE { continue }
+        let em = r.face.units_per_em().to_f32()
+        if em <= 0.0 { continue }
+        let n = c.save()
+        if paint.blur > 0.0 {
+            c.save_layer(sk.Paint { filter: sk.Filter.blur(paint.blur, paint.blur, sk.TILE_DECAL, sk.NO_FILTER, []), ..sk.Paint.alpha(1.0) })
+        } else if !flat && paint.color.a < 1.0 {
+            c.save_layer(sk.Paint.alpha(paint.color.a))
+        }
+        let s = r.size / em
+        c.concat([s, 0.0, 0.0 - r.skew * s, 0.0 - s, x + p.xy[g.to_u64() * 2], y + p.xy[g.to_u64() * 2 + 1]])
+        play(c, p.colored[k.to_u64()], paint, flat)
+        c.restore_to(n)
+    }
+    done
+}
+
+/// The steps in font units, y upwards.
+priv fn play(c: sk.Canvas, g: Colored, own: sk.Paint, flat: bool) needs { sk.Lib } {
+    let mark = sk.pool_begin()
+    for o in g.paint.ops {
+        match o.kind {
+            ot.PUSH_TRANSFORM => {
+                let _ = c.save()
+                c.concat(o.v)
+            }
+            ot.CLIP_GLYPH => {
+                let _ = c.save()
+                c.clip_path(path_of(g.shapes[o.glyph.to_u64()]))
+            }
+            ot.CLIP_RECT => {
+                let _ = c.save()
+                c.clip_rect(o.v[0], o.v[1], o.v[2] - o.v[0], o.v[3] - o.v[1])
+            }
+            ot.PUSH_GROUP => c.save_layer(sk.Paint { blend: blend_of(o.mode), ..sk.Paint.alpha(1.0) })
+            ot.POP_TRANSFORM | ot.POP_CLIP | ot.POP_GROUP => c.restore()
+            ot.FILL => c.draw_paint(sk.Paint.fill(ink(o.color, o.foreground, own, flat)))
+            ot.FILL_GLYPH => c.draw_path(path_of(g.shapes[o.glyph.to_u64()]), sk.Paint.fill(ink(o.color, o.foreground, own, flat)))
+            _ => if shade(g.paint, o, own, flat) is .Some(q) { c.draw_paint(q) }
+        }
+    }
+    sk.pool_end(mark)
+}
+priv fn path_of(s: Shape) -> sk.Path needs { sk.Lib } {
+    let p = sk.Path.new()
+    let v = s.points
+    let k: u64 = 0
+    for verb in s.verbs {
+        match verb {
+            ot.MOVE => p.move_to(v[k], v[k + 1])
+            ot.LINE => p.line_to(v[k], v[k + 1])
+            ot.QUAD => p.quad_to(v[k], v[k + 1], v[k + 2], v[k + 3])
+            ot.CUBIC => p.cubic_to(v[k], v[k + 1], v[k + 2], v[k + 3], v[k + 4], v[k + 5])
+            _ => p.close()
+        }
+        k += match verb {
+            ot.MOVE | ot.LINE => 2
+            ot.QUAD => 4
+            ot.CUBIC => 6
+            _ => 0
+        }
+    }
+    p
+}
+
+/// 0xAARRGGBB, or the text's own colour with that alpha.
+priv fn ink(v: u32, foreground: bool, own: sk.Paint, flat: bool) -> sk.Color {
+    let part = share_of(v, 24)
+    if flat { return sk.Color { a: own.color.a * part, ..own.color } }
+    if foreground { return sk.Color { a: part, ..own.color } }
+    sk.Color { r: share_of(v, 16), g: share_of(v, 8), b: share_of(v, 0), a: part }
+}
+priv fn share_of(v: u32, at: u32) -> f32 { ((v >> at) & 255).to_f32() / 255.0 }
+
+/// The numbers of `COLR` are those of Skia, which has one more in the middle.
+priv fn blend_of(mode: u8) -> i32 { if mode >= ot.COMPOSITE_SCREEN { mode.to_i32() + 1 } else { mode.to_i32() } }
+
+/// A gradient, with its geometry moved so that the stops go from 0 to 1.
+priv fn shade(p: ot.Paint, o: ot.PaintOp, own: sk.Paint, flat: bool) -> Option<sk.Paint> needs { sk.Lib } {
+    let stops: Vec<ot.Stop> = p.stops[o.first.to_u64()..(o.first + o.count).to_u64()].to_vec()
+    if stops.is_empty() { return .None }
+    for i in 1..stops.len() {
+        let k = i
+        while k > 0 && stops[k - 1].at > stops[k].at {
+            let t = stops[k]
+            stops[k] = stops[k - 1]
+            stops[k - 1] = t
+            k -= 1
+        }
+    }
+    let last = stops[stops.len() - 1]
+    let from = stops[0].at
+    let span = last.at - from
+    if span <= 0.0 { return if o.mode == ot.EXTEND_PAD { .Some(sk.Paint.fill(ink(last.color, last.foreground, own, flat))) } else { .None } }
+    let s = sk.Stops { colors: [], tile: o.mode.to_i32() }
+    for x in stops {
+        s.colors.push(ink(x.color, x.foreground, own, flat))
+        s.positions.push((x.at - from) / span)
+    }
+    let v = o.v
+    let shader = match o.kind {
+        ot.LINEAR => {
+            // Along 0 to 1, square to 0 to 2.
+            let (dx, dy) = (v[2] - v[0], v[3] - v[1])
+            let (nx, ny) = (v[5] - v[1], v[0] - v[4])
+            let n = nx * nx + ny * ny
+            if n > 0.0 {
+                let t = (dx * nx + dy * ny) / n
+                dx = nx * t
+                dy = ny * t
+            }
+            if dx == 0.0 && dy == 0.0 { return .None }
+            sk.Shader.linear(v[0] + dx * from, v[1] + dy * from, v[0] + dx * last.at, v[1] + dy * last.at, s)
+        }
+        ot.RADIAL => {
+            let (dx, dy, dr) = (v[3] - v[0], v[4] - v[1], v[5] - v[2])
+            sk.Shader.radial(v[0] + dx * last.at, v[1] + dy * last.at, std.f32.max(0.0, v[2] + dr * last.at), v[0] + dx * from, v[1] + dy * from, std.f32.max(0.0, v[2] + dr * from), s)
+        }
+        _ => {
+            let turn = v[3] - v[2]
+            let deg: f32 = 57.29578
+            sk.Shader.sweep(v[0], v[1], (v[2] + turn * from) * deg, (v[2] + turn * last.at) * deg, s)
+        }
+    }
+    if shader.is_none() { return .None }
+    .Some(sk.Paint { shader, ..sk.Paint.fill(ink(0xff000000, true, sk.Paint.fill(own.color), false)) })
+}

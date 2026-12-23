@@ -35,11 +35,10 @@ absolute() { case "$1" in /*) echo "$1" ;; *) echo "$PWD/$1" ;; esac; }
 [ -z "$out" ] || out=$(absolute "$out")
 [ -z "$binary" ] || binary=$(absolute "$binary")
 cd "$(dirname "$0")/.."
-target=${CARGO_TARGET_DIR:-$PWD/target}
-[ -n "$out" ] || out=$target
+[ -n "$out" ] || out=$PWD/target
 if [ -z "$binary" ]; then
-	cargo build --release --package canvas-cli
-	binary=$target/release/napkin
+	scripts/build.sh
+	binary=$PWD/target/release/napkin
 fi
 version=$("$binary" --version | awk '{ print $2 }')
 

@@ -87,7 +87,7 @@ plaintext isolate-override embed bidi-override
 bounding-box visiblepainted visiblefill visiblestroke painted
 aria-hidden on off each-line hanging inline-start inline-end block-start block-end small-caption alternate alternate-reverse
 last-baseline symbolic visiblestroke box fixed-position weight none-font
-geometricprecision antialiased subpixel-antialiased crispedges align clear wrap start text x-start x-end y-start y-end auto-flow border padding content separate ellipsis important infinite bgcolor face cellpadding cellspacing valign hspace vspace nowrap noshade rows cols bordercolor compact marginwidth marginheight frameborder value reversed checkbox radio submit reset range file summary tel email number password date month week time
+geometricprecision datetime-local antialiased subpixel-antialiased crispedges align clear wrap start text x-start x-end y-start y-end auto-flow border padding content separate ellipsis important infinite bgcolor face cellpadding cellspacing valign hspace vspace nowrap noshade rows cols bordercolor compact marginwidth marginheight frameborder value reversed checkbox radio submit reset range file summary tel email number password date month week time
 """.split()
 
 TAGS = """
@@ -291,6 +291,12 @@ for p in SHORT:
 out.append(f"priv const P_IGNORED: u16 = {n}")
 table = list(ids.items()) + [(a, ids[b]) for a, b in ALIAS.items()] + [(p, n) for p in uniq(IGNORED) if p not in ids]
 assert len({a for a, _ in table}) == len(table)
+first = ids["fill"]
+own = [(p, 1 << (c - first)) for p, c in ids.items() if first <= c < ids[long[-1][0]] + 1]
+own += [("color", 1 << 56), ("visibility", 1 << 57), ("fill-current", 1 << 58), ("stroke-current", 1 << 59)]
+assert len(own) <= 60
+out.append("// Bits of `Entry.own`.")
+out += [f"pub const {code(p).replace('P_', 'OWN_', 1)}: u64 = {hex(b)}" for p, b in own]
 out.append(f"priv const PROP_COUNT: u64 = {len(table)}")
 out.append(f"priv const PROP_NAMES: [str; {len(table)}] = [\n{strs([a for a, _ in table], 5)}\n]")
 out.append(f"priv const PROP_CODES: [u16; {len(table)}] = [\n" + "\n".join("    " + ", ".join(str(c) for _, c in table[i:i + 20]) + "," for i in range(0, len(table), 20)) + "\n]")

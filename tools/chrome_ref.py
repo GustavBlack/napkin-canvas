@@ -26,7 +26,7 @@ def main():
     o = a.parse_args()
     page = pathlib.Path(o.page).resolve()
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="chrome-ref-"))
-    base = [CHROME, "--headless=new", "--disable-gpu", "--no-first-run", "--hide-scrollbars",
+    base = [CHROME, "--headless=new", "--use-mock-keychain", "--disable-gpu", "--no-first-run", "--hide-scrollbars",
             "--allow-file-access-from-files", "--force-device-scale-factor=1", "--force-color-profile=srgb",
             f"--user-data-dir={tmp}/profile", f"--window-size={o.W},{o.H}", "--virtual-time-budget=3000"]
     try:

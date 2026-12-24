@@ -54,7 +54,8 @@ def font(chars, name, table):
         if c in TALL:
             mid = (lo + hi) // 2
             sizes = [g] + [add(f"{g}.{n}", w + n * 40, mid - h // 2, mid + h // 2) for n, h in ((1, 1300), (2, 1900), (3, 2700))]
-            parts = [(add(f"{g}.b", w + 90, 0, 900), 0, 0, 200), (add(f"{g}.x", w + 90, 0, 500), 1, 250, 250), (add(f"{g}.t", w + 90, 0, 900), 0, 200, 0)]
+            # The lowest piece of the root reaches below its place, as in STIX Two Math.
+            parts = [(add(f"{g}.b", w + 90, -30 if c == "√" else 0, 900), 0, 0, 200), (add(f"{g}.x", w + 90, 0, 500), 1, 250, 250), (add(f"{g}.t", w + 90, 0, 900), 0, 200, 0)]
             tall[g] = sizes, ([(p, f, a, b, boxes[p][2]) for p, f, a, b in parts], 0) if c not in "⟨⟩" else None
         elif c in BIG:
             tall[g] = [g, add(f"{g}.1", w + 330, -460, 1040)], None

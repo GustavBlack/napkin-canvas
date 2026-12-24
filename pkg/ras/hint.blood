@@ -105,15 +105,24 @@ priv struct Rim {
     serif: u32 = NEVER
     scale: i32 = 0
 }
+/// What is the same for a glyph at every size: its points in font units, which way they run, and its level pieces.
+priv struct Known { face: u32, glyph: u32, points: Vec<ot.Pt>, knots: Vec<Knot>, from: Vec<u32>, pieces: Vec<Piece> }
+priv const KNOWN: u64 = 256
+/// Glyphs of more points are read again for each size, so that all that is kept is at most 2 MB. Letters have 10 to 60.
+priv const MOST_KNOWN_POINTS: u64 = 128
+priv fn known_nothing() -> Known { Known { face: NEVER, glyph: NEVER, points: [], knots: [], from: [], pieces: [] } }
+priv fn known_place(face: u32, g: u32) -> u64 { (g.to_u64() + face.to_u64() * 37) & (KNOWN - 1) }
 priv struct Hinter {
     faces: Vec<HintedFace>
+    /// Empty until the first glyph; each glyph has one place in it.
+    known: Vec<Known>
     knots: Vec<Knot>
     /// Where each contour begins, and the end of the last.
     from: Vec<u32>
     pieces: Vec<Piece>
     edges: Vec<Rim>
 }
-priv fn new_hinter() -> Hinter { Hinter { faces: [], knots: [], from: [], pieces: [], edges: [] } }
+priv fn new_hinter() -> Hinter { Hinter { faces: [], known: [], knots: [], from: [], pieces: [], edges: [] } }
 
 // FT_MulFix, FT_DivFix, FT_MulDiv
 
@@ -144,7 +153,10 @@ const HINTED_FACES: u64 = 64
 
 priv fn hinted_face(mut h: Hinter, f: ot.Face, face: u32) -> u64 {
     for i in 0..h.faces.len() { if h.faces[i].face == face { return i } }
-    if h.faces.len() >= HINTED_FACES { h.faces.clear() }
+    if h.faces.len() >= HINTED_FACES {
+        h.faces.clear()
+        h.known.clear()
+    }
     h.faces.push(HintedFace { face, of: writings_of(f), writings: [] })
     h.faces.len() - 1
 }
@@ -457,6 +469,46 @@ priv fn letter_end(h: Hinter, units: i32, what: u32) -> (i32, i32, Option<(i32, 
 
 // Outlines
 
+/// Does what `read_knots`, `find_pieces` and `link_pieces` do, when the glyph was drawn at another size before.
+priv fn recall(mut h: Hinter, mut o: ot.Outline, face: u32, g: u32, scale: i32) -> bool {
+    if h.known.len() == 0 { return false }
+    let at = known_place(face, g)
+    if h.known[at].face != face || h.known[at].glyph != g { return false }
+    let k = known_nothing()
+    std.mem.swap(mut k, mut h.known[at])
+    h.knots.clear()
+    h.from.clear()
+    h.pieces.clear()
+    h.edges.clear()
+    for v in k.knots {
+        let y = mul_fix(v.fy, scale)
+        h.knots.push(Knot { oy: y, y, ..v })
+    }
+    for v in k.from { h.from.push(v) }
+    for v in k.pieces { h.pieces.push(v) }
+    o.put_knots(k.points)
+    std.mem.swap(mut k, mut h.known[at])
+    true
+}
+priv fn remember(mut h: Hinter, o: ot.Outline, face: u32, g: u32) {
+    let n = o.knot_count()
+    if n > MOST_KNOWN_POINTS { return }
+    while h.known.len() < KNOWN { h.known.push(known_nothing()) }
+    let k = known_nothing()
+    let at = known_place(face, g)
+    std.mem.swap(mut k, mut h.known[at])
+    k.face = face
+    k.glyph = g
+    k.points.clear()
+    k.knots.clear()
+    k.from.clear()
+    k.pieces.clear()
+    for i in 0..n { k.points.push(o.knot(i)) }
+    for v in h.knots { k.knots.push(v) }
+    for v in h.from { k.from.push(v) }
+    for v in h.pieces { k.pieces.push(v) }
+    std.mem.swap(mut k, mut h.known[at])
+}
 /// af_glyph_hints_reload: reads a glyph and finds out which way its lines run and which points are of no account. False when it has no
 /// points of the kind that are hinted. With `across`, right is up and up is right, so that all else can take it for heights.
 priv fn read_knots(mut h: Hinter, mut o: ot.Outline, f: ot.Face, at: ot.Instance, g: u32, units: i32, scale: i32, across: bool) -> bool {
@@ -1451,13 +1503,13 @@ priv fn hinted_outline(mut h: Hinter, mut o: ot.Outline, f: ot.Face, at: ot.Inst
     let w = Writing { script: 0, plain: true, widest: 0, near: 0, near_across: 0, zones: [] }
     std.mem.swap(mut w, mut h.faces[i].writings[n])
     let xs: Vec<i32> = []
-    let ok = hint_glyph(mut h, mut o, f, at, g, mut w, units, x_scale, y_scale, no & MARK != 0, mut xs)
+    let ok = hint_glyph(mut h, mut o, f, at, face, g, mut w, units, x_scale, y_scale, no & MARK != 0, mut xs)
     std.mem.swap(mut w, mut h.faces[i].writings[n])
     if !ok { return false }
     for k in 0..h.knots.len() { o.set_knot(k, (if xs.len() > 0 { xs[k] } else { mul_fix(h.knots[k].fx, x_scale) }).to_f32(), h.knots[k].y.to_f32()) }
     true
 }
-priv fn hint_glyph(mut h: Hinter, mut o: ot.Outline, f: ot.Face, at: ot.Instance, g: u32, mut w: Writing, units: i32, x_scale: i32, y_scale: i32, mark: bool, mut xs: Vec<i32>) -> bool {
+priv fn hint_glyph(mut h: Hinter, mut o: ot.Outline, f: ot.Face, at: ot.Instance, face: u32, g: u32, mut w: Writing, units: i32, x_scale: i32, y_scale: i32, mark: bool, mut xs: Vec<i32>) -> bool {
     if SCRIPTS[w.script.to_u64()].han {
         if !read_knots(mut h, mut o, f, at, g, units, x_scale, true) { return false }
         hint_han(mut h, w, units, x_scale, true)
@@ -1468,10 +1520,15 @@ priv fn hint_glyph(mut h: Hinter, mut o: ot.Outline, f: ot.Face, at: ot.Instance
         return true
     }
     let scale = if w.plain { y_scale } else { scale_zones(mut w, units, y_scale) }
-    if !read_knots(mut h, mut o, f, at, g, units, scale, false) { return false }
+    if !recall(mut h, mut o, face, g, scale) {
+        if !read_knots(mut h, mut o, f, at, g, units, scale, false) { return false }
+        if !w.plain {
+            find_pieces(mut h, units)
+            link_pieces(mut h, units, w.widest)
+        }
+        remember(mut h, o, face, g)
+    }
     if w.plain { return true }
-    find_pieces(mut h, units)
-    link_pieces(mut h, units, w.widest)
     find_edges(mut h, w, scale)
     if !mark { find_zones(mut h, w, units, scale) }
     move_edges(mut h, SCRIPTS[w.script.to_u64()].down)

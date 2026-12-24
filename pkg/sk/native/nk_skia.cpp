@@ -41,7 +41,6 @@
 #include "include/core/SkCanvas.h"
 #include "include/core/SkColorFilter.h"
 #include "include/core/SkColorSpace.h"
-#include "include/core/SkContourMeasure.h"
 #include "include/core/SkData.h"
 #include "include/core/SkFont.h"
 #include "include/core/SkFontArguments.h"
@@ -76,7 +75,6 @@
 #include "include/pathops/SkPathOps.h"
 #include "include/core/SkRegion.h"
 #include "include/utils/SkNoDrawCanvas.h"
-#include "include/utils/SkParsePath.h"
 #include "src/core/SkAdvancedTypefaceMetrics.h"
 #include "src/core/SkAnnotationKeys.h"
 #include "src/core/SkColorSpacePriv.h"
@@ -544,7 +542,6 @@ NK void nk_restore_to(SkCanvas* c, int32_t n) { c->restoreToCount(n); }
 NK int32_t nk_save_count(SkCanvas* c) { return c->getSaveCount(); }
 NK void nk_translate(SkCanvas* c, float x, float y) { c->translate(x, y); }
 NK void nk_scale(SkCanvas* c, float x, float y) { c->scale(x, y); }
-NK void nk_rotate(SkCanvas* c, float deg) { c->rotate(deg); }
 NK void nk_concat(SkCanvas* c, const float* m, size_t) { c->concat(m6(m)); }
 // Row major 3x3: may carry perspective.
 NK void nk_concat9(SkCanvas* c, const float* m, size_t) {
@@ -633,11 +630,7 @@ NK SkPicture* nk_recorder_finish(SkPictureRecorder* r) {
     delete r;
     return p;
 }
-NK void nk_picture_retain(SkPicture* p) { SkSafeRef(p); }
 NK void nk_picture_free(SkPicture* p) { SkSafeUnref(p); }
-NK uint32_t nk_picture_id(SkPicture* p) { return p->uniqueID(); }
-NK uint64_t nk_picture_bytes(SkPicture* p) { return p->approximateBytesUsed(); }
-NK int32_t nk_picture_ops(SkPicture* p) { return p->approximateOpCount(true); }
 
 // ---- images
 
@@ -844,48 +837,14 @@ NK void nk_path_rrect(Path* p, const float* r, size_t, int32_t ccw) {
     p->b.addRRect(rr(r), ccw ? SkPathDirection::kCCW : SkPathDirection::kCW);
 }
 NK void nk_path_oval(Path* p, float x, float y, float w, float h) { p->b.addOval(SkRect::MakeXYWH(x, y, w, h)); }
-NK void nk_path_add(Path* p, Path* other, const float* m, size_t n) {
-    SkPath s = other->b.snapshot();
-    p->b.addPath(n >= 6 ? s.makeTransform(mx(m)) : s);
-}
-NK Path* nk_path_transform(Path* p, const float* m, size_t) { return path_of(p->b.snapshot().makeTransform(mx(m))); }
-NK Path* nk_path_svg(const char* d, size_t n) {
-    std::optional<SkPath> s = SkParsePath::FromSVGString(std::string(d, n).c_str());
-    return s ? path_of(*s) : nullptr;
-}
 NK void nk_path_bounds(Path* p, float* o, size_t) {
     SkRect r = p->b.snapshot().computeTightBounds();
     o[0] = r.x(); o[1] = r.y(); o[2] = r.width(); o[3] = r.height();
 }
-NK int32_t nk_path_contains(Path* p, float x, float y) { return p->b.snapshot().contains(x, y); }
-NK int32_t nk_path_is_empty(Path* p) { return p->b.snapshot().isEmpty(); }
 // op: 0 difference, 1 intersect, 2 union, 3 xor, 4 reverse difference
 NK Path* nk_path_op(Path* a, Path* b, int32_t op) {
     std::optional<SkPath> r = Op(a->b.snapshot(), b->b.snapshot(), static_cast<SkPathOp>(op));
     return r ? path_of(*r) : nullptr;
-}
-NK Path* nk_path_outline(Path* p, const NkPaint* paint) {
-    return path_of(skpathutils::FillPathWithPaint(p->b.snapshot(), to_paint(paint)));
-}
-NK float nk_path_length(Path* p) {
-    SkContourMeasureIter it(p->b.snapshot(), false);
-    float total = 0;
-    while (auto c = it.next()) total += c->length();
-    return total;
-}
-// Position and unit tangent at `d` along the path: x, y, tx, ty.
-NK int32_t nk_path_at(Path* p, float d, float* o, size_t) {
-    SkContourMeasureIter it(p->b.snapshot(), false);
-    while (auto c = it.next()) {
-        if (d <= c->length()) {
-            SkPoint pos; SkVector tan;
-            if (!c->getPosTan(d, &pos, &tan)) return 0;
-            o[0] = pos.x(); o[1] = pos.y(); o[2] = tan.x(); o[3] = tan.y();
-            return 1;
-        }
-        d -= c->length();
-    }
-    return 0;
 }
 // Verbs as (code, points): 0 move 1 line 2 quad 3 cubic 4 close. Conics become quads, or with `exact` a
 // 5 with its weight after the points, and the first number is then the fill rule: 1 for even-odd.
@@ -1343,10 +1302,8 @@ NK int64_t nk_shape(Face* f, float size, const char* text, size_t n, uint32_t st
 
 NK void nk_take_glyphs(NkGlyph* out, size_t n) { nk_take_bytes(reinterpret_cast<uint8_t*>(out), n * sizeof(NkGlyph)); }
 
-// Per UTF-8 byte of `t`: SkUnicode::CodeUnitFlags in `flags`, bidi level in `levels`,
-// ISO 15924 script tag in `scripts` (Common and Inherited resolved to the run before them).
-NK int32_t nk_text_analyze(const char* t, size_t n, int32_t rtl, uint32_t* flags, size_t, uint8_t* levels, size_t,
-                           uint32_t* scripts, size_t) {
+// Per UTF-8 byte of `t`: SkUnicode::CodeUnitFlags in `flags`, bidi level in `levels`.
+NK int32_t nk_text_analyze(const char* t, size_t n, int32_t rtl, uint32_t* flags, size_t, uint8_t* levels, size_t) {
     if (n == 0) return 1;
     skia_private::TArray<SkUnicode::CodeUnitFlags, true> fl;
     std::string copy(t, n);
@@ -1358,39 +1315,7 @@ NK int32_t nk_text_analyze(const char* t, size_t n, int32_t rtl, uint32_t* flags
                                   rtl ? SkUnicode::TextDirection::kRTL : SkUnicode::TextDirection::kLTR, &regions))
         for (auto& r : regions)
             for (size_t i = r.start; i < r.end && i < n; i++) levels[i] = r.level;
-    hb_unicode_funcs_t* uf = hb_unicode_funcs_get_default();
-    hb_script_t last = HB_SCRIPT_COMMON;
-    size_t pending = 0, i = 0;
-    while (i < n) {
-        size_t j = i;
-        SkUnichar cp = 0;
-        const char* p = t + i;
-        unsigned char c0 = static_cast<unsigned char>(*p);
-        int len = c0 < 0x80 ? 1 : c0 < 0xe0 ? 2 : c0 < 0xf0 ? 3 : 4;
-        cp = len == 1 ? c0 : c0 & (0x7f >> len);
-        for (int k = 1; k < len && i + k < n; k++) cp = (cp << 6) | (static_cast<unsigned char>(p[k]) & 0x3f);
-        i = std::min(n, i + len);
-        hb_script_t s = hb_unicode_script(uf, cp);
-        if (s == HB_SCRIPT_COMMON || s == HB_SCRIPT_INHERITED || s == HB_SCRIPT_UNKNOWN) {
-            if (last == HB_SCRIPT_COMMON) continue;
-        } else {
-            last = s;
-        }
-        for (size_t k = last == s ? std::min(pending, j) : j; k < i; k++) scripts[k] = hb_script_to_iso15924_tag(last);
-        pending = i;
-    }
-    for (size_t k = pending; k < n; k++) scripts[k] = hb_script_to_iso15924_tag(last);
     return 1;
-}
-// Next word (kind 0), grapheme (1), line (2) or sentence (3) boundary after each position: offsets as u32.
-NK int64_t nk_text_breaks(const char* t, size_t n, int32_t kind) {
-    static const SkUnicode::BreakType types[] = {SkUnicode::BreakType::kWords, SkUnicode::BreakType::kGraphemes,
-                                                 SkUnicode::BreakType::kLines, SkUnicode::BreakType::kSentences};
-    auto it = unicode()->makeBreakIterator(types[kind]);
-    std::vector<uint32_t> v;
-    if (it && it->setText(t, static_cast<int>(n)))
-        for (auto p = it->first(); !it->isDone() && p >= 0; p = it->next()) v.push_back(static_cast<uint32_t>(p));
-    return give(v.data(), v.size() * 4);
 }
 
 // Where the system's dictionary of language `lang` lets the word `t` be hyphenated: UTF-8 offsets as u32.
@@ -1481,12 +1406,6 @@ NK GrDirectContext* nk_gpu_new(void* device, void* queue) {
 }
 NK void nk_gpu_free(GrDirectContext* g) { SkSafeUnref(g); }
 NK void nk_gpu_cache_limit(GrDirectContext* g, uint64_t bytes) { g->setResourceCacheLimit(bytes); }
-NK uint64_t nk_gpu_cache_used(GrDirectContext* g) {
-    int n = 0;
-    size_t b = 0;
-    g->getResourceCacheUsage(&n, &b);
-    return b;
-}
 NK SkSurface* nk_gpu_wrap_texture(GrDirectContext* g, void* texture, int32_t w, int32_t h, float contrast, float gamma) {
     GrMtlTextureInfo info;
     info.fTexture.retain(texture);
@@ -1511,7 +1430,6 @@ NK SkImage* nk_gpu_upload(GrDirectContext* g, SkImage* i, int32_t mips) {
 NK void* nk_gpu_new(void*, void*) { return nullptr; }
 NK void nk_gpu_free(void*) {}
 NK void nk_gpu_cache_limit(void*, uint64_t) {}
-NK uint64_t nk_gpu_cache_used(void*) { return 0; }
 NK void* nk_gpu_wrap_texture(void*, void*, int32_t, int32_t, float, float) { return nullptr; }
 NK void* nk_gpu_surface(void*, int32_t, int32_t, float, float) { return nullptr; }
 NK int32_t nk_gpu_flush(void*, int32_t) { return 0; }
@@ -1519,7 +1437,6 @@ NK void* nk_gpu_upload(void*, void*, int32_t) { return nullptr; }
 #endif
 
 NK uint64_t nk_live_pool() { return pool().paths.size() + pool().flats.size(); }
-NK void nk_purge() { SkGraphics::PurgeAllCaches(); }
 NK uint64_t nk_unpacked() { return SkGraphics::GetResourceCacheTotalBytesUsed(); }
 NK void nk_purge_pixels() {
     SkGraphics::PurgeResourceCache();

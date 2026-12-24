@@ -6,6 +6,8 @@ namespace doc
 priv const MAX_FRAME_DEPTH: u64 = 12
 /// All documents inside one artboard, and the bytes of their pages and style sheets.
 priv const MAX_FRAMES: u32 = 300
+/// Elements of one page that are looked at.
+priv const MAX_FRAMING: u64 = 2000
 priv const MAX_FRAME_BYTES: u64 = 48 * 1024 * 1024
 
 /// What the documents inside an artboard share.
@@ -17,9 +19,12 @@ priv struct Room {
     bytes: u64 = MAX_FRAME_BYTES
 }
 
-priv struct Frame {
+priv struct PageFrame {
     node: u32
     page: ArtboardDoc
+    url: str
+    /// What it took of `Room.bytes`.
+    bytes: u64
     /// Where it shows: the content box of its element.
     at: layout.Rect
     /// The element's `zoom`, which its page is drawn with.
@@ -27,7 +32,7 @@ priv struct Frame {
     /// How far the page is scrolled to the fragment of its URL.
     scroll: f32 = 0.0
     fragment: str
-    /// Its canvas is filled, because its colour scheme is not that of the page around it.
+    /// Its canvas is filled, because its colour scheme is not that of its element.
     opaque: bool = false
 }
 
@@ -50,6 +55,11 @@ priv fn names_page(kind: str, url: str) -> bool {
         "" => is_page_file(path_part(url)) || is_svg_file(path_part(url))
         _ => false
     }
+}
+/// Whether what `names_page` is a page and not a drawing.
+priv fn is_page(kind: str, url: str) -> bool {
+    let k = std.text.ascii_lower_str("$kind ${url[0..std.num.min(url.len(), 40)]}")
+    !k.contains("svg") && !is_svg_file(path_part(url))
 }
 /// A URL without its query and fragment.
 priv fn path_part(url: str) -> str { url[0..url.find("?") ?? (url.find("#") ?? url.len())].clone() }
@@ -100,7 +110,9 @@ fn ArtboardDoc.fill_frames(mut d: ArtboardDoc, mut e: Engine, mut room: Room, ab
             if move old.try_remove(i) is .Some(f) {
                 f.at = at
                 f.zoom = zoom
-                f.page.resize(mut e, size, d.scale, mut room, above)
+                let chain = above.clone()
+                chain.push(f.url.clone())
+                f.page.resize(mut e, size, d.scale, mut room, chain)
                 d.keep_frame(move f)
             }
         } else if !d.dead.contains(id) {
@@ -108,17 +120,53 @@ fn ArtboardDoc.fill_frames(mut d: ArtboardDoc, mut e: Engine, mut room: Room, ab
                 f.at = at
                 f.zoom = zoom
                 d.keep_frame(move f)
-            } else { d.dead.push(id) }
+            } else {
+                let _ = d.dead.insert(id)
+                if d.tree.nodes[id.to_u64()].tag == "object" { let _ = d.lost.insert(id) }
+            }
         }
     }
     for f in move old { f.page.free() }
+    for file in d.net.loaded_files { if !d.loaded_assets.contains(file) { d.loaded_assets.push(file.clone()) } }
+    // What is in the `<object>`s that turned out to have nothing takes their place, and may have frames.
+    if d.lost.len() > d.styles.lost.len() && d.lost_rounds < MAX_LOST_ROUNDS {
+        d.lost_rounds += 1
+        d.styles.lost = d.lost.clone()
+        d.relayout(mut e)
+        d.fill_frames(mut e, mut room, above)
+    }
 }
 
-fn ArtboardDoc.keep_frame(mut d: ArtboardDoc, move f: Frame) {
+/// `<object>`s in `<object>`s that all have nothing to show.
+priv const MAX_LOST_ROUNDS: u32 = 8
+
+fn ArtboardDoc.lose(mut d: ArtboardDoc, id: u32) {
+    let _ = d.lost.insert(id)
+    if d.frames.is_empty() { let _ = d.styles.lost.insert(id) }
+}
+
+fn ArtboardDoc.add_framing(mut d: ArtboardDoc, id: u32) { if d.framing.len() < MAX_FRAMING { d.framing.push(id) } }
+
+/// Takes what the frames there are already need out of `room`.
+fn ArtboardDoc.count_frames(d: ArtboardDoc, mut room: Room) {
+    for f in d.frames {
+        room.frames -= std.num.min(room.frames, 1)
+        room.bytes -= std.num.min(room.bytes, f.bytes)
+        f.page.count_frames(mut room)
+    }
+}
+
+fn ArtboardDoc.keep_frame(mut d: ArtboardDoc, move f: PageFrame) {
     f.scroll = f.page.scroll_to(f.fragment)
-    f.opaque = f.page.styles.canvas != d.styles.canvas
+    f.opaque = f.page.is_dark(f.page.tree.root()) != d.is_dark(f.node)
     for file in f.page.loaded_assets { if !d.loaded_assets.contains(file) { d.loaded_assets.push(file.clone()) } }
     d.frames.push(move f)
+}
+
+fn ArtboardDoc.is_dark(d: ArtboardDoc, id: u32) -> bool {
+    if id == dom.NONE { return false }
+    let st = d.styles.entry(id).style
+    st != css.NONE && d.styles.all[st.to_u64()].dark
 }
 
 priv fn frame_px(v: f32) -> u32 { std.num.clamp(std.f32.round(v).to_u32(), 1, 32768) }
@@ -137,28 +185,36 @@ priv fn framed_box(l: layout.Layout, node: u32) -> Option<layout.Rect> {
     .None
 }
 
-fn ArtboardDoc.open_frame(mut d: ArtboardDoc, mut e: Engine, id: u32, size: [u32; 2], mut room: Room, above: Vec<str>) -> Option<Frame> needs { sk.Lib, std.sys.Fs } {
+fn ArtboardDoc.open_frame(mut d: ArtboardDoc, mut e: Engine, id: u32, size: [u32; 2], mut room: Room, above: Vec<str>) -> Option<PageFrame> needs { sk.Lib, std.sys.Fs } {
     let what = d.framed_by(id)
     let url = "about:srcdoc"
     let base = d.base.clone()
     let tree = dom.Tree.new()
+    let size_of_text: u64 = 0
     match what {
         .Nothing => return .None
         .Text(text) => {
             if !d.has_room(url, above, room, text.len()) { return .None }
+            size_of_text = text.len()
             room.bytes -= text.len()
             tree = dom.parse(text)
             tree.quirks = false
         }
         .File(link) => {
-            url = link
-            base = if link.starts_with("file:") { link } else { "" }
+            url = link.clone()
+            base = if link.starts_with("file:") { link.clone() } else { "" }
             // One page may show itself once more, as in browsers; pages that show each other end there too.
             let same: u32 = 0
             for u in above { if without_fragment(u) == without_fragment(url) { same += 1 } }
             if same > 1 || !d.has_room(url, above, room, 0) { return .None }
-            let .Some((kind, bytes)) = d.net.load_page(url, room) else { return .None }
-            room.bytes -= bytes.len()
+            let told = d.net.failures.len()
+            let .Some((kind, bytes)) = d.net.load_page(url, room) else {
+                // It is still there as an image.
+                if d.assets.url_of(id).is_some() { d.net.failures.truncate(told) }
+                return .None
+            }
+            size_of_text = bytes.len()
+            room.bytes -= std.num.min(room.bytes, bytes.len())
             match kind {
                 .Page => tree = dom.parse(page_text(bytes))
                 .Drawing => tree = vg.parse(std.text.from_utf8_lossy(bytes))
@@ -167,14 +223,17 @@ fn ArtboardDoc.open_frame(mut d: ArtboardDoc, mut e: Engine, id: u32, size: [u32
         }
     }
     room.frames -= 1
+    let before = room.bytes
     let page = ArtboardDoc.blank(mut e, move tree, base, size, d.scale)
     page.target = fragment_of(url)
+    page.dark = d.is_dark(id)
     page.load(mut e)
     room.bytes -= std.num.min(room.bytes, page.net.read)
+    let bytes = size_of_text + before - room.bytes
     let chain = above.clone()
     chain.push(url.clone())
     page.fill_frames(mut e, mut room, chain)
-    .Some(Frame { node: id, page, at: layout.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, zoom: 1.0, fragment: fragment_of(url) })
+    .Some(PageFrame { node: id, page, url, bytes, at: layout.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, zoom: 1.0, fragment: fragment_of(url) })
 }
 
 fn ArtboardDoc.has_room(mut d: ArtboardDoc, url: str, above: Vec<str>, room: Room, more: u64) -> bool {
@@ -183,7 +242,8 @@ fn ArtboardDoc.has_room(mut d: ArtboardDoc, url: str, above: Vec<str>, room: Roo
         return false
     }
     if room.frames == 0 || room.bytes <= more {
-        d.net.fail_with(url, "the artboard has more or larger frames than are drawn ($MAX_FRAMES frames, ${MAX_FRAME_BYTES / 1024 / 1024} MB)")
+        if !d.full { d.net.fail_with(url, "the artboard has more or larger frames than are drawn ($MAX_FRAMES frames, ${MAX_FRAME_BYTES / 1024 / 1024} MB)") }
+        d.full = true
         return false
     }
     true
@@ -196,9 +256,7 @@ fn ArtboardDoc.resize(mut d: ArtboardDoc, mut e: Engine, size: [u32; 2], scale: 
     d.scale = scale
     d.restyle(mut e)
     d.relayout(mut e)
-    let chain = above.clone()
-    chain.push(if d.base == "" { "about:srcdoc" } else { d.base.clone() })
-    d.fill_frames(mut e, mut room, chain)
+    d.fill_frames(mut e, mut room, above)
 }
 
 priv fn fragment_of(url: str) -> str {
@@ -219,7 +277,7 @@ fn ArtboardDoc.scroll_to(d: ArtboardDoc, id: str) -> f32 {
 
 /// An image on its own in a frame, as browsers show it.
 priv fn image_page(url: str) -> dom.Tree {
-    let t = dom.parse("<!doctype html><html style=\"height:100%\"><body style=\"margin:0;height:100%;background:#0e0e0e\"><img style=\"display:block;margin:auto;background:#e6e6e6;max-width:100%;max-height:100%;position:absolute;inset:0\">")
+    let t = dom.parse("<!doctype html><body style=\"margin:0\"><img style=\"display:block\">")
     for i in 0..t.nodes.len() {
         if t.nodes[i].tag == "img" { t.nodes[i].attrs.push(dom.Attr { name: "src", value: url.clone() }) }
     }
@@ -231,13 +289,12 @@ priv fn image_page(url: str) -> dom.Tree {
 priv fn page_text(bytes: [u8]) -> str {
     let head = std.text.ascii_lower_str(std.text.from_utf8_lossy(bytes[0..std.num.min(bytes.len(), 1024)]))
     let name = ""
-    let at: u64 = 0
-    while head.find_from("charset=", at) is .Ok(found) {
-        at = found + 8
-        let rest = head[at..head.len()].replace("\"", " ").replace("'", " ").replace(">", " ").replace("/", " ").replace(";", " ")
+    let at = head.find("charset=") ?? head.len()
+    if at < head.len() {
+        let tail: str = head[at + 8..head.len()].clone()
+        let rest = tail.replace("\"", " ").replace("'", " ").replace(">", " ").replace("/", " ").replace(";", " ")
         let words = rest.split_whitespace()
         if words.len() > 0 { name = words[0].clone() }
-        break
     }
     if name == "" && !std.bytes.is_valid_utf8(bytes) { name = "windows-1252" }
     // A page whose `<meta>` could be read as ASCII is not UTF-16.
@@ -276,7 +333,7 @@ fn FileNet.load_page(mut n: FileNet, url: str, room: Room) -> Option<(PageKind, 
     }
     let real: str = std.sys.Fs.resolve(path) catch { _ => "" }
     // Whether a file outside exists is nobody's business either.
-    if !is_inside(if real == "" { std.path.normalize(path) } else { real }, room.folder) {
+    if !is_inside(if real == "" { "${real_folder(path)}/x" } else { real }, room.folder) {
         n.fail_with(url, "a frame shows only files in the folder of its board")
         return .None
     }
@@ -304,13 +361,25 @@ priv fn is_inside(path: str, folder: str) -> bool {
     folder == "/" || (path.len() > folder.len() && path.starts_with(folder) && path.byte(folder.len()) == '/')
 }
 
+/// The real path of the nearest folder above `path` that exists.
+priv fn real_folder(path: str) -> str needs { std.sys.Fs } {
+    let at: str = std.path.normalize(path)
+    while at != "" {
+        at = at[0..at.rfind("/") ?? 0].clone()
+        if at == "" { break }
+        let real: str = std.sys.Fs.resolve(at) catch { _ => "" }
+        if real != "" { return if real == "/" { "" } else { real } }
+    }
+    ""
+}
+
 /// The folder for the frames of a page at `path`: the engine's when the page is in it, else its own.
-fn Engine.room_for(e: Engine, path: Option<str>, base: str) -> Room needs { std.sys.Fs } {
+fn Engine.folder_for(e: Engine, path: Option<str>, base: str) -> str needs { std.sys.Fs } {
     let file = path.clone() ?? (path_of_url(base) ?? "")
-    if file == "" { return Room {} }
-    let own = file[0..file.rfind("/") ?? 0].clone()
+    if file == "" { return "" }
+    let own = real_folder(file)
     let folder: str = if e.folder == "" { "" } else { std.sys.Fs.resolve(e.folder) catch { _ => "" } }
-    Room { folder: if is_inside(file, folder) { folder } else if own == "" { "/" } else { own } }
+    if is_inside("$own/x", folder) { folder } else if own == "" { "/" } else { own }
 }
 
 /// Records the page, and those inside it first: each wants its own fonts in the engine.

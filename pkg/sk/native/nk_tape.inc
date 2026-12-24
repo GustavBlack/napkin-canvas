@@ -721,7 +721,7 @@ NK void nk_note_text(SkCanvas* c, const uint8_t* t, size_t n, const uint32_t* at
 }
 NK int64_t nk_face_name(Face* f) {
     SkString s;
-    f->tf->getPostScriptName(&s);
+    f->tf()->getPostScriptName(&s);
     return give(s.c_str(), s.size());
 }
-NK size_t nk_face_table_size(Face* f, uint32_t tag) { return f->tf->getTableSize(tag); }
+NK size_t nk_face_table_size(Face* f, uint32_t tag) { return f->tf()->getTableSize(tag); }

@@ -1166,14 +1166,6 @@ NK size_t nk_glyphs(const NkFont* f, const char* t, size_t n, uint16_t* out, siz
 NK void nk_glyph_widths(const NkFont* f, const uint16_t* ids, size_t n, float* out, size_t cap) {
     to_font(f).getWidths({ids, n}, {out, cap});
 }
-// x, y, w, h per glyph
-NK void nk_glyph_bounds(const NkFont* f, const uint16_t* ids, size_t n, float* out, size_t) {
-    std::vector<SkRect> r(n);
-    to_font(f).getBounds({ids, n}, {r.data(), n}, nullptr);
-    for (size_t i = 0; i < n; i++) {
-        out[4 * i] = r[i].x(); out[4 * i + 1] = r[i].y(); out[4 * i + 2] = r[i].width(); out[4 * i + 3] = r[i].height();
-    }
-}
 NK Path* nk_glyph_path(const NkFont* f, uint16_t id) {
     std::optional<SkPath> p = to_font(f).getPath(id);
     return p ? path_of(*p) : nk_path_new();

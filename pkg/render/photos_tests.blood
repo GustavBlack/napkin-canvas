@@ -28,7 +28,7 @@ priv fn holds(all: Vec<u8>, part: Vec<u8>) -> bool {
     false
 }
 
-test "a photo goes into a PDF as the file it is, unless it is to be turned" {
+test "a photo goes into a PDF as the file it is, also when it is to be turned" {
     provide { sk.Lib, std.sys.Host } {
         let temp = std.test.TempDir.new()?
         defer std.test.TempDir.close_quiet(move temp)
@@ -51,7 +51,7 @@ test "a photo goes into a PDF as the file it is, unless it is to be turned" {
             }
             p.free()
             let pages = [move d]
-            assert holds(export_deck_pdf_bytes_with(mut c, pages, .Original)?, photo) == (name == "a")
+            for how in [pdf.PdfCompression.Original, .Lossless] { assert holds(export_deck_pdf_bytes_with(mut c, pages, how)?, if name == "a" { photo } else { sideways(photo) }) }
             for page in move pages { page.free() }
         }
     }
@@ -174,7 +174,7 @@ test "drawings in a PDF keep every pixel, and photos in a PNG become JPEGs" {
         defer std.test.TempDir.close_quiet(move temp)
         let dir = temp.path()
         // Four by four pixels of all colours, letters of a kind on white, and noise over a slope.
-        for (name, w, h) in [("tiny", 4u32, 4u32), ("screen", 320u32, 240u32), ("photo", 320u32, 240u32)] {
+        for (name, w, h) in [("tiny", 4u32, 4u32), ("screen", 320u32, 240u32), ("photo", 320u32, 240u32), ("smooth", 640u32, 480u32), ("lettered", 640u32, 480u32), ("gray", 320u32, 240u32)] {
             let px: Vec<u8> = []
             let seed: u32 = 77
             for y in 0..h {
@@ -184,6 +184,12 @@ test "drawings in a PDF keep every pixel, and photos in a PNG become JPEGs" {
                     if name == "tiny" { px.push((x * 85).to_u8()); px.push((y * 85).to_u8()); px.push(if (x + y) % 2 == 0 { 255 } else { 0 }) }
                     if name == "screen" { let on = x % 8 == 3 && y % 12 < 8; px.push(if on { 200 } else { 255 }); px.push(if on { (x % 256).to_u8() } else { 255 }); px.push(if on { (y % 256).to_u8() } else { 255 }) }
                     if name == "photo" { px.push((40 + x / 2 + n).to_u8()); px.push((60 + y / 2 + n).to_u8()); px.push((200 - x / 3 + n).to_u8()) }
+                    // Most pixels are like the one beside them, as in a drawing; one of the two has lines in it.
+                    if name == "smooth" || name == "lettered" {
+                        let on = name == "lettered" && x % 9 == 3 && y > 200 && y < 230
+                        for v in [40 + (x * 2 + y) / 9, 60 + (y * 2 + x) / 11, 200 - (x + y) / 8] { px.push(if on { 0u8 } else { v.to_u8() }) }
+                    }
+                    if name == "gray" { for _ in 0..3u64 { px.push((60 + x / 2 + n).to_u8()) } }
                     px.push(255)
                 }
             }
@@ -193,8 +199,156 @@ test "drawings in a PDF keep every pixel, and photos in a PNG become JPEGs" {
             defer c.free()
             for how in [pdf.PdfCompression.Original, .Lossless] {
                 let pages = [doc.ArtboardDoc.from_file(mut c.engine, "$dir/$name.html", [200, 200], 1.0)?]
-                assert holds(export_deck_pdf_bytes_with(mut c, pages, how)?, b"/DCTDecode".to_vec()) == (name == "photo")
+                assert holds(export_deck_pdf_bytes_with(mut c, pages, how)?, b"/DCTDecode".to_vec()) == ((name == "photo" || name == "smooth" || name == "gray") && how == .Original)
                 for page in move pages { page.free() }
+            }
+        }
+    }
+}
+
+priv fn base64_text(d: [u8]) -> str {
+    let out = Vec.zeroed_u8(std.enc.base64_encoded_len(d.len(), .Standard))
+    let _ = std.enc.base64_encode_into(d, .Standard, mut out)
+    std.text.from_utf8_lossy(out)
+}
+/// The number behind a name in a dictionary; 0 if it is not there.
+priv fn number_of(d: [u8], name: str) -> u64 {
+    let key: [u8] = name
+    let i: u64 = 0
+    while i + key.len() < d.len() {
+        if d[i..i + key.len()].eq(key) {
+            let (k, v) = (i + key.len(), 0u64)
+            while k < d.len() && d[k] == ' ' { k += 1 }
+            while k < d.len() && d[k] >= '0' && d[k] <= '9' {
+                v = v * 10 + (d[k] - '0').to_u64()
+                k += 1
+            }
+            return v
+        }
+        i += 1
+    }
+    0
+}
+priv fn place_of(d: [u8], what: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i + what.len() <= d.len() {
+        if d[i] == what[0] && d[i..i + what.len()].eq(what) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+/// The images of a file as their dictionaries and their bytes, unpacked and without PNG's filters.
+@overflow(wrap)
+priv fn images_in(d: [u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let out: Vec<(Vec<u8>, Vec<u8>)> = []
+    let at: u64 = 0
+    while place_of(d, b" obj", at) is .Some(from) {
+        let end = place_of(d, b"endobj", from) ?? d.len()
+        at = end
+        let .Some(body) = place_of(d[from..end], b"stream\n", 0) else { continue }
+        let dict = d[from..from + body].to_vec()
+        if place_of(dict, b"/Image", 0).is_none() { continue }
+        let bytes = d[from + body + 7..from + body + 7 + number_of(dict, "/Length")]
+        if place_of(dict, b"/FlateDecode", 0).is_none() {
+            out.push((dict, bytes.to_vec()))
+            continue
+        }
+        let raw = try { std.compress.deflate.inflate_zlib(bytes, std.compress.deflate.Options { max_out: 100000000, size_hint: 1000000 })? } catch { _ => [] }
+        if number_of(dict, "/Predictor") > 9 {
+            let bits = number_of(dict, "/Colors") * number_of(dict, "/BitsPerComponent")
+            let (row, step) = ((bits * number_of(dict, "/Columns") + 7) / 8, std.num.max(bits / 8, 1))
+            let plain: Vec<u8> = []
+            let y: u64 = 0
+            while (y + 1) * (row + 1) <= raw.len() {
+                let how = raw[y * (row + 1)]
+                for x in 0..row {
+                    let i = y * row + x
+                    let a = if x < step { 0i32 } else { plain[i - step].to_i32() }
+                    let b = if y == 0 { 0i32 } else { plain[i - row].to_i32() }
+                    let c = if x < step || y == 0 { 0i32 } else { plain[i - row - step].to_i32() }
+                    let (p, q, r) = ((b - c).abs(), (a - c).abs(), (a + b - 2 * c).abs())
+                    let add = if how == 0 { 0 } else if how == 1 { a } else if how == 2 { b } else if how == 3 { (a + b) / 2 } else if p <= q && p <= r { a } else if q <= r { b } else { c }
+                    plain.push((raw[y * (row + 1) + 1 + x].to_i32() + add & 255).to_u8())
+                }
+                y += 1
+            }
+            raw = plain
+        }
+        out.push((dict, raw))
+    }
+    out
+}
+/// The pixels of an image as three bytes each, whatever colours it is written in; its alpha as three equal ones.
+priv fn colors_in(dict: [u8], raw: [u8]) -> Vec<u8> {
+    let (w, h, bits) = (number_of(dict, "/Width"), number_of(dict, "/Height"), number_of(dict, "/BitsPerComponent"))
+    let list: Vec<u8> = []
+    if place_of(dict, b"/Indexed", 0) is .Some(i) {
+        let k = (place_of(dict, b"<", i) ?? 0) + 1
+        while dict[k] != '>' {
+            let v: u8 = 0
+            for c in dict[k..k + 2] { v = v * 16 + (if c >= 'a' { c - 'a' + 10 } else { c - '0' }) }
+            list.push(v)
+            k += 2
+        }
+    }
+    let parts: u64 = if place_of(dict, b"/DeviceRGB", 0).is_some() && list.is_empty() { 3 } else { 1 }
+    let row = (w * parts * bits + 7) / 8
+    let out: Vec<u8> = []
+    for y in 0..h {
+        for x in 0..w {
+            if parts == 3 { for n in 0..3u64 { out.push(raw[y * row + x * 3 + n]) }; continue }
+            let v = raw[y * row + x * bits / 8].to_u64() >> (8 - bits - x * bits % 8) & ((1u64 << bits) - 1)
+            for n in 0..3u64 { out.push(if list.is_empty() { (v * 255 / ((1u64 << bits) - 1)).to_u8() } else { list[(v * 3 + n)] }) }
+        }
+    }
+    out
+}
+
+test "every pixel of a picture is in a lossless PDF" {
+    provide { sk.Lib, std.sys.Host } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        // The space and bits each is written in. The last two are seen in part.
+        for (name, space, bits) in [("photo", "/DeviceRGB", 8u64), ("gray", "/DeviceGray", 8), ("two", "/DeviceGray", 1), ("four", "/DeviceGray", 2), ("ten", "/Indexed", 4), ("many", "/Indexed", 8),
+            ("soft", "/DeviceRGB", 8), ("cut", "/Indexed", 4)] {
+            // Not a multiple of eight, so that rows end inside a byte
+            let (w, h) = (301u32, 257u32)
+            let px: Vec<u8> = []
+            let seed: u32 = 77
+            for y in 0..h {
+                for x in 0..w {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223)
+                    let n = seed >> 28
+                    let v: u32 = if name == "gray" { x / 2 + n } else if name == "two" { (x / 7 + y / 5) % 2 * 255 } else if name == "four" { (x / 7 + y / 5) % 4 * 85 } else { (x / 9 + y / 11) % 10 }
+                    if name == "photo" || name == "soft" { px.push((40 + x / 2 + n).to_u8()); px.push((60 + y / 2 + n).to_u8()); px.push((200 - x / 3 + n).to_u8()) } else if name == "ten" || name == "cut" { px.push((v * 25).to_u8()); px.push((255 - v * 20).to_u8()); px.push((v * 7).to_u8()) } else if name == "many" { px.push((n * 17).to_u8()); px.push(((seed >> 24 & 7) * 36).to_u8()); px.push(9) } else { for _ in 0..3u64 { px.push(v.to_u8()) } }
+                    px.push(if name == "soft" { (x * 255 / 300).to_u8() } else if name == "cut" { (if (x / 20 + y / 20) % 2 == 0 { 255u8 } else { 0 }) } else { 255 })
+                }
+            }
+            std.sys.Fs.write("$dir/$name.png", encode_png_pixels(px, w, h, 4))?
+            let c = ArtboardCache.new()
+            defer c.free()
+            // As a file, as a file in the page, and twice on it.
+            let inside = "data:image/png;base64,${base64_text(std.sys.Fs.read("$dir/$name.png")?)}"
+            for tags in ["<img src='$name.png'>", "<img src='$inside'>", "<img src='$name.png' width=90><img src='$inside'>"] {
+                std.sys.write_text("$dir/$name.html", "<body style='margin:0'>$tags")?
+                let pages = [doc.ArtboardDoc.from_file(mut c.engine, "$dir/$name.html", [700, 300], 1.0)?]
+                let file = export_deck_pdf_bytes_with(mut c, pages, .Lossless)?
+                for page in move pages { page.free() }
+                assert !holds(file, b"/DCTDecode".to_vec())
+                let all = images_in(file)
+                let clear = name == "soft" || name == "cut"
+                assert all.len() == (if clear { 2u64 } else { 1 })
+                for (dict, raw) in all {
+                    let got = colors_in(dict, raw)
+                    assert got.len() == px.len() / 4 * 3
+                    let mask = place_of(dict, b"/SMask", 0).is_none() && clear
+                    if !mask { assert place_of(dict, space, 0).is_some() && number_of(dict, "/BitsPerComponent") == bits }
+                    for i in 0..px.len() / 4 {
+                        // What is not seen at all may have any colour.
+                        if mask { assert got[i * 3] == px[i * 4 + 3] } else if px[i * 4 + 3] > 0 { assert got[i * 3..i * 3 + 3].eq(px[i * 4..i * 4 + 3]) }
+                    }
+                }
             }
         }
     }

@@ -324,9 +324,9 @@ priv fn McpServer.begin(mut s: McpServer, message: std.json.Value) -> Step {
 }
 
 // The `CallToolResult` of one forwarded call.
-priv fn run_call(client: CanvasClient, call: Call, cancelled: () -> bool) -> std.json.Value needs { Transport } {
+priv fn run_call(client: CanvasClient, call: Call, stop: web.Stop) -> std.json.Value needs { Transport } {
     try {
-        format_tool_result(perform(client, call.op, call.project, call.agent, call.arguments, cancelled)?)
+        format_tool_result(perform(client, call.op, call.project, call.agent, call.arguments, stop)?)
     } catch {
         e => tool_error(e.message())
     }
@@ -345,7 +345,11 @@ pub fn McpServer.handle(mut s: McpServer, request: std.json.Value) -> Option<std
         match s.begin(item) {
             .Reply(reply) => replies.push(reply.clone())
             .Silent => {}
-            .Forward { id, call } => replies.push(success_response(id, run_call(s.client, call, { => false })))
+            .Forward { id, call } => {
+                let never = web.Stop.new()
+                replies.push(success_response(id, run_call(s.client, call, never)))
+                never.release()
+            }
         }
     }
     collect(batch, replies)
@@ -475,21 +479,55 @@ priv fn tick(mut flights: Vec<Flight>, period: u64) -> u64 needs { std.sys.Stdio
     soonest
 }
 
-priv fn is_cancelled(cancelled: std.sync.Shared<std.sync.Mutex<Vec<u64>>>, seq: u64) -> bool {
-    std.sync.Shared.with_mutex(cancelled, { seqs => seqs.contains(seq) })
+/// The calls under way, so that they can be given up.
+priv struct Calls {
+    running: Vec<Running>
+    /// Given up, maybe before they began.
+    gone: Vec<u64>
 }
 
-priv fn cancel(cancelled: std.sync.Shared<std.sync.Mutex<Vec<u64>>>, seq: u64) {
-    std.sync.Shared.with_mutex(cancelled, { mut seqs => seqs.push(seq) })
+priv struct Running {
+    seq: u64
+    stop: web.Stop
 }
 
-priv fn work(jobs: std.sync.Channel<Job>, events: std.sync.Channel<Event>, cancelled: std.sync.Shared<std.sync.Mutex<Vec<u64>>>)
+priv fn cancel(calls: std.sync.Shared<std.sync.Mutex<Calls>>, seq: u64) {
+    std.sync.Shared.with_mutex(calls, { mut c => give_up(mut c, seq) })
+}
+
+priv fn give_up(mut c: Calls, seq: u64) {
+    c.gone.push(seq)
+    for i in 0..c.running.len() {
+        if c.running[i].seq == seq { c.running[i].stop.stop() }
+    }
+}
+
+priv fn begin(mut c: Calls, seq: u64, move stop: web.Stop) {
+    if c.gone.contains(seq) { stop.stop() }
+    c.running.push_linear(Running { seq, stop })
+}
+
+priv fn end(mut c: Calls, seq: u64) -> Option<Running> {
+    let .Some(at) = c.running.find_index({ r => r.seq == seq }) else { return .None }
+    c.running.try_remove(at)
+}
+
+priv fn drop_running(move r: Running) {
+    let Running { seq: _, stop } = move r
+    stop.release()
+}
+
+priv fn work(jobs: std.sync.Channel<Job>, events: std.sync.Channel<Event>, calls: std.sync.Shared<std.sync.Mutex<Calls>>)
     needs { Transport }
 {
     loop (_n: u64 = 0) {
         let job = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => break }
         let seq = job.seq
-        let result = run_call(job.client, job.call, { => is_cancelled(cancelled, seq) })
+        let stop = web.Stop.new()
+        std.sync.Shared.with_mutex(calls, { mut c => begin(mut c, seq, stop.share()) })
+        let result = run_call(job.client, job.call, stop)
+        if move std.sync.Shared.with_mutex(calls, { mut c => end(mut c, seq) }) is .Some(running) { drop_running(move running) }
+        stop.release()
         let _ = events.send(.Done { seq, result: move result })
         continue(0)
     }
@@ -504,7 +542,7 @@ pub fn serve(mut server: McpServer, events: std.sync.Channel<Event>)
     fails { McpError }
 {
     let jobs: std.sync.Channel<Job> = std.sync.Channel.new(0)
-    let cancelled = std.sync.Shared.new_mutex<Vec<u64>>([])
+    let calls = std.sync.Shared.new_mutex(Calls { running: Vec.new_linear<Running>(), gone: [] })
     let failure: Option<str> = .None
     scope {
         let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
@@ -524,7 +562,7 @@ pub fn serve(mut server: McpServer, events: std.sync.Channel<Event>)
                 let wait = if wake > now { wake - now } else { 0 }
                 match events.recv_timeout(wait) {
                     .Ok(event) => match move event {
-                        .Line(line) => accept_line(mut server, line, mut flights, mut next_seq, mut waiting, cancelled)?
+                        .Line(line) => accept_line(mut server, line, mut flights, mut next_seq, mut waiting, calls)?
                         .Eof => closing = .Some(std.sys.Clock.now() + SHUTDOWN_GRACE_NS)
                         .Broken(why) => {
                             failure = .Some(why.clone())
@@ -541,7 +579,7 @@ pub fn serve(mut server: McpServer, events: std.sync.Channel<Event>)
                 e => {
                     // Nobody reads stdout any more: drop the work and leave with the reason.
                     failure = .Some(e.message())
-                    for flight in flights { cancel(cancelled, flight.seq) }
+                    for flight in flights { cancel(calls, flight.seq) }
                     flights.clear()
                     closing = .Some(std.sys.Clock.now())
                 }
@@ -550,19 +588,22 @@ pub fn serve(mut server: McpServer, events: std.sync.Channel<Event>)
                 if idle > 0 {
                     idle -= 1
                 } else {
-                    let worker: std.tasks.Task<(), std.tasks.NoError> = fork { work(jobs, events, cancelled) }
+                    let worker: std.tasks.Task<(), std.tasks.NoError> = fork { work(jobs, events, calls) }
                     workers.push_linear(move worker)
                 }
                 let _ = jobs.send(move job)
             }
             continue(0)
         }
-        for flight in flights { cancel(cancelled, flight.seq) }
+        for flight in flights { cancel(calls, flight.seq) }
         jobs.close()
         for worker in move workers { std.tasks.Task.join_ok<()>(move worker) }
     }
     jobs.close_drain({ move _ => () })
-    std.sync.Shared.release_mutex(move cancelled)
+    std.sync.Shared.release_mutex_with(move calls) { move c =>
+        let Calls { running, gone: _ } = move c
+        Vec.drain_with(move running, { move r => drop_running(move r) })
+    }
     if failure is .Some(why) { fail McpError.Io(why.clone()) }
 }
 
@@ -572,7 +613,7 @@ priv fn accept_line(
     mut flights: Vec<Flight>,
     mut next_seq: u64,
     mut waiting: Vec<Job>,
-    cancelled: std.sync.Shared<std.sync.Mutex<Vec<u64>>>,
+    calls: std.sync.Shared<std.sync.Mutex<Calls>>,
 )
     needs { std.sys.Stdio, std.sys.Clock }
     fails { McpError }
@@ -598,7 +639,7 @@ priv fn accept_line(
             while i > 0 {
                 i -= 1
                 if flights[i].key == key {
-                    cancel(cancelled, flights[i].seq)
+                    cancel(calls, flights[i].seq)
                     drop_flight(mut flights, i)
                     break
                 }

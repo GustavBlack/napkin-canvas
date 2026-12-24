@@ -1,0 +1,197 @@
+/// How the watcher waits. `watch.Watch.next_batch` keeps its place to run while it waits, which keeps the runtime busy too, and
+/// nothing can end that wait. So a [[watcher.Bell]] listens to the same folders beside it. It rings when something changed, or
+/// when the watcher is called; what changed is then asked of `watch`, without waiting.
+namespace watcher
+
+/// The longest wait of a bell that may miss changes.
+priv const DEAF_WAIT_MS: u64 = 100
+
+/// `IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_MOVED_FROM | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF`,
+/// `IN_ONLYDIR | IN_EXCL_UNLINK`: what `watch` listens to.
+priv const ANY_CHANGE: u32 = 0x05000FCE
+
+/// `kFSEventStreamCreateFlagNoDefer | WatchRoot | FileEvents`, as `watch` has them.
+priv const STREAM_FLAGS: u32 = 0x16
+priv const SINCE_NOW: u64 = 0xFFFF_FFFF_FFFF_FFFF
+priv const CF_UTF8: u32 = 0x0800_0100
+
+priv const FILES: std.sys.Token = std.sys.Token { raw: 1 }
+priv const CALL: std.sys.Token = std.sys.Token { raw: 2 }
+
+@target(os: "macos")
+priv extern service FsEvents {
+    fn pipe(mut ends: std.sys.PipePair) -> i32 = "pipe"
+    fn queue(label: std.ffi.CStr, attr: u64) -> u64 = "dispatch_queue_create"
+    fn run_on(queue: u64, ctx: u64, f: std.ffi.CFn<fn(u64) -> ()>) = "dispatch_sync_f"
+    fn drop_queue(queue: u64) = "dispatch_release"
+    fn string(alloc: u64, bytes: [u8], encoding: u32, external: u8) -> u64 = "CFStringCreateWithBytes"
+    fn array(alloc: u64, @ptr values: [u64], count: i64, callbacks: std.ffi.Ptr<u8>) -> u64 = "CFArrayCreate"
+    fn let_go(object: u64) = "CFRelease"
+    @c_symbol("kCFTypeArrayCallBacks") fn objects() -> std.ffi.Ptr<u8>
+    fn create(
+        alloc: u64, f: std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64) -> ()>, @ptr context: [u64], paths: u64, since: u64, latency: f64, flags: u32,
+    ) -> u64 = "FSEventStreamCreate"
+    fn deliver_on(stream: u64, queue: u64) = "FSEventStreamSetDispatchQueue"
+    fn start(stream: u64) -> u8 = "FSEventStreamStart"
+    fn flush(stream: u64) = "FSEventStreamFlushSync"
+    fn stop(stream: u64) = "FSEventStreamStop"
+    fn invalidate(stream: u64) = "FSEventStreamInvalidate"
+    fn free(stream: u64) = "FSEventStreamRelease"
+    @c_symbol("napkin_files_changed") fn changed() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64) -> ()>
+    @c_symbol("napkin_queue_met") fn met() -> std.ffi.CFn<fn(u64) -> ()>
+}
+
+/// FSEvents calls this on its queue, a thread the runtime does not know: one byte into the pipe, no more. A full pipe rings already.
+@target(os: "macos")
+@c_fn("napkin_files_changed")
+@overflow(wrap)
+priv fn files_changed(_stream: u64, pipe_end: u64, _count: u64, _paths: u64, _flags: u64, _ids: u64) {
+    let one: [u8; 1] = [1]
+    let _ = provide { std.os.Libc } { try std.os.Libc.write(pipe_end.to_i32(), one) }
+}
+
+/// Runs on the queue after every call that was under way.
+@target(os: "macos")
+@c_fn("napkin_queue_met")
+priv fn queue_met(_ctx: u64) {}
+
+struct Bell {
+    priv poller: std.sys.Poller,
+    /// Readable when files changed: an `inotify`, or the pipe that FSEvents writes to. -1 for none.
+    priv ear: i32 = -1,
+    priv pipe_end: i32 = -1,
+    priv queue: u64 = 0,
+    priv stream: u64 = 0,
+    /// Watch descriptors of the directories followed so far. The kernel uses none twice.
+    priv known: Set<i32>,
+    /// Changes and calls end the wait.
+    priv works: bool = false,
+    /// Some directory could not be followed.
+    priv misses: bool = false,
+}
+
+/// Listens to `root`. On Linux only to what [[watcher.Bell.follow]] is given.
+fn Bell.open(root: str) -> Bell needs { std.os.Libc, std.sys.Fs, std.sys.Poll } fails { std.sys.IoError } {
+    let b = Bell { poller: std.sys.Poll.open()?, known: Set.new() }
+    if std.os.target() is .Linux {
+        if (try std.sys.pal_watch_linux_open()) is .Ok(h) {
+            std.sys.pal_watch_linux_close(-1, h.ep)
+            b.ear = h.ifd
+        }
+    } else {
+        b.listen_mac(root)
+    }
+    if b.ear >= 0 {
+        b.works = (try std.sys.Poll.register(mut b.poller, b.ear, FILES, std.sys.Interest.of(.Readable))) is .Ok(_)
+    }
+    b
+}
+
+priv fn Bell.listen_mac(mut b: Bell, root: str) needs { std.os.Libc } {
+    if !(std.os.target() is .MacOs) { return }
+    provide { FsEvents } {
+        let ends = std.sys.PipePair { read: -1, write: -1 }
+        if FsEvents.pipe(mut ends) != 0 { return }
+        b.pipe_end = ends.write
+        for end in [ends.read, ends.write] {
+            let _ = try std.os.Libc.fcntl(end, std.os.F_SETFL, std.os.O_NONBLOCK)
+            let _ = try std.os.Libc.fcntl(end, std.os.F_SETFD, std.os.FD_CLOEXEC)
+        }
+        let name = FsEvents.string(0, std.bytes.of_str(root), CF_UTF8, 0)
+        if name != 0 {
+            let names = FsEvents.array(0, [name], 1, FsEvents.objects())
+            if names != 0 {
+                // version, info, and no functions to keep and release info.
+                b.stream = FsEvents.create(0, FsEvents.changed(), [0, ends.write.to_u64(), 0, 0, 0], names, SINCE_NOW, 0.01, STREAM_FLAGS)
+                FsEvents.let_go(names)
+            }
+            FsEvents.let_go(name)
+        }
+        if b.stream != 0 {
+            b.queue = FsEvents.queue(c"napkin.files", 0)
+            FsEvents.deliver_on(b.stream, b.queue)
+            if FsEvents.start(b.stream) != 0 {
+                FsEvents.flush(b.stream)
+                b.ear = ends.read
+                return
+            }
+        }
+        close_raw(ends.read)
+    }
+}
+
+fn Bell.close(move b: Bell) needs { std.os.Libc, std.sys.Poll } {
+    let Bell { poller, ear, pipe_end, queue, stream, known: _, works: _, misses: _ } = move b
+    let p = poller
+    let _ = try std.sys.Poll.close(mut p)
+    if std.os.target() is .MacOs {
+        provide { FsEvents } {
+            if stream != 0 {
+                if ear >= 0 { FsEvents.stop(stream) }
+                FsEvents.invalidate(stream)
+                FsEvents.free(stream)
+                // No call still writes to the pipe after this.
+                FsEvents.run_on(queue, 0, FsEvents.met())
+                FsEvents.drop_queue(queue)
+            }
+        }
+    }
+    close_raw(pipe_end)
+    close_raw(ear)
+}
+
+priv fn close_raw(fd: i32) needs { std.os.Libc } { if fd >= 0 { std.os.close_quiet(std.os.from_raw(fd)) } }
+
+/// What ends a wait from any thread. Without one the bell is deaf.
+fn Bell.waker(mut b: Bell) -> Option<std.sys.Waker> {
+    match move (try b.poller.waker(CALL)) {
+        .Ok(waker) => .Some(move waker),
+        .Err(_) => {
+            b.works = false
+            .None
+        },
+    }
+}
+
+/// Whether changes or calls may go by unheard, so that one has to look every now and then.
+fn Bell.is_deaf(b: Bell) -> bool { !b.works || b.misses }
+
+/// Listens to these directories too, those that are there. True when one is new, so that what happened in it before may have gone by.
+fn Bell.follow(mut b: Bell, dirs: Set<str>) -> bool needs { std.sys.Fs } {
+    if !(std.os.target() is .Linux) || b.ear < 0 { return false }
+    let fresh = false
+    b.misses = false
+    for dir in dirs.items_view() {
+        let wd = std.sys.pal_watch_linux_add_watch(b.ear, std.bytes.of_str(dir), ANY_CHANGE)
+        if wd < 0 {
+            if (try stat_following(dir)) is .Ok(meta) && meta.kind is .Dir { b.misses = true }
+        } else if b.known.insert(wd) {
+            fresh = true
+        }
+    }
+    fresh
+}
+
+/// Waits up to `ms`, true when files changed. A call ends it early, and a deaf bell does not wait long.
+fn Bell.wait(mut b: Bell, ms: u64) -> bool needs { std.os.Libc, std.sys.Poll } {
+    let most: u64 = if b.is_deaf() { std.num.min(ms, DEAF_WAIT_MS) } else { ms }
+    let events: Vec<std.sys.PollEvent> = []
+    if (try std.sys.Poll.wait(mut b.poller, mut events, .Some(most * 1000000))) is .Err(_) {
+        b.works = false
+        std.time.sleep(std.time.Duration { ns: (most * 1000000).to_i64() })
+        return false
+    }
+    for event in events {
+        if event.token == FILES {
+            b.quiet()
+            return true
+        }
+    }
+    false
+}
+
+/// Takes what the ear holds: that it rang is all it has to say.
+priv fn Bell.quiet(b: Bell) needs { std.os.Libc } {
+    let taken: [u8; 4096] = [0; 4096]
+    while (try std.os.Libc.read(b.ear, mut taken)) is .Ok(n) && n > 0 {}
+}

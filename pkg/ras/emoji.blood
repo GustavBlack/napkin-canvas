@@ -1,0 +1,226 @@
+/// Glyphs that are pictures, as in Apple Color Emoji. CoreText puts them on whole pixels and scales them as
+/// CoreGraphics scales images; how was found by letting it draw single lines.
+namespace ras
+
+/// What a face draws its glyphs from.
+@derive(Copy)
+priv enum Pictures {
+    Outlines
+    Pictures
+    /// Apple's own emoji, which grow below 24 pixels and hang an eighth below the line. The system does so to
+    /// the font it has installed, not to a copy of it.
+    Emoji
+}
+priv fn pictures_of(f: ot.Face) -> Pictures {
+    if !f.tables().contains(ot.tag("sbix")) { return .Outlines }
+    if f.family().contains("Apple Color Emoji") { .Emoji } else { .Pictures }
+}
+priv fn short_no(d: [u8], i: u64) -> u64 { d[i].to_u64() << 8 | d[i + 1].to_u64() }
+
+/// How large Apple's emoji really are at `size`, and how far below the line they hang.
+priv fn emoji_size(k: Pictures, size: f64) -> (f64, f64) {
+    if !(k is .Emoji) { return (size, 0.0) }
+    let to = if size >= 24.0 { size } else if size <= 16.0 { size * 1.25 } else { 12.0 + size / 2.0 }
+    (to, 0.375 * (to - size) + to / 8.0)
+}
+/// The smallest picture that is large enough, else the largest there is.
+priv fn best_picture(f: ot.Face, g: u32, want: u32) -> Option<ot.Picture> {
+    let sizes = f.picture_sizes()
+    sizes.sort()
+    for s in sizes { if s >= want { if f.picture(g, s) is .Some(p) { return .Some(move p) } } }
+    for i in 0..sizes.len() {
+        let s = sizes[sizes.len() - 1 - i]
+        if s < want { if f.picture(g, s) is .Some(p) { return .Some(move p) } }
+    }
+    .None
+}
+/// A glyph's picture on its way to the canvas, premultiplied, and where it goes from the glyph's origin.
+priv struct Shown { box: gfx.IRect, px: Vec<u32> }
+priv fn no_picture() -> Shown { Shown { box: gfx.NO_IRECT, px: [] } }
+/// Pictures with more pixels than this are not drawn.
+const PICTURE_PIXELS: i64 = 4194304
+
+/// Glyph `g` at `size`, then through `t`; `x` and `y` are the quarters of a pixel it is moved by.
+priv fn picture_of(f: ot.Face, at: ot.Instance, k: Pictures, g: u32, size: f64, t: gfx.Matrix, x: f64, y: f64, mut o: ot.Outline) -> Shown {
+    if !(size > 0.0 && size <= 65536.0) { return no_picture() }
+    let (to, hang) = emoji_size(k, size)
+    let wide = !t.is_scale_translate() || !(t.sx > 0.0 && t.sy > 0.0)
+    let sy = if wide { 1.0 } else { t.sy.to_f64() }
+    let .Some(p) = best_picture(f, g, std.f64.ceil(to * dmax(sy, 1.0)).to_u32()) else { return no_picture() }
+    let flip = p.kind == ot.tag("flip")
+    if flip {
+        // Another glyph's, the other way round
+        if p.data.len() < 2 { return no_picture() }
+        let from = short_no(p.data, 0).to_u32()
+        let .Some(q) = f.picture(from, p.ppem) else { return no_picture() }
+        p = move q
+    }
+    if p.kind != ot.tag("png ") || p.ppem == 0 { return no_picture() }
+    let a = image.png_decode(p.data, image.Caps { max_pixels: PICTURE_PIXELS.to_u64() }, .Libpng) ?? image.Image { w: 0, h: 0, pixels: [] }
+    if a.w == 0 || a.h == 0 { return no_picture() }
+    let px: Vec<u32> = Vec.with_capacity(a.w.to_u64() * a.h.to_u64())
+    for j in 0..a.h.to_u64() {
+        for i in 0..a.w.to_u64() {
+            let q = 4 * (j * a.w.to_u64() + (if flip { a.w.to_u64() - 1 - i } else { i }))
+            let v = a.pixels[q + 3].to_u32()
+            let c = v << 24
+            for e in 0..3u32 { c |= (a.pixels[q + e.to_u64()].to_u32() * v + 127) / 255 << (8 * e) }
+            px.push(c)
+        }
+    }
+    // Where it stands: its lower left corner is that of the glyph's outline
+    let units = if f.units_per_em == 0 { 1000.0f64 } else { f.units_per_em.to_f64() }
+    let (left, low) = (0.0f64, 0.0f64)
+    if f.outline(at, g, mut o) && o.points.len() >= 2 {
+        left = o.points[0].to_f64()
+        low = o.points[1].to_f64()
+        for i in 0..(o.points.len() / 2) {
+            left = dmin(left, o.points[2 * i].to_f64())
+            low = dmin(low, o.points[2 * i + 1].to_f64())
+        }
+    }
+    let ppem = p.ppem.to_f64()
+    left = left * to / units + p.x.to_f64() * to / ppem
+    low = low * to / units + p.y.to_f64() * to / ppem - hang
+    let w = a.w.to_f64() * to / ppem
+    let h = a.h.to_f64() * to / ppem
+    if wide { return turned(move px, a.w.to_i32(), a.h.to_i32(), left, low, w, h, t, x, y) }
+    let sx = t.sx.to_f64()
+    let tw = to_whole(w * sx)
+    let th = to_whole(h * sy)
+    if tw <= 0 || th <= 0 || tw.to_i64() * th.to_i64() > PICTURE_PIXELS { return no_picture() }
+    let l = to_whole(x + left * sx)
+    let b = -to_whole(low * sy - y)
+    Shown { box: gfx.IRect { l, t: b - th, r: l + tw, b }, px: scaled(move px, a.w.to_i32(), a.h.to_i32(), tw, th) }
+}
+priv fn to_whole(v: f64) -> i32 { std.f64.floor(v + 0.5).to_i32() }
+
+/// A picture that is not upright: made as large as it will be, then read between its pixels.
+priv fn turned(move px: Vec<u32>, w: i32, h: i32, left: f64, low: f64, tw: f64, th: f64, t: gfx.Matrix, x: f64, y: f64) -> Shown {
+    let kx = dmin(std.f64.sqrt((t.sx * t.sx + t.ky * t.ky).to_f64()) * tw / w.to_f64(), 1.0)
+    let ky = dmin(std.f64.sqrt((t.kx * t.kx + t.sy * t.sy).to_f64()) * th / h.to_f64(), 1.0)
+    let sw = imax(to_whole(w.to_f64() * kx), 1)
+    let sh = imax(to_whole(h.to_f64() * ky), 1)
+    let p = scaled(move px, w, h, sw, sh)
+    // From the pixels of `p` to the canvas's
+    let m = (gfx.Matrix { tx: x.to_f32(), ty: y.to_f32(), ..t }).concat(gfx.scale_translate((tw / sw.to_f64()).to_f32(), (th / sh.to_f64()).to_f32(), left.to_f32(), (-low - th).to_f32()))
+    let r = m.map_rect(gfx.Rect { l: 0.0, t: 0.0, r: sw.to_f32(), b: sh.to_f32() })
+    let .Some(back) = m.invert() else { return no_picture() }
+    if !r.is_finite() || fabs(r.l) > 32000.0 || fabs(r.t) > 32000.0 || fabs(r.r) > 32000.0 || fabs(r.b) > 32000.0 { return no_picture() }
+    let box = r.round_out().outset(1, 1)
+    if box.width().to_i64() * box.height().to_i64() > PICTURE_PIXELS { return no_picture() }
+    let o: Vec<u32> = Vec.with_capacity(box.width().to_u64() * box.height().to_u64())
+    for j in box.t..box.b {
+        for i in box.l..box.r {
+            let q = back.map(pt(i.to_f32() + 0.5, j.to_f32() + 0.5))
+            let u = q.x - 0.5
+            let v = q.y - 0.5
+            let (x0, y0) = (std.f32.floor(u), std.f32.floor(v))
+            if !(x0 >= -1.0 && y0 >= -1.0 && x0 < sw.to_f32() && y0 < sh.to_f32()) { o.push(0); continue }
+            let (fx, fy) = (((u - x0) * 256.0).to_u32(), ((v - y0) * 256.0).to_u32())
+            let c: u32 = 0
+            for e in 0..4u32 {
+                let s: u32 = 0
+                for z in 0..4u32 {
+                    let (dx, dy) = ((z & 1).to_i32(), (z >> 1).to_i32())
+                    let (px, py) = (x0.to_i32() + dx, y0.to_i32() + dy)
+                    if px < 0 || py < 0 || px >= sw || py >= sh { continue }
+                    s += (p[(py * sw + px).to_u64()] >> (8 * e) & 255) * (if dx == 1 { fx } else { 256 - fx }) * (if dy == 1 { fy } else { 256 - fy })
+                }
+                c |= (s + 32768 >> 16) << (8 * e)
+            }
+            o.push(c)
+        }
+    }
+    Shown { box, px: move o }
+}
+
+// CoreGraphics makes images larger and smaller
+
+/// Which pixels of a line make each pixel of the new one, `n` for each, from `from` on, and how much of each.
+priv struct Taps { n: u64, from: Vec<i32>, share: Vec<f32> }
+priv fn lanczos(x: f64) -> f64 {
+    if x == 0.0 { return 1.0 }
+    if dabs(x) >= 2.0 { return 0.0 }
+    let a = x * 3.141592653589793
+    2.0 * std.f64.sin(a) * std.f64.sin(a / 2.0) / (a * a)
+}
+/// Larger, a pixel is a mix of two, and what part of each goes by eighths.
+priv const PARTS: [f32; 9] = [0.0, 0.0625, 0.125, 0.25, 0.5, 0.75, 0.875, 0.9375, 1.0]
+priv fn taps(w: i32, to: i32) -> Taps {
+    let step = w.to_f64() / to.to_f64()
+    if to > w {
+        let o = Taps { n: 2, from: [], share: [] }
+        for i in 0..to {
+            let c = (i.to_f64() + 0.5) * step - 0.5
+            let b = std.f64.floor(c)
+            let k = PARTS[std.f64.ceil((c - b) * 8.0 - 0.5).to_u64()]
+            o.from.push(b.to_i32())
+            o.share.push(1.0 - k)
+            o.share.push(k)
+        }
+        return move o
+    }
+    // Smaller, the first pixel lies on the first and the last on the last. The nearest one counts as if it
+    // were hit exactly.
+    let reach = std.f64.ceil(2.0 * step).to_i32()
+    let o = Taps { n: (2 * reach + 2).to_u64(), from: [], share: [] }
+    let move_by = if to > 1 { (w - 1).to_f64() / (to - 1).to_f64() } else { 0.0 }
+    let c: f64 = 0.0
+    for _ in 0..to {
+        let mid = std.f64.ceil(c - 0.5)
+        let from = std.f64.floor(c).to_i32() - reach
+        let sum: f64 = 0.0
+        let own: Vec<f64> = []
+        for i in 0..o.n {
+            let at = from.to_f64() + i.to_f64()
+            let v = if at == mid { 1.0 } else { lanczos((at - c) / step) }
+            sum += v
+            own.push(v)
+        }
+        o.from.push(from)
+        for v in own { o.share.push((v / sum).to_f32()) }
+        c += move_by
+    }
+    move o
+}
+/// One line of `n` pixels, `apart` from each other from `at` on, onto one of `to`.
+@overflow(wrap)
+priv fn rescale(px: [u32], at: u64, apart: u64, n: i32, k: Taps, mut o: [u32], oat: u64, oapart: u64) {
+    for i in 0..k.from.len() {
+        let (r, g, b, a) = (0.5f32, 0.5f32, 0.5f32, 0.5f32)
+        for j in 0..k.n {
+            let s = k.share[i * k.n + j]
+            if s == 0.0 { continue }
+            let from = k.from[i] + j.to_i32()
+            let v = px[at + apart * (if from < 0 { 0 } else if from >= n { n - 1 } else { from }).to_u64()]
+            r += s * (v & 255).to_f32()
+            g += s * (v >> 8 & 255).to_f32()
+            b += s * (v >> 16 & 255).to_f32()
+            a += s * (v >> 24).to_f32()
+        }
+        o[oat + oapart * i] = fpin(r, 0.0, 255.0).to_u32() | fpin(g, 0.0, 255.0).to_u32() << 8 | fpin(b, 0.0, 255.0).to_u32() << 16 | fpin(a, 0.0, 255.0).to_u32() << 24
+    }
+}
+/// Sharpening may leave a colour above its alpha, which is raised then.
+priv fn scaled(move px: Vec<u32>, w: i32, h: i32, tw: i32, th: i32) -> Vec<u32> {
+    if tw != w {
+        let k = taps(w, tw)
+        let o: Vec<u32> = Vec.filled(tw.to_u64() * h.to_u64(), 0)
+        for y in 0..h.to_u64() { rescale(px, y * w.to_u64(), 1, w, k, mut o, y * tw.to_u64(), 1) }
+        px = move o
+    }
+    if th != h {
+        let k = taps(h, th)
+        let o: Vec<u32> = Vec.filled(tw.to_u64() * th.to_u64(), 0)
+        for x in 0..tw.to_u64() { rescale(px, x, tw.to_u64(), h, k, mut o, x, tw.to_u64()) }
+        px = move o
+    }
+    if tw != w || th != h {
+        for v in mut px {
+            let m = std.num.max(std.num.max(v & 255, v >> 8 & 255), v >> 16 & 255)
+            if m > v >> 24 { v = v & 0xffffff | m << 24 }
+        }
+    }
+    move px
+}

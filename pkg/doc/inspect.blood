@@ -1,7 +1,7 @@
 /// What is where on an artboard, mapped back to exact source bytes.
 ///
-/// Coordinates are artboard CSS pixels from the top left of the document. CSS transforms are not
-/// applied to these boxes.
+/// Coordinates are artboard CSS pixels from the top left of the document. A box that `transform` moves,
+/// its own or an ancestor's, is what `getBoundingClientRect` gives: the bounds of where it is drawn.
 namespace doc
 
 /// Computed properties reported in `ElementHit.styles`.
@@ -30,6 +30,8 @@ priv struct LayoutBox {
     pieces: Vec<model.Rect>
     /// What is left visible by the ancestors that clip.
     clip: Option<model.Rect>
+    /// Some ancestor has an `overflow` other than `visible`.
+    cropped: bool
     /// The element and every ancestor generate boxes.
     rendered: bool
     /// Rendered, visible and not empty.
@@ -184,6 +186,11 @@ priv struct Frame {
     depth: u64
     parent_rendered: bool
     clip: Option<model.Rect>
+    /// The same for an absolutely positioned element: only what clips it from its containing block up.
+    abs_clip: Option<model.Rect>
+    fixed_clip: Option<model.Rect>
+    /// Some ancestor has an `overflow` other than `visible`, the one that goes to the viewport too.
+    cropped: bool
     /// False inside metadata and SVG: counted for `tag_occurrence` only.
     emit: bool
 }
@@ -193,7 +200,10 @@ priv fn collect_boxes(d: ArtboardDoc) -> Vec<LayoutBox> {
     let root = d.tree.root()
     if root == dom.NONE { return boxes }
     let occurrences: Map<str, u64> = Map.new()
-    let stack: Vec<Frame> = [Frame { node: root, depth: 0, parent_rendered: true, clip: .None, emit: true }]
+    let stack: Vec<Frame> = [Frame { node: root, depth: 0, parent_rendered: true, clip: .None, abs_clip: .None, fixed_clip: .None, cropped: d.styles.page_crops, emit: true }]
+    // Rarely is anything moved, and asking costs a walk up for every box.
+    let moved = false
+    for s in d.styles.all { if !s.transforms.is_empty() { moved = true } }
     while stack.try_pop() is .Some(f) {
         let i = f.node.to_u64()
         if !(d.tree.nodes[i].kind is .Element) { continue }
@@ -202,7 +212,8 @@ priv fn collect_boxes(d: ArtboardDoc) -> Vec<LayoutBox> {
         occurrences.insert(tag.clone(), tag_occurrence + 1)
 
         let emit = f.emit && !is_metadata(tag)
-        let child = Frame { node: 0, depth: f.depth + 1, parent_rendered: false, clip: f.clip, emit }
+        let child = Frame { node: 0, depth: f.depth + 1, parent_rendered: false, clip: f.clip, abs_clip: f.abs_clip, fixed_clip: f.fixed_clip, cropped: f.cropped, emit }
+        let clip = f.clip
         if emit {
             let entry = d.styles.entry(f.node)
             let has_style = entry.style != css.NONE
@@ -215,15 +226,28 @@ priv fn collect_boxes(d: ArtboardDoc) -> Vec<LayoutBox> {
                 if id != layout.NONE {
                     rect = model_rect(d.layout.boxes[id.to_u64()].border)
                     pieces = pieces_of(d, id)
+                    if moved {
+                        let to = bounds_of(paint.quad(d.styles, d.layout, id))
+                        for i in 0..pieces.len() { pieces[i] = carried(pieces[i], rect, to) }
+                        rect = to
+                    }
                 }
                 let st = d.styles.all.get_view(entry.style.to_u64()) ?? return boxes
                 visible = st.text.visibility is .Visible
+                if st.position is .Absolute { clip = f.abs_clip } else if st.position is .Fixed { clip = f.fixed_clip }
+                child.clip = clip
                 if !(st.overflow_x is .Visible) || !(st.overflow_y is .Visible) {
-                    child.clip = match f.clip {
-                        .Some(c) => .Some(intersect(c, rect))
-                        .None => .Some(rect)
+                    child.cropped = true
+                    // That of the root is the viewport's.
+                    if tag != "html" {
+                        child.clip = match clip {
+                            .Some(c) => .Some(intersect(c, rect))
+                            .None => .Some(rect)
+                        }
                     }
                 }
+                if !(st.position is .Static) || !st.transforms.is_empty() { child.abs_clip = child.clip }
+                if !st.transforms.is_empty() { child.fixed_clip = child.clip }
             }
             child.parent_rendered = rendered
             // The <svg> root is one replaced box; its children have no layout of their own.
@@ -235,7 +259,8 @@ priv fn collect_boxes(d: ArtboardDoc) -> Vec<LayoutBox> {
                 tag,
                 rect,
                 pieces,
-                clip: f.clip,
+                clip,
+                cropped: f.cropped,
                 rendered,
                 hittable: visible && rect.w > 0.0 && rect.h > 0.0,
                 tag_occurrence,
@@ -271,6 +296,24 @@ priv fn pieces_of(d: ArtboardDoc, id: u32) -> Vec<model.Rect> {
     }
     if out.len() == 1 { out.clear() }
     out
+}
+
+priv fn bounds_of(q: [f32; 8]) -> model.Rect {
+    let (x0, y0, x1, y1) = (q[0], q[1], q[0], q[1])
+    for i in 1..4 {
+        x0 = std.f32.min(x0, q[i * 2])
+        y0 = std.f32.min(y0, q[i * 2 + 1])
+        x1 = std.f32.max(x1, q[i * 2])
+        y1 = std.f32.max(y1, q[i * 2 + 1])
+    }
+    model.Rect { x: x0.to_f64(), y: y0.to_f64(), w: x1.to_f64() - x0.to_f64(), h: y1.to_f64() - y0.to_f64() }
+}
+
+/// `r` in `to` where it was in `from`.
+priv fn carried(r: model.Rect, from: model.Rect, to: model.Rect) -> model.Rect {
+    let kx = if from.w > 0.0 { to.w / from.w } else { 1.0 }
+    let ky = if from.h > 0.0 { to.h / from.h } else { 1.0 }
+    model.Rect { x: to.x + (r.x - from.x) * kx, y: to.y + (r.y - from.y) * ky, w: r.w * kx, h: r.h * ky }
 }
 
 priv fn model_rect(r: layout.Rect) -> model.Rect {

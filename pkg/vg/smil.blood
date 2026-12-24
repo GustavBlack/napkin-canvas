@@ -1,0 +1,413 @@
+/// SVG's own animations on a page that stands still: https://svgwg.org/specs/animations/
+///
+/// As with those of CSS, one that ends has ended, and one that never does is at its start. What they
+/// show is written into the attributes they animate before the page is styled.
+namespace vg
+
+/// More animations than this in one document are left out.
+priv const MOST_ANIMATIONS: u64 = 5000
+/// Bytes of values that add to each other.
+priv const MOST_ADDED: u64 = 1_000_000
+/// Steps to find out when animations begin that wait for each other.
+priv const MOST_STEPS: u32 = 100_000
+priv const NEVER: f64 = 1.0e30
+
+priv struct Clip {
+    node: u32
+    target: u32
+    name: str
+    begin: f64
+}
+priv struct Timing {
+    t: dom.Tree
+    ids: Map<str, u32>
+    steps: u32 = MOST_STEPS
+}
+
+priv fn is_animation(tag: str) -> bool { tag is "animate" | "set" | "animateTransform" | "animateMotion" | "animateColor" }
+priv fn word(t: dom.Tree, id: u32, name: str) -> str { std.text.trim(t.attr(id, name) ?? "").to_owned() }
+
+/// Shows what the animations in `t` do.
+pub fn settle(mut t: dom.Tree) {
+    let found: Vec<u32> = []
+    for i in 0..t.nodes.len() {
+        if t.nodes[i].ns == .Svg && is_animation(t.nodes[i].tag) && found.len() < MOST_ANIMATIONS { found.push(i.to_u32()) }
+    }
+    if found.is_empty() { return }
+    let ids: Map<str, u32> = Map.new()
+    for i in 0..t.nodes.len() {
+        let id = i.to_u32()
+        if t.nodes[i].kind == .Element && t.attr(id, "id") is .Some(v) && !ids.contains(v) { ids.insert(v.to_owned(), id) }
+    }
+    let clips: Vec<Clip> = []
+    let time = Timing { t: t.clone(), ids }
+    for id in found {
+        let link = word(t, id, "href")
+        if link.is_empty() { link = word(t, id, "xlink:href") }
+        let target = t.nodes[id.to_u64()].parent
+        if !link.is_empty() {
+            if !link.starts_with("#") { continue }
+            target = time.ids.get_cloned(link[1..].to_owned()) ?? dom.NONE
+        }
+        if target == dom.NONE || t.nodes[target.to_u64()].kind != .Element { continue }
+        let tag: str = t.nodes[id.to_u64()].tag.clone()
+        let name = word(t, id, "attributeName")
+        if tag == "animateTransform" && name.is_empty() { name = "transform" }
+        if tag == "animateMotion" { name = "offset-path" } else if !is_name(name) { continue }
+        // `CSS` promises a property.
+        if word(t, id, "attributeType").eq_ignore_ascii_case("CSS") && !css.is_presentation(name) { continue }
+        let begin = begins(mut time, id, 0)
+        if begin >= NEVER { continue }
+        clips.push(Clip { node: id, target, name, begin })
+    }
+    // What began last is on top. Few begin before others that come first, so this is quick.
+    let order: Vec<u64> = []
+    let waits: Vec<(f64, u64)> = []
+    for i in 0..clips.len() { waits.push((clips[i].begin, i)) }
+    waits.sort()
+    for (_, i) in waits { order.push(i) }
+    let room = MOST_ADDED
+    for i in order {
+        let c = clips[i]
+        let node = c.node
+        let tag: str = t.nodes[node.to_u64()].tag.clone()
+        let .Some(p) = progress(mut time, node, c.begin) else { continue }
+        if tag == "animateMotion" {
+            let css = motion_style(time.t, time.ids, node, p)
+            if !css.is_empty() && css.len() <= room {
+                room -= css.len()
+                add_style(mut t, c.target, css)
+            }
+            continue
+        }
+        let is_css = css.is_presentation(c.name) && c.name != "transform"
+        let base: str = (t.attr(c.target, c.name) ?? "").to_owned()
+        let kind = if tag == "animateTransform" { transform_kind(word(t, node, "type")) } else { "" }
+        let .Some(v) = value_at(t, node, c.name, kind, base, p) else { continue }
+        if !kind.is_empty() {
+            v = "$kind($v)"
+            if (word(t, node, "additive") == "sum" || only_by(t, node)) && !base.is_empty() { v = "$base $v" }
+        }
+        if v.len() > room { continue }
+        room -= v.len()
+        t.set_attr(c.target, c.name, v)
+        // It is stronger than the rules of style sheets, which an attribute is not.
+        if is_css && !v.contains(";") && !v.contains("!") && !v.contains("{") && !v.contains("}") {
+            add_style(mut t, c.target, "${c.name}:$v${if number(v).is_some() && c.name is "font-size" | "letter-spacing" | "word-spacing" | "baseline-shift" { "px" } else { "" }}")
+        }
+    }
+}
+
+priv fn is_name(name: str) -> bool {
+    let b: [u8] = name
+    for c in b { if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || is_digit(c) || c is '-' | '_' | ':') { return false } }
+    // An `id` is what others are found by, and a `style` or `on...` is not animated.
+    !name.is_empty() && !(name is "id" | "style") && !name.starts_with("on")
+}
+priv fn add_style(mut t: dom.Tree, id: u32, css: str) {
+    let had: str = (t.attr(id, "style") ?? "").to_owned()
+    t.set_attr(id, "style", if had.is_empty() { css.clone() } else { "$had;$css" })
+}
+
+/// Seconds: `2s`, `.5`, `300ms`, `1:30`, `0:01:30.5`.
+priv fn clock(text: str) -> Option<f64> {
+    let s: str = std.text.trim(text).to_owned()
+    let sign = if s.starts_with("-") { -1.0f64 } else { 1.0f64 }
+    if s.starts_with("-") || s.starts_with("+") { s = std.text.trim(s[1..]).to_owned() }
+    if s.contains(":") {
+        let sum: f64 = 0.0
+        for part in s.split(":") {
+            let .Some(v) = number(part) else { return .None }
+            sum = sum * 60.0 + v.to_f64()
+        }
+        return .Some(sum * sign)
+    }
+    let b: [u8] = s
+    let x = num_at(b, 0)
+    if x.end == 0 || !std.f32.is_finite(x.v) { return .None }
+    let unit: f64 = match s[x.end..] {
+        "" | "s" => 1.0
+        "ms" => 0.001
+        "min" => 60.0
+        "h" => 3600.0
+        _ => return .None
+    }
+    .Some(x.v.to_f64() * unit * sign)
+}
+
+/// When it first begins, `NEVER` if something has to happen first.
+priv fn begins(mut w: Timing, id: u32, depth: u32) -> f64 {
+    let .Some(v) = w.t.attr(id, "begin") else { return 0.0 }
+    let list: str = v.to_owned()
+    let first = NEVER
+    for one in list.split(";") {
+        if w.steps == 0 { break }
+        w.steps -= 1
+        if clock(one) is .Some(at) {
+            first = std.f64.min(first, at)
+            continue
+        }
+        // `other.end + 1s`
+        let s = std.text.trim(one)
+        let dot = s.find(".") ?? 0
+        if dot == 0 || depth > 30 { continue }
+        let .Some(other) = w.ids.get_cloned(s[0..dot].to_owned()) else { continue }
+        if !is_animation(w.t.nodes[other.to_u64()].tag) { continue }
+        let rest = s[dot + 1..].to_owned()
+        let split = rest.find("+") ?? (rest.find("-") ?? rest.len())
+        let what = std.text.trim(rest[0..split]).to_owned()
+        let more: f64 = 0.0
+        if split < rest.len() {
+            let .Some(by) = clock(rest[split..]) else { continue }
+            more = by
+        }
+        if !(what is "begin" | "end") { continue }
+        let at = begins(mut w, other, depth + 1)
+        if what == "end" && at < NEVER { at += lasts(w.t, other) }
+        if at < NEVER { first = std.f64.min(first, at + more) }
+    }
+    first
+}
+
+/// How long it runs with all its repetitions, `NEVER` if it does not end.
+priv fn lasts(t: dom.Tree, id: u32) -> f64 {
+    let one = lap(t, id)
+    let times = word(t, id, "repeatCount")
+    let whole = word(t, id, "repeatDur")
+    let long = one
+    if times == "indefinite" || whole == "indefinite" { long = NEVER }
+    if number(times) is .Some(n) && n > 0.0 && one < NEVER { long = one * n.to_f64() }
+    if clock(whole) is .Some(d) && d > 0.0 { long = if times.is_empty() || times == "indefinite" { d } else { std.f64.min(long, d) } }
+    if clock(word(t, id, "end")) is .Some(e) && clock(word(t, id, "begin")) ?? 0.0 <= e { long = std.f64.min(long, e - (clock(word(t, id, "begin")) ?? 0.0)) }
+    long
+}
+/// One run without repetitions.
+priv fn lap(t: dom.Tree, id: u32) -> f64 {
+    let d = clock(word(t, id, "dur")) ?? NEVER
+    if d > 0.0 { d } else { NEVER }
+}
+
+/// Whether it is started again by its own end, through others: `begin="0s; last.end"`.
+priv fn goes_round(mut w: Timing, id: u32) -> bool {
+    let next: Vec<u32> = [id]
+    let seen: Map<u32, bool> = Map.new()
+    while next.try_pop() is .Some(at) {
+        let v: str = (w.t.attr(at, "begin") ?? "").to_owned()
+        for one in v.split(";") {
+            if w.steps == 0 { return false }
+            w.steps -= 1
+            let s = std.text.trim(one)
+            let dot = s.find(".") ?? 0
+            if dot == 0 || clock(s).is_some() { continue }
+            let .Some(other) = w.ids.get_cloned(s[0..dot].to_owned()) else { continue }
+            if other == id { return true }
+            if seen.contains(other) { continue }
+            seen.insert(other, true)
+            next.push(other)
+        }
+    }
+    false
+}
+
+/// How far it is, from 0 to 1, or nothing if it does not show.
+priv fn progress(mut w: Timing, id: u32, begin: f64) -> Option<f64> {
+    let one = lap(w.t, id)
+    let long = lasts(w.t, id)
+    let endless = long >= NEVER && one < NEVER || long < NEVER && goes_round(mut w, id)
+    if endless {
+        if begin > 0.0 || 0.0 - begin >= long { return .None }
+        let laps = (0.0 - begin) / one
+        return .Some(laps - laps.floor())
+    }
+    // Without a duration it only has a start, which then stays.
+    if long >= NEVER { return .Some(0.0) }
+    if word(w.t, id, "fill") != "freeze" { return .None }
+    if one >= NEVER { return .Some(0.0) }
+    let laps = long / one
+    .Some(if laps - laps.floor() < 0.000001 { 1.0 } else { laps - laps.floor() })
+}
+
+priv fn transform_kind(kind: str) -> str {
+    match kind {
+        "scale" | "rotate" | "skewX" | "skewY" => kind.clone()
+        _ => "translate"
+    }
+}
+priv fn only_by(t: dom.Tree, id: u32) -> bool { t.attr(id, "by").is_some() && t.attr(id, "from").is_none() && t.attr(id, "to").is_none() && t.attr(id, "values").is_none() }
+
+priv fn pieces(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in text.split(";") { out.push(std.text.trim(p).to_owned()) }
+    if out.len() > 1 && out[out.len() - 1].is_empty() { let _ = out.try_pop() }
+    out
+}
+
+/// `values`, or what `from`, `to` and `by` say instead.
+priv fn steps_of(t: dom.Tree, id: u32, base: str) -> Vec<str> {
+    if t.attr(id, "values") is .Some(v) { return pieces(v) }
+    let to = t.attr(id, "to")
+    if t.nodes[id.to_u64()].tag == "set" { return if to is .Some(v) { [std.text.trim(v).to_owned()] } else { [] } }
+    let from = word(t, id, "from")
+    if to is .Some(v) { return [if t.attr(id, "from").is_some() { from } else { base.clone() }, std.text.trim(v).to_owned()] }
+    let .Some(by) = t.attr(id, "by") else { return [] }
+    let start = if t.attr(id, "from").is_some() { from } else { base.clone() }
+    let sum = mixed(start, by, 1.0, 1.0) ?? start.clone()
+    [start, sum]
+}
+
+/// The value at `p` of the way.
+priv fn value_at(t: dom.Tree, id: u32, name: str, kind: str, base: str, p: f64) -> Option<str> {
+    let all = steps_of(t, id, if kind.is_empty() { base } else { if kind == "scale" { "1" } else { "0" } })
+    if all.is_empty() { return .None }
+    if !kind.is_empty() { for i in 0..all.len() { all[i] = filled(all[i], kind) } }
+    let how = word(t, id, "calcMode")
+    if t.nodes[id.to_u64()].tag == "set" { how = "discrete" }
+    let (i, part) = place_at(t, id, all.len(), how, p)
+    let v = all[i].clone()
+    if part > 0.0 && i + 1 < all.len() {
+        if mixed(all[i], all[i + 1], 1.0 - part, part) is .Some(m) {
+            v = m
+        } else if name is "fill" | "stroke" | "color" | "stop-color" | "flood-color" | "lighting-color" {
+            v = "color-mix(in srgb,${all[i]},${all[i + 1]} ${part * 100.0}%)"
+        } else if part >= 0.5 {
+            v = all[i + 1].clone()
+        }
+    }
+    if kind.is_empty() && word(t, id, "additive") == "sum" && t.attr(id, "by").is_none() { v = mixed(base, v, 1.0, 1.0) ?? v }
+    if v.is_empty() { .None } else { .Some(v) }
+}
+
+/// All the numbers a function takes, so that `0` goes on to `360 50 50`.
+priv fn filled(v: str, kind: str) -> str {
+    let n = numbers(v)
+    match (kind, n.len()) {
+        ("translate", 1) => "$v 0"
+        ("scale", 1) => "$v $v"
+        ("rotate", 1) => "$v 0 0"
+        _ => v.clone()
+    }
+}
+
+/// Which of `n` values it is at, and how far on the way to the next.
+priv fn place_at(t: dom.Tree, id: u32, n: u64, how: str, p: f64) -> (u64, f64) {
+    if n < 2 { return (0, 0.0) }
+    let times: Vec<f64> = []
+    if how != "paced" { for x in pieces(word(t, id, "keyTimes")) { if number(x) is .Some(v) { times.push(v.to_f64()) } } }
+    if times.len() != n { times.clear() }
+    if how == "discrete" {
+        if times.is_empty() { return (std.num.min((p * n.to_f64()).floor().to_u64(), n - 1), 0.0) }
+        let i: u64 = 0
+        while i + 1 < n && times[i + 1] <= p { i += 1 }
+        return (i, 0.0)
+    }
+    if p >= 1.0 { return (n - 1, 0.0) }
+    let i: u64 = 0
+    let part: f64 = 0.0
+    if times.is_empty() {
+        let x = p * (n - 1).to_f64()
+        i = std.num.min(x.floor().to_u64(), n - 2)
+        part = x - i.to_f64()
+    } else {
+        while i + 2 < n && times[i + 1] <= p { i += 1 }
+        let span = times[i + 1] - times[i]
+        part = if span > 0.0 { std.f64.clamp((p - times[i]) / span, 0.0, 1.0) } else { 1.0 }
+    }
+    if how == "spline" {
+        let curves = pieces(word(t, id, "keySplines"))
+        if i < curves.len() {
+            let c = numbers(curves[i])
+            if c.len() == 4 { part = eased(c, part) }
+        }
+    }
+    (i, part)
+}
+/// A cubic Bézier curve from 0, 0 to 1, 1 at `x`.
+priv fn eased(c: Vec<f32>, x: f64) -> f64 {
+    let (low, high) = (0.0f64, 1.0f64)
+    for _ in 0..40 {
+        let m = (low + high) / 2.0
+        if bezier(c[0].to_f64(), c[2].to_f64(), m) < x { low = m } else { high = m }
+    }
+    bezier(c[1].to_f64(), c[3].to_f64(), low)
+}
+priv fn bezier(a: f64, b: f64, m: f64) -> f64 {
+    let k = 1.0 - m
+    3.0 * k * k * m * a + 3.0 * k * m * m * b + m * m * m
+}
+
+/// `x` of one and `y` of the other, number by number, if what is between their numbers is the same.
+priv fn mixed(one: str, two: str, x: f64, y: f64) -> Option<str> {
+    let (a, b): ([u8], [u8]) = (one, two)
+    let (i, k): (u64, u64) = (0, 0)
+    let out = ""
+    let any = false
+    loop {
+        i = skip_sep(a, i)
+        k = skip_sep(b, k)
+        if i >= a.len() || k >= b.len() { break }
+        let p = num_at(a, i)
+        let q = num_at(b, k)
+        if (p.end > i) != (q.end > k) { return .None }
+        if p.end > i {
+            let v = p.v.to_f64() * x + q.v.to_f64() * y
+            if !v.is_finite() || v.abs() > 1.0e12 { return .None }
+            if any { out.push(" ") }
+            out.push("$v")
+            i = p.end
+            k = q.end
+            any = true
+            // What follows at once is a unit, or the next command of a path.
+            while i < a.len() && k < b.len() && a[i] == b[k] && (a[i] >= 'a' && a[i] <= 'z' || a[i] >= 'A' && a[i] <= 'Z' || a[i] == '%') {
+                out.push_scalar(a[i].to_u32())
+                i += 1
+                k += 1
+            }
+            continue
+        }
+        // Colours like `#123` have digits that are no numbers.
+        if a[i] != b[k] || a[i] == '#' || a[i] >= 128 { return .None }
+        out.push_scalar(a[i].to_u32())
+        i += 1
+        k += 1
+    }
+    if any && i >= a.len() && k >= b.len() { .Some(out) } else { .None }
+}
+
+/// `animateMotion` as a path of CSS.
+priv fn motion_style(t: dom.Tree, ids: Map<str, u32>, id: u32, p: f64) -> str {
+    let path = word(t, id, "path")
+    let c = t.nodes[id.to_u64()].first_child
+    while c != dom.NONE {
+        if t.nodes[c.to_u64()].tag == "mpath" {
+            let link = word(t, c, "href")
+            if link.is_empty() { link = word(t, c, "xlink:href") }
+            if link.starts_with("#") && ids.get_cloned(link[1..].to_owned()) is .Some(to) { path = word(t, to, "d") }
+        }
+        c = t.nodes[c.to_u64()].next
+    }
+    let far = p
+    if path.is_empty() {
+        for v in steps_of(t, id, "0 0") {
+            let n = numbers(v)
+            if n.len() < 2 { return "" }
+            path.push(if path.is_empty() { "M" } else { "L" })
+            path.push("${n[0]} ${n[1]}")
+        }
+    }
+    // Where along the path it is at each of the times.
+    let points: Vec<str> = pieces(word(t, id, "keyPoints"))
+    if points.len() > 1 {
+        let (i, part) = place_at(t, id, points.len(), word(t, id, "calcMode"), p)
+        far = (number(points[i]) ?? 0.0).to_f64()
+        if part > 0.0 && i + 1 < points.len() { far += ((number(points[i + 1]) ?? 0.0).to_f64() - far) * part }
+    }
+    let b: [u8] = path
+    if path.is_empty() || !std.f64.is_finite(far) { return "" }
+    for c in b { if c is '"' | '\\' || c >= 128 { return "" } }
+    let turn = match word(t, id, "rotate") {
+        "auto" => "auto"
+        "auto-reverse" => "reverse"
+        v => "${number(v) ?? 0.0}deg"
+    }
+    "offset-path:path(\"${path.replace("\n", " ")}\");offset-distance:${far * 100.0}%;offset-rotate:$turn"
+}

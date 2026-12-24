@@ -1234,7 +1234,32 @@ NK void nk_pdf_abort(NkPdf* p) {
     delete p;
 }
 
-#include "nk_tape.inc"
+// The bytes of an image as it came: a JPEG file. -1 when it is not one, or needs converting.
+NK int64_t nk_image_jpeg(SkImage* i) {
+    sk_sp<const SkData> d = i->refEncodedData();
+    if (!d || d->size() < 4 || d->bytes()[0] != 0xff || d->bytes()[1] != 0xd8) return -1;
+    auto codec = SkCodec::MakeFromData(sk_ref_sp(const_cast<SkData*>(d.get())));
+    if (!codec || codec->getOrigin() != kTopLeft_SkEncodedOrigin) return -1;
+    return give(d.get());
+}
+NK int32_t nk_image_opaque(SkImage* i) { return i->isOpaque(); }
+
+// Says what characters the next `nk_draw_glyphs` stands for: `at` is where in `t` each glyph begins.
+NK void nk_note_text(SkCanvas* c, const uint8_t* t, size_t n, const uint32_t* at, size_t count) {
+    std::string s(4 + count * 4 + n, 0);
+    uint32_t bytes = static_cast<uint32_t>(n);
+    memcpy(&s[0], &bytes, 4);
+    memcpy(&s[4], at, count * 4);
+    memcpy(&s[4 + count * 4], t, n);
+    auto d = SkData::MakeWithCopy(s.data(), s.size());
+    c->drawAnnotation(SkRect::MakeEmpty(), "nk.text", d.get());
+}
+NK int64_t nk_face_name(Face* f) {
+    SkString s;
+    f->tf()->getPostScriptName(&s);
+    return give(s.c_str(), s.size());
+}
+NK size_t nk_face_table_size(Face* f, uint32_t tag) { return f->tf()->getTableSize(tag); }
 
 // ---- GPU (Metal)
 

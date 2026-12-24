@@ -1,0 +1,308 @@
+namespace css
+
+// `@function`: functions that a page defines itself. A call gets an environment of its own, between the
+// element's and nothing, with the parameters and the custom properties of the body in it.
+
+priv struct Param {
+    name: u32
+    syntax: str
+    has_other: bool
+    from: u32
+    to: u32
+}
+/// A declaration in the body; the one of `result` has the name `NONE`.
+@derive(Copy)
+priv struct Local { name: u32, from: u32, to: u32, query: u32 = NONE }
+/// A function that is being worked out, and whether it needs its own result for that.
+@derive(Copy)
+priv struct Call { function: u64, cyclic: bool = false }
+priv struct FunctionRule {
+    name: u32
+    layer: u32
+    params: Vec<Param>
+    returns: str
+    body: Vec<Local>
+}
+
+priv const ANYTHING: str = "*"
+
+/// What `type(...)` at the cursor holds.
+priv fn type_syntax(mut d: Db) -> str {
+    let w = enter(mut d)
+    let out = ""
+    while !done(d) { push_syntax(mut d, mut out) }
+    leave(mut d, w)
+    out
+}
+priv fn push_syntax(mut d: Db, mut out: str) {
+    let t = peek(d)
+    if t.kind == .Delim {
+        let _ = out.push_scalar(t.ch.to_u32())
+    } else {
+        out.push(std.text.from_utf8_lossy(tok_text(d, t)))
+    }
+    d.at += 1
+}
+/// A type as parameters have it: `<length>+`, a word or `type(...)`; anything goes when there is none.
+priv fn read_type(mut d: Db) -> str {
+    if fn_here(d) == .Type { return type_syntax(mut d) }
+    let out = ""
+    if is_delim(peek(d), '<') {
+        while !done(d) && !out.ends_with(">") { push_syntax(mut d, mut out) }
+        if is_delim(peek(d), '+') || is_delim(peek(d), '#') { push_syntax(mut d, mut out) }
+    } else if peek(d).kind == .Ident {
+        push_syntax(mut d, mut out)
+    }
+    if out.is_empty() { ANYTHING.clone() } else { out }
+}
+
+/// `@function` with its name at the cursor and its block from `stop` to `end`.
+priv fn function_rule(mut d: Db, stop: u32, end: u32, layer: u32) {
+    let head = peek(d)
+    let f = FunctionRule { name: intern_tok(mut d, head), layer, params: [], returns: ANYTHING.clone(), body: [] }
+    let ok = head.kind == .Function && head.word == .DashedFunction
+    if ok {
+        let w = enter(mut d)
+        while ok && !done(d) {
+            let n = peek(d)
+            ok = n.kind == .Ident && is_custom_name(tok_text(d, n))
+            d.at += 1
+            let p = Param { name: intern_tok(mut d, n), syntax: read_type(mut d), has_other: false, from: 0, to: 0 }
+            for q in f.params { ok = ok && q.name != p.name }
+            if !done(d) && peek(d).kind == .Colon {
+                d.at += 1
+                p.has_other = true
+                p.from = d.at
+                p.to = until(d, d.at, d.end, .Comma)
+                let old = d.end
+                d.end = p.to
+                ok = ok && !done(d) && (try check_references(mut d)) is .Ok(_)
+                d.end = old
+                d.at = p.to
+            }
+            f.params.push(move p)
+            ok = ok && (done(d) || eat_comma(mut d) && !done(d))
+        }
+        leave(mut d, w)
+    }
+    if ok && !done(d) {
+        ok = peek(d).word == .Returns
+        d.at += 1
+        f.returns = read_type(mut d)
+        ok = ok && done(d)
+    }
+    d.at = stop
+    d.end = end
+    let w = enter(mut d)
+    if ok {
+        function_body(mut d, mut f.body, NONE, 0)
+        d.functions.push(move f)
+    }
+    leave(mut d, w)
+}
+priv fn function_body(mut d: Db, mut out: Vec<Local>, query: u32, depth: u32) {
+    while !done(d) {
+        let t = peek(d)
+        if t.kind == .Semi {
+            d.at += 1
+            continue
+        }
+        let old = d.end
+        if t.kind == .At {
+            let stop = statement_end(d)
+            d.at += 1
+            d.end = stop
+            let read = depth < 32 && (t.word == .Container || t.word == .Media && media_list(mut d) || t.word == .Supports && condition(mut d, true) == .Yes && done(d))
+            let asks = query
+            if read && t.word == .Container {
+                asks = container_query(mut d, query)
+                d.inner_queries.push(asks)
+            }
+            d.at = stop
+            d.end = old
+            if read && !done(d) && peek(d).kind == .Open {
+                let w = enter(mut d)
+                function_body(mut d, mut out, asks, depth + 1)
+                leave(mut d, w)
+            } else {
+                step(mut d)
+            }
+            continue
+        }
+        let end = until(d, d.at, old, .Semi)
+        d.end = end
+        if t.kind == .Ident && peek_at(d, 1).kind == .Colon {
+            let ours = is_custom_name(tok_text(d, t))
+            d.at += 2
+            if (ours || t.word == .Result) && (try check_value(d)) is .Ok(_) && (try check_references(mut d)) is .Ok(_) {
+                // Notes when places among siblings are asked for.
+                let _ = has_reference(mut d, false)
+                let name = if ours { intern_tok(mut d, t) } else { NONE }
+                if query == NONE { out.retain(|x| x.name != name) }
+                out.push(Local { name, from: d.at, to: end, query })
+            }
+        }
+        d.end = old
+        d.at = std.num.min(end + 1, old)
+    }
+}
+
+priv fn function_of(d: Db, name: u32) -> Option<u64> {
+    let best = d.functions.len()
+    for i in 0..d.functions.len() {
+        if d.functions[i].name != name { continue }
+        if best == d.functions.len() || d.layers[d.functions[i].layer.to_u64()].rank >= d.layers[d.functions[best].layer.to_u64()].rank { best = i }
+    }
+    if best == d.functions.len() { .None } else { .Some(best) }
+}
+
+/// True when the tokens are of that type.
+priv fn is_of_type(mut d: Db, from: u32, to: u32, syntax: str) -> bool {
+    let old = (d.at, d.end)
+    d.at = from
+    d.end = to
+    let ok = fits_syntax(mut d, syntax)
+    d.at = old.0
+    d.end = old.1
+    ok
+}
+
+/// Like it, for a value that then gets shorter: a calculation without units of a font becomes what it comes to.
+priv fn settle_type(mut d: Db, mut r: (u32, u32), syntax: str) -> bool {
+    if !is_of_type(mut d, r.0, r.1, syntax) { return false }
+    if syntax == ANYTHING || r.0 == r.1 || d.toks[r.0.to_u64()].kind != .Function || d.toks[r.0.to_u64()].skip + 1 != r.1 - r.0 { return true }
+    for k in r.0..r.1 {
+        let t = d.toks[k.to_u64()]
+        if t.kind == .Percent || t.kind == .Dimension && is_own_unit(mut d, t.word) { return true }
+    }
+    let old = (d.at, d.end)
+    d.at = r.0
+    d.end = r.1
+    let v = try media_quantity(mut d)
+    d.at = old.0
+    d.end = old.1
+    if v is .Ok(f) && f.kind is .Num | .Len {
+        let t = Tok { kind: if f.kind == .Num { .Number } else { .Dimension }, flags: d.toks[r.0.to_u64()].flags & F_SPACE, ch: 0, word: if f.kind == .Num { .Nil } else { .Px }, start: 0, end: 0, num: f.v, skip: 0 }
+        r = keep_tokens(mut d, [t])
+    }
+    true
+}
+
+/// The environment outside: the caller's in a function, otherwise the parent's.
+priv fn outer_env(e: Eng, env: u32) -> u32 {
+    let n = e.envs[env.to_u64()]
+    match n.frame {
+        .Element => e.up_env
+        .Params => n.parent
+        .Locals => e.envs[n.parent.to_u64()].parent
+    }
+}
+/// What a CSS-wide keyword stands for in a function: `initial` is the parameter of that name, `inherit` what the
+/// caller has.
+priv fn wide_in_call(e: Eng, env: u32, name: u32, w: W) -> Option<Var> {
+    let k = NONE
+    if w == .Initial {
+        let n = e.envs[env.to_u64()]
+        if n.frame == .Locals {
+            let p = e.envs[n.parent.to_u64()]
+            for i in p.at..p.at + p.n { if e.vars[i.to_u64()].name == name { k = i } }
+        }
+    } else if w is .Inherit | .Unset {
+        k = find_var(e, outer_env(e, env), name)
+    }
+    if k != NONE && e.vars[k.to_u64()].state == .Good { .Some(e.vars[k.to_u64()]) } else { .None }
+}
+
+/// Puts in what the call from `i` to its bracket at `close` comes to.
+priv fn call_tokens(mut e: Eng, env: u32, i: u32, close: u32, mut out: Vec<Tok>, mut stack: Vec<u32>, depth: u32) -> bool {
+    let name = intern_tok(mut e.d, e.d.toks[i.to_u64()])
+    let .Some(f) = function_of(e.d, name) else { return false }
+    if depth >= 32 { return false }
+    let count = e.d.functions[f].params.len()
+    // What is given belongs to the caller, and comes before anything of the function is there.
+    let given: Vec<Option<(u32, u32)>> = []
+    let at = i + 1
+    while at < close {
+        if given.len() == count { return false }
+        let end = until(e.d, at, close, .Comma)
+        let (a, b) = (at, end)
+        let first = e.d.toks[a.to_u64()]
+        if first.kind == .Open && first.ch == '{' && a + first.skip + 1 == b {
+            a += 1
+            b -= 1
+        }
+        let toks: Vec<Tok> = []
+        let value: Option<(u32, u32)> = .None
+        if expand(mut e, env, a, b, mut toks, mut stack, depth + 1) && toks.len() > 0 {
+            let syntax = e.d.functions[f].params[given.len()].syntax.clone()
+            if syntax != ANYTHING { put_places(e, mut toks) }
+            let r = keep_tokens(mut e.d, toks)
+            if settle_type(mut e.d, mut r, syntax) { value = .Some(r) }
+        }
+        given.push(value)
+        at = end + 1
+    }
+    for k in 0..e.calls.len() {
+        if e.calls[k].function == f {
+            for c in k..e.calls.len() { e.calls[c].cyclic = true }
+            return false
+        }
+    }
+    for k in given.len()..count { if !e.d.functions[f].params[k].has_other { return false } }
+
+    let from = e.vars.len().to_u32()
+    for k in 0..count {
+        let p = e.d.functions[f].params[k]
+        let v = Var { name: p.name, from: p.from, to: p.to, state: if p.has_other { .Waiting } else { .Bad } }
+        if k < given.len() && given[k] is .Some(r) { v = Var { from: r.0, to: r.1, state: .Good, ..v } }
+        if p.syntax != ANYTHING { v.syntax = intern(mut e.d, p.syntax.clone()) }
+        e.vars.push(v)
+    }
+    let params = e.envs.len().to_u32()
+    e.envs.push(EnvNode { parent: env, at: from, n: count.to_u32(), depth: e.envs[env.to_u64()].depth + 1, frame: .Params })
+    let result: Option<Local> = .None
+    let inner = e.vars.len()
+    for x in e.d.functions[f].body.clone() {
+        if x.query != NONE && !holds_inside(e, x.query) { continue }
+        if x.name == NONE {
+            result = .Some(x)
+            continue
+        }
+        let v = Var { name: x.name, from: x.from, to: x.to, state: .Waiting }
+        let k = find_var(e, params, x.name)
+        if k != NONE && k >= from { v.syntax = e.vars[k.to_u64()].syntax }
+        let old = inner
+        while old < e.vars.len() && e.vars[old].name != x.name { old += 1 }
+        if old < e.vars.len() { e.vars[old] = v } else { e.vars.push(v) }
+    }
+    let all = e.vars.len().to_u32()
+    let id = e.envs.len().to_u32()
+    e.envs.push(EnvNode { parent: params, at: inner.to_u32(), n: all - inner.to_u32(), depth: e.envs[params.to_u64()].depth + 1, frame: .Locals })
+    e.calls.push(Call { function: f })
+    for k in from..all { settle(mut e, if k < inner.to_u32() { params } else { id }, k, mut stack) }
+    let toks: Vec<Tok> = []
+    let ok = false
+    if result is .Some(x) { ok = expand(mut e, id, x.from, x.to, mut toks, mut stack, depth + 1) }
+    if e.calls.try_pop() is .Some(c) && c.cyclic { return false }
+    if !ok { return false }
+    let syntax = e.d.functions[f].returns.clone()
+    // A CSS-wide keyword is for whoever called.
+    if syntax != ANYTHING && !(toks.len() == 1 && toks[0].kind == .Ident && is_wide(toks[0].word)) {
+        put_places(e, mut toks)
+        let r = keep_tokens(mut e.d, toks)
+        if !settle_type(mut e.d, mut r, syntax) { return false }
+        for k in r.0..r.1 {
+            let t = e.d.toks[k.to_u64()]
+            out.push(t)
+        }
+        return true
+    }
+    for t in toks { out.push(t) }
+    true
+}
+priv fn holds_inside(e: Eng, query: u32) -> bool {
+    for i in 0..std.num.min(e.held.len(), e.d.inner_queries.len()) {
+        if e.d.inner_queries[i] == query { return e.held[i] }
+    }
+    false
+}

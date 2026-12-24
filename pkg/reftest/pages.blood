@@ -1,0 +1,140 @@
+/// `reftest --pages LIST FOLDER`, for `tools/pages.py`: LIST holds lines of `name TAB page TAB width TAB
+/// height TAB scale`. Writes `name.png`, and `name.txt` with what is where before transforms: lines of
+/// `B TAB path TAB x TAB y TAB w TAB h TAB tag` for a box, `T TAB path TAB k TAB line TAB x TAB y TAB w TAB text` for
+/// what a line shows of the k-th text in an element, `C TAB path` for an element with lines that an ellipsis
+/// cuts, which Chrome measures whole, `O TAB kind TAB selector TAB edges TAB px` for a reported overflow and
+/// `N TAB url TAB reason` for a file that could not be loaded.
+namespace reftest
+
+fn run_pages(list_path: str, folder: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, sk.Lib } {
+    let list = std.sys.Fs.read_text(list_path) catch { _ => { std.sys.Stdio.eprintln("the list cannot be read"); return 1 } }
+    let cache = render.ArtboardCache.new()
+    for line in list.split("\n") {
+        let f = line.split("\t")
+        if f.len() < 5 { continue }
+        let (w, h) = ((std.num.parse_u64(f[2]) ?? 800).to_u32(), (std.num.parse_u64(f[3]) ?? 600).to_u32())
+        let scale = (std.num.parse_f64(f[4]) ?? 1.0).to_f32()
+        let began = std.perf.now_ns()
+        one_page(mut cache, f[1], [w, h], scale, "$folder/${f[0]}")
+        std.sys.Stdio.write_out(std.bytes.of_str("${f[0]}\t${(std.perf.now_ns() - began) / 1000}\n").view_of()) ?? ()
+    }
+    0
+}
+
+fn one_page(mut cache: render.ArtboardCache, path: str, size: [u32; 2], scale: f32, out: str) needs { std.sys.Stdio, std.sys.Fs, sk.Lib } {
+    let d = doc.ArtboardDoc.from_file(mut cache.engine, path, size, scale) catch { e => {
+        std.sys.Stdio.eprintln("$path: $e")
+        return
+    } }
+    let _ = try std.sys.Fs.write("$out.txt", std.bytes.of_str(places(d)))
+    let shot = try { render.render_artboard_png(mut cache, d, scale, .None)? } catch { e => {
+        std.sys.Stdio.eprintln("$path: $e")
+        d.free()
+        return
+    } }
+    let _ = try std.sys.Fs.write("$out.png", shot.png)
+    d.free()
+}
+
+fn places(d: doc.ArtboardDoc) -> str {
+    let out = ""
+    let paths: Vec<str> = []
+    let elements: Vec<u32> = []
+    let texts: Vec<u32> = []
+    let labels: Map<u32, str> = Map.new()
+    for _ in d.tree.nodes {
+        elements.push(0)
+        texts.push(0)
+        paths.push("")
+    }
+    let shown = with_ink(d)
+    for i in 0..d.tree.nodes.len() {
+        if i == 0 || d.tree.nodes[i].parent == dom.NONE { continue }
+        let up = d.tree.nodes[i].parent.to_u64()
+        match d.tree.nodes[i].kind {
+            .Element => {
+                paths[i] = if up == 0 { "0" } else { "${paths[up]}/${elements[up]}" }
+                elements[up] += 1
+                let b = d.layout.of_node[i]
+                if b != layout.NONE && b.to_u64() < d.layout.boxes.len() {
+                    let r = shown.lookup(b) ?? with_captions(d, b)
+                    out.push("B\t${paths[i]}\t${r.x}\t${r.y}\t${r.w}\t${r.h}\t${d.tree.nodes[i].tag}\n")
+                }
+            }
+            .Text => {
+                if d.tree.nodes[i].text.trim() != "" {
+                    labels.insert(i.to_u32(), "${paths[up]}\t${texts[up]}")
+                    texts[up] += 1
+                }
+            }
+            _ => {}
+        }
+    }
+    for b in d.layout.boxes {
+        if b.text == layout.NONE || b.turn != 0 { continue }
+        let c = b.content_box()
+        let p = d.layout.text[b.text.to_u64()]
+        if p.clipped {
+            if b.node.to_u64() < paths.len() { out.push("C\t${paths[b.node.to_u64()]}\n") }
+            for f in p.fragments {
+                let of = d.layout.boxes[f.id.to_u64()].node
+                if of.to_u64() < paths.len() { out.push("C\t${paths[of.to_u64()]}\n") }
+            }
+        }
+        for r in p.runs {
+            if labels.get_view(r.id) is .Some(l) {
+                out.push("T\t$l\t${r.line}\t${c.x + r.x}\t${c.y + r.y - r.ascent}\t${r.width}\t")
+                let shown: str = p.text[r.text.to_u64()..r.text_end.to_u64()].clone()
+                out.push(shown.replace("\n", " ").replace("\t", " "))
+                out.push("\n")
+            }
+        }
+    }
+    for o in doc.diagnose_overflows(d) {
+        out.push("O\t${o.kind}\t${o.selector}\t${std.text.join(o.edges, ",")}\t${o.overflow_px[0]} ${o.overflow_px[1]} ${o.overflow_px[2]} ${o.overflow_px[3]}\n")
+    }
+    for n in d.net_failures() { out.push("N\t${n.url}\t${n.reason}\n") }
+    out
+}
+
+/// Inline boxes with an empty piece, as at the end of a line whose last space is theirs: their other
+/// pieces, which is what `getBoundingClientRect` counts.
+priv fn with_ink(d: doc.ArtboardDoc) -> Map<u32, layout.Rect> {
+    let out: Map<u32, layout.Rect> = Map.new()
+    for b in d.layout.boxes {
+        if b.text == layout.NONE || b.turn != 0 { continue }
+        let c = b.content_box()
+        let p = d.layout.text[b.text.to_u64()]
+        for e in p.fragments {
+            if e.w > 0.0 || out.contains(e.id) { continue }
+            let (l, t, r, z) = (std.f32.INFINITY, std.f32.INFINITY, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY)
+            for f in p.fragments {
+                if f.id != e.id || !(f.w > 0.0) { continue }
+                l = std.f32.min(l, c.x + f.x)
+                t = std.f32.min(t, c.y + f.y)
+                r = std.f32.max(r, c.x + f.x + f.w)
+                z = std.f32.max(z, c.y + f.y + f.h)
+            }
+            if r > l { out.insert(e.id, layout.Rect { x: l, y: t, w: r - l, h: z - t }) }
+        }
+    }
+    out
+}
+
+/// The box of a table and its captions, as `getBoundingClientRect` has it.
+priv fn with_captions(d: doc.ArtboardDoc, id: u32) -> layout.Rect {
+    let r = d.layout.boxes[id.to_u64()].border
+    let node = d.layout.boxes[id.to_u64()].node
+    if node == dom.NONE || !d.tree.is_element(node, "table") { return r }
+    let c = d.tree.nodes[node.to_u64()].first_child
+    while c != dom.NONE {
+        let b = d.layout.of_node[c.to_u64()]
+        if d.tree.is_element(c, "caption") && b != layout.NONE {
+            let k = d.layout.boxes[b.to_u64()].border
+            let (top, bottom) = (std.f32.min(r.y, k.y), std.f32.max(r.y + r.h, k.y + k.h))
+            r = layout.Rect { x: r.x, y: top, w: r.w, h: bottom - top }
+        }
+        c = d.tree.nodes[c.to_u64()].next
+    }
+    r
+}

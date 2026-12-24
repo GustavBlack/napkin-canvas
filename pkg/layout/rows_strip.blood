@@ -16,6 +16,8 @@ priv struct Slot {
     after: f32 = 0.0
     /// How far its content is moved down in it, when it stays in one piece.
     down: f32 = 0.0
+    /// Nothing is beside it: what comes after could go on after a break in it.
+    alone: bool = false
     /// It is as high as its rows.
     fills: bool = false
     sp: Space
@@ -36,6 +38,9 @@ priv struct Band {
     before: css.Break = .Auto
     after: css.Break = .Auto
     avoid: bool = false
+    /// From this row on there is something to repeat, or up to this one.
+    opens: Inset = Inset { cell: 0, id: NONE, lead: 0.0, tail: 0.0 }
+    closes: bool = false
 }
 
 /// What became of the rows: how much further down they end, the cell that is in, and whether all of
@@ -52,24 +57,45 @@ priv fn with_stays(e: Eng, sp: Space, known: f32) -> Space {
     Space { stays: sp.stays || !known.is_nan() && sp.base.is_nan() && sp.cy + known <= cell_end(e, sp.ctx, sp.cell) + HAIR, ..sp }
 }
 
+/// The slots that start in each row, or end with it: where those of a row begin in the list, and the list.
+priv fn rows_of(slots: Vec<Slot>, n: u64, ends: bool) -> (Vec<u32>, Vec<u32>) {
+    let from: Vec<u32> = Vec.filled(n + 2, 0)
+    for q in slots {
+        let r = if ends { q.to - 1 } else { q.from }
+        if r < n { from[r + 2] += 1 }
+    }
+    for r in 1..n + 2 { from[r] += from[r - 1] }
+    let list: Vec<u32> = Vec.filled(slots.len(), 0)
+    for i in 0..slots.len() {
+        let r = if ends { slots[i].to - 1 } else { slots[i].from }
+        if r >= n { continue }
+        list[from[r + 1].to_u64()] = i.to_u32()
+        from[r + 1] += 1
+    }
+    (from, list)
+}
+
 priv fn break_rows(mut e: Eng, s: css.Styles, id: u64, sp: Space, mut rows: Vec<Band>, slots: Vec<Slot>) -> Broken {
     let ctx = sp.ctx
     let shift: f32 = 0.0
     let k = sp.cell
     let after = css.Break.Auto
+    // As in Chrome the upper edge of a grid or a column stays alone where its first row has no room.
+    let leaves_edge = !rows.is_empty() && rows[0].at > HAIR && (e.nd[id].disp == .Grid || e.nd[id].disp == .Flex && !is_row(e.st[id].dir))
+    let starts = rows_of(slots, rows.len(), false)
+    let stops = rows_of(slots, rows.len(), true)
     for r in 0..rows.len() {
         let how = rows[r].before
         let key = NONE
         let next = rows[r].after
         let whole = false
-        for q in slots {
-            if q.from == r {
-                how = both_breaks(how, e.nd[q.id].before)
-                if key == NONE { key = q.id.to_u32() }
-                whole = whole || stays_whole(e, s, q.id) || avoids_inside(e, s, q.id)
-            }
-            if q.to == r + 1 { next = both_breaks(next, e.nd[q.id].after) }
+        for j in starts.0[r].to_u64()..starts.0[r + 1].to_u64() {
+            let c = slots[starts.1[j].to_u64()].id
+            how = both_breaks(how, e.nd[c].before)
+            if key == NONE { key = c.to_u32() }
+            whole = whole || stays_whole(e, s, c) || avoids_inside(e, s, c)
         }
+        for j in stops.0[r].to_u64()..stops.0[r + 1].to_u64() { next = both_breaks(next, e.nd[slots[stops.1[j].to_u64()].id].after) }
         if r == 0 {
             // It is before all of the container, too.
             if how == .Force && sp.movable {
@@ -81,13 +107,18 @@ priv fn break_rows(mut e: Eng, s: css.Styles, id: u64, sp: Space, mut rows: Vec<
             how = both_breaks(after, how)
         }
         after = next
+        if rows[r].closes { close_clone(mut e, ctx, id, k) }
+        if rows[r].opens.id != NONE { repeat_from(mut e, ctx, Inset { cell: k, ..rows[r].opens }, sp.cy + shift + rows[rows.len() - 1].end) }
         let grade = if sp.avoid || how == .Avoid { GRADE_AVOID } else { GRADE_FINE }
         let y = sp.cy + rows[r].at + shift
         let empty = key == NONE
         if r > 0 {
-            if !empty && (how == .Force || is_cut(e, ctx, key, 0)) || y >= cell_end(e, ctx, k) - HAIR && rows[r].end > rows[r].at {
+            if !empty && (how == .Force || is_cut(e, ctx, key, 0, NONE)) || y >= cell_end(e, ctx, k) - HAIR && rows[r].end > rows[r].at {
                 if how == .Force { force_row(mut e, ctx, k) }
-                if how != .Force && !empty && !is_cut(e, ctx, key, 0) { cut_earlier(mut e, ctx, k, grade) }
+                if how != .Force && !empty && !is_cut(e, ctx, key, 0, NONE) {
+                    if grade != GRADE_FINE { lacks(mut e, ctx, k, y + rows[r].end - rows[r].at - cell_end(e, ctx, k)) }
+                    cut_earlier(mut e, ctx, k, grade)
+                }
                 k = next_cell(mut e, ctx, k)
                 y = cell_start(e, ctx, k)
                 rows[r].top = true
@@ -97,14 +128,16 @@ priv fn break_rows(mut e: Eng, s: css.Styles, id: u64, sp: Space, mut rows: Vec<
         }
         k = cell_down(mut e, ctx, k, y)
         let bottom = y + rows[r].end - rows[r].at
+        // Below a header there is as much room here as there will be in the next cell.
+        let behind = r > 0 && rows[r].opens.lead > 0.0 && rows[0].cell == k && at_start(e, ctx, k, sp.cy + rows[0].now)
         for turn in 0..6 {
             bottom = y + rows[r].end - rows[r].at
             let stuck = false
             let low_m = std.f32.NEG_INFINITY
             let low_cut = std.f32.NEG_INFINITY
-            for q in slots {
-                if q.from != r { continue }
-                let (down, away) = place_slot(mut e, s, id, q, rows[r].avoid && !sp.avoid, Space { cell: k, movable: !at_start(e, ctx, k, y), stays: r == 0 && sp.stays, avoid: sp.avoid || rows[r].avoid, ..sp }, y, y + q.y - rows[r].at)
+            for j in starts.0[r].to_u64()..starts.0[r + 1].to_u64() {
+                let q = slots[starts.1[j].to_u64()]
+                let (down, away) = place_slot(mut e, s, id, q, rows[r].avoid && !sp.avoid, Space { cell: k, movable: !at_start(e, ctx, k, y), stays: r == 0 && sp.stays || behind, avoid: sp.avoid || rows[r].avoid, ..sp }, y, y + q.y - rows[r].at)
                 let low = down
                 if away {
                     stuck = true
@@ -125,15 +158,16 @@ priv fn break_rows(mut e: Eng, s: css.Styles, id: u64, sp: Space, mut rows: Vec<
             }
             if !stuck && low_cut < low_m && low_m >= bottom - HAIR { bottom = low_cut }
             if !stuck || turn == 5 { break }
-            if r == 0 && sp.movable { return Broken { early: true, cell: k } }
+            if r == 0 && sp.movable && !leaves_edge { return Broken { early: true, cell: k } }
             if r > 0 { cut_earlier(mut e, ctx, k, grade) }
             k = better_cell(mut e, ctx, k, y)
             y = cell_start(e, ctx, k)
             rows[r].top = true
         }
         if rows[r].till > 0.0 { bottom = max(bottom, rows[r].till) }
-        for q in slots {
-            if !q.fills || q.to != r + 1 || e.nd[q.id].solid { continue }
+        for j in stops.0[r].to_u64()..stops.0[r + 1].to_u64() {
+            let q = slots[stops.1[j].to_u64()]
+            if !q.fills || e.nd[q.id].solid { continue }
             let at = sp.cy + e.boxes[q.id].border.y
             let low = bottom - q.after - e.nd[q.id].cap_bottom
             // Only what breaks added.
@@ -217,9 +251,11 @@ priv fn place_slot(mut e: Eng, s: css.Styles, id: u64, q: Slot, keep: bool, sp: 
         k = better_cell(mut e, ctx, k, y)
         y = cell_start(e, ctx, k)
     }
-    e.strips[ctx.to_u64()].best = best.0
-    e.strips[ctx.to_u64()].best_cell = best.1
-    e.strips[ctx.to_u64()].best_grade = best.2
+    if !q.alone || e.strips[ctx.to_u64()].best_cell == NONE {
+        e.strips[ctx.to_u64()].best = best.0
+        e.strips[ctx.to_u64()].best_cell = best.1
+        e.strips[ctx.to_u64()].best_grade = best.2
+    }
     e.boxes[c].border.y = y - sp.cy + e.nd[c].cap_top
     let _ = cell_of_end(mut e, ctx, e.nd[c].cell0, low)
     (low, false)
@@ -289,5 +325,5 @@ priv fn flex_slot(e: Eng, it: FlexItem, row: u64) -> Slot {
 /// The height of a container whose rows went down by `more`: one with a height of its own keeps it.
 priv fn grown_h(e: Eng, s: css.Styles, id: u64, sp: Space, known: f32, h: f32, raw: f32, more: f32) -> f32 {
     if known.is_nan() { return clamp_h(e, s, id, h + more, sp.h) }
-    if more <= 0.0 { if is_sub(e, s, id, false) { h + more } else { h } } else if sp.base.is_nan() || sp.base > h + HAIR { h } else { max(h, raw + more) }
+    if more <= 0.0 { if sub_along(e, s, id, false) { h + more } else { h } } else if sp.base.is_nan() || sp.base > h + HAIR { h } else { max(h, raw + more) }
 }

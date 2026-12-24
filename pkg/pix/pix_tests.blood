@@ -1,0 +1,325 @@
+namespace pix
+
+priv fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("pkg/pix/fixtures/$name")? }
+priv fn as_is() -> How { How { upright: false, colors: false } }
+/// 90 by 70, colours in steps and slopes.
+priv fn drawing(clear: bool) -> Vec<u8> {
+    let px: Vec<u8> = []
+    for y in 0..70u32 {
+        for x in 0..90u32 {
+            px.push((x * 255 / 89).to_u8())
+            px.push((y * 255 / 69).to_u8())
+            px.push(if (x / 9 + y / 7) % 2 == 0 { 200 } else { (x * y % 256).to_u8() })
+            px.push(if clear { (x * 2).to_u8() } else { 255 })
+        }
+    }
+    px
+}
+@overflow(wrap)
+priv fn chunk(name: str, body: [u8]) -> Vec<u8> {
+    let o: Vec<u8> = []
+    o.push_u32_be(body.len().to_u32())
+    o.push_str(name)
+    o.push_bytes(body)
+    o.push_u32_be(std.hash.crc32(o[4..]))
+    o
+}
+/// `png` with a chunk after its head.
+priv fn with_chunk(png: [u8], name: str, body: [u8]) -> Vec<u8> {
+    let o = png[0..33].to_vec()
+    o.push_bytes(chunk(name, body))
+    o.push_bytes(png[33..])
+    o
+}
+priv fn packed(px: [u8], w: u32, h: u32) -> Vec<u8> { image.png.encode(image.Image { w, h, pixels: px.to_vec() }) catch { _ => [] } }
+
+test "whole files look the same read the way damaged ones are" {
+    provide { std.sys.Host } {
+        for name in ["plain.jpg", "steps.jpg", "laced.png"] {
+            let d = fixture(name)?
+            let a = decode(d, as_is())
+            let b = mended(d)
+            assert a is .Some(p) && b is .Some(q) && p.rgba == q.rgba && p.w == q.w && p.opaque && q.opaque
+        }
+    }
+}
+test "arithmetic coding gives the picture Huffman codes give" {
+    provide { std.sys.Host } {
+        let plain = decode(fixture("plain.jpg")?, as_is())
+        for name in ["arith.jpg", "arith-steps.jpg"] {
+            assert plain is .Some(p) && decode(fixture(name)?, as_is()) is .Some(q) && p.rgba == q.rgba
+        }
+    }
+}
+test "of a file cut off anywhere the rows that are there show, and the rest is clear" {
+    provide { std.sys.Host } {
+        for name in ["plain.jpg", "steps.jpg", "arith.jpg", "laced.png", "p3.webp"] {
+            let d = fixture(name)?
+            let .Some(all) = decode(d, as_is()) else { assert false; return }
+            let seen: u64 = 0
+            for n in 0..d.len() {
+                let .Some(p) = decode(d[0..n], as_is()) else { continue }
+                assert p.w == all.w && p.h == all.h && p.rgba.len() == all.rgba.len()
+                seen += 1
+                if name != "plain.jpg" { continue }
+                // The row of blocks at the edge knows nothing of what is below it
+                let last: u64 = 0
+                for y in 0..p.h.to_u64() { if p.rgba[y * 200 + 3] == 255 { last = y + 1 } }
+                if last > 16 { assert p.rgba[0..(last - 10) * 200] == all.rgba[0..(last - 10) * 200] }
+                if last < p.h.to_u64() { assert !p.opaque }
+            }
+            assert name == "p3.webp" || seen > 200
+        }
+    }
+}
+test "a damaged piece of a PNG leaves what is before it" {
+    let px = drawing(true)
+    let d = packed(px, 90, 70)
+    assert mended(d) is .Some(p) && p.rgba == px && !p.opaque
+    d[d.len() / 2] = d[d.len() / 2] ^ 255
+    assert decode(d, How {}) is .Some(p) && p.rgba[0..90 * 4 * 8] == px[0..90 * 4 * 8] && p.rgba[90 * 4 * 69 + 80 * 4 + 3] == 0
+}
+test "a JPEG written and read again is close, however its colours are shared" {
+    let px = drawing(false)
+    for c in [Chroma.Quarter, Chroma.Half, Chroma.Full] {
+        let .Some(d) = jpeg_of_rgba(90, 70, px, 95, c) else { assert false; return }
+        let .Some(p) = decode(d, How {}) else { assert false; return }
+        assert p.w == 90 && p.h == 70 && p.opaque
+        let far: u64 = 0
+        for i in 0..70 * 90u64 { far += (p.rgba[4 * i + 1].to_i32() - px[4 * i + 1].to_i32()).abs().to_u64() }
+        assert far < 70 * 90 * (if c == .Full { 4 } else { 14 })
+    }
+    let gray: Vec<u8> = []
+    for i in 0..90 * 70u64 { gray.push(px[4 * i]) }
+    let .Some(d) = jpeg_of_gray(90, 70, gray, 90) else { assert false; return }
+    assert head_of(d) is .Some(h) && h.parts == 1 && h.w == 90 && h.h == 70 && h.opaque
+    assert decode(d, How {}) is .Some(p) && (p.rgba[4 * 3000].to_i32() - gray[3000].to_i32()).abs() < 6
+    assert jpeg_of_rgba(0, 5, [], 90, .Full) is .None
+    assert jpeg_of_rgba(5, 5, [1, 2], 90, .Full) is .None
+}
+test "the bytes of a JPEG are those libjpeg-turbo writes" {
+    // `pixcmp jpegs` compares with Skia at large
+    let px = drawing(false)
+    let sums: Vec<u32> = []
+    for c in [Chroma.Quarter, Chroma.Half, Chroma.Full] { for q in [0u32, 40, 85, 100] { sums.push(std.hash.crc32(jpeg_of_rgba(90, 70, px, q, c) ?? [])) } }
+    assert sums == [4011419559, 3077946529, 210531775, 4224154699, 1866956100, 1532459883, 555265078, 3574740940, 1506699324, 2047964117, 4270696102, 1554147208]
+}
+
+priv fn first(p: Option<Pixels>) -> [u8; 3] { if p is .Some(i) { [i.rgba[0], i.rgba[1], i.rgba[2]] } else { [0, 0, 0] } }
+priv fn near(a: [u8; 3], b: [u8; 3]) -> bool {
+    for i in 0..3u64 { if (a[i].to_i32() - b[i].to_i32()).abs() > 1 { return false } }
+    true
+}
+test "colours are what the file says they are" {
+    provide { std.sys.Host } {
+        let one = packed([180, 120, 60, 255], 1, 1)
+        assert first(decode(one, How {})) == [180, 120, 60]
+        let p3 = fixture("p3.icc")?
+        let body: Vec<u8> = b"p\0\0".to_vec()
+        body.push_bytes(std.compress.deflate.deflate_zlib(p3))
+        // What Chrome shows
+        assert near(first(decode(with_chunk(one, "iCCP", body), How {})), [190, 117, 45])
+        assert near(first(decode(with_chunk(one, "cICP", [12, 13, 0, 1]), How {})), [190, 117, 45])
+        assert first(decode(with_chunk(one, "iCCP", body), as_is())) == [180, 120, 60]
+        assert first(decode(with_chunk(one, "cICP", [12, 13, 0, 0]), How {})) == [180, 120, 60]
+        assert near(first(decode(with_chunk(one, "gAMA", [0, 1, 0x86, 0xa0]), How {})), [219, 183, 133])
+        assert first(decode(with_chunk(one, "gAMA", [0, 0, 0xb1, 0x8f]), How {})) == [180, 120, 60]
+        // Bright pictures: 203 candela become half as bright as white
+        let white = packed([148, 148, 148, 255], 1, 1)
+        let o = first(decode(with_chunk(white, "cICP", [9, 16, 0, 1]), How {}))
+        assert o[0] == o[1] && o[1] == o[2] && o[0] > 185 && o[0] < 189
+        let w = fixture("p3.webp")?
+        let (a, b) = (decode(w, as_is()), decode(w, How {}))
+        assert a is .Some(p) && b is .Some(q) && p.rgba != q.rgba && p.rgba.len() == q.rgba.len()
+    }
+}
+test "a damaged profile is no profile" {
+    provide { std.sys.Host } {
+        let p3 = fixture("p3.icc")?
+        assert read_profile(p3.clone()) is .Some(p) && !p.is_srgb()
+        for n in 0..p3.len() { let _ = read_profile(p3[0..n].to_vec()).is_some() }
+        for i in 0..p3.len() {
+            for v in [0u8, 1, 127, 255] {
+                let d = p3.clone()
+                d[i] = v
+                if read_profile(move d) is .Some(p) {
+                    let px: Vec<u8> = [255, 128, 3, 255, 0, 0, 0, 0]
+                    p.convert(mut px)
+                }
+            }
+        }
+    }
+}
+test "a photo in Display P3 keeps its profile where it is shown as it is" {
+    provide { std.sys.Host } {
+        let p3 = fixture("p3.icc")?
+        let plain = fixture("plain.jpg")?
+        assert profile_to_keep(plain) is .Some(none) && none.is_empty()
+        let d: Vec<u8> = [0xff, 0xd8, 0xff, 0xe2]
+        d.push_u16_be((p3.len() + 16).to_u16())
+        d.push_bytes(b"ICC_PROFILE\0\x01\x01")
+        d.push_bytes(p3)
+        d.push_bytes(plain[2..])
+        assert profile_to_keep(d) is .Some(kept) && kept == p3
+    }
+}
+test "a GIF cut off anywhere shows the rows that are there" {
+    let px = drawing(false)
+    // Few enough colours for one table
+    for i in 0..px.len() { if i % 4 != 3 { px[i] = px[i] / 64 * 85 } }
+    let d = image.gif_encode(image.Image { w: 90, h: 70, pixels: px.clone() }) catch { _ => { assert false; return } }
+    assert gif_mended(d, MOST) is .Some(p) && p.rgba == px
+    let least: u64 = 0
+    for n in 0..d.len() {
+        let .Some(p) = decode(d[0..n], as_is()) else { continue }
+        let rows: u64 = 0
+        while rows < 70 && p.rgba[rows * 360 + 359] == 255 { rows += 1 }
+        assert rows >= least && p.rgba[0..rows * 360] == px[0..rows * 360]
+        least = rows
+    }
+    assert least >= 69
+}
+test "an icon shows its largest picture, a PNG or a bitmap with a mask" {
+    let small: Vec<u8> = [40, 0, 0, 0, 2, 0, 0, 0, 4, 0, 0, 0, 1, 0, 24, 0]
+    small.resize_u8(40, 0)
+    // Two rows from below, blue first, and which of them are clear
+    small.push_bytes([1, 2, 3, 4, 5, 6, 0, 0, 7, 8, 9, 10, 11, 12, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0])
+    let px = drawing(true)
+    let large = packed(px, 90, 70)
+    for both in [false, true] {
+        let d: Vec<u8> = [0, 0, 1, 0, if both { 2 } else { 1 }, 0]
+        let at: u32 = if both { 38 } else { 22 }
+        d.push_bytes([2, 2, 0, 0, 1, 0, 24, 0])
+        for v in [small.len().to_u32(), at] { for k in 0..4u32 { d.push((v >> (8 * k) & 255).to_u8()) } }
+        if both {
+            d.push_bytes([90, 70, 0, 0, 1, 0, 32, 0])
+            for v in [large.len().to_u32(), at + small.len().to_u32()] { for k in 0..4u32 { d.push((v >> (8 * k) & 255).to_u8()) } }
+        }
+        d.push_bytes(small)
+        if both { d.push_bytes(large) }
+        let .Some(p) = decode(d, How {}) else { assert false; return }
+        if both { assert p.w == 90 && p.rgba == px } else { assert p.w == 2 && p.h == 2 && p.rgba == [9, 8, 7, 255, 12, 11, 10, 0, 3, 2, 1, 255, 6, 5, 4, 255] }
+        for n in 0..d.len() { let _ = decode(d[0..n], How {}).is_some() }
+    }
+}
+test "a small copy of a photo has its colours, and is not larger than asked" {
+    let px = drawing(false)
+    for d in [jpeg_of_rgba(90, 70, px, 95, .Full) ?? [], packed(px, 90, 70)] {
+        for edge in [1u32, 20, 45, 80, 90, 200] {
+            let .Some(p) = decode_fitted(d, How {}, edge) else { assert false; return }
+            assert std.num.max(p.w, p.h) == std.num.min(edge, 90) && p.rgba.len() == (p.w * p.h * 4).to_u64()
+            if edge > 40 {
+                let at = (p.h - 1).to_u64() * p.w.to_u64() * 4
+                assert p.rgba[1] < 25 && p.rgba[at + 1] > 230 && p.rgba[0] < 25 && p.rgba[4 * (p.w - 1).to_u64()] > 230
+            }
+        }
+    }
+}
+test "a photo is there until its last owner lets it go" {
+    let d = jpeg_of_rgba(90, 70, drawing(false), 95, .Full) ?? []
+    let p = Photo.from_file(d.clone(), 1)
+    let q = Photo.from_file(d.clone(), 6)
+    assert p.size() == (90, 70) && q.size() == (70, 90) && p.is_opaque()
+    assert p.file() == .Some(d) && q.file() is .None
+    assert q.pixels(8) is .Some(x) && x.w == 70 && x.h == 90 && q.pixels(4) is .Some(y) && y.w == 35 && y.h == 45
+    assert p.fitted(30) is .Some(z) && z.w == 30
+    p.retain()
+    p.free()
+    assert p.size() == (90, 70)
+    p.free()
+    q.free()
+    assert Photo.from_file([1, 2, 3], 1).is_none()
+    let own = Photo.from_pixels(Pixels { w: 90, h: 70, rgba: drawing(true), opaque: false })
+    assert own.size() == (90, 70) && own.file() is .None && own.fitted(45) is .Some(z) && z.w == 45
+    own.free()
+}
+test "pixels become premultiplied words" {
+    let p = Pixels { w: 3, h: 1, rgba: [255, 128, 1, 255, 255, 128, 1, 128, 9, 9, 9, 0], opaque: false }
+    assert p.into_words() == [0xff0180ff, 0x80014080, 0]
+}
+test "any marker may come where a JPEG should go on after a restart" {
+    let whole = jpeg_of_rgba(90, 70, drawing(false), 60, .Full) ?? []
+    let scan: u64 = 0
+    while !whole[scan..scan + 2].eq([0xff, 0xda]) { scan += 1 }
+    for m in 1..256u32 {
+        // Said to restart after every block
+        let d = whole[0..scan].to_vec()
+        d.push_bytes([0xff, 0xdd, 0, 4, 0, 1])
+        d.push_bytes(whole[scan..scan + 40])
+        d.push_bytes([0xff, m.to_u8()])
+        d.push_bytes(whole[scan + 40..whole.len()])
+        assert decode(d, as_is()) is .Some(p) && p.w == 90
+    }
+}
+test "a PNG cut off where its pixels begin keeps its size" {
+    let d = packed(drawing(false), 90, 70)
+    let at: u64 = 0
+    while !d[at..at + 4].eq(b"IDAT") { at += 1 }
+    for n in at + 4..d.len() { assert decode(d[0..n], as_is()) is .Some(p) && p.w == 90 && p.h == 70 }
+    assert decode(d[0..at], as_is()) is .None
+}
+fn put4(mut d: Vec<u8>, at: u64, v: u32) { for i in 0..4u32 { d[at + i.to_u64()] = (v >> (24 - 8 * i)).to_u8() } }
+fn put_part(mut d: Vec<u8>, wide: bool, v: f32) {
+    if wide {
+        let x = (v * 65535.0).to_u32()
+        d.push((x >> 8).to_u8())
+        d.push((x & 255).to_u8())
+    } else { d.push((v * 255.0).to_u8()) }
+}
+/// A profile like those of printers: for `inks` channels, from a curve through a table of 5 points a side to Lab.
+fn print_profile(inks: u32, wide: bool) -> Vec<u8> {
+    let d: Vec<u8> = Vec.zeroed_u8(128 + 4 + 12)
+    put4(mut d, 8, 0x02400000)
+    put4(mut d, 12, 0x70727472)
+    put4(mut d, 16, if inks == 4 { 0x434d594b } else { 0x52474220 })
+    put4(mut d, 20, 0x4c616220)
+    put4(mut d, 36, 0x61637370)
+    put4(mut d, 68, 0xf6d6)
+    put4(mut d, 72, 0x10000)
+    put4(mut d, 76, 0xd32d)
+    put4(mut d, 128, 1)
+    put4(mut d, 132, 0x41324230)
+    put4(mut d, 136, 144)
+    d.push_bytes(if wide { b"mft2" } else { b"mft1" })
+    d.push_bytes([0, 0, 0, 0, inks.to_u8(), 3, 5, 0])
+    for i in 0..9u32 { d.push_bytes([0, if i % 4 == 0 { 1u8 } else { 0 }, 0, 0]) }
+    let n: u32 = if wide { 300 } else { 256 }
+    if wide { for _ in 0..2u32 { d.push((n >> 8).to_u8()); d.push((n & 255).to_u8()) } }
+    // The curves do not begin at 0
+    for i in 0..inks { for k in 0..n { let x = k.to_f32() / (n - 1).to_f32(); put_part(mut d, wide, 0.1 + 0.9 * x * (0.5 + 0.5 * x)) } }
+    let cells: u32 = if inks == 4 { 625 } else { 125 }
+    for c in 0..cells { for k in 0..3u32 { put_part(mut d, wide, ((c * (71 + 30 * k) + c * c * 7) % 256).to_f32() / 255.0) } }
+    for i in 0..3u32 { for k in 0..n { let x = k.to_f32() / (n - 1).to_f32(); put_part(mut d, wide, std.f32.sqrt(x)) } }
+    let size = d.len().to_u32()
+    put4(mut d, 0, size)
+    put4(mut d, 140, size - 144)
+    d
+}
+test "many pixels in a print profile get what each of them gets" {
+    let all: Vec<u8> = Vec.with_capacity_u8(160_000)
+    let k: u32 = 1
+    for i in 0..40_000u32 {
+        k = k ^ k << 13
+        k = k ^ k >> 17
+        k = k ^ k << 5
+        all.push_u32_le(if i < 512 { (if i < 256 { i } else { 0xffffff - i % 256 }) | k & 0xff000000 } else { k })
+    }
+    for (inks, wide) in [(4u32, true), (4, false), (3, true), (3, false)] {
+        let .Some(p) = read_profile(print_profile(inks, wide)) else { assert false; return }
+        assert p.quick(40_000).is_some() && p.quick(100) is .None
+        let (many, few) = (all.clone(), Vec.with_capacity_u8(160_000))
+        p.convert(mut many)
+        for at in 0..40u64 {
+            let one = all[4000 * at..4000 * (at + 1)].to_vec()
+            p.convert(mut one)
+            few.push_bytes(one)
+        }
+        let off: u32 = 0
+        for i in 0..many.len() {
+            let d = (many[i].to_i32() - few[i].to_i32()).abs()
+            assert d <= 1 && (i % 4 != 3 || many[i] == all[i])
+            if d > 0 { off += 1 }
+        }
+        assert off < 100
+    }
+}

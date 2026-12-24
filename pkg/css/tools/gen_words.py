@@ -8,7 +8,7 @@ HERE = pathlib.Path(__file__).resolve().parent.parent
 WORDS = """
 initial inherit unset revert revert-layer
 auto none normal hidden visible both left right top bottom center start end stretch baseline first last safe unsafe
-block inline inline-block flow flow-root flex inline-flex grid inline-grid table inline-table contents list-item run-in ruby block-ruby ruby-text spaces math
+block inline inline-block flow flow-root flex inline-flex grid inline-grid table inline-table contents list-item flow-root-list-item inline-list-item inline-block-list-item run-in ruby block-ruby ruby-text spaces math
 table-row-group table-header-group table-footer-group table-row table-cell table-column table-column-group table-caption
 -webkit-box -webkit-inline-box -webkit-flex -webkit-inline-flex
 static relative absolute fixed sticky -webkit-sticky
@@ -59,7 +59,7 @@ linear-gradient radial-gradient conic-gradient repeating-linear-gradient repeati
 -webkit-linear-gradient -webkit-radial-gradient -webkit-repeating-linear-gradient -webkit-repeating-radial-gradient -webkit-gradient linear radial color-stop
 image-set -webkit-image-set image cross-fade element
 rgb rgba hsla color-mix light-dark contrast-color r g b h s l w c a x y z
-calc min max clamp mod rem sin cos tan asin acos atan atan2 pow sqrt hypot log exp abs sign up down nearest to-zero e pi infinity -infinity nan calc-size progress size -webkit-calc
+calc min max clamp mod rem sin cos tan asin acos atan atan2 pow sqrt hypot log exp abs sign up down nearest to-zero e pi infinity -infinity nan calc-size progress size any -webkit-calc
 px em ex ch cap ic lh rlh rex rch rcap ric vw vh vi vb vmin vmax svw svh svi svb svmin svmax lvw lvh lvi lvb lvmin lvmax dvw dvh dvi dvb dvmin dvmax cqw cqh cqi cqb cqmin cqmax
 cm mm q in pt pc deg grad rad turn ms hz khz dpi dpcm dppx fr
 matrix matrix3d translate translatex translatey translatez translate3d scalex scaley scalez scale3d scale rotate rotatex rotatey rotatez rotate3d skew skewx skewy perspective
@@ -79,7 +79,7 @@ markers stroke
 use-script no-change reset-size central hanging mathematical ideographic alphabetic text-after-edge text-before-edge
 root empty link any-link visited checked disabled read-only read-write required optional valid invalid placeholder-shown default indeterminate focus focus-within focus-visible target defined
 is where has matches -webkit-any -moz-any nth-child nth-last-child nth-of-type nth-last-of-type first-child last-child only-child first-of-type last-of-type only-of-type lang dir host host-context open popover-open modal fullscreen autofill -webkit-autofill user-valid user-invalid in-range out-of-range playing paused target-within local-link past future current state picture-in-picture -webkit-full-screen seeking stalled buffering muted volume-locked
-before after marker placeholder first-line first-letter selection backdrop -webkit-input-placeholder -webkit-file-upload-button -webkit-slider-runnable-track -webkit-slider-thumb -webkit-progress-bar -webkit-progress-value -webkit-meter-bar -webkit-meter-optimum-value -webkit-meter-suboptimum-value -webkit-meter-even-less-good-value -moz-placeholder file-selector-button cue grammar-error spelling-error target-text highlight part slotted details-content
+before after marker placeholder first-line first-letter selection backdrop -webkit-input-placeholder -webkit-file-upload-button palette-mix -webkit-calendar-picker-indicator -webkit-slider-runnable-track -webkit-slider-thumb -webkit-progress-bar -webkit-progress-value -webkit-meter-bar -webkit-meter-optimum-value -webkit-meter-suboptimum-value -webkit-meter-even-less-good-value -moz-placeholder file-selector-button cue grammar-error spelling-error target-text highlight part slotted details-content
 n odd even of
 button-face canvas canvastext linktext visitedtext activetext buttonface buttontext buttonborder field fieldtext highlighttext selecteditem selecteditemtext mark marktext graytext accentcolor accentcolortext -webkit-link -webkit-activelink
 buttonhighlight buttonshadow activeborder activecaption appworkspace background captiontext inactiveborder inactivecaption inactivecaptiontext infobackground infotext menutext scrollbar threeddarkshadow threedface threedhighlight threedlightshadow threedshadow window windowframe windowtext -webkit-focus-ring-color
@@ -93,9 +93,12 @@ safe-area-inset-top safe-area-inset-right safe-area-inset-bottom safe-area-inset
 plaintext isolate-override embed bidi-override
 bounding-box visiblepainted visiblefill visiblestroke painted
 aria-hidden on off each-line hanging inline-start inline-end block-start block-end small-caption alternate alternate-reverse
-last-baseline symbolic visiblestroke box fixed-position weight none-font loose over auto-phrase manual from-font under filled dot double-circle triangle sesame trim-start trim-end trim-both cap ex ideographic-ink cap-height ch-width ic-width ic-height ex-height light dark drop raise clone slice no-autospace space-all space-first inter-word inter-character distribute full-size-kana math-auto stylistic styleset character-variant swash ornaments annotation base-palette override-colors unicode balance-reverse
+last-baseline symbolic visiblestroke box fixed-position weight none-font loose over auto-phrase manual from-font under filled dot double-circle triangle sesame trim-start trim-end trim-both cap ex ideographic-ink cap-height ch-width ic-width ic-height ex-height light dark drop raise clone slice no-autospace grow shrink consistent per-line per-line-all space-all space-first inter-word inter-character distribute full-size-kana math-auto stylistic styleset character-variant swash ornaments annotation base-palette override-colors unicode balance-reverse
+inline-math block-math auto-add
 intersection around between overlap-join row-over-column column-over-row avoid avoid-column avoid-page avoid-region recto verso always
 geometricprecision datetime-local textfield searchfield menulist menulist-button listbox progress-bar push-button square-button slider-horizontal base-select antialiased subpixel-antialiased scroll-state anchored block-size min-block-size max-block-size max-inline-size min-inline-size crispedges align clear wrap start text x-start x-end y-start y-end auto-flow border padding content separate ellipsis important infinite bgcolor face cellpadding cellspacing valign hspace vspace nowrap noshade rows cols bordercolor compact marginwidth marginheight leftmargin topmargin frameborder value reversed checkbox radio submit reset range file summary tel email number password date month week time
+scroll-marker scroll-marker-group scroll-button target-current links tabs up down show hide
+function dashed-function returns result
 """.split()
 
 TAGS = """
@@ -104,15 +107,15 @@ a abbr acronym address applet area article aside audio b base basefont bdi bdo b
 
 # Longhands. '!' marks an inherited one.
 LONG = """
-color-scheme! direction! font-family! font-weight! font-style! font-stretch! font-size! font-size-adjust! line-height! color!
+color-scheme! direction! font-family! font-weight! font-style! font-stretch! math-depth! font-size! font-size-adjust! line-height! color!
 letter-spacing! word-spacing! font-feature-settings! font-variation-settings! font-optical-sizing! font-kerning!
 font-variant-ligatures! font-variant-caps! font-variant-numeric! font-variant-east-asian! font-variant-alternates! font-variant-position!
 text-align! text-align-last! text-indent! text-transform! white-space-collapse! text-wrap-mode! text-wrap-style!
 word-break! overflow-wrap! tab-size! text-shadow! -webkit-text-stroke-width! -webkit-text-stroke-color! -webkit-text-fill-color!
 visibility! list-style-type! list-style-position! list-style-image! border-spacing! border-collapse! quotes!
-writing-mode! text-orientation! text-combine-upright! caption-side! pointer-events! image-rendering! image-orientation! accent-color! -webkit-font-smoothing! text-underline-offset! text-decoration-skip-ink!
-line-break! hyphens! hyphenate-character! hyphenate-limit-chars! text-emphasis-style! text-emphasis-color! text-emphasis-position! text-underline-position! ruby-position! ruby-align! ruby-overhang! text-box-edge!
-font-palette! font-synthesis-weight! font-synthesis-style! font-synthesis-small-caps! font-variant-emoji! font-language-override! text-autospace! text-spacing-trim! text-justify!
+writing-mode! text-orientation! text-combine-upright! caption-side! empty-cells! pointer-events! image-rendering! image-orientation! accent-color! -webkit-font-smoothing! text-underline-offset! text-decoration-skip-ink!
+line-break! hyphens! hyphenate-character! hyphenate-limit-chars! text-emphasis-style! text-emphasis-color! text-emphasis-position! text-underline-position! ruby-position! ruby-align! ruby-overhang! text-box-edge! text-fit!
+font-palette! font-synthesis-weight! font-synthesis-style! font-synthesis-small-caps! font-variant-emoji! font-language-override! text-autospace! text-spacing-trim! text-justify! math-style! math-shift!
 display container-type container-name appearance position top right bottom left inset-inline-start inset-inline-end z-index float clear box-sizing
 width height min-width min-height max-width max-height aspect-ratio
 margin-top margin-right margin-bottom margin-left margin-inline-start margin-inline-end
@@ -136,7 +139,7 @@ unicode-bidi text-box-trim box-decoration-break initial-letter
 object-fit object-position
 border-image-source border-image-slice border-image-width border-image-outset border-image-repeat
 corner-top-left-shape corner-top-right-shape corner-bottom-right-shape corner-bottom-left-shape
-perspective perspective-origin backface-visibility transform-style clip object-view-box resize overflow-clip-margin
+perspective perspective-origin backface-visibility transform-style clip object-view-box resize field-sizing scroll-marker-group overflow-clip-margin
 offset-path offset-distance offset-rotate offset-anchor offset-position
 shape-outside shape-margin shape-image-threshold anchor-name anchor-scope position-anchor position-area margin-trim baseline-source
 column-count column-width column-fill column-span
@@ -145,7 +148,7 @@ row-rule-width row-rule-style row-rule-color row-rule-break row-rule-inset-cap-s
 rule-overlap
 column-height column-wrap break-before break-after break-inside orphans! widows!
 content counter-reset counter-increment counter-set
--webkit-box-orient -webkit-box-align -webkit-box-pack
+-webkit-box-flex -webkit-box-orient -webkit-box-align -webkit-box-pack
 animation-name animation-duration animation-delay animation-iteration-count animation-direction animation-fill-mode animation-play-state animation-timing-function animation-timeline
 fill! fill-opacity! fill-rule! clip-rule! stroke! stroke-width! stroke-opacity! stroke-linecap! stroke-linejoin! stroke-miterlimit! stroke-dasharray! stroke-dashoffset!
 text-anchor! paint-order! marker-start! marker-mid! marker-end! color-interpolation! shape-rendering! color-interpolation-filters!
@@ -206,6 +209,8 @@ grid-gap gap
 grid-row-gap row-gap
 grid-column-gap column-gap
 font-width font-stretch
+-webkit-text-combine text-combine-upright
+-epub-text-combine text-combine-upright
 -webkit-hyphens hyphens
 -webkit-box-decoration-break box-decoration-break
 -webkit-hyphenate-character hyphenate-character
@@ -273,9 +278,9 @@ font-width font-stretch
 IGNORED = """
 align-tracks alignment-baseline animation-composition animation-range app-region buffered-rendering caret-color
 caret-shape color-interpolation color-rendering
-cursor empty-cells field-sizing font-palette font-size-adjust font-synthesis font-synthesis-weight
+cursor font-palette font-size-adjust font-synthesis font-synthesis-weight
 font-synthesis-style font-synthesis-small-caps font-variant-emoji forced-color-adjust hanging-punctuation hyphenate-character
-hyphens interactivity interpolate-size line-break mask-border mask-type math-depth math-shift math-style overflow-anchor
+hyphens interactivity interpolate-size line-break mask-border mask-type overflow-anchor
 overscroll-behavior overscroll-behavior-x overscroll-behavior-y page
 position-try print-color-adjust -webkit-print-color-adjust
 scroll-behavior scroll-margin scroll-margin-top scroll-margin-right scroll-margin-bottom scroll-margin-left scroll-padding scroll-padding-top scroll-padding-right scroll-padding-bottom scroll-padding-left scroll-snap-align scroll-snap-stop scroll-snap-type scroll-timeline scrollbar-color scrollbar-gutter scrollbar-width    shape-rendering speak
@@ -363,4 +368,6 @@ out.append(f"priv const PROP_NAMES: [str; {len(table)}] = [\n{strs([a for a, _ i
 out.append(f"priv const PROP_CODES: [u16; {len(table)}] = [\n" + "\n".join("    " + ", ".join(str(c) for _, c in table[i:i + 20]) + "," for i in range(0, len(table), 20)) + "\n]")
 out.append(f"priv const INHERITED: [bool; {len(long) + 2}] = [\n" + "\n".join("    " + ", ".join(str(c).lower() for c in ([False] + [i for _, i in long] + [True])[k:k + 16]) + "," for k in range(0, len(long) + 2, 16)) + "\n]")
 (HERE / "props.blood").write_text("\n".join(out) + "\n")
+room = int(re.search(r"let slots: \[u32; (\d+)\]", (HERE / "build.blood").read_text())[1])
+assert len(long) + 1 < room, "`slots` in build.blood is too short"
 print(len(words), "words", len(table), "properties", len(long), "longhands")

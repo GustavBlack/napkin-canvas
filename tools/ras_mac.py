@@ -5,7 +5,7 @@ What only a Mac can tell: emoji, letters and pages against Skia with CoreText, s
 it is. It opens no window, holds everything it starts under 3 GB and MINUTES (15 at first), and leaves nothing running. A line PASS or FAIL for each
 part, at the end VERDICT: PASS only if none failed. Raw numbers, pictures of the worst and crash reports are in $OUT, else .scratch/mac-check.
 Works the same on GitHub's Mac: main/ghmac 12 'python3 -I tools/ras_mac.py 11'. What is not there (WPT, the test pages) is named as SKIP."""
-import concurrent.futures as cf, glob, gzip, json, os, re, shutil, signal, subprocess, sys, threading, time
+import concurrent.futures as cf, ctypes, glob, gzip, json, os, re, shutil, signal, subprocess, sys, threading, time
 os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')); MAC = sys.platform == 'darwin'; MAIN = '../../main'
 if len(sys.argv) > 1 and not sys.argv[1].isdigit(): sys.exit(__doc__)
 if MAC and os.path.exists(MAIN + '/slot') and not os.environ.get('NAPKIN_SLOT'): os.execv(MAIN + '/slot', [MAIN + '/slot', sys.executable, '-I', 'tools/ras_mac.py', *sys.argv[1:]])
@@ -34,16 +34,21 @@ R, N = BIN + '/rascmp-mac', BIN + '/napkin-mac'; C = min(4, os.cpu_count() or 1)
 def say(*a): print('%5.0f' % (time.time() - T0), *a, flush=True)
 def part(ok, name, text): print('PASS ' if ok else 'FAIL ', name + ':', text, '[%.0f s]' % (time.time() - T0), flush=True); None if ok else failed.append(name)
 def left(): return END - time.time()
+def own(pid):
+    """MB of a process by macOS's own count (physical footprint, without shared pages of the system): now, and the most ever. Also of one that has ended,
+    until it is waited for."""
+    r = (ctypes.c_uint64 * 64)()  # rusage_info_v4: 9 is ri_phys_footprint, 30 ri_lifetime_max_phys_footprint
+    return (r[9] >> 20, r[30] >> 20) if MAC and ctypes.CDLL('/usr/lib/libproc.dylib').proc_pid_rusage(pid, 4, ctypes.byref(r)) == 0 else (0, 0)
 def run(a, t, keep=None, **e):
-    """Exit code, output, errors, seconds, MB. A negative code is the signal that ended it, 'limit' our own time limit."""
+    """Exit code, output, errors, seconds, MB resident at most, MB of `own` at most. A negative code is the signal that ended it, 'limit' our own time limit."""
     s = time.time(); f = open(keep or os.path.join(BIN, 'out-%d-%d' % (threading.get_ident(), int(s * 1e6))), 'w+'); g = open(f.name + '.err', 'w+'); late = []
     p = subprocess.Popen(a, stdout=f, stderr=g, stdin=subprocess.DEVNULL, env={**os.environ, **e})
     def kill(): late.append(1); p.kill()
-    k = threading.Timer(max(1, min(t, left())), kill); k.start(); _, st, u = os.wait4(p.pid, 0); k.cancel(); p.returncode = os.waitstatus_to_exitcode(st)
+    k = threading.Timer(max(1, min(t, left())), kill); k.start(); os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOWAIT); mb = own(p.pid)[1]; _, st, u = os.wait4(p.pid, 0); k.cancel(); p.returncode = os.waitstatus_to_exitcode(st)
     f.seek(0); g.seek(0); o, x = f.read(), g.read(); f.close(); g.close()
     for q in [f.name + '.err'] * (not x or not keep) + [f.name] * (not keep): os.remove(q)
-    return 'limit' if late else p.returncode, o, x, time.time() - s, u.ru_maxrss >> (20 if MAC else 10)
-def how(r): return {'limit': 'ended by OUR time limit'}.get(r[0]) or ('ended by signal %s' % signal.Signals(-r[0]).name if r[0] < 0 else 'exit code %d' % r[0]) + ' after %.1f s, %d MB' % (r[3], r[4])
+    return 'limit' if late else p.returncode, o, x, time.time() - s, u.ru_maxrss >> (20 if MAC else 10), mb
+def how(r): return {'limit': 'ended by OUR time limit'}.get(r[0]) or ('ended by signal %s' % signal.Signals(-r[0]).name if r[0] < 0 else 'exit code %d' % r[0]) + ' after %.1f s, %d MB' % (r[3], r[4]) + ' (%d its own)' % r[5] * MAC
 def reports(name):  # What macOS wrote down about a crash
     if not MAC: return []
     for _ in range(20):
@@ -147,12 +152,13 @@ else:
                 s = time.time()
                 with cf.ThreadPoolExecutor(8) as x: bad += sum(c != 0 for c in x.map(lambda f: call('artboard.shot', cardId=f, scale=1 + (k / 100 if step else 1e-4 * k)), twenty))
                 t.append(1000 * (time.time() - s))
-            time.sleep(12); return min(t), peak[0], rss(), bad
+            time.sleep(12); return min(t), peak[0], rss(), bad, *own(p.pid)
         finally: on[0] = 0; p.kill(); p.wait()
     port = 4473
     for step in (0, 1):
         a, b = server('skia', port, step), server('blood', port + 1, step); port += 2
-        part(b[3] == 0 and b[1] <= 1.1 * a[1] and b[0] <= 1.15 * a[0], 'server', 'twenty slides, eight at a time, %s: Skia %.0f ms, peak %d MB, at rest %d; ras %.0f ms, peak %d MB (at most 1.1 times Skia), at rest %d; failed %d' % ('sizes vary' if step else 'one size', *a[:3], *b))
+        part(b[3] == 0 and b[1] <= 1.1 * a[1] and b[0] <= 1.15 * a[0], 'server', 'twenty slides, eight at a time, %s: Skia %.0f ms, peak %d MB, at rest %d; ras %.0f ms, peak %d MB (at most 1.1 times Skia), at rest %d; failed %d' % ('sizes vary' if step else 'one size', *a[:3], *b[:4]))
+        if MAC: say('      by the footprint of macOS: Skia peak %d MB, at rest %d; ras peak %d MB, at rest %d' % (a[5], a[4], b[5], b[4]))
 parts = 'rrects blobs noise photo photo-near grad-linear shadows text text-new text-big'.split(); print(run([R, 'bench', *parts], 60, OUT + '/parts.txt')[1].strip())
 
 # 8. The package tests, drawing with ras

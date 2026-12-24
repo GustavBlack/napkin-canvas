@@ -263,7 +263,7 @@ if(['input','textarea'].includes(t)){if(seen(n)&&!['checkbox','radio','range','c
 if(t==='select'){if(seen(n)&&n.selectedOptions[0]&&inside(n.getBoundingClientRect(),room(n)))out.push(n.selectedOptions[0].text);return}
 if(t==='a'&&seen(n)){const u=n.href&&n.href.baseVal!==undefined?n.href.baseVal:n.href;if(/^(https?|mailto|tel):/.test(u)){const b=room(n);if([...n.getClientRects(),...[...n.querySelectorAll('*')].flatMap(x=>[...x.getClientRects()])].some(r=>r.right>b[0]&&r.left<b[2]&&r.bottom>b[1]&&r.top<b[3]&&r.width>0&&r.height>0))links.add(u)}}
 for(const c of n.childNodes)walk(c);if(n.shadowRoot)for(const c of n.shadowRoot.childNodes)walk(c);return}
-if(n.nodeType!==3||!n.data.trim())return;const e=n.parentElement;if(!e||!seen(e))return;const c=getComputedStyle(e),b=room(e),v=c.writingMode!=='horizontal-tb';
+if(n.nodeType!==3)return;if(!n.data.trim()){out.push(' ');return}const e=n.parentElement;if(!e||!seen(e))return;const c=getComputedStyle(e),b=room(e),v=c.writingMode!=='horizontal-tb';
 if(parseFloat(c.fontSize)===0)return;
 const g=document.createRange();let s='',last=null;const seg=[...new Intl.Segmenter().segment(n.data)];
 for(const q of seg){g.setStart(n,q.index);g.setEnd(n,q.index+q.segment.length);const r=[...g.getClientRects()].find(r=>r.width>0&&r.height>0);
@@ -311,6 +311,9 @@ def ask_chrome(pages, out):
             target = (await call("Target.createTarget", url="about:blank"))["targetId"]
             session = (await call("Target.attachToTarget", targetId=target, flatten=True))["sessionId"]
             await call("Page.enable")
+            # Nothing from the web: a page that asks for a font there would wait for it.
+            await call("Network.enable")
+            await call("Network.setBlockedURLs", urlPatterns=[dict(urlPattern=u, block=True) for u in ("http://*:*/*", "https://*:*/*")])
             while todo:
                 page = todo[0]
                 w, h, _ = size_of(page) or (1920, 1080, 1)

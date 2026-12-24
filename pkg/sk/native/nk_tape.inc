@@ -400,12 +400,17 @@ private:
     template <typename N, typename D> void shape(uint32_t op, const SkRect& r, const SkPaint& p, N numbers, D draw, const SkPath& whole) {
         Ink ink;
         SkMatrix m = this->getTotalMatrix();
-        if (m.hasPerspective() && plain(p) && !p.getMaskFilter()) {
+        if (m.hasPerspective() && plain(p)) {
             if (!ink_of(p, &ink) || ink.kind) { pixels(&r, &p, draw); return; }
             SkPath q = p.getStyle() == SkPaint::kFill_Style && !p.getPathEffect() ? whole : skpathutils::FillPathWithPaint(whole, p);
             SkPaint flat = p;
             flat.setStyle(SkPaint::kFill_Style);
             flat.setPathEffect(nullptr);
+            if (p.getMaskFilter()) {
+                SkMaskFilterBase::BlurRec b{0, kNormal_SkBlurStyle};
+                as_MFB(p.getMaskFilter())->asABlur(&b);
+                flat.setMaskFilter(SkMaskFilter::MakeBlur(b.fStyle, m.mapRadius(b.fSigma), true));
+            }
             begin(T_SAVE);
             size_t at = begin(T_MATRIX);
             mat(SkMatrix::I());
@@ -664,10 +669,36 @@ struct Counting : SkPicture::AbortCallback {
     bool abort() override { ++*n; return false; }
     int* n;
 };
+// Stops before the operation with the backdrop, while the layers it is in are still open: a backdrop
+// is what the innermost of them has so far, not the page behind it.
 struct Until : SkPicture::AbortCallback {
-    explicit Until(int left) : left(left) {}
-    bool abort() override { return left-- <= 0; }
+    Until(const NkBackdrop& b, SkCanvas* c) : b(b), left(b.before), c(c), base(c->getLocalToDevice()) {}
+    bool abort() override {
+        if (left-- > 0) return false;
+        if (done) return true;
+        done = true;
+        SkAutoCanvasRestore keep(c, true);
+        c->setMatrix(base);
+        c->clipRect(b.bounds);
+        c->concat(b.m);
+        c->saveLayer(SkCanvas::SaveLayerRec(nullptr, nullptr, b.filter.get(), 0));
+        c->restore();
+        SkImageInfo info;
+        size_t row;
+        SkIPoint at;
+        void* px = c->accessTopLayerPixels(&info, &row, &at);
+        SkISize size = c->getBaseLayerSize();
+        if (!px || !seen.tryAllocN32Pixels(size.width(), size.height())) return true;
+        seen.eraseColor(SK_ColorTRANSPARENT);
+        seen.writePixels(SkPixmap(info, px, row), at.x(), at.y());
+        return true;
+    }
+    const NkBackdrop& b;
     int left;
+    SkCanvas* c;
+    SkM44 base;
+    bool done = false;
+    SkBitmap seen;
 };
 }  // namespace
 
@@ -692,13 +723,13 @@ NK void nk_tape_backdrop(NkTape* t, uint32_t i, SkCanvas* c) {
     if (i >= t->backdrops.size()) return;
     const NkBackdrop& b = t->backdrops[i];
     c->clear(SK_ColorWHITE);
-    Until until(b.before);
+    Until until(b, c);
     t->source->playback(c, &until);
+    if (!until.done || until.seen.isNull()) return;
     SkAutoCanvasRestore keep(c, true);
-    c->clipRect(b.bounds);
-    c->concat(b.m);
-    c->saveLayer(SkCanvas::SaveLayerRec(nullptr, nullptr, b.filter.get(), 0));
-    c->restore();
+    c->resetMatrix();
+    c->clear(SK_ColorTRANSPARENT);
+    c->writePixels(until.seen, 0, 0);
 }
 NK void nk_tape_free(NkTape* t) { delete t; }
 

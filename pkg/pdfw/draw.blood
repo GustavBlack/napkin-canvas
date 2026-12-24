@@ -134,6 +134,28 @@ priv fn exotic_shape(mut c: Canvas, p: gfx.Path, paint: Paint) {
 priv fn unseen(p: Paint) -> bool { p.shader.at == 0 && p.color.a <= 0.0 && (p.blend == gfx.SRC_OVER || mixes(p.blend) || p.blend == gfx.PLUS) }
 
 priv fn fill_shape(mut c: Canvas, p: gfx.Path, paint: Paint) {
+    // Only layers are cut by one another.
+    if !c.below.is_empty() && c.settled && !is_exotic(paint.blend) && paint.blur <= 0.0 {
+        let code: Vec<u8> = []
+        put_path(mut code, p, c.to_unit.concat(c.m))
+        code.push_str(if p.even_odd { "W* n\n" } else { "W n\n" })
+        c.shape = std.hash.xxh64(code, 1)
+        c.opaque = paint.blend == gfx.SRC_OVER && paint.color.a >= 1.0 && covers_all(c, paint.shader)
+    }
+    fill_shape_now(mut c, p, paint)
+    c.shape = 0
+    c.opaque = false
+}
+/// Whether an ink lets nothing through.
+priv fn covers_all(c: Canvas, s: Shader) -> bool {
+    let .Some(at) = ink_of(c, s) else { return true }
+    if c.shaders[at] is .Gradient(g) {
+        for k in g.stops { if k.color.a < 1.0 { return false } }
+        return g.tile != gfx.TILE_DECAL
+    }
+    false
+}
+priv fn fill_shape_now(mut c: Canvas, p: gfx.Path, paint: Paint) {
     if c.box.is_empty() || p.is_empty() || unseen(paint) { return }
     if is_exotic(paint.blend) {
         // Nothing below: nothing to rub out.
@@ -168,6 +190,17 @@ priv fn grown(r: gfx.Rect, by: f32) -> gfx.Rect { r.outset(by + 0.001, by + 0.00
 priv fn note_ink(mut c: Canvas, box: gfx.Rect, seen: gfx.Rect) { note_drawn(mut c, Drawn { box, seen }) }
 priv fn note_drawn(mut c: Canvas, d: Drawn) {
     let was = c.top.drawn
+    if !c.below.is_empty() {
+        let around: Vec<u64> = []
+        let bare = true
+        for i in c.top.first..c.clips.len() {
+            around.push(std.hash.xxh64(c.clips[i].code, 1))
+            if !(c.clips[i].plain && covers(c.clips[i].box, d.box)) { bare = false }
+        }
+        if c.shape != 0 { around.push(c.shape) }
+        if was.seen.is_empty() { c.top.within = around } else { c.top.within.retain { k => around.contains(k) } }
+        if c.opaque && bare { c.top.solid = c.shape }
+    }
     c.top.drawn = if was.seen.is_empty() { d } else { Drawn { box: was.box.join(d.box), seen: was.seen.join(d.seen) } }
     c.top.luma = 0
 }
@@ -330,7 +363,18 @@ priv fn close_layer(mut c: Canvas) {
     }
     if empty || p.blend == gfx.DST || (p.color.a <= 0.0 && !wipes) { return }
     let whole = p.color.a >= 1.0 && !p.luma
-    if whole && (p.blend == gfx.SRC_OVER || p.blend == gfx.PLUS) && !l.mixes {
+    // A mask that covers all there is hides nothing.
+    if whole && p.blend == gfx.DST_IN && l.solid != 0 && c.top.within.contains(l.solid) { return }
+    if whole && p.blend == gfx.SRC_IN && !l.mixes && !c.top.mixes {
+        if c.top.solid != 0 && l.within.contains(c.top.solid) {
+            // All of the layer shows, and nothing of what is below.
+            leave_levels(mut c.top, 0)
+            let none = new_layer(c.top.first, c.top.paint)
+            std.mem.swap(mut none, mut c.top)
+            p.blend = gfx.SRC_OVER
+        } else if l.solid != 0 && c.top.within.contains(l.solid) && only_alpha(c) { return }
+    }
+    if whole && (p.blend == gfx.SRC_OVER) && !l.mixes {
         // The same as drawing what is in it where it stands.
         let ink = l.drawn
         sync_clips(mut c, ink.box)
@@ -342,7 +386,10 @@ priv fn close_layer(mut c: Canvas) {
         for r in l.res { if !c.top.res.contains(r) { c.top.res.push(r) } }
         let luma = l.luma
         let alone = nothing_in(c.top)
+        let before = c.top.within.clone()
         note_drawn(mut c, ink)
+        for k in l.within { if (alone || before.contains(k)) && !c.top.within.contains(k) { c.top.within.push(k) } }
+        if l.solid != 0 && c.clips.len() == c.top.first { c.top.solid = l.solid }
         if alone { c.top.luma = luma }
         return
     }
@@ -360,7 +407,19 @@ priv fn close_layer(mut c: Canvas) {
         put_form(mut c, source, l.drawn, p.color.a, p.blend, b"")
         return
     }
-    if p.blend == gfx.DST_IN { mask_below(mut c, source, lum, false, p.color.a) } else { combine(mut c, source, l.drawn, p) }
+    if p.blend == gfx.DST_IN { mask_below(mut c, source, lum, false, p.color.a) } else {
+        let within = if p.blend == gfx.SRC_IN { c.top.within.clone() } else { [] }
+        combine(mut c, source, l.drawn, p)
+        // What shows of the layer lies in it, and in what was there.
+        if p.blend == gfx.SRC_IN { for k in l.within { within.push(k) }; c.top.within = within }
+    }
+}
+/// Whether what is drawn now ends in a mask, where colours do not count.
+priv fn only_alpha(c: Canvas) -> bool {
+    if c.gray > 0 { return false }
+    if c.top.paint.blend == gfx.DST_IN { return true }
+    for l in c.below { if l.paint.blend == gfx.DST_IN { return true } }
+    false
 }
 priv fn nothing_in(l: Layer) -> bool { l.drawn.seen.is_empty() }
 
@@ -442,9 +501,11 @@ priv fn lift(mut c: Canvas) -> (u32, Drawn) {
 /// Multiplies all that is drawn in this layer so far by a mask.
 priv fn mask_below(mut c: Canvas, mask: u32, lum: bool, out: bool, alpha: f32) {
     if nothing_in(c.top) { return }
+    let within = c.top.within.clone()
     let (form, ink) = lift(mut c)
     let dict = mask_dict(mut c.f, mask, lum, out)
     put_form(mut c, form, ink, alpha, gfx.SRC_OVER, dict)
+    c.top.within = within
 }
 /// Draws the luminance of a layer as black of that opacity.
 priv fn luma_of(mut c: Canvas, form: u32, ink: Drawn, p: Paint) {

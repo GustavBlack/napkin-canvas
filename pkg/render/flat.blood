@@ -86,7 +86,7 @@ priv fn walk(mut f: Flattener, p: gfx.Picture) needs { sk.Lib } {
                 let l = p.layers[layer.to_u64()]
                 if !q.filter.is_none() || !is_luma(q.color_filter) {
                     let after = end.to_u64() + 1
-                    if !f.how.text || f.deep || !l.backdrop.is_none() || !q.color_filter.is_none() || shadow_apart(q.filter).is_none() {
+                    if !f.how.text || f.deep || !l.backdrop.is_none() || !q.color_filter.is_none() || !throws_shadow(q.filter, p, i + 1, after - 1) {
                         put_part(mut f, p, i, after, base)
                         i = after
                         continue
@@ -94,9 +94,10 @@ priv fn walk(mut f: Flattener, p: gfx.Picture) needs { sk.Lib } {
                     // Shadows first, the last one lowest
                     f.c.save_layer(gfx.Paint { blend: q.blend, ..gfx.Paint.alpha(q.color.a) })
                     let own = gfx.Paint { blend: gfx.SRC_OVER, color: gfx.Color { a: 1.0, ..q.color }, ..q.clone() }
-                    while shadow_apart(own.filter) is .Some((shadow, rest)) {
-                        put_part_as(mut f, p, i, after, base, gfx.Paint { filter: shadow, ..own.clone() })
-                        own.filter = rest
+                    while shadow_apart(own.filter) is .Some(part) {
+                        if !part.shadow.is_none() { put_part_as(mut f, p, i, after, base, gfx.Paint { filter: part.shadow, ..own.clone() }) }
+                        if part.crop is .Some(r) { f.c.clip_rect(r.l, r.t, r.width(), r.height()) }
+                        own.filter = part.rest
                     }
                     if !own.filter.is_none() {
                         put_part_as(mut f, p, i, after, base, own)
@@ -253,17 +254,64 @@ priv fn largest(m: gfx.Matrix) -> f32 { std.f32.max(0.001, std.f32.max(std.f32.s
 
 // Pixels
 
-/// The shadow that a filter throws last, and what is left of the filter without it.
-priv fn shadow_apart(f: gfx.Filter) -> Option<(gfx.Filter, gfx.Filter)> {
+/// The last part of a filter, and what is left of the filter without it.
+priv struct LastPart {
+    /// A shadow without what throws it, or nothing.
+    shadow: gfx.Filter
+    /// What goes for the rest: nothing outside is seen.
+    crop: Option<gfx.Rect>
+    rest: gfx.Filter
+    /// The shadow is under it in linear light, which is the same only for what nothing shows through.
+    linear: bool
+}
+/// Whether step `i` reads the one before it, and no other.
+priv fn follows(f: gfx.Filter, i: u64) -> bool { f.steps[i].from.len() == 1 && f.steps[i].from[0].to_u64() == i }
+priv fn first_steps(f: gfx.Filter, n: u64) -> gfx.Filter {
+    let steps = f.steps.clone()
+    steps.truncate(n)
+    gfx.Filter { steps: move steps }
+}
+/// Takes a drop shadow or a crop off the end of a filter.
+priv fn shadow_apart(f: gfx.Filter) -> Option<LastPart> {
     let n = f.steps.len()
-    if n == 0 { return .None }
-    let last = f.steps[n - 1]
-    if last.crop.is_some() || last.from.len() != 1 || last.from[0].to_u64() != n - 1 { return .None }
-    let .Shadow { dx, dy, sx, sy, color, only: false } = last.kind else { return .None }
-    let (shadow, rest) = (f.steps.clone(), f.steps.clone())
-    shadow[n - 1].kind = .Shadow { dx, dy, sx, sy, color, only: true }
-    rest.truncate(n - 1)
-    .Some((gfx.Filter { steps: move shadow }, gfx.Filter { steps: move rest }))
+    if n == 0 || !follows(f, n - 1) { return .None }
+    if f.steps[n - 1].kind is .Crop(r) {
+        let crop = if f.steps[n - 1].crop is .Some(q) { r.intersect(q) ?? gfx.NO_RECT } else { r }
+        return .Some(LastPart { shadow: gfx.NO_FILTER, crop: .Some(crop), rest: first_steps(f, n - 1), linear: false })
+    }
+    // SVG's filters turn colours into linear light and back.
+    let linear = n >= 2 && f.steps[n - 1].crop.is_none() && f.steps[n - 1].kind == .Color(gfx.ColorFilter.linear_to_srgb()) && follows(f, n - 2)
+    let at = if linear { n - 2 } else { n - 1 }
+    let .Shadow { dx, dy, sx, sy, color, only: false } = f.steps[at].kind else { return .None }
+    let shadow = f.steps.clone()
+    shadow[at].kind = .Shadow { dx, dy, sx, sy, color, only: true }
+    let rest = first_steps(f, at)
+    if linear {
+        if at > 0 && follows(f, at - 1) && f.steps[at - 1].crop.is_none() && f.steps[at - 1].kind == .Color(gfx.ColorFilter.srgb_to_linear()) { rest.steps.truncate(at - 1) } else {
+            rest.steps.push(gfx.FilterStep { kind: .Color(gfx.ColorFilter.linear_to_srgb()), from: [at.to_u32()], crop: .None })
+        }
+    }
+    .Some(LastPart { shadow: gfx.Filter { steps: move shadow }, crop: f.steps[at].crop, rest, linear })
+}
+/// Whether a filter ends in a shadow that can be drawn on its own, under operations `from..to`.
+priv fn throws_shadow(f: gfx.Filter, p: gfx.Picture, from: u64, to: u64) -> bool {
+    let left = f.clone()
+    while shadow_apart(left) is .Some(a) {
+        if !a.shadow.is_none() { return !a.linear || all_solid(p, from, to) }
+        left = a.rest
+    }
+    false
+}
+/// Whether nothing shows through what is drawn, but at its edges.
+priv fn all_solid(p: gfx.Picture, from: u64, to: u64) -> bool {
+    for i in from..to {
+        if p.ops[i] is .Image { .. } | .Picture(_) { return false }
+        if p.paint_of(i) is .Some(k) {
+            let q = p.paints[k.to_u64()]
+            if q.color.a < 1.0 || !q.shader.is_none() || !q.filter.is_none() || !q.color_filter.is_none() || q.blur > 0.0 || q.blend != gfx.SRC_OVER { return false }
+        }
+    }
+    true
 }
 /// Operations `from` up to `to`, a layer or a single one, as an image.
 priv fn put_part(mut f: Flattener, p: gfx.Picture, from: u64, to: u64, base: gfx.Matrix) needs { sk.Lib } {

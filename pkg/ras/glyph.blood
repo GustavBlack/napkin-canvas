@@ -2,6 +2,8 @@
 /// rules are not written down anywhere, so these were measured: each constant is what makes the numbers
 /// come out as CoreGraphics' own.
 ///
+/// FreeType draws letters on other systems. Its rules are open: see `Shape.grid`.
+///
 /// Curves become lines, and a pixel is covered by exactly the area that lies in it. Smoothed text is
 /// bolder: every edge moves outwards. At small whole sizes the heights of `o` and `X` are made whole.
 namespace ras
@@ -16,7 +18,6 @@ priv struct Heights {
     stroke: f64 = 0.0
     /// One over the font units in an em.
     per: f64 = 0.0
-    force: u32 = 0
 }
 
 /// A font at one size, slant and weight.
@@ -39,6 +40,27 @@ priv struct Shape {
     to_cap: f64 = 0.0
     /// So much above the baseline and below the top of capitals keeps its shape.
     stiff: f64 = 0.0
+    /// FreeType's way: points lie on 64ths of a pixel. `sx, sy` lead there from font units, in 65536ths;
+    /// `a b c d` do what is left. Points of `cff` fonts are rounded down.
+    grid: bool = false
+    cff: bool = false
+    sx: f64 = 0.0
+    sy: f64 = 0.0
+}
+/// A point as `k` has it, y upwards, in pixels.
+priv fn placed(k: Shape, x: f64, y: f64) -> (f64, f64) {
+    if !k.grid { return (x * k.a + y * k.c, fitted(k, x * k.b + y * k.d)) }
+    let u = x * k.sx / 65536.0
+    let v = y * k.sy / 65536.0
+    if k.cff {
+        u = std.f64.floor(u)
+        v = std.f64.floor(v)
+    } else {
+        u = std.f64.round(u)
+        v = std.f64.round(v)
+    }
+    if k.a != 1.0 || k.b != 0.0 || k.c != 0.0 || k.d != 1.0 { return ((std.f64.round(u * k.a) + std.f64.round(v * k.c)) / 64.0, (std.f64.round(u * k.b) + std.f64.round(v * k.d)) / 64.0) }
+    (u / 64.0, v / 64.0)
 }
 /// Turns outlines into coverage.
 priv struct Tracer {
@@ -123,12 +145,6 @@ priv fn fit_heights(mut k: Shape, h: Heights, size: f64) {
     // Smoothed letters reach the whole number after they got bolder
     let bolder = 2.0 * k.bold
     let (to_s, to_x) = whole_heights(Fit { s, x, stiff: stiff + bolder, bolder }, size, h.stroke > 0.0)
-    if h.force > 0 {
-        let a: [f64; 3] = [whole_below(s), whole_above(s), s]
-        let b: [f64; 3] = [whole_below(x), whole_above(x), x]
-        to_s = a[((h.force - 1) % 3).to_u64()]
-        to_x = b[((h.force - 1) / 3).to_u64()]
-    }
     if to_s == std.f64.floor(to_s) { to_s -= bolder }
     if to_x == std.f64.floor(to_x) { to_x -= bolder }
     if to_s == s && to_x == x { return }
@@ -161,10 +177,17 @@ priv fn trace_to(mut t: Tracer, x: f64, y: f64) {
 }
 /// Halves a curve until it bends by little enough. The number that decides is the same for both kinds of
 /// curve: the middle of a quadratic then lies within a fifth of a pixel of the line's.
-priv fn trace_cubic(mut t: Tracer, p: [f64; 8], depth: i32) {
-    let a = dmax(dabs(p[0] - 2.0 * p[2] + p[4]), dabs(p[1] - 2.0 * p[3] + p[5]))
-    let b = dmax(dabs(p[2] - 2.0 * p[4] + p[6]), dabs(p[3] - 2.0 * p[5] + p[7]))
-    if dmax(a, b) <= 0.8 / 3.0 || depth > 7 { return trace_to(mut t, p[6], p[7]) }
+priv fn trace_cubic(mut t: Tracer, p: [f64; 8], depth: i32, grid: bool) {
+    let flat = if grid {
+        let far: f64 = 0.0
+        for i in 0..2u64 { far = dmax(far, dmax(dabs(2.0 * p[i] - 3.0 * p[2 + i] + p[6 + i]), dabs(p[i] - 3.0 * p[4 + i] + 2.0 * p[6 + i]))) }
+        far <= 0.5
+    } else {
+        let a = dmax(dabs(p[0] - 2.0 * p[2] + p[4]), dabs(p[1] - 2.0 * p[3] + p[5]))
+        let b = dmax(dabs(p[2] - 2.0 * p[4] + p[6]), dabs(p[3] - 2.0 * p[5] + p[7]))
+        dmax(a, b) <= 0.8 / 3.0
+    }
+    if flat || depth > 7 { return trace_to(mut t, p[6], p[7]) }
     let l: [f64; 8] = p
     let r: [f64; 8] = p
     for i in 0..2u64 {
@@ -181,8 +204,8 @@ priv fn trace_cubic(mut t: Tracer, p: [f64; 8], depth: i32) {
         r[2 + i] = e
         r[4 + i] = c
     }
-    trace_cubic(mut t, l, depth + 1)
-    trace_cubic(mut t, r, depth + 1)
+    trace_cubic(mut t, l, depth + 1, grid)
+    trace_cubic(mut t, r, depth + 1, grid)
 }
 /// Reads the outline of `g` into lines in pixels, y upwards. False when there is nothing to draw.
 priv fn trace_glyph(mut t: Tracer, f: ot.Face, at: ot.Instance, g: u32, k: Shape) -> bool {
@@ -202,8 +225,9 @@ priv fn trace_glyph(mut t: Tracer, f: ot.Face, at: ot.Instance, g: u32, k: Shape
             let px = t.out.points[i].to_f64()
             let py = t.out.points[i + 1].to_f64()
             i += 2
-            q[2 * j] = px * k.a + py * k.c
-            q[2 * j + 1] = fitted(k, px * k.b + py * k.d)
+            let (u, v) = placed(k, px, py)
+            q[2 * j] = u
+            q[2 * j + 1] = v
         }
         if verb == ot.MOVE {
             t.from.push(t.x.len())
@@ -211,7 +235,8 @@ priv fn trace_glyph(mut t: Tracer, f: ot.Face, at: ot.Instance, g: u32, k: Shape
         } else if t.from.len() == 0 { return false } else if verb == ot.LINE { trace_to(mut t, q[0], q[1]) } else if verb == ot.QUAD {
             let e = dmax(dabs(x - 2.0 * q[0] + q[2]), dabs(y - 2.0 * q[1] + q[3])) / 4.0
             let parts: u32 = 1
-            while e > 0.2 && parts < 256 {
+            let near = if k.grid { 0.0625 } else { 0.2 }
+            while e > near && parts < 256 {
                 e /= 4.0
                 parts *= 2
             }
@@ -220,7 +245,7 @@ priv fn trace_glyph(mut t: Tracer, f: ot.Face, at: ot.Instance, g: u32, k: Shape
                 let w = 1.0 - u
                 trace_to(mut t, w * w * x + 2.0 * w * u * q[0] + u * u * q[2], w * w * y + 2.0 * w * u * q[1] + u * u * q[3])
             }
-        } else { trace_cubic(mut t, [x, y, q[0], q[1], q[2], q[3], q[4], q[5]], 0) }
+        } else { trace_cubic(mut t, [x, y, q[0], q[1], q[2], q[3], q[4], q[5]], 0, k.grid) }
         x = q[2 * n - 2]
         y = q[2 * n - 1]
     }
@@ -425,7 +450,8 @@ priv fn glyph_path(mut t: Tracer, f: ot.Face, at: ot.Instance, g: u32, k: Shape,
             let x = t.out.points[i].to_f64()
             let y = t.out.points[i + 1].to_f64()
             i += 2
-            q[j] = pt((x * k.a + y * k.c).to_f32(), (-(x * k.b + y * k.d)).to_f32())
+            let (u, v) = if k.grid { placed(k, x, y) } else { (x * k.a + y * k.c, x * k.b + y * k.d) }
+            q[j] = pt(u.to_f32(), (-v).to_f32())
             if q[j] != last { moves = true }
         }
         if v == ot.MOVE { first = q[0] } else if moves {

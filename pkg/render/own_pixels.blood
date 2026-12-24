@@ -1,6 +1,53 @@
 /// Pictures become pixels with `ras`. The pixels of images and the font files still come from Skia.
 namespace render
 
+// Which of the two draws, for the whole process
+
+priv const RASTER_WAY: i32 = 5
+priv const RASTERS: i32 = 6
+/// Rasters kept for the next picture. More than so many threads at once make their own.
+priv const MOST_RASTERS: u64 = 4
+
+/// Reads `NAPKIN_RASTER`: with `blood` pages become pixels without Skia. Call it once, before threads.
+pub fn note_raster() needs { sk.Lib, std.sys.Env } { if (std.sys.Env.var("NAPKIN_RASTER") ?? "") == "blood" { let _ = sk.shared(RASTER_WAY, 1) } }
+pub fn own_raster() -> bool needs { sk.Lib } { sk.shared(RASTER_WAY, 0) != 0 }
+
+priv struct Rasters { free: Vec<OwnRaster> }
+priv fn rasters() -> u64 needs { sk.Lib } {
+    let raw = sk.shared(RASTERS, 0)
+    if raw != 0 { return raw }
+    sk.shared(RASTERS, std.hot.box_new_shared<Rasters>(Rasters { free: [] }))
+}
+/// Whoever finds it in use tries again: it takes a moment.
+priv fn take_raster() -> OwnRaster needs { sk.Lib } {
+    let raw = rasters()
+    loop { if move std.hot.try_with_box_mut<Rasters, Option<OwnRaster>>(raw, |mut r: Rasters| -> Option<OwnRaster> { r.free.pop() }) is .Some(got) { return got ?? OwnRaster.new() } }
+}
+priv fn give_raster(move o: OwnRaster) needs { sk.Lib } {
+    let raw = rasters()
+    let back = [move o]
+    loop {
+        if std.hot.try_with_box_mut<Rasters, bool>(raw, |mut r: Rasters| -> bool {
+            if r.free.len() < MOST_RASTERS { r.free.append_move(mut back) }
+            true
+        }) is .Some(_) { return }
+    }
+}
+/// `r` on `w` times `h` pixels of `back`, seen through `m`.
+priv fn own_page(r: sk.Recorded, m: gfx.Matrix, clip: Option<gfx.Rect>, w: i32, h: i32, back: gfx.Color) -> ras.Canvas needs { sk.Lib } {
+    let o = take_raster()
+    let c = r.with({ p, own => o.draw_in(p, own, m, clip, w, h, back) })
+    give_raster(move o)
+    c
+}
+/// The same as an image of Skia's, none when it is too large. The caller frees it.
+priv fn own_image(r: sk.Recorded, m: gfx.Matrix, w: i32, h: i32, back: gfx.Color) -> sk.Image needs { sk.Lib } {
+    let c = own_page(r, m, .None, w, h, back)
+    let px: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4)
+    c.each_row(0, h, { row => for v in row { px.push_u32_le(v) } })
+    sk.Image.from_rgba(w, h, true, px)
+}
+
 /// Keeps fonts, glyphs and blurs between pictures.
 pub struct OwnRaster {
     priv store: ras.Store
@@ -12,6 +59,10 @@ pub fn OwnRaster.new() -> OwnRaster { OwnRaster { store: ras.Store.new(), cache:
 
 /// `p` on `w` times `h` pixels of `back`, seen through `m`. `handles` says which images its numbers are.
 pub fn OwnRaster.draw(mut o: OwnRaster, p: gfx.Picture, handles: sk.Handles, m: gfx.Matrix, w: i32, h: i32, back: gfx.Color) -> ras.Canvas needs { sk.Lib } {
+    o.draw_in(p, handles, m, .None, w, h, back)
+}
+/// The same with nothing outside of `clip`, which goes through `m` too.
+priv fn OwnRaster.draw_in(mut o: OwnRaster, p: gfx.Picture, handles: sk.Handles, m: gfx.Matrix, clip: Option<gfx.Rect>, w: i32, h: i32, back: gfx.Color) -> ras.Canvas needs { sk.Lib } {
     for k in o.store.wanted(p) {
         match k {
             .Image(i) => {
@@ -31,6 +82,7 @@ pub fn OwnRaster.draw(mut o: OwnRaster, p: gfx.Picture, handles: sk.Handles, m: 
     c.swap_cache(mut o.cache)
     c.clear(back)
     c.set_matrix(m)
+    if clip is .Some(r) { c.clip_rect(r, false, false) }
     c.draw_picture(p, o.store)
     c.swap_cache(mut o.cache)
     o.store.drop_images()
@@ -51,12 +103,10 @@ priv fn OwnRaster.file_of(mut o: OwnRaster, f: sk.Face) -> ras.FontFile needs { 
     for t in RASTER_TABLES { mark.push_u64(f.table_size(t)); mark.push(' ') }
     let key = std.hash.xxh64(mark, 0)
     if o.files.lookup(key) is .Some(have) { return have }
-    let tables: Vec<(u32, Vec<u8>)> = []
-    for t in RASTER_TABLES { if f.has_table(t) { tables.push((sk.tag(t), f.table(sk.tag(t)))) } }
-    let .Some(font) = ot.Face.from_bytes(sfnt_of(tables), 0) else { return ras.NO_FONT_FILE }
+    let .Some(font) = ot.Face.from_bytes(sfnt_of(f, RASTER_TABLES), 0) else { return ras.NO_FONT_FILE }
     let made = o.store.add_font(move font)
     let _ = o.files.insert(key, made)
     made
 }
 /// What drawing glyphs takes.
-priv const RASTER_TABLES: [str; 18] = ["head", "name", "hhea", "maxp", "OS/2", "post", "cmap", "hmtx", "loca", "glyf", "CFF ", "CFF2", "fvar", "avar", "gvar", "HVAR", "meta", "sbix"]
+priv const RASTER_TABLES: [str; 20] = ["head", "name", "hhea", "maxp", "OS/2", "post", "cmap", "hmtx", "loca", "glyf", "CFF ", "CFF2", "fvar", "avar", "gvar", "HVAR", "meta", "sbix", "CBDT", "CBLC"]

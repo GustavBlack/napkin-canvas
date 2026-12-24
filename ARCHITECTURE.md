@@ -15,7 +15,7 @@ Written in Blood, in `pkg/`: the HTML parser, CSS, text layout, page layout, SVG
 
 Two things are used through a thin C interface:
 
-- **Skia and HarfBuzz** (`pkg/sk`): rasterizing on the CPU and on Metal, reading fonts, shaping runs of text, encoding JPEG and WebP. The wrapper is one C++ file, `pkg/sk/native/nk_skia.cpp`, over prebuilt static libraries that `pkg/sk/native/build.sh` downloads and checks.
+- **Skia** (`pkg/sk`): rasterizing on the CPU and on Metal, drawing glyphs, holding images. Off macOS `ras` does the rasterizing; there Skia still opens the font files and holds the images. The wrapper is one C++ file, `pkg/sk/native/nk_skia.cpp`, over prebuilt static libraries that `pkg/sk/native/build.sh` downloads and checks.
 - **AppKit and Metal** (`pkg/mac`): the window, input events, input methods, menus, dialogs and the clipboard, in Blood through the Objective-C runtime.
 
 HTTPS requests that the program itself makes (Google Fonts, a remote server) go through the system's `curl`.
@@ -38,7 +38,7 @@ From the bottom up. A package may use only those above it in this table.
 | `doc` | One loaded artboard: files and `data:` URLs (never the network), fonts, the engine run, inspect, hit testing, and the overflow report |
 | `gfx` | What drawings are made of, as plain values: shapes, paths, colours, paints, shaders, filters, and recordings of whole drawings (`Canvas`, `Picture`). No foreign code |
 | `ot` | Font files: faces, metrics, outlines, variable fonts, shaping. No foreign code |
-| `ras` | Turns `gfx` drawings into pixels, on the way to replacing Skia. Not used by the program yet, except for blurs in PDFs |
+| `ras` | Turns `gfx` drawings into pixels on the CPU. Draws screenshots and previews everywhere but on macOS, where Skia still does; `NAPKIN_RASTER=skia` or `blood` chooses |
 | `pdfw` | Writes PDF: pages, paths, gradients, masks, images and font subsets, straight from memory to the file. Uses `gfx`, `ot` and `ras`, no foreign code |
 | `pdf` | Makes a PDF smaller (`lossless`, `share`). It also repairs the ones Skia writes, which only `NAPKIN_PDF=skia` asks for |
 | `render` | The picture and texture caches, PNG and PDF export, and all of the interface: the board, tool bars, panels and the home screen |

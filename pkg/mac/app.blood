@@ -1,0 +1,545 @@
+/// The application around the window: its menu, its delegates, how it is asked to end, opening and
+/// closing, and running AppKit's loop until there is an event.
+namespace mac
+
+// -- delegates --------------------------------------------------------------------------------
+
+fn window_delegate_class() -> Obj needs { Sys } {
+    if Kit.class(c"BmacWindowDelegate") is .Some(made) { return made }
+    let c = Kit.new_class(Kit.ns_object(), c"BmacWindowDelegate", 0)
+    adopt(c, c"NSWindowDelegate")
+    method(c, c"windowShouldClose:", Own.should_close(), c"B@:@")
+    method(c, c"windowDidBecomeKey:", Own.became_key(), c"v@:@")
+    method(c, c"windowDidResignKey:", Own.resigned_key(), c"v@:@")
+    method(c, c"windowDidChangeOcclusionState:", Own.occlusion_changed(), c"v@:@")
+    method(c, c"windowDidChangeScreen:", Own.screen_changed(), c"v@:@")
+    Kit.register_class(c)
+    c
+}
+
+@target(os: "macos")
+@c_fn("bmac_should_close")
+pub fn should_close(this: Obj, cmd: Sel, sender: Obj) -> bool needs { Sys } {
+    push(.CloseRequested)
+    false
+}
+
+@target(os: "macos")
+@c_fn("bmac_became_key")
+pub fn became_key(this: Obj, cmd: Sel, note: Obj) needs { Sys } { push(.Focused(true)) }
+
+@target(os: "macos")
+@c_fn("bmac_resigned_key")
+pub fn resigned_key(this: Obj, cmd: Sel, note: Obj) needs { Sys } {
+    // Releases made while another app is in front are never delivered.
+    set_mods(0)
+    push(.Focused(false))
+}
+
+@target(os: "macos")
+@c_fn("bmac_occlusion_changed")
+pub fn occlusion_changed(this: Obj, cmd: Sel, note: Obj) needs { Sys } {
+    let window_visible: u64 = 2
+    let visible = match the_window() {
+        .Some(w) => (Kit.u64_of(w, sel(c"occlusionState")) & window_visible) != 0
+        .None => false
+    }
+    push(.Occluded(!visible))
+    if visible { ask_redraw() }
+}
+
+@target(os: "macos")
+@c_fn("bmac_screen_changed")
+pub fn screen_changed(this: Obj, cmd: Sel, note: Obj) needs { Sys } {
+    if with_shell({ s => s.link_running }) {
+        run_link(false)
+        run_link(true)
+    }
+}
+
+fn app_delegate_class() -> Obj needs { Sys } {
+    if Kit.class(c"BmacAppDelegate") is .Some(made) { return made }
+    let c = Kit.new_class(Kit.ns_object(), c"BmacAppDelegate", 0)
+    adopt(c, c"NSApplicationDelegate")
+    method(c, c"applicationShouldTerminate:", Own.should_terminate(), c"Q@:@")
+    method(c, c"quitAsked:reply:", Own.quit_asked(), c"v@:@@")
+    method(c, c"application:openURLs:", Own.open_urls(), c"v@:@@")
+    method(c, c"applicationShouldHandleReopen:hasVisibleWindows:", Own.reopen(), c"B@:@B")
+    method(c, c"applicationSupportsSecureRestorableState:", Own.yes_to(), c"B@:@")
+    Kit.register_class(c)
+    c
+}
+
+/// Once, however often it is asked for: the app finishes its last save and then leaves on its own.
+fn push_quit() needs { Sys } {
+    let waiting = with_shell { s => for q in s.queue { if q.event is .QuitRequested { break true } } else { false } }
+    if !waiting { push(.QuitRequested) }
+}
+
+@target(os: "macos")
+@c_fn("bmac_should_terminate")
+pub fn should_terminate(this: Obj, cmd: Sel, sender: Obj) -> u64 needs { Sys } {
+    let (cancel, now): (u64, u64) = (0, 1)
+    if the_window() is .None { return now }
+    // NSTerminateLater would hold the run loop inside this call until answered.
+    push_quit()
+    cancel
+}
+
+/// Logging out and Quit in the Dock ask with this event. AppKit's own handler would answer that the
+/// person cancelled, which stops the logout.
+@target(os: "macos")
+@c_fn("bmac_quit_asked")
+pub fn quit_asked(this: Obj, cmd: Sel, event: Obj, reply: Obj) needs { Sys } {
+    if the_window() is .Some(_) { push_quit() } else { Kit.send_opt(the_app(), sel(c"terminate:"), .None) }
+}
+
+@target(os: "macos")
+@c_fn("bmac_open_urls")
+pub fn open_urls(this: Obj, cmd: Sel, app: Obj, urls: Obj) needs { Sys } {
+    let paths: Vec<str> = []
+    for i in 0..Kit.u64_of(urls, sel(c"count")) {
+        let url = Kit.get_u64(urls, sel(c"objectAtIndex:"), i)
+        if !Kit.ask(url, sel(c"isFileURL")) { continue }
+        let path = text_of(Kit.find(url, sel(c"path")))
+        if !path.is_empty() { paths.push(move path) }
+    }
+    if paths.len() > 0 { push(.OpenFiles(move paths)) }
+}
+
+@target(os: "macos")
+@c_fn("bmac_reopen")
+pub fn reopen(this: Obj, cmd: Sel, app: Obj, visible: bool) -> bool needs { Sys } {
+    push(.Reopen { has_visible_windows: visible })
+    true
+}
+
+// -- the application --------------------------------------------------------------------------
+
+priv fn menu_item(menu: Obj, title: str, action: std.ffi.CStr, key: str) -> Obj needs { Kit } {
+    Kit.get_obj_optsel_obj(menu, sel(c"addItemWithTitle:action:keyEquivalent:"), ns(title), .Some(sel(action)), ns(key))
+}
+
+priv fn set_menu(name: str) needs { Sys } {
+    let app = the_app()
+    let bar = pooled(move Kit.own(Kit.ns_menu(), sel(c"new")))
+    let app_item = pooled(move Kit.own(Kit.ns_menu_item(), sel(c"new")))
+    Kit.send_obj(bar, sel(c"addItem:"), app_item)
+    // Only the application menu: an Edit or Window menu would take Cmd shortcuts the app
+    // handles itself.
+    let menu = pooled(move Kit.own(Kit.ns_menu(), sel(c"new")))
+    let _ = menu_item(menu, "About $name", c"orderFrontStandardAboutPanel:", "")
+    Kit.send_obj(menu, sel(c"addItem:"), Kit.get(Kit.ns_menu_item(), sel(c"separatorItem")))
+    let services = pooled(move Kit.own(Kit.ns_menu(), sel(c"new")))
+    Kit.send_obj(
+        Kit.get_obj_optsel_obj(menu, sel(c"addItemWithTitle:action:keyEquivalent:"), ns("Services"), .None, ns("")),
+        sel(c"setSubmenu:"),
+        services,
+    )
+    let _ = menu_item(menu, "Hide $name", c"hide:", "h")
+    Kit.send_u64(
+        menu_item(menu, "Hide Others", c"hideOtherApplications:", "h"),
+        sel(c"setKeyEquivalentModifierMask:"),
+        FLAG_OPTION | FLAG_COMMAND,
+    )
+    let _ = menu_item(menu, "Show All", c"unhideAllApplications:", "")
+    Kit.send_obj(menu, sel(c"addItem:"), Kit.get(Kit.ns_menu_item(), sel(c"separatorItem")))
+    let _ = menu_item(menu, "Quit $name", c"terminate:", "q")
+    Kit.send_obj(app_item, sel(c"setSubmenu:"), menu)
+    Kit.send_obj(app, sel(c"setServicesMenu:"), services)
+    Kit.send_obj(app, sel(c"setMainMenu:"), bar)
+}
+
+priv fn start_app(name: str, accessory: bool) needs { Sys } {
+    let app = the_app()
+    let _ = Kit.ask_i64(app, sel(c"setActivationPolicy:"), if accessory { 1 } else { 0 })
+    if with_shell({ s => std.mem.replace(mut s.started, true) }) { return }
+    let delegate = keep(move Kit.own(app_delegate_class(), sel(c"new")))
+    with_shell { s => s.app_delegate = .Some(delegate) }
+    Kit.send_opt(app, sel(c"setDelegate:"), .Some(delegate))
+    let bundled = text_of(Kit.find_obj(
+        Kit.get(Kit.ns_bundle(), sel(c"mainBundle")), sel(c"objectForInfoDictionaryKey:"), ns("CFBundleName"),
+    ))
+    set_menu(if bundled.is_empty() { name } else { bundled })
+    let run_loop = Kit.main_loop()
+    let source = Kit.new_source(.None, 0, SourceContext {
+        version: 0, info: 0, retain: 0, release: 0, describe: 0, equal: 0, hash: 0, schedule: 0, cancel: 0,
+        perform: Own.on_wake(),
+    })
+    Kit.add_source(run_loop, source, constant(Kit.common_modes()))
+    // `wake` looks at the source first.
+    set_word_in(place(), PLACE_LOOP, run_loop.raw)
+    set_word_in(place(), PLACE_SOURCE, source.raw)
+    // Agents work through the server in this process while the window is behind others. Without this,
+    // App Nap gives a process nobody sees almost no time on a busy Mac. The Mac may still go to sleep.
+    // It holds for as long as what this answers lives, so that is never released.
+    let user_initiated_allowing_sleep: u64 = 0x00EF_FFFF
+    let _ = keep(move Kit.retain(Kit.get_u64_obj(
+        Kit.get(Kit.ns_process_info(), sel(c"processInfo")), sel(c"beginActivityWithOptions:reason:"),
+        user_initiated_allowing_sleep, ns("Serving the board to agents"),
+    )))
+    Kit.send(app, sel(c"finishLaunching"))
+    let (core_events, quit): (u32, u32) = (0x6165_7674, 0x7175_6974) // 'aevt', 'quit'
+    Kit.on_apple_event(
+        Kit.get(Kit.ns_apple_events(), sel(c"sharedAppleEventManager")),
+        sel(c"setEventHandler:andSelector:forEventClass:andEventID:"),
+        delegate, sel(c"quitAsked:reply:"), core_events, quit,
+    )
+}
+
+// -- signals ----------------------------------------------------------------------------------
+
+const SIG_DEFAULT: u64 = 0
+const SIG_IGNORED: u64 = 1
+
+@target(os: "macos")
+@c_fn("bmac_no_op", signal_safe: true)
+pub fn no_op(sig: i32) {}
+
+@target(os: "macos")
+@c_fn("bmac_on_signal")
+pub fn on_signal(sig: u64) needs { Sys } {
+    let _ = Kit.signal_default(sig.to_i32(), SIG_DEFAULT)
+    push_quit()
+}
+
+/// Asked to end by a signal, the app quits as it does for Cmd+Q. A second signal ends it at once.
+priv fn watch_ends() needs { Sys } {
+    let (hang_up, interrupt, terminate): (i32, i32, i32) = (1, 2, 15)
+    for sig in [terminate, interrupt, hang_up] {
+        let was = SigAction { handler: SIG_DEFAULT, mask: 0, flags: 0 }
+        // Started with `nohup`, say.
+        if Kit.sigaction(sig, .None, mut was) != 0 || was.handler == SIG_IGNORED { continue }
+        // Not ignored: a program started from here would go on ignoring it.
+        let _ = Kit.signal(sig, Own.no_op())
+        let source = keep(move Kit.dispatch_source(Kit.signal_kind(), sig.to_u64(), 0, Kit.main_queue()))
+        Kit.dispatch_context(source, sig.to_u64())
+        Kit.dispatch_handler(source, Own.on_signal())
+        Kit.dispatch_resume(source)
+        with_shell { s => s.ends.push((sig, source)) }
+    }
+}
+
+priv fn unwatch_ends() needs { Sys } {
+    let ends = with_shell { s => std.mem.take(mut s.ends) }
+    for end in ends {
+        Kit.dispatch_cancel(end.1)
+        let_go(.Some(end.1))
+        let _ = Kit.signal_default(end.0, SIG_DEFAULT)
+    }
+}
+
+// -- the window -------------------------------------------------------------------------------
+
+fn on_main_thread() -> bool needs { Kit } { Kit.is_main_thread() != 0 }
+
+fn open_window(config: WindowConfig) needs { Sys } fails { Error } {
+    if !on_main_thread() { fail .NotMainThread }
+    if the_window() is .Some(_) { fail .AlreadyOpen }
+    let pool = Kit.pool_push()
+    defer Kit.pool_pop(pool)
+    let Some(found) = move Kit.metal_device() else { fail .NoMetal }
+    let device = keep(move found)
+    let Some(queue) = move Kit.find_own(device, sel(c"newCommandQueue")) else {
+        let_go(.Some(device))
+        fail .NoMetal
+    }
+    let commands = keep(move queue)
+    let (old_device, old_commands) = with_shell({ s =>
+        (std.mem.replace(mut s.device, .Some(device)), std.mem.replace(mut s.commands, .Some(commands)))
+    })
+    let_go(old_device)
+    let_go(old_commands)
+
+    start_app(config.app_name, config.accessory)
+
+    let (titled, closable, miniaturizable, resizable): (u64, u64, u64, u64) = (1, 2, 4, 8)
+    let style = titled | closable | miniaturizable | (if config.resizable { resizable } else { 0 })
+    let content = Rect { origin: Point { x: 0.0, y: 0.0 }, size: Size { width: config.width, height: config.height } }
+    let buffered: u64 = 2
+    let window = keep(move Kit.init_window(
+        Kit.get(Kit.ns_window(), sel(c"alloc")),
+        sel(c"initWithContentRect:styleMask:backing:defer:"),
+        content,
+        style,
+        buffered,
+        false,
+    ))
+    // `close_window` lets go of it.
+    Kit.send_bool(window, sel(c"setReleasedWhenClosed:"), false)
+    Kit.send_bool(window, sel(c"setRestorable:"), false)
+    Kit.send_obj(window, sel(c"setTitle:"), ns(config.title))
+    Kit.send_bool(window, sel(c"setAcceptsMouseMovedEvents:"), true)
+    if config.min_width > 0.0 && config.min_height > 0.0 {
+        Kit.send_size(window, sel(c"setContentMinSize:"), Size { width: config.min_width, height: config.min_height })
+    }
+    if config.position is .Some(at) {
+        let top = match Kit.find(Kit.get(Kit.ns_screen(), sel(c"screens")), sel(c"firstObject")) {
+            .Some(main) => {
+                let f = Kit.rect_of(main, sel(c"frame"))
+                f.origin.y + f.size.height
+            }
+            .None => 0.0
+        }
+        Kit.send_point(window, sel(c"setFrameTopLeftPoint:"), Point { x: at.0, y: top - at.1 })
+    } else {
+        Kit.send(window, sel(c"center"))
+    }
+
+    let layer = keep(move Kit.retain(Kit.get(Kit.ca_metal_layer(), sel(c"layer"))))
+    Kit.send_obj(layer, sel(c"setDevice:"), device)
+    let bgra8: u64 = 80
+    Kit.send_u64(layer, sel(c"setPixelFormat:"), bgra8)
+    Kit.send_bool(layer, sel(c"setOpaque:"), true)
+    Kit.send_bool(layer, sel(c"setPresentsWithTransaction:"), false)
+    // Skia samples the target for blend modes.
+    Kit.send_bool(layer, sel(c"setFramebufferOnly:"), false)
+    // Untagged, sRGB values would be shown in the display's own space, oversaturated.
+    let srgb = Kit.color_space(constant(Kit.srgb()))
+    Kit.send_owned(layer, sel(c"setColorspace:"), srgb)
+    release(move srgb)
+    Kit.send_f64(layer, sel(c"setContentsScale:"), Kit.f64_of(window, sel(c"backingScaleFactor")))
+    with_shell { s => s.layer = .Some(layer) }
+
+    let view = keep(move new_view(content))
+    let (width_sizable, height_sizable): (u64, u64) = (2, 16)
+    Kit.send_u64(view, sel(c"setAutoresizingMask:"), width_sizable | height_sizable)
+    let pixels = Kit.rect_of_rect(window, sel(c"convertRectToBacking:"), content).size
+    Kit.send_size(
+        layer, sel(c"setDrawableSize:"), Size { width: pixels.width.max(1.0), height: pixels.height.max(1.0) },
+    )
+    Kit.send_obj(window, sel(c"setContentView:"), view)
+    Kit.send_obj(window, sel(c"setInitialFirstResponder:"), view)
+    let _ = Kit.ask_obj(window, sel(c"makeFirstResponder:"), view)
+    let source = current_input_source(view)
+
+    let delegate = keep(move Kit.own(window_delegate_class(), sel(c"new")))
+    Kit.send_opt(window, sel(c"setDelegate:"), .Some(delegate))
+    let old_delegate = with_shell { s =>
+        // What a new view starts with.
+        s.ime = .Disabled
+        s.ime_allowed = false
+        s.pending_commit = false
+        s.interpreting = false
+        s.forward_key = false
+        s.activation_click = false
+        s.marked = 0
+        s.ime_rect = Rect { origin: Point { x: 0.0, y: 0.0 }, size: Size { width: 0.0, height: 0.0 } }
+        s.input_source = source.clone()
+        s.view = .Some(view)
+        s.window = .Some(window)
+        std.mem.replace(mut s.window_delegate, .Some(delegate))
+    }
+    let_go(old_delegate)
+
+    // From macOS 14.
+    if Kit.ask_sel(view, sel(c"respondsToSelector:"), sel(c"displayLinkWithTarget:selector:")) {
+        let link = keep(move Kit.retain(Kit.get_obj_sel(
+            view, sel(c"displayLinkWithTarget:selector:"), view, sel(c"bmacTick:"),
+        )))
+        let fps = refresh_rate().to_f32()
+        Kit.send_rates(
+            link, sel(c"setPreferredFrameRateRange:"), FrameRates { min: fps.min(60.0f32), max: fps, preferred: fps },
+        )
+        Kit.send_bool(link, sel(c"setPaused:"), true)
+        Kit.send_obj_obj(
+            link,
+            sel(c"addToRunLoop:forMode:"),
+            Kit.get(Kit.ns_run_loop(), sel(c"mainRunLoop")),
+            constant(Kit.common_modes()),
+        )
+        with_shell { s => s.link = .Some(link) }
+    }
+
+    if config.activate { focus() } else { Kit.send(window, sel(c"orderFrontRegardless")) }
+    ask_redraw()
+    watch_ends()
+}
+
+fn close_window() needs { Sys } {
+    let Some(window) = the_window() else { return }
+    if !on_main_thread() { return }
+    unwatch_ends()
+    let pool = Kit.pool_push()
+    defer Kit.pool_pop(pool)
+    run_link(false)
+    if with_shell({ s => s.link.take() }) is .Some(link) {
+        Kit.send(link, sel(c"invalidate"))
+        let_go(.Some(link))
+    }
+    let_go(with_shell({ s => s.drawable.take() }))
+    Kit.send_opt(window, sel(c"setDelegate:"), .None)
+    Kit.send(window, sel(c"close"))
+    let (view, layer) = with_shell({ s =>
+        s.window = .None
+        s.live = .None
+        s.redraw_pending = false
+        s.redraw_due = false
+        s.cursor = .Default
+        s.mods = 0
+        s.queue.clear()
+        (s.view.take(), s.layer.take())
+    })
+    let_go(.Some(window))
+    let_go(view)
+    let_go(layer)
+    // The window leaves the screen only once the run loop has seen it close.
+    pump_pending()
+    with_shell { s => s.queue.clear() }
+}
+
+fn focus() needs { Sys } {
+    let Some(window) = the_window() else { return }
+    let app = the_app()
+    // From macOS 14.
+    if Kit.ask_sel(app, sel(c"respondsToSelector:"), sel(c"activate")) { Kit.send(app, sel(c"activate")) }
+    Kit.send_bool(app, sel(c"activateIgnoringOtherApps:"), true)
+    Kit.send(window, sel(c"orderFrontRegardless"))
+    Kit.send_opt(window, sel(c"makeKeyAndOrderFront:"), .None)
+}
+
+// -- polling ----------------------------------------------------------------------------------
+
+priv fn dispatch(e: Obj) needs { Sys } {
+    let app = the_app()
+    let kind = Kit.u64_of(e, sel(c"type"))
+    if kind == EVENT_APPLICATION_DEFINED {
+        if Kit.i64_of(e, sel(c"windowNumber")) == 0 && Kit.i16_of(e, sel(c"subtype")) == 0 {
+            with_shell { s => s.poke_posted = false }
+            return
+        }
+    }
+    let key_window = Kit.find(app, sel(c"keyWindow"))
+    // AppKit drops the release of a key while Command is held.
+    if kind == EVENT_KEY_UP && (Kit.u64_of(e, sel(c"modifierFlags")) & FLAG_COMMAND) != 0 {
+        if key_window is .Some(w) {
+            Kit.send_obj(w, sel(c"sendEvent:"), e)
+            return
+        }
+    }
+    // An app that is not active has no key window for NSApp to hand keys to.
+    if (kind == EVENT_KEY_DOWN || kind == EVENT_KEY_UP || kind == EVENT_FLAGS_CHANGED) && key_window is .None {
+        let own = the_window()
+        if Kit.find(e, sel(c"window")) == own {
+            if kind == EVENT_KEY_DOWN && Kit.find(app, sel(c"mainMenu")) is .Some(menu) {
+                if Kit.ask_obj(menu, sel(c"performKeyEquivalent:"), e) { return }
+            }
+            if own is .Some(target) { Kit.send_obj(target, sel(c"sendEvent:"), e) }
+            return
+        }
+    }
+    Kit.send_obj(app, sel(c"sendEvent:"), e)
+}
+
+priv fn next_ns_event(until: Obj) -> Option<Obj> needs { Sys } {
+    let any: u64 = 18_446_744_073_709_551_615
+    Kit.next_event(
+        the_app(),
+        sel(c"nextEventMatchingMask:untilDate:inMode:dequeue:"),
+        any,
+        until,
+        constant(Kit.default_mode()),
+        true,
+    )
+}
+
+priv fn pump_pending() needs { Sys } {
+    for _ in 0..256 {
+        let Some(e) = next_ns_event(Kit.get(Kit.ns_date(), sel(c"distantPast"))) else { break }
+        dispatch(e)
+    }
+}
+
+priv fn Shell.take_redraw(mut s: Shell, now: u64) -> Event {
+    s.redraw_pending = false
+    s.redraw_due = false
+    s.delivered_ahead = 0
+    s.last_frame_ns = now
+    .RedrawRequested
+}
+
+/// Inside the live handler only what drawing needs is handed out. Everything else waits for the
+/// app's own loop, and a wake-up is seen by both.
+priv fn Shell.take_live(mut s: Shell, now: u64) -> Option<Event> {
+    for i in 0..s.queue.len() {
+        if !is_live_event(s.queue[i].event) || s.queue[i].seen { continue }
+        if s.queue[i].event is .Woken {
+            // Marked so the handler does not get it twice.
+            s.queue[i].seen = true
+            return .Some(.Woken)
+        }
+        return s.take_at(i)
+    }
+    if s.redraw_due { .Some(s.take_redraw(now)) } else { .None }
+}
+
+priv fn Shell.take_next(mut s: Shell, now: u64) -> Option<Event> {
+    if s.redraw_pending && !s.redraw_due && now - s.redraw_requested_ns >= REDRAW_FALLBACK_NS { s.redraw_due = true }
+    if s.queue.len() > 0 && !(s.redraw_due && s.delivered_ahead >= MAX_AHEAD) {
+        if s.redraw_due { s.delivered_ahead += 1 }
+        return s.take_at(0)
+    }
+    if s.redraw_due { .Some(s.take_redraw(now)) } else { .None }
+}
+
+priv fn Shell.take_at(mut s: Shell, i: u64) -> Option<Event> {
+    try {
+        let Queued { event, seen: _ } = s.queue.remove(i)?
+        .Some(move event)
+    } catch { std.NotFound { .. } => .None }
+}
+
+fn poll(timeout_ns: u64) -> Option<Event> needs { Sys } {
+    if !on_main_thread() { return .None }
+    let (open, live) = with_shell({ s => (s.window is .Some(_), s.in_live) })
+    if !open { return .None }
+    if live {
+        take_wake()
+        let now = uptime_ns()
+        return with_shell { s => s.take_live(now) }
+    }
+
+    // One pool per turn of the app's loop, so that what Metal and Skia autorelease between
+    // calls is freed.
+    if with_shell({ s => s.frame_pool.take() }) is .Some(old) { Kit.pool_pop(old) }
+    let queued = with_shell { s =>
+        s.in_poll += 1
+        s.queue.len() > 0
+    }
+    let pool = Kit.pool_push()
+    let start = uptime_ns()
+    let deadline = if timeout_ns > FOREVER - start { FOREVER } else { start + timeout_ns }
+    if !queued { pump_pending() }
+    let out: Option<Event> = .None
+    loop {
+        take_wake()
+        let looked = uptime_ns()
+        out = with_shell { s => s.take_next(looked) }
+        if out is .Some(_) { break }
+        let now = uptime_ns()
+        if now >= deadline { break }
+        // Whatever is queued from here on has to end the wait, even if an earlier poke was
+        // swallowed by one of AppKit's own loops.
+        let until = with_shell { s =>
+            s.poke_posted = false
+            let fallback = if s.redraw_pending { s.redraw_requested_ns + REDRAW_FALLBACK_NS } else { deadline }
+            std.num.min(deadline, std.num.max(fallback, now))
+        }
+        let date = if until == FOREVER {
+            Kit.get(Kit.ns_date(), sel(c"distantFuture"))
+        } else {
+            Kit.get_f64(Kit.ns_date(), sel(c"dateWithTimeIntervalSinceNow:"), (until - now).to_f64() / 1e9)
+        }
+        if next_ns_event(date) is .Some(e) {
+            dispatch(e)
+            pump_pending()
+        }
+    }
+    Kit.pool_pop(pool)
+    let frame_pool = Kit.pool_push()
+    with_shell { s =>
+        s.in_poll -= 1
+        s.frame_pool = .Some(frame_pool)
+    }
+    out
+}

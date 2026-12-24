@@ -73,7 +73,6 @@
 #include "include/effects/SkLumaColorFilter.h"
 #include "include/effects/SkPerlinNoiseShader.h"
 #include "include/encode/SkJpegEncoder.h"
-#include "include/encode/SkPngEncoder.h"
 #include "include/pathops/SkPathOps.h"
 #include "include/core/SkRegion.h"
 #include "include/utils/SkNoDrawCanvas.h"
@@ -648,10 +647,6 @@ NK SkImage* nk_image_rgba(int32_t w, int32_t h, int32_t premul, const uint8_t* p
                                   SkColorSpace::MakeSRGB());
     return SkImages::RasterFromData(info, take(px, n), w * 4).release();
 }
-// Keeps the encoded bytes, so a JPEG goes into a PDF as it is.
-NK SkImage* nk_image_encoded(const uint8_t* p, size_t n) {
-    return SkImages::DeferredFromEncodedData(take(p, n)).release();
-}
 // Bytes of unpacked pictures that are kept, and as many as may be when one page needs more than that.
 constexpr size_t UNPACKED = 256 << 20, UNPACKED_MOST = 512 << 20;
 // A picture in the file it came in, unpacked when it is drawn: only a few stay unpacked at a time.
@@ -780,18 +775,6 @@ NK void nk_unpack_put(Unpacking* u, int32_t w, int32_t h, const uint8_t* px, siz
     u->done = SkPixmap(SkImageInfo::Make(w, h, kRGBA_8888_SkColorType, alpha), px, w * 4).readPixels(u->to);
 }
 NK SkImage* nk_image_mipmapped(SkImage* i) { return i->withDefaultMipmaps().release(); }
-NK SkImage* nk_image_scaled(SkImage* i, int32_t w, int32_t h, int32_t s) {
-    auto surf = SkSurfaces::Raster(SkImageInfo::MakeN32Premul(w, h));
-    if (!surf) return nullptr;
-    surf->getCanvas()->drawImageRect(i, SkRect::MakeIWH(w, h), sampling(s));
-    return surf->makeImageSnapshot().release();
-}
-NK int64_t nk_image_png(SkImage* i, int32_t level, int32_t all_filters) {
-    SkPngEncoder::Options o;
-    if (level >= 0) o.fZLibLevel = level;
-    if (!all_filters) o.fFilterFlags = SkPngEncoder::FilterFlag::kSub;
-    return give(SkPngEncoder::Encode(nullptr, i, o).get());
-}
 // downsample: 0 = 4:2:0, 1 = 4:2:2, 2 = 4:4:4. gray: one byte per pixel input.
 NK int64_t nk_jpeg_encode(int32_t w, int32_t h, int32_t gray, const uint8_t* px, size_t n, int32_t quality,
                           int32_t downsample) {

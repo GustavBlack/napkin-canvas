@@ -44,14 +44,14 @@ priv fn packed_colors(mut f: File, w: u32, h: u32, rgb: [u8]) -> Packed {
     if packed_size(mut f, plain.data) < packed_size(mut f, least.data) + space.len() { plain } else { least }
 }
 /// One byte a pixel: gray, or how much of each pixel is seen.
-priv fn packed_gray(mut f: File, w: u32, h: u32, a: [u8]) -> Packed {
+priv fn packed_gray(mut f: File, w: u32, h: u32, a: [u8], quick: bool = false) -> Packed {
     let bits = gray_bits(a)
     let n = w.to_u64() * h.to_u64()
-    if bits == 8 { return with_filters(mut f, b"/ColorSpace /DeviceGray\n", a[0..n], w, 1, 8) }
+    if bits == 8 { return with_filters(mut f, b"/ColorSpace /DeviceGray\n", a[0..n], w, 1, 8, quick) }
     let step: u8 = 255 / ((1u32 << bits.to_u32()) - 1).to_u8()
     let numbers = Vec.zeroed_u8(n)
     for i in 0..n { numbers[i] = a[i] / step }
-    with_filters(mut f, b"/ColorSpace /DeviceGray\n", in_bits(numbers, w.to_u64(), bits), w, 1, bits)
+    with_filters(mut f, b"/ColorSpace /DeviceGray\n", in_bits(numbers, w.to_u64(), bits), w, 1, bits, quick)
 }
 /// The fewest bits that say all these grays.
 priv fn gray_bits(a: [u8]) -> u64 {
@@ -118,8 +118,8 @@ priv fn Colors.number(mut t: Colors, v: u32, next: u32) -> u32 {
 priv const TRIED: u64 = 524288
 priv const NO_FILTERS: u8 = 255
 priv const BEST_FILTERS: u8 = 5
-/// Rows of `parts` numbers a pixel, `bits` each, filtered in the way that packs best.
-priv fn with_filters(mut f: File, space: [u8], rows: [u8], w: u32, parts: u64, bits: u64) -> Packed {
+/// Rows of `parts` numbers a pixel, `bits` each, filtered in the way that packs best; with `quick` in the one that mostly does.
+priv fn with_filters(mut f: File, space: [u8], rows: [u8], w: u32, parts: u64, bits: u64, quick: bool = false) -> Packed {
     let row = (w.to_u64() * parts * bits + 7) / 8
     let step = std.num.max(parts * bits / 8, 1)
     let dict = space.to_vec()
@@ -128,7 +128,7 @@ priv fn with_filters(mut f: File, space: [u8], rows: [u8], w: u32, parts: u64, b
     dict.push('\n')
     let h = rows.len() / row
     let some: Vec<u8> = []
-    if rows.len() > TRIED {
+    if rows.len() > TRIED && !quick {
         // Eight pieces of neighbouring rows
         let tall = std.num.max(TRIED / 8 / row, 1)
         let k: u64 = 0
@@ -140,13 +140,17 @@ priv fn with_filters(mut f: File, space: [u8], rows: [u8], w: u32, parts: u64, b
     }
     let part: [u8] = if some.is_empty() { rows } else { some.view_of() }
     let how = NO_FILTERS
-    let least = packed_size(mut f, part)
-    if rows.len() > 64 {
+    let least = if quick { 0 } else { packed_size(mut f, part) }
+    // All rows filtered in the best way so far, when that was tried on all of them.
+    let done: Vec<u8> = []
+    if quick { if bits == 8 { how = BEST_FILTERS } } else if rows.len() > 64 {
         for k in [BEST_FILTERS, 4u8, 2, 1, 3] {
-            let size = packed_size(mut f, filtered(part, row, step, k)) + 60
+            let tried = filtered(part, row, step, k)
+            let size = packed_size(mut f, tried) + 60
             if size < least {
                 how = k
                 least = size
+                if some.is_empty() { done = tried }
             }
         }
     }
@@ -158,7 +162,7 @@ priv fn with_filters(mut f: File, space: [u8], rows: [u8], w: u32, parts: u64, b
     dict.push_str(" /Columns ")
     dict.push_u64(w.to_u64())
     dict.push_str(">>\n")
-    Packed { dict, data: filtered(rows, row, step, how) }
+    Packed { dict, data: if done.is_empty() { filtered(rows, row, step, how) } else { done } }
 }
 priv fn packed_size(mut f: File, d: [u8]) -> u64 {
     f.packed.clear()
@@ -196,16 +200,26 @@ priv fn filtered(d: [u8], row: u64, step: u64, how: u8) -> Vec<u8> {
 /// Answers how far from nothing all of it is.
 @overflow(wrap)
 priv fn filter_row(r: [u8], up: [u8], step: u64, how: u8, mut o: [u8]) -> u64 {
-    let sum: u64 = 0
-    for x in 0..r.len() {
-        let a = if x < step { 0u32 } else { r[x - step].to_u32() }
-        let b = up[x].to_u32()
-        let less: u32 = if how == 0 { 0 } else if how == 1 { a } else if how == 2 { b } else if how == 3 { (a + b) / 2 } else { nearest(a, b, if x < step { 0 } else { up[x - step].to_u32() }) }
-        let v = (r[x].to_u32() - less & 255).to_u8()
-        o[x] = v
-        sum += size_of_step(v)
+    let n = r.len()
+    let head = std.num.min(step, n)
+    // Before the first pixel there is nothing.
+    for x in 0..head { o[x] = r[x] - (if how == 2 || how == 4 { up[x] } else if how == 3 { up[x] / 2 } else { 0 }) }
+    less(r[head..n], r[0..n - head], up[head..n], up[0..n - head], how, mut o[head..n])
+    let sum: u32 = 0
+    for x in 0..n { sum += size_of_step(o[x]) }
+    sum.to_u64()
+}
+/// A loop for each filter, over slices of one length, so that they become vectors.
+@overflow(wrap)
+priv fn less(now: [u8], left: [u8], above: [u8], corner: [u8], how: u8, mut o: [u8]) {
+    let n = now.len()
+    match how {
+        0 => { for x in 0..n { o[x] = now[x] } }
+        1 => { for x in 0..n { o[x] = now[x] - left[x] } }
+        2 => { for x in 0..n { o[x] = now[x] - above[x] } }
+        3 => { for x in 0..n { o[x] = now[x] - ((left[x].to_u32() + above[x].to_u32()) / 2).to_u8() } }
+        _ => { for x in 0..n { o[x] = now[x] - nearest(left[x].to_u32(), above[x].to_u32(), corner[x].to_u32()).to_u8() } }
     }
-    sum
 }
 @inline
 @overflow(wrap)
@@ -216,7 +230,7 @@ priv fn nearest(a: u32, b: u32, c: u32) -> u32 {
 }
 @inline
 @overflow(wrap)
-priv fn size_of_step(v: u8) -> u64 { if v < 128 { v.to_u64() } else { 256 - v.to_u64() } }
+priv fn size_of_step(v: u8) -> u32 { if v < 128 { v.to_u32() } else { 256 - v.to_u32() } }
 
 /// Gives pixels no one sees a colour that is seen beside them, or the one before them: readers mix neighbours before
 /// they look at the mask, and black would show as a dark edge. No colour is added to those there are.

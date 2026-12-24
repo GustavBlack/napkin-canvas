@@ -60,7 +60,7 @@ Several agents can share one board. Each has a named cursor, and a claim on a sl
 
 ## Fast, because agents make a lot
 
-Agents produce many artboards and look at their work after every change, so the canvas has to stay quick with a full board. Most agent canvases run on a browser engine (Paper Desktop is Electron, so Chromium), and every artboard is a live browser document. Napkin Canvas has an HTML and CSS engine of its own, written in [Blood](https://blood-lang.org), and draws with Skia on Metal. It is one 26 MB binary with no Chromium and no V8 in the process.
+Agents produce many artboards and look at their work after every change, so the canvas has to stay quick with a full board. Most agent canvases run on a browser engine (Paper Desktop is Electron, so Chromium), and every artboard is a live browser document. Napkin Canvas has an HTML and CSS engine of its own, written in [Blood](https://blood-lang.org), and draws on the graphics card with Metal. It is one 26 MB binary with no Chromium and no V8 in the process.
 
 | On the same slides | Napkin Canvas | Chromium |
 |---|---:|---:|
@@ -539,7 +539,7 @@ docker compose up -d --build
 ## Limits
 
 - **No JavaScript.** Artboards are rendered, never executed. Charts and anything else a script would draw have to be inline SVG or an image.
-- **It is not a browser.** The engine is our own and young. It is judged against Chrome with the reference tests of [Web Platform Tests](https://web-platform-tests.org): of the 18,184 static tests for CSS, SVG and HTML rendering that Chrome passes, it passes 17,798 (98%). What designs are made of is in there: flexbox, grid with subgrid, tables, floats, `position: sticky`, container queries, custom properties, gradients, shadows, masks, filters, blending, 2D and 3D transforms, counters, columns, vertical writing, anchor positioning, CSS on SVG, formulas in MathML and pages in `<iframe>`s. Running animations are not: a page is drawn as it looks once its animations have finished. If a design has to match Chrome pixel for pixel, check it in Chrome.
+- **It is not a browser.** The engine is our own and young. It is judged against Chrome with the reference tests of [Web Platform Tests](https://web-platform-tests.org): of the 18,184 static tests for CSS, SVG and HTML rendering that Chrome passes, it passes 17,880 (98%). Some of the failing ones need scripts, which never run here. What designs are made of is in there: flexbox, grid with subgrid, tables, floats, `position: sticky`, container queries, custom properties, gradients, shadows, masks, filters, blending, 2D and 3D transforms, counters, columns, vertical writing, anchor positioning, CSS on SVG, formulas in MathML and pages in `<iframe>`s. Running animations are not: a page is drawn as it looks once its animations have finished. If a design has to match Chrome pixel for pixel, check it in Chrome.
 - **The native app is macOS on Apple Silicon only.** Linux and Windows get the headless commands and the Web UI.
 - **No installer yet.** You build it from source, and it assumes you already run a coding agent.
 - **Version 0.1.** The HTTP API, the MCP tool names and `board.json` can still change.
@@ -548,12 +548,13 @@ docker compose up -d --build
 
 ## Architecture
 
-Everything is written in Blood, in `pkg/`, except two thin wrappers: `sk` over Skia, and `mac` over AppKit and Metal.
+Everything is written in Blood, in `pkg/`, except two thin wrappers: `sk` over Skia, which holds images and on macOS still draws screenshots and previews, and `mac` over AppKit and Metal.
 
 | Packages | Responsibility |
 |---|---|
 | [`model`](pkg/model), [`src`](pkg/src) | The board as data (cards, edges, areas, claims, mentions, card codes, wires, undo, the atomic `board.json`), and one HTML file as bytes (every element and text run mapped to its exact span, the surgical patches, the inline text editor). |
 | [`dom`](pkg/dom), [`css`](pkg/css), [`txt`](pkg/txt), [`layout`](pkg/layout), [`vg`](pkg/vg), [`paint`](pkg/paint), [`doc`](pkg/doc) | The engine: HTML5 parser, cascade, text shaping and line breaking, boxes, SVG, drawing. `doc` puts them together for one artboard and answers inspect and hit tests. |
+| [`gfx`](pkg/gfx), [`gpu`](pkg/gpu), [`ras`](pkg/ras), [`ot`](pkg/ot) | Drawings as plain values, what plays them on the graphics card (the window) and on the CPU (everything on Linux), and font files: outlines, metrics, shaping. |
 | [`render`](pkg/render), [`pdfw`](pkg/pdfw), [`pdf`](pkg/pdf) | The picture and texture caches, PNG and PDF export, and the interface: board, tool bars, panels, home screen. |
 | [`watcher`](pkg/watcher), [`web`](pkg/web), [`server`](pkg/server), [`mcp`](pkg/mcp) | The file watcher, HTTP and SSE, every operation agents call, and the stdio MCP bridge. |
 | [`app`](pkg/app), [`napkin`](pkg/napkin) | The native macOS app, and the `napkin` binary with its commands. |

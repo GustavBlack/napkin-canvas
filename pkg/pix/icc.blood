@@ -326,12 +326,13 @@ fn Grid.look(g: Grid, d: [u8], v: [f32; 4]) -> [f32; 3] {
         }
         if w == 0.0 { continue }
         for c in 0..3u64 {
-            let s = if g.wide { be2(d, g.at + 6 * at + 2 * c).to_f32() / 65535.0 } else { d[g.at + 3 * at + c].to_f32() / 255.0 }
-            o[c] += w * s
+            o[c] += w * g.cell(d, 3 * at + c)
         }
     }
     o
 }
+@inline
+priv fn Grid.cell(g: Grid, d: [u8], i: u64) -> f32 { if g.wide { be2(d, g.at + 2 * i).to_f32() / 65535.0 } else { d[g.at + i].to_f32() / 255.0 } }
 /// To XYZ in D50.
 fn Grid.xyz(g: Grid, d: [u8], lab: bool, v: [f32; 4]) -> [f32; 3] {
     let o = [v[0], v[1], v[2]]
@@ -340,6 +341,12 @@ fn Grid.xyz(g: Grid, d: [u8], lab: bool, v: [f32; 4]) -> [f32; 3] {
         for i in 0..g.parts { u[i] = g.first[i].at(d, v[i]) }
         o = g.look(d, u)
     }
+    g.after(d, lab, o)
+}
+/// What comes after the table of colours.
+@inline
+fn Grid.after(g: Grid, d: [u8], lab: bool, v: [f32; 3]) -> [f32; 3] {
+    let o = v
     if g.has_matrix {
         let m = g.matrix
         let t = [g.middle[0].at(d, o[0]), g.middle[1].at(d, o[1]), g.middle[2].at(d, o[2])]
@@ -350,10 +357,17 @@ fn Grid.xyz(g: Grid, d: [u8], lab: bool, v: [f32; 4]) -> [f32; 3] {
     let y = (o[0] * 100.0 + 16.0) / 116.0
     [uncube(y + (o[1] * 255.0 - 128.0) / 500.0) * 0.9642, uncube(y), uncube(y - (o[2] * 255.0 - 128.0) / 200.0) * 0.8249]
 }
+@inline
 fn uncube(v: f32) -> f32 { if v * v * v > 0.008856 { v * v * v } else { (v - 16.0 / 116.0) / 7.787 } }
 
 /// Of light, between 0 and 1.
-fn encode(v: f32) -> u8 { (std.f32.clamp(TO_SRGB.at([], if finite(v) { v } else { 0.0 }), 0.0, 1.0) * 255.0 + 0.5).to_u8() }
+fn encode(v: f32) -> u8 { byte_of(encoded(v)) }
+/// 0 to 255 for what sRGB has, not rounded; what it has not goes on below and above.
+priv fn encoded(v: f32) -> f32 {
+    let u = if finite(v) { std.f32.clamp(v, -8.0, 8.0) } else { 0.0f32 }
+    if u < 0.0 { TO_SRGB.at([], -u) * -255.0 } else { TO_SRGB.at([], u) * 255.0 }
+}
+priv fn byte_of(v: f32) -> u8 { (std.f32.clamp(v, 0.0, 255.0) + 0.5).to_u8() }
 
 /// What is brighter than white has to find room below it: Chrome's curve, measured, by the brightest of
 /// the three as BT.2020 has them. 4.926 is 1000 candela.
@@ -375,6 +389,11 @@ fn less_bright(v: [f32; 3]) -> [f32; 3] {
 
 /// One colour, 0 to 1 each.
 fn Profile.one(p: Profile, v: [f32; 4]) -> [u8; 3] {
+    let o = p.near(v)
+    [byte_of(o[0]), byte_of(o[1]), byte_of(o[2])]
+}
+/// The same before it is rounded and cut off at 0 and 255.
+priv fn Profile.near(p: Profile, v: [f32; 4]) -> [f32; 3] {
     let light = if p.grid is .Some(g) { apply(XYZ_TO_SRGB, g.xyz(p.data, p.lab, v)) } else {
         let own = [p.curves[0].at(p.data, v[0]), p.curves[1].at(p.data, v[1]), p.curves[2].at(p.data, v[2])]
         let xyz = apply(p.to_xyz ?? [0.0; 9], own)
@@ -386,7 +405,7 @@ fn Profile.one(p: Profile, v: [f32; 4]) -> [u8; 3] {
         let bright = apply(XYZ_TO_SRGB, xyz)
         if p.curves[0].kind == PLAIN { bright } else { less_bright(bright) }
     }
-    [encode(light[0]), encode(light[1]), encode(light[2])]
+    [encoded(light[0]), encoded(light[1]), encoded(light[2])]
 }
 
 /// Whether it does as good as nothing.
@@ -415,10 +434,11 @@ fn Profile.convert(p: Profile, mut px: [u8]) {
     let n = px.len() / 4
     if p.space != .Cmyk && p.is_srgb() { return }
     if p.grid is .None && p.curves[0].kind == PLAIN && n > 4096 { return p.convert_many(mut px) }
-    // Pages have few colours, photos the same ones close together
+    // Pages have few colours
     let known: Vec<u32> = Vec.filled(4096, 0u32)
     let made: Vec<u32> = Vec.filled(4096, 0u32)
     let inks = p.space == .Cmyk
+    if n > 1024 && p.grid is .Some(g) && p.quick(n) is .Some(q) { return p.convert_quick(g, q, mut px) }
     let first = true
     for i in 0..n {
         let c = std.bytes.load_u32_le(px, 4 * i)
@@ -434,6 +454,153 @@ fn Profile.convert(p: Profile, mut px: [u8]) {
         }
         std.bytes.store_u32_le_slice(mut px, 4 * i, made[slot] & 0xff_ffff | c & 0xff00_0000)
     }
+}
+/// A profile's table of colours without the fourth ink, laid out for many pixels. Gives what
+/// [[Profile.one]] gives.
+struct Quick {
+    /// Red, green, blue and nothing.
+    cells: Vec<f32>
+    /// Where each of 256 values of the three channels is: the cell before it, how far the one after it is,
+    /// and how near that is.
+    low: Vec<u64>
+    step: Vec<u64>
+    part: Vec<f32>
+    /// What [[encoded]] says of light from 0 to 1, for speed.
+    light: Vec<f32>
+    /// The three curves after the table, one after the other, when they are tables too and there is no
+    /// matrix. Of Lab they give the three numbers whose cubes are XYZ, all but the first without it.
+    last: Vec<f32> = []
+    most: [f32; 4] = [0.0; 4]
+    from: [u64; 3] = [0; 3]
+}
+priv const LIGHTS: u64 = 2048
+/// None when it has no table for three colours or four inks, or one too large for `n` pixels.
+fn Profile.quick(p: Profile, n: u64) -> Option<Quick> {
+    let .Some(g) = p.grid else { return .None }
+    if g.parts < 3 { return .None }
+    let count = g.points[0].to_u64() * g.points[1].to_u64() * g.points[2].to_u64()
+    if count > n { return .None }
+    let d = p.data.view_of()
+    let far: [u64; 4] = [0, 0, 0, 1]
+    if g.parts == 3 { far[2] = 1 } else { far[2] = g.points[3].to_u64() }
+    far[1] = far[2] * g.points[2].to_u64()
+    far[0] = far[1] * g.points[1].to_u64()
+    // The fourth ink is always 0, wherever its curve puts that
+    let (black, more, by) = (0u64, 0u64, 0.0f32)
+    if g.parts == 4 {
+        let (lo, hi, w) = place(g.first[3].at(d, 0.0), g.points[3])
+        black = lo
+        more = hi - lo
+        by = w
+    }
+    let q = Quick { cells: Vec.with_capacity(count * 4), low: Vec.with_capacity(768), step: Vec.with_capacity(768), part: Vec.with_capacity(768), light: Vec.with_capacity(LIGHTS + 2) }
+    for x in 0..g.points[0].to_u64() {
+        for y in 0..g.points[1].to_u64() {
+            for z in 0..g.points[2].to_u64() {
+                let at = x * far[0] + y * far[1] + z * far[2] + black
+                for c in 0..3u64 {
+                    let v = g.cell(d, 3 * at + c)
+                    if by > 0.0 { v = v * (1.0 - by) + g.cell(d, 3 * (at + more) + c) * by }
+                    q.cells.push(v)
+                }
+                q.cells.push(0.0)
+            }
+        }
+    }
+    let line = [4 * g.points[1].to_u64() * g.points[2].to_u64(), 4 * g.points[2].to_u64(), 4]
+    for i in 0..3u64 {
+        for v in 0..256u32 {
+            let (lo, hi, w) = place(g.first[i].at(d, v.to_f32() / 255.0), g.points[i])
+            q.low.push(lo * line[i])
+            q.step.push((hi - lo) * line[i])
+            q.part.push(w)
+        }
+    }
+    for i in 0..LIGHTS + 2 { q.light.push(encoded(i.to_f32() / LIGHTS.to_f32())) }
+    if g.has_matrix || g.last[0].n == 0 || g.last[1].n == 0 || g.last[2].n == 0 { return .Some(q) }
+    for i in 0..3u64 {
+        let k = g.last[i]
+        q.from[i] = q.last.len()
+        q.most[i] = (k.n - 1).to_f32()
+        for at in 0..k.n + 1 {
+            let v = k.entry(d, std.num.min(at, k.n - 1))
+            q.last.push(if !p.lab { v } else if i == 0 { (v * 100.0 + 16.0) / 116.0 } else if i == 1 { (v * 255.0 - 128.0) / 500.0 } else { (128.0 - v * 255.0) / 200.0 })
+        }
+    }
+    .Some(q)
+}
+/// The points before and after `v` of `n`, and how near the second is.
+priv fn place(v: f32, n: u32) -> (u64, u64, f32) {
+    let x = std.f32.clamp(if finite(v) { v } else { 0.0 }, 0.0, 1.0) * (n - 1).to_f32()
+    let lo = x.to_u32()
+    (lo.to_u64(), std.num.min(lo + 1, n - 1).to_u64(), x - lo.to_f32())
+}
+@overflow(wrap)
+fn Profile.convert_quick(p: Profile, g: Grid, q: Quick, mut px: [u8]) {
+    let flip: u32 = if p.space == .Cmyk { 0xff_ffff } else { 0 }
+    let (last, made) = (0u32, 0u32)
+    for i in 0..px.len() / 4 {
+        let c = std.bytes.load_u32_le(px, 4 * i)
+        let key = c & 0xff_ffff
+        if i == 0 || key != last {
+            let o = q.one(p, g, key ^ flip)
+            made = o[0].to_u32() | o[1].to_u32() << 8 | o[2].to_u32() << 16
+            last = key
+        }
+        std.bytes.store_u32_le_slice(mut px, 4 * i, made | c & 0xff00_0000)
+    }
+}
+@inline(always)
+@overflow(wrap)
+fn Quick.one(q: Quick, p: Profile, g: Grid, key: u32) -> [u8; 3] {
+    let (r, y, b) = ((key & 255).to_u64(), 256 + (key >> 8 & 255).to_u64(), 512 + (key >> 16 & 255).to_u64())
+    let at = q.low[r] + q.low[y] + q.low[b]
+    let (u, v) = (four(q.part[b]), four(q.part[y]))
+    let near = pair(q.cells, at, q.step[b], q.step[y], u, v)
+    let far = pair(q.cells, at + q.step[r], q.step[b], q.step[y], u, v)
+    let mixed = near + (far - near) * four(q.part[r])
+    if q.last.is_empty() {
+        let o = mixed.to_array()
+        let l = apply(XYZ_TO_SRGB, g.after(p.data, p.lab, [o[0], o[1], o[2]]))
+        return [q.shown(l[0]), q.shown(l[1]), q.shown(l[2])]
+    }
+    let x = mixed * std.simd.f32x4.from_array(q.most)
+    let i = std.simd.f32x4.to_i32(x)
+    let k = i.to_array()
+    let (a0, a1, a2) = (q.from[0] + k[0].to_u64(), q.from[1] + k[1].to_u64(), q.from[2] + k[2].to_u64())
+    let before = std.simd.f32x4.from_array([q.last[a0], q.last[a1], q.last[a2], 0.0])
+    let after = std.simd.f32x4.from_array([q.last[a0 + 1], q.last[a1 + 1], q.last[a2 + 1], 0.0])
+    let o = (before + (after - before) * (x - std.simd.i32x4.to_f32(i))).to_array()
+    let m = XYZ_TO_SRGB
+    let (c, e, f) = if p.lab { (uncube(o[0] + o[1]) * 0.9642, uncube(o[0]), uncube(o[0] + o[2]) * 0.8249) } else { (o[0], o[1], o[2]) }
+    let l = std.simd.f32x4.from_array([m[0], m[3], m[6], 0.0]) * four(c) + std.simd.f32x4.from_array([m[1], m[4], m[7], 0.0]) * four(e) + std.simd.f32x4.from_array([m[2], m[5], m[8], 0.0]) * four(f)
+    // The same as `shown`, three at a time
+    let y1 = std.simd.f32x4.min(std.simd.f32x4.max(l, four(0.0)), four(1.0)) * four(LIGHTS.to_f32())
+    let j = std.simd.f32x4.to_i32(y1)
+    let n = j.to_array()
+    let (n0, n1, n2) = (n[0].to_u64(), n[1].to_u64(), n[2].to_u64())
+    let dark = std.simd.f32x4.from_array([q.light[n0], q.light[n1], q.light[n2], 0.0])
+    let bright = std.simd.f32x4.from_array([q.light[n0 + 1], q.light[n1 + 1], q.light[n2 + 1], 0.0])
+    let w = std.simd.f32x4.to_i32(dark + (bright - dark) * (y1 - std.simd.i32x4.to_f32(j)) + four(0.5)).to_array()
+    [w[0].to_u8(), w[1].to_u8(), w[2].to_u8()]
+}
+@inline(always)
+priv fn four(v: f32) -> simd<f32, 4> { std.simd.f32x4.splat(v) }
+@inline
+priv fn Quick.shown(q: Quick, v: f32) -> u8 {
+    if !(v > 0.0) { return 0 }
+    if v >= 1.0 { return 255 }
+    let x = v * LIGHTS.to_f32()
+    let i = x.to_u32().to_u64()
+    byte_of(q.light[i] + (q.light[i + 1] - q.light[i]) * (x - i.to_f32()))
+}
+@inline(always)
+@overflow(wrap)
+priv fn pair(t: [f32], at: u64, x: u64, y: u64, u: simd<f32, 4>, v: simd<f32, 4>) -> simd<f32, 4> {
+    let (a, b) = (std.simd.f32x4.load_slice(t, at), std.simd.f32x4.load_slice(t, at + x))
+    let (c, d) = (std.simd.f32x4.load_slice(t, at + y), std.simd.f32x4.load_slice(t, at + y + x))
+    let (e, f) = (a + (b - a) * u, c + (d - c) * u)
+    e + (f - e) * v
 }
 const STEPS: u64 = 32768
 /// Curves and a matrix, for photos: what each red, green and blue adds is looked up.

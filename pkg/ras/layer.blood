@@ -59,8 +59,10 @@ priv fn open_layer(mut c: Canvas, bounds: Option<gfx.Rect>, move p: gfx.Paint, f
     if hollow(box) {
         if !plain {
             // It may make something of nothing
-            let w = map_box(map.out.invert() ?? gfx.IDENTITY, at)
-            put_filtered(mut c, mut f, st, filter, g, Task { map, want: w, src: Shot {} }, p)
+            // Skia looks for the place again then, not knowing what is drawn
+            if layer_place(filter, g, false, c.m, at, .None) is .Some((all, _)) {
+                put_filtered(mut c, mut f, st, filter, g, Task { map: all, want: map_box(all.back, at), src: Shot {} }, p)
+            }
             sweep(mut f)
         }
         c.fx.push(move f)
@@ -113,17 +115,47 @@ priv fn under_filter(mut c: Canvas, box: Option<gfx.Rect>, p: gfx.Paint, st: Sto
 }
 priv fn take_fx(mut c: Canvas) -> Fx { c.fx.pop() ?? new_fx() }
 /// SkM44::preTranslate
-priv fn pre_move44(m: gfx.Matrix, x: f32, y: f32) -> gfx.Matrix { gfx.Matrix { tx: m.sx * x + (m.kx * y + m.tx), ty: m.ky * x + (m.sy * y + m.ty), ..m } }
+priv fn pre_move44(m: gfx.Matrix, x: f32, y: f32) -> gfx.Matrix {
+    let p2 = if m.is_deep() { m.p0 * x + (m.p1 * y + m.p2) } else { 1.0 }
+    gfx.Matrix { p2, tx: m.sx * x + (m.kx * y + m.tx), ty: m.ky * x + (m.sy * y + m.ty), ..m }
+}
 /// SkM44::invert, which rounds other products than `Matrix.invert`.
 priv fn invert44(m: gfx.Matrix) -> Option<gfx.Matrix> {
     let sx = m.sx.to_f64()
     let kx = m.kx.to_f64()
     let ky = m.ky.to_f64()
     let sy = m.sy.to_f64()
+    if m.is_deep() { return invert44_deep(m) }
     let k = 1.0 / (sx * sy - ky * kx)
     let x = -m.tx.to_f64() * k
     let y = -m.ty.to_f64() * k
     let o = gfx.Matrix { sx: (sy * k).to_f32(), ky: (-ky * k).to_f32(), kx: (-kx * k).to_f32(), sy: (sx * k).to_f32(), tx: (sy * x - kx * y).to_f32(), ty: (sx * y - ky * x).to_f32() }
+    if o.is_finite() { .Some(o) } else { .None }
+}
+/// SkM44::map, divided at the end.
+priv fn map44(m: gfx.Matrix, a: gfx.Point) -> gfx.Point {
+    let w = m.p0 * a.x + (m.p1 * a.y + m.p2)
+    pt((m.sx * a.x + (m.kx * a.y + m.tx)) / w, (m.ky * a.x + (m.sy * a.y + m.ty)) / w)
+}
+priv fn invert44_deep(m: gfx.Matrix) -> Option<gfx.Matrix> {
+    let (a00, a01, a03) = (m.sx.to_f64(), m.ky.to_f64(), m.p0.to_f64())
+    let (a10, a11, a13) = (m.kx.to_f64(), m.sy.to_f64(), m.p1.to_f64())
+    let (a30, a31, a33) = (m.tx.to_f64(), m.ty.to_f64(), m.p2.to_f64())
+    let b00 = a00 * a11 - a01 * a10
+    let b02 = a00 * a13 - a03 * a10
+    let b04 = a01 * a13 - a03 * a11
+    let k = 1.0 / (b00 * a33 - b02 * a31 + b04 * a30)
+    b00 = b00 * k
+    b02 = b02 * k
+    b04 = b04 * k
+    let b07 = -a30 * k
+    let b09 = -a31 * k
+    let b11 = a33 * k
+    let o = gfx.Matrix {
+        sx: (a11 * b11 + a13 * b09).to_f32(), ky: (-a01 * b11 - a03 * b09).to_f32(), p0: b04.to_f32(),
+        kx: (-a10 * b11 - a13 * b07).to_f32(), sy: (a00 * b11 + a03 * b07).to_f32(), p1: (-b02).to_f32(),
+        tx: (a11 * b07 - a10 * b09).to_f32(), ty: (a00 * b09 - a01 * b07).to_f32(), p2: b00.to_f32(),
+    }
     if o.is_finite() { .Some(o) } else { .None }
 }
 /// Where a layer for some filter lies and how large it has to be to fill `out`, a part of the canvas
@@ -133,7 +165,8 @@ priv fn layer_place(f: gfx.Filter, g: Graph, plain: bool, m: gfx.Matrix, out: gf
     let any = g.end == 0 || g.nodes[g.end.to_u64() - 1].any
     let map = Mapping { m }
     if !any && !m.is_scale_translate() {
-        let (_, k) = take_scale(m)
+        let at = if content is .Some(r) { r.center() } else { map44(invert44(m) ?? gfx.IDENTITY, out.to_rect().center()) }
+        let (_, k) = take_scale(m, at)
         map.m = k
         map.out = m.pre_scale(1.0 / k.sx, 1.0 / k.sy)
         let .Some(i) = invert44(map.out) else { return .None }
@@ -141,7 +174,7 @@ priv fn layer_place(f: gfx.Filter, g: Graph, plain: bool, m: gfx.Matrix, out: gf
     }
     let most = imax(pin_i64(2 * std.num.max(out.width().to_i64(), out.height().to_i64())), 2048)
     let box = if plain {
-        let b = map_box(map.out.invert() ?? gfx.IDENTITY, out)
+        let b = map_box(map.back, out)
         if content is .Some(r) { b = b.intersect(snug_out(map_area(map.m, r))) ?? gfx.NO_IRECT }
         if hollow(b) { return .None }
         b
@@ -168,7 +201,7 @@ priv fn layer_place(f: gfx.Filter, g: Graph, plain: bool, m: gfx.Matrix, out: gf
 }
 /// SkImageFilter_Base::getInputBounds
 priv fn layer_needs(f: gfx.Filter, g: Graph, map: Mapping, out: gfx.IRect, content: Option<gfx.Rect>) -> gfx.IRect {
-    let want = map_box(map.out.invert() ?? gfx.IDENTITY, out)
+    let want = map_box(map.back, out)
     let known: Option<gfx.IRect> = if content is .Some(r) { .Some(snug_out(map_area(map.m, r))) } else { .None }
     needs(f, g, map, want, reaches(f, g, map, known))
 }
@@ -201,7 +234,7 @@ priv fn filter_image(mut c: Canvas, i: gfx.Image, src: gfx.Rect, dst: gfx.Rect, 
         if layer_place(p.filter, g, false, c.m, out, .Some(dst)) is .Some((map, need)) {
             let t = Task { map, want: need, src: Shot {} }
             let s = veiled(mut f, t, image_shot(mut f, st, t, i, src, dst, sampling), p)
-            t = Task { map, want: map_box(map.out.invert() ?? gfx.IDENTITY, out), src: s }
+            t = Task { map, want: map_box(map.back, out), src: s }
             put_filtered(mut c, mut f, st, p.filter, g, t, gfx.Paint { blend: p.blend, ..gfx.Paint.fill(gfx.BLACK) })
         }
     }
@@ -235,11 +268,11 @@ priv fn put_backdrop(mut c: Canvas, mut o: Layer, mut f: Fx, st: Store, k: gfx.F
             let e = cropped(mut f, Task { want: d, ..t }, s, s.area, gfx.TILE_CLAMP)
             t.src = moved(mut f, t, e, m, gfx.LINEAR)
         }
-        t.want = map_box(map.out.invert() ?? gfx.IDENTITY, out)
+        t.want = map_box(map.back, out)
         put_filtered(mut c, mut f, st, k, g, t, gfx.Paint.fill(gfx.BLACK))
         std.mem.swap(mut o.dev.px, mut f.st.images[img.id.to_u64() - 1].px)
     } else {
-        t.want = map_box(map.out.invert() ?? gfx.IDENTITY, out)
+        t.want = map_box(map.back, out)
         put_filtered(mut c, mut f, st, k, g, t, gfx.Paint.fill(gfx.BLACK))
     }
     sweep(mut f)
@@ -276,7 +309,7 @@ priv fn close_layer(mut c: Canvas, st: Store) {
         let map = Mapping { m: concat44(to_layer, c.world), out: concat44(c.to_dev, from_layer), back: concat44(to_layer, c.from_dev) }
         let s = shaved(f.st, shot_at(img, all, 0, 0, E_UNKNOWN))
         s.edge = E_CLEAR
-        put_filtered(mut c, mut f, st, o.filter, g, Task { map, want: map_box(map.out.invert() ?? gfx.IDENTITY, c.blit.rc.box), src: s }, o.paint)
+        put_filtered(mut c, mut f, st, o.filter, g, Task { map, want: map_box(map.back, c.blit.rc.box), src: s }, o.paint)
         sweep(mut f)
         c.fx.push(move f)
         return

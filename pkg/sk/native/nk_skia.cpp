@@ -462,6 +462,20 @@ static SkPaint to_paint(const NkPaint* p) {
     return o;
 }
 
+// The paint for a shape around `mid`. Skia sizes a blur by what the matrix does at 0, 0; in perspective
+// that can be far off what it does where the shape is.
+static SkPaint to_paint_at(const SkCanvas* c, const NkPaint* p, SkPoint mid) {
+    SkPaint o = to_paint(p);
+    if (!(p->blur > 0)) return o;
+    SkMatrix m = c->getTotalMatrix();
+    if (!m.hasPerspective()) return o;
+    SkPoint q[3] = {mid, {mid.x() + 0.5f, mid.y()}, {mid.x(), mid.y() + 0.5f}};
+    m.mapPoints({q, 3});
+    float k = 2 * std::sqrt((q[1] - q[0]).length() * (q[2] - q[0]).length()) / m.mapRadius(1);
+    if (std::isfinite(k) && k > 0) o.setMaskFilter(SkMaskFilter::MakeBlur(kNormal_SkBlurStyle, p->blur * k, true));
+    return o;
+}
+
 static SkFont to_font(const NkFont* f) {
     auto* face = reinterpret_cast<Face*>(f->face);
     SkFont o(!face ? nullptr : f->no_curve ? plain_of(face) : face->tf(), f->size, f->scale_x, f->skew_x);
@@ -576,35 +590,41 @@ NK void nk_save_layer(SkCanvas* c, const float* bounds, size_t nb, const NkPaint
     SkRect r;
     if (nb >= 4) r = xywh(bounds);
     SkPaint paint = to_paint(p);
+    // A recorder leaves out a layer that holds nothing but this one, though the backdrop would then see
+    // what is under both; a note in between keeps it.
+    if (backdrop) c->drawAnnotation(SkRect::MakeEmpty(), "nk.backdrop", nullptr);
     c->saveLayer(SkCanvas::SaveLayerRec(nb >= 4 ? &r : nullptr, &paint, backdrop, 0));
 }
 
 NK void nk_draw_paint(SkCanvas* c, const NkPaint* p) { c->drawPaint(to_paint(p)); }
 NK void nk_draw_rect(SkCanvas* c, float x, float y, float w, float h, const NkPaint* p) {
-    c->drawRect(SkRect::MakeXYWH(x, y, w, h), to_paint(p));
+    c->drawRect(SkRect::MakeXYWH(x, y, w, h), to_paint_at(c, p, {x + w / 2, y + h / 2}));
 }
 // By its edges, which width and height would round: 0 draws a rect, 1 an oval, 2 clips to it, 3 cuts it out.
 NK void nk_box(SkCanvas* c, int32_t what, float l, float t, float r, float b, const NkPaint* p) {
     SkRect q = SkRect::MakeLTRB(l, t, r, b);
-    if (what == 0) c->drawRect(q, to_paint(p));
-    else if (what == 1) c->drawOval(q, to_paint(p));
+    if (what == 0) c->drawRect(q, to_paint_at(c, p, q.center()));
+    else if (what == 1) c->drawOval(q, to_paint_at(c, p, q.center()));
     else c->clipRect(q, what == 3 ? SkClipOp::kDifference : SkClipOp::kIntersect, true);
 }
-NK void nk_draw_rrect(SkCanvas* c, const float* r, size_t, const NkPaint* p) { c->drawRRect(rr(r), to_paint(p)); }
+NK void nk_draw_rrect(SkCanvas* c, const float* r, size_t, const NkPaint* p) { c->drawRRect(rr(r), to_paint_at(c, p, rr(r).rect().center())); }
 NK void nk_draw_drrect(SkCanvas* c, const float* o, size_t, const float* i, size_t, const NkPaint* p) {
-    c->drawDRRect(rr(o), rr(i), to_paint(p));
+    c->drawDRRect(rr(o), rr(i), to_paint_at(c, p, rr(o).rect().center()));
 }
 NK void nk_draw_oval(SkCanvas* c, float x, float y, float w, float h, const NkPaint* p) {
-    c->drawOval(SkRect::MakeXYWH(x, y, w, h), to_paint(p));
+    c->drawOval(SkRect::MakeXYWH(x, y, w, h), to_paint_at(c, p, {x + w / 2, y + h / 2}));
 }
-NK void nk_draw_circle(SkCanvas* c, float x, float y, float r, const NkPaint* p) { c->drawCircle(x, y, r, to_paint(p)); }
+NK void nk_draw_circle(SkCanvas* c, float x, float y, float r, const NkPaint* p) { c->drawCircle(x, y, r, to_paint_at(c, p, {x, y})); }
 NK void nk_draw_line(SkCanvas* c, float x0, float y0, float x1, float y1, const NkPaint* p) {
     c->drawLine(x0, y0, x1, y1, to_paint(p));
 }
 NK void nk_draw_points(SkCanvas* c, const float* xy, size_t n, const NkPaint* p) {
     c->drawPoints(SkCanvas::kPoints_PointMode, {reinterpret_cast<const SkPoint*>(xy), n / 2}, to_paint(p));
 }
-NK void nk_draw_path(SkCanvas* c, Path* p, const NkPaint* paint) { c->drawPath(p->b.snapshot(), to_paint(paint)); }
+NK void nk_draw_path(SkCanvas* c, Path* p, const NkPaint* paint) {
+    SkPath s = p->b.snapshot();
+    c->drawPath(s, to_paint_at(c, paint, s.getBounds().center()));
+}
 NK void nk_draw_picture(SkCanvas* c, SkPicture* p) { c->drawPicture(p); }
 NK void nk_draw_image(SkCanvas* c, SkImage* img, const float* src, size_t, const float* dst, size_t, int32_t s,
                       int32_t strict, const NkPaint* p) {
@@ -1235,7 +1255,7 @@ NK void nk_draw_str(SkCanvas* c, const char* t, size_t n, float x, float y, cons
 NK void nk_draw_glyphs(SkCanvas* c, const uint16_t* ids, size_t n, const float* xy, size_t, float x, float y,
                        const NkFont* f, const NkPaint* p) {
     if (n == 0) return;
-    c->drawGlyphs({ids, n}, {reinterpret_cast<const SkPoint*>(xy), n}, {x, y}, to_font(f), to_paint(p));
+    c->drawGlyphs({ids, n}, {reinterpret_cast<const SkPoint*>(xy), n}, {x, y}, to_font(f), to_paint_at(c, p, n ? SkPoint{x + xy[0], y + xy[1]} : SkPoint{x, y}));
 }
 
 struct NkGlyph {

@@ -208,7 +208,7 @@ One binary covers everything. `napkin <command> --help` lists every flag.
 
 Every way to export a PDF uses the same exporter: `napkin pdf --compression MODE`, `POST /api/export.pdf` with `compression`, `GET /export/{project}/{file}.pdf?compression=MODE[&cardIds=...]`, the MCP tool `export_pdf`, the **PDF** dialog of the Web UI, and the **PDF** popover or `Cmd+E` in the app. The PDF is written by our own package, [`pdfw`](pkg/pdfw).
 
-- **Vectors stay vectors.** Text, shapes, borders, gradients, SVG, clips, masks, opacity and blend modes are drawn, not photographed, and print sharply at any size. Only what PDF has no words for becomes pixels, at 150 dpi of the page: blurred shadows, `filter`, `backdrop-filter`, SVG noise and colour emoji. Text under a filter can still be selected.
+- **Vectors stay vectors.** Text, shapes, borders, gradients, SVG, clips, masks, opacity and blend modes are drawn, not photographed, and print sharply at any size. Only what PDF has no words for becomes pixels, at about 150 dpi of the page: blurred shadows, `filter`, `backdrop-filter`, SVG noise and colour emoji. Text under a filter can still be selected.
 - **Text copies as it was written.** The exporter knows the characters behind every glyph, so ligatures, contextual punctuation (`10-20` in Inter), Arabic, Chinese and emoji come out of the PDF as they went in.
 - **Fonts are embedded as subsets.** Only the glyphs the deck uses go into the file.
 - **Links work:** `http(s)`, `mailto` and `tel`.
@@ -218,7 +218,7 @@ Every way to export a PDF uses the same exporter: `napkin pdf --compression MODE
 
 | Mode | What it does |
 |---|---|
-| `original` *(default)* | The file as it is drawn. Opaque images other than JPEGs are stored as JPEG at quality 90, images with transparency without loss. |
+| `original` *(default)* | The file as it is drawn. Photos in other files than JPEG (an opaque PNG or WebP) are stored as JPEG at quality 90 with full colour. Logos, drawings, screenshots, small images and everything with transparency are stored without loss. |
 | `lossless` | The same pictures, packed harder. Usually a few percent smaller. Files over 1 GB are left as they are. |
 | `share` | For sending: photos larger than `2880×1620` (75% of 4K) are scaled down to fit, and photos are stored as JPEG at quality 86 when that is smaller. QR codes, line art, small images and transparency are left alone. Files over 4 GB are refused with a message; export fewer slides at a time. |
 

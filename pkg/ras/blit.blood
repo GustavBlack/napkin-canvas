@@ -143,14 +143,91 @@ priv fn premul(c: u32) -> u32 {
 
 @inline
 priv fn fill_px(mut row: [u32], c: u32) { for i in 0..row.len() { row[i] = c } }
-/// SkBlitRow::Color32
+@inline(always)
+@overflow(wrap)
+priv fn scale8(p: simd<u32, 8>, k: simd<u32, 8>) -> simd<u32, 8> {
+    let rb = usplat(RB)
+    let s = usplat(8)
+    ((p & rb) * k >> s & rb) | ((p >> s & rb) * k & usplat(AG))
+}
+@inline(always)
+@overflow(wrap)
+priv fn scale4(p: simd<u32, 4>, k: simd<u32, 4>) -> simd<u32, 4> {
+    let rb = std.simd.u32x4.splat(RB)
+    let s = std.simd.u32x4.splat(8)
+    ((p & rb) * k >> s & rb) | ((p >> s & rb) * k & std.simd.u32x4.splat(AG))
+}
+/// SkBlitRow::Color32. What does not fill a whole group at the end is done as the last whole group, read
+/// before anything is written: pixels in two groups get the same twice.
 @overflow(wrap)
 priv fn color_row(mut row: [u32], c: u32) {
     let a = c >> 24
     if a == 0 { return }
     if a == 255 { return fill_px(mut row, c) }
     let k = 256 - a
-    for i in 0..row.len() { row[i] = c + scale_px(row[i], k) }
+    let n = row.len()
+    if n < 4 {
+        for i in 0..n { row[i] = c + scale_px(row[i], k) }
+        return
+    }
+    if n < 8 {
+        let c4 = std.simd.u32x4.splat(c)
+        let k4 = std.simd.u32x4.splat(k)
+        let end = c4 + scale4(std.simd.u32x4.load_slice(row, n - 4), k4)
+        (c4 + scale4(std.simd.u32x4.load_slice(row, 0), k4)).store_slice(mut row, 0)
+        return end.store_slice(mut row, n - 4)
+    }
+    let c8 = usplat(c)
+    let k8 = usplat(k)
+    let end = c8 + scale8(std.simd.u32x8.load_slice(row, n - 8), k8)
+    let i: u64 = 0
+    while i + 16 <= n {
+        (c8 + scale8(std.simd.u32x8.load_slice(row, i), k8)).store_slice(mut row, i)
+        (c8 + scale8(std.simd.u32x8.load_slice(row, i + 8), k8)).store_slice(mut row, i + 8)
+        i += 16
+    }
+    if i + 8 < n { (c8 + scale8(std.simd.u32x8.load_slice(row, i), k8)).store_slice(mut row, i) }
+    end.store_slice(mut row, n - 8)
+}
+/// `c` through a coverage per pixel. Black and colours that hide the ground come out the same as in Skia's own loops for them.
+@inline(always)
+@overflow(wrap)
+priv fn mask_px(c: u32, p: u32, a: u32) -> u32 { scale_px(c, a + 1) + scale_px(p, 256 - ((c >> 24) * (a + 1) >> 8)) }
+@inline(always)
+@overflow(wrap)
+priv fn mask4(c: simd<u32, 4>, row: [u32], cov: [u8], at: u64) -> simd<u32, 4> {
+    let q = cov[at..(at + 4)]
+    let k = std.simd.u32x4.from_array([q[0].to_u32(), q[1].to_u32(), q[2].to_u32(), q[3].to_u32()]) + std.simd.u32x4.splat(1)
+    scale4(c, k) + scale4(std.simd.u32x4.load_slice(row, at), std.simd.u32x4.splat(256) - ((c >> std.simd.u32x4.splat(24)) * k >> std.simd.u32x4.splat(8)))
+}
+@inline(always)
+@overflow(wrap)
+priv fn mask8(c: simd<u32, 8>, row: [u32], cov: [u8], at: u64) -> simd<u32, 8> {
+    let q = cov[at..(at + 8)]
+    let k = std.simd.u32x8.from_array([q[0].to_u32(), q[1].to_u32(), q[2].to_u32(), q[3].to_u32(), q[4].to_u32(), q[5].to_u32(), q[6].to_u32(), q[7].to_u32()]) + usplat(1)
+    scale8(c, k) + scale8(std.simd.u32x8.load_slice(row, at), usplat(256) - ((c >> usplat(24)) * k >> usplat(8)))
+}
+@inline(always)
+priv fn mask_row(mut row: [u32], cov: [u8], c: u32) {
+    let n = std.num.min(row.len(), cov.len())
+    if n < 4 {
+        for i in 0..n { row[i] = mask_px(c, row[i], cov[i].to_u32()) }
+        return
+    }
+    if n < 8 {
+        let c4 = std.simd.u32x4.splat(c)
+        let end = mask4(c4, row, cov, n - 4)
+        mask4(c4, row, cov, 0).store_slice(mut row, 0)
+        return end.store_slice(mut row, n - 4)
+    }
+    let c8 = usplat(c)
+    let end = mask8(c8, row, cov, n - 8)
+    let i: u64 = 0
+    while i + 8 < n {
+        mask8(c8, row, cov, i).store_slice(mut row, i)
+        i += 8
+    }
+    end.store_slice(mut row, n - 8)
 }
 
 // The clip's box or rectangles
@@ -173,10 +250,11 @@ priv fn blit_h(mut b: Blitter, mut d: Bitmap, st: Store, x: i32, y: i32, w: i32)
     let r = imin(x + w, b.box.r)
     if r > l { mid_h(mut b, mut d, st, l, y, r - l) }
 }
-/// Coverage in runs: `runs[i]` pixels of `aa[i]`, then on to `i + runs[i]`; 0 ends. Both may be cut up.
-priv fn blit_runs(mut b: Blitter, mut d: Bitmap, st: Store, x: i32, y: i32, mut aa: [u8], mut runs: [u32], from: u64) {
-    if b.clip == K_NONE { return mid_runs(mut b, mut d, st, x, y, mut aa, mut runs, from) }
-    if b.clip == K_RGN { return region_runs(mut b, mut d, st, x, y, mut aa, mut runs, from) }
+/// Coverage in runs, as clips have it: how many pixels, above bit 8, and how much of each is covered, then on to the
+/// place so many further on; none ends. They may be cut up.
+priv fn blit_runs(mut b: Blitter, mut d: Bitmap, st: Store, x: i32, y: i32, mut runs: [u32], from: u64) {
+    if b.clip == K_NONE { return mid_runs(mut b, mut d, st, x, y, mut runs, from) }
+    if b.clip == K_RGN { return region_runs(mut b, mut d, st, x, y, mut runs, from) }
     if y < b.box.t || y >= b.box.b || x >= b.box.r { return }
     let end = x + runs_width(runs, from)
     if end <= b.box.l { return }
@@ -184,19 +262,19 @@ priv fn blit_runs(mut b: Blitter, mut d: Bitmap, st: Store, x: i32, y: i32, mut 
     let l = x
     if l < b.box.l {
         let n = (b.box.l - l).to_u64()
-        break_run(mut runs, mut aa, at, n)
+        break_run(mut runs, at, n)
         at += n
         l = b.box.l
     }
     if end > b.box.r {
         let n = (b.box.r - l).to_u64()
-        break_run(mut runs, mut aa, at, n)
+        break_run(mut runs, at, n)
         runs[at + n] = 0
     }
-    mid_runs(mut b, mut d, st, l, y, mut aa, mut runs, at)
+    mid_runs(mut b, mut d, st, l, y, mut runs, at)
 }
 /// Keeps the parts of a row that are in the clip and sets the coverage between them to 0.
-priv fn region_runs(mut b: Blitter, mut d: Bitmap, st: Store, x: i32, y: i32, mut aa: [u8], mut runs: [u32], from: u64) {
+priv fn region_runs(mut b: Blitter, mut d: Bitmap, st: Store, x: i32, y: i32, mut runs: [u32], from: u64) {
     let end = x + runs_width(runs, from)
     let last = x
     let i = rect_from(b.rc, y)
@@ -206,36 +284,32 @@ priv fn region_runs(mut b: Blitter, mut d: Bitmap, st: Store, x: i32, y: i32, mu
         i += 1
         if l >= r { continue }
         let at = from + (l - x).to_u64()
-        break_run(mut runs, mut aa, from, (l - x).to_u64())
-        break_run(mut runs, mut aa, at, (r - l).to_u64())
-        if l > last {
-            let gap = from + (last - x).to_u64()
-            aa[gap] = 0
-            runs[gap] = (l - last).to_u32()
-        }
+        break_run(mut runs, from, (l - x).to_u64())
+        break_run(mut runs, at, (r - l).to_u64())
+        if l > last { runs[from + (last - x).to_u64()] = (l - last).to_u32() << 8 }
         last = r
     }
     if last > x {
         runs[from + (last - x).to_u64()] = 0
-        mid_runs(mut b, mut d, st, x, y, mut aa, mut runs, from)
+        mid_runs(mut b, mut d, st, x, y, mut runs, from)
     }
 }
 priv fn runs_width(runs: [u32], from: u64) -> i32 {
     let at = from
-    while runs[at] != 0 { at += runs[at].to_u64() }
+    while runs[at] >> 8 != 0 { at += (runs[at] >> 8).to_u64() }
     (at - from).to_i32()
 }
 /// Makes a run start `n` pixels on from `from`.
-priv fn break_run(mut runs: [u32], mut aa: [u8], from: u64, n: u64) {
+priv fn break_run(mut runs: [u32], from: u64, n: u64) {
     let at = from
     let x = n
     while x > 0 {
-        let k = runs[at].to_u64()
+        let r = runs[at]
+        let k = (r >> 8).to_u64()
         if k == 0 { return }
         if x < k {
-            aa[at + x] = aa[at]
-            runs[at] = x.to_u32()
-            runs[at + x] = (k - x).to_u32()
+            runs[at] = x.to_u32() << 8 | (r & 255)
+            runs[at + x] = (k - x).to_u32() << 8 | (r & 255)
             return
         }
         at += k
@@ -293,9 +367,8 @@ priv fn cut_sides(mut b: Blitter, mut d: Bitmap, st: Store, x: i32, y: i32, w: i
 }
 priv fn blit_two(mut b: Blitter, mut d: Bitmap, st: Store, x: i32, y: i32, a0: u32, a1: u32) {
     if b.clip == K_NONE { return mid_two(mut b, mut d, st, x, y, a0, a1) }
-    let aa = [a0.to_u8(), a1.to_u8()]
-    let runs: [u32; 3] = [1, 1, 0]
-    blit_runs(mut b, mut d, st, x, y, mut aa, mut runs, 0)
+    let runs: [u32; 3] = [256 | a0, 256 | a1, 0]
+    blit_runs(mut b, mut d, st, x, y, mut runs, 0)
 }
 /// One over the other: SkBlitter::blitAntiV2.
 priv fn blit_two_down(mut b: Blitter, mut d: Bitmap, st: Store, x: i32, y: i32, a0: u32, a1: u32) {
@@ -345,30 +418,29 @@ priv fn blit_small_rect(mut b: Blitter, mut d: Bitmap, st: Store, r: gfx.Rect) {
     let h = q.b - q.t
     if h == 0 { return }
     let n = (q.r - q.l).to_u64()
-    let aa: [u8; 40] = [0; 40]
     let runs: [u32; 40] = [0; 40]
     let pl = q.l.to_f32() + 1.0 - r.l
     let pr = r.r - (q.r - 1).to_f32()
     let pt0 = q.t.to_f32() + 1.0 - r.t
     let pb = r.b - (q.b - 1).to_f32()
     if h == 1 { pt0 = r.b - r.t }
-    runs[0] = 1
-    runs[1] = (n - 2).to_u32()
-    runs[n - 1] = 1
-    small_row(mut aa, n, pl, pr, pt0)
-    blit_runs(mut b, mut d, st, q.l, q.t, mut aa, mut runs, 0)
+    runs[0] = 256
+    runs[1] = (n - 2).to_u32() << 8
+    runs[n - 1] = 256
+    small_row(mut runs, n, pl, pr, pt0)
+    blit_runs(mut b, mut d, st, q.l, q.t, mut runs, 0)
     if h > 2 { blit_sides(mut b, mut d, st, q.l, q.t + 1, q.r - q.l - 2, h - 2, cover(pl).to_u32(), cover(pr).to_u32()) }
     if h > 1 {
         // The runs are used again as they are, though a clip of many rectangles may have cut them: Skia's
         // slip, which leaves pieces of the first row's coverage in the last
-        small_row(mut aa, n, pl, pr, pb)
-        blit_runs(mut b, mut d, st, q.l, q.b - 1, mut aa, mut runs, 0)
+        small_row(mut runs, n, pl, pr, pb)
+        blit_runs(mut b, mut d, st, q.l, q.b - 1, mut runs, 0)
     }
 }
-priv fn small_row(mut aa: [u8; 40], n: u64, l: f32, r: f32, k: f32) {
-    aa[0] = cover(l * k)
-    aa[1] = cover(k)
-    aa[n - 1] = cover(r * k)
+priv fn small_row(mut runs: [u32; 40], n: u64, l: f32, r: f32, k: f32) {
+    runs[0] = runs[0] >> 8 << 8 | cover(l * k).to_u32()
+    runs[1] = runs[1] >> 8 << 8 | cover(k).to_u32()
+    runs[n - 1] = runs[n - 1] >> 8 << 8 | cover(r * k).to_u32()
 }
 
 // The antialiased clip. Everything that comes here is inside its box.
@@ -401,13 +473,13 @@ priv fn soft_cover(mut b: Blitter, mut d: Bitmap, st: Store, x: i32, y: i32, w: 
     }
 }
 @inline(always)
-priv fn mid_runs(mut b: Blitter, mut d: Bitmap, st: Store, x: i32, y: i32, mut aa: [u8], mut runs: [u32], from: u64) {
-    if !b.soft { return raw_runs(mut b, mut d, st, x, y, aa, runs, from) }
+priv fn mid_runs(mut b: Blitter, mut d: Bitmap, st: Store, x: i32, y: i32, mut runs: [u32], from: u64) {
+    if !b.soft { return raw_runs(mut b, mut d, st, x, y, runs, from) }
     let at = from
     let l = x
-    while runs[at] != 0 {
-        let n = runs[at]
-        if aa[at] != 0 { soft_cover(mut b, mut d, st, l, y, n.to_i32(), aa[at].to_u32()) }
+    while runs[at] >> 8 != 0 {
+        let n = runs[at] >> 8
+        if runs[at] & 255 != 0 { soft_cover(mut b, mut d, st, l, y, n.to_i32(), runs[at] & 255) }
         at += n.to_u64()
         l += n.to_i32()
     }
@@ -537,7 +609,7 @@ priv fn raw_rect(mut b: Blitter, mut d: Bitmap, st: Store, x: i32, y: i32, w: i3
     }
 }
 @overflow(wrap)
-priv fn raw_runs(mut b: Blitter, mut d: Bitmap, st: Store, x: i32, y: i32, aa: [u8], runs: [u32], from: u64) {
+priv fn raw_runs(mut b: Blitter, mut d: Bitmap, st: Store, x: i32, y: i32, runs: [u32], from: u64) {
     if b.kind == B_NONE { return }
     let at = from
     let px = row_at(d, x, y)
@@ -545,10 +617,11 @@ priv fn raw_runs(mut b: Blitter, mut d: Bitmap, st: Store, x: i32, y: i32, aa: [
     if b.kind == B_COLOR || b.kind == B_OPAQUE {
         let many: i64 = 0
         while true {
-            let n = runs[at].to_u64()
+            let r = runs[at]
+            let n = (r >> 8).to_u64()
             if n == 0 { break }
             many += 4
-            let a = aa[at].to_u32()
+            let a = r & 255
             if a != 0 {
                 let s = if a == 255 && b.kind == B_OPAQUE { c } else { scale_px(c, a + 1) }
                 if n == 1 { if s >> 24 != 0 { d.px[px] = s + scale_px(d.px[px], 256 - (s >> 24)) } } else { color_row(mut d.px.slice_mut(px, px + n), s) }
@@ -559,10 +632,10 @@ priv fn raw_runs(mut b: Blitter, mut d: Bitmap, st: Store, x: i32, y: i32, aa: [
         return charge(mut b, many + (at - from).to_i64(), 1)
     }
     while true {
-        let n = runs[at].to_u64()
+        let n = (runs[at] >> 8).to_u64()
         if n == 0 { return }
         charge(mut b, n.to_i64() + 4, 1)
-        let a = aa[at].to_u32()
+        let a = runs[at] & 255
         if gathers(b) { gather(mut b, x + (at - from).to_i32(), y, n.to_i32(), 1, a) } else if b.kind == B_PIPE { pipe_cover(mut b, mut d, st, x + (at - from).to_i32(), y, n.to_i32(), a) } else if a != 0 { cover_px(b.kind, c, mut d.px.slice_mut(px, px + n), a) }
         at += n
         px += n
@@ -660,8 +733,7 @@ priv fn raw_mask(mut b: Blitter, mut d: Bitmap, st: Store, m: [u8], mb: gfx.IRec
     if b.kind == B_NONE || clip.is_empty() { return }
     charge(mut b, area_of(clip.width(), clip.height()) + 16, 1)
     let w = (clip.r - clip.l).to_u64()
-    let c = b.pm
-    let ca = c >> 24
+    let c = if b.kind == B_BLACK { 4278190080 } else { b.pm }
     for y in clip.t..clip.b {
         let from = ((y - mb.t).to_i64() * stride.to_i64() + (clip.l - mb.l).to_i64()).to_u64()
         let cov = m[from..(from + w)]
@@ -671,22 +743,7 @@ priv fn raw_mask(mut b: Blitter, mut d: Bitmap, st: Store, m: [u8], mb: gfx.IRec
         }
         let at = row_at(d, clip.l, y)
         let row = d.px.slice_mut(at, at + w)
-        if b.kind == B_GREY { grey_mask(mut row, cov) } else if b.kind == B_BLACK {
-            for i in 0..w {
-                let a = cov[i].to_u32()
-                row[i] = (a << 24) + scale_px(row[i], 256 - a)
-            }
-        } else if b.kind == B_OPAQUE {
-            for i in 0..w {
-                let a = cov[i].to_u32()
-                row[i] = scale_px(c, a + 1) + scale_px(row[i], 256 - a)
-            }
-        } else {
-            for i in 0..w {
-                let a = cov[i].to_u32() + 1
-                row[i] = scale_px(c, a) + scale_px(row[i], 256 - (ca * a >> 8))
-            }
-        }
+        if b.kind == B_GREY { grey_mask(mut row, cov) } else { mask_row(mut row, cov, c) }
     }
 }
 /// From `p` to `c` by `a` of 255, rounded to the nearest.

@@ -5,6 +5,7 @@
 //   pooled   Path, Shader, Filter, ColorFilter: freed by nk_pool_end, so painting code never frees.
 // Typefaces are interned for the life of the process.
 
+#include <cstdlib>
 #include <thread>
 #include <algorithm>
 #include <chrono>
@@ -654,22 +655,54 @@ NK SkImage* nk_image_encoded(const uint8_t* p, size_t n) {
 // Bytes of unpacked pictures that are kept, and as many as may be when one page needs more than that.
 constexpr size_t UNPACKED = 256 << 20, UNPACKED_MOST = 512 << 20;
 // A picture in the file it came in, unpacked when it is drawn: only a few stay unpacked at a time.
+// Skia calls a generator for one thread at a time. Again so soon: the page has more than there is room for.
+void note_unpacking(std::chrono::steady_clock::time_point& last) {
+    auto now = std::chrono::steady_clock::now();
+    if (last.time_since_epoch().count() && now - last < std::chrono::seconds(2)) SkGraphics::SetResourceCacheTotalByteLimit(UNPACKED_MOST);
+    last = now;
+}
+// A photo of `pix`, unpacked by it: `unpack` is told where the pixels go, `gone` that nobody needs the photo.
 struct Unpacking {
-    const sk_sp<const SkData>& file;
-    int32_t way;
+    uint64_t photo;
     const SkPixmap& to;
     bool done = false;
 };
 using Unpack = void (*)(uint64_t);
+using Gone = void (*)(uint64_t);
+class PhotoImage final : public SkImageGenerator {
+public:
+    PhotoImage(const SkImageInfo& i, uint64_t photo, Unpack unpack, Gone gone) : SkImageGenerator(i), photo(photo), unpack(unpack), gone(gone) {}
+    ~PhotoImage() override {
+        {
+            std::lock_guard<std::mutex> hold(names_lock());
+            names().erase(name);
+        }
+        gone(photo);
+    }
+    static std::mutex& names_lock() { static std::mutex m; return m; }
+    // Which photo the image of a number is.
+    static std::unordered_map<uint32_t, uint64_t>& names() { static auto* m = new std::unordered_map<uint32_t, uint64_t>; return *m; }
+    void is_of(uint32_t image) {
+        std::lock_guard<std::mutex> hold(names_lock());
+        names()[name = image] = photo;
+    }
+
+private:
+    uint64_t photo;
+    uint32_t name = 0;
+    Unpack unpack;
+    Gone gone;
+    std::chrono::steady_clock::time_point last{};
+    bool onGetPixels(const SkImageInfo& want, void* px, size_t row, const Options&) override {
+        note_unpacking(last);
+        SkPixmap out(want.makeColorSpace(nullptr), px, row);
+        Unpacking job{photo, out};
+        unpack(reinterpret_cast<uint64_t>(&job));
+        return job.done;
+    }
+};
 class FileImage final : public SkImageGenerator {
 public:
-    static sk_sp<SkImage> own(sk_sp<const SkData> d, int32_t w, int32_t h, bool opaque, int32_t way, Unpack unpack) {
-        SkGraphics::SetResourceCacheTotalByteLimit(std::max(UNPACKED, SkGraphics::GetResourceCacheTotalByteLimit()));
-        auto info = SkImageInfo::Make(w, h, kN32_SkColorType, opaque ? kOpaque_SkAlphaType : kPremul_SkAlphaType, SkColorSpace::MakeSRGB());
-        std::unique_ptr<FileImage> g(new FileImage(info, std::move(d), nullptr, static_cast<SkEncodedOrigin>(way)));
-        g->unpack = unpack;
-        return SkImages::DeferredFromGenerator(std::move(g));
-    }
     static sk_sp<SkImage> make(sk_sp<const SkData> d, SkEncodedOrigin way) {
         static std::once_flag once;
         std::call_once(once, [] { SkGraphics::SetResourceCacheTotalByteLimit(UNPACKED); });
@@ -686,23 +719,14 @@ private:
     sk_sp<const SkData> data;
     std::unique_ptr<SkCodec> codec;
     SkEncodedOrigin way;
-    Unpack unpack = nullptr;
     std::chrono::steady_clock::time_point last{};
 
     FileImage(const SkImageInfo& i, sk_sp<const SkData> d, std::unique_ptr<SkCodec> c, SkEncodedOrigin way)
         : SkImageGenerator(i), data(std::move(d)), codec(std::move(c)), way(way) {}
     sk_sp<const SkData> onRefEncodedData() override { return way == kTopLeft_SkEncodedOrigin ? data : nullptr; }
     bool onGetPixels(const SkImageInfo& want, void* px, size_t row, const Options&) override {
-        // Skia calls this for one thread at a time. Again so soon: the page has more than there is room for.
-        auto now = std::chrono::steady_clock::now();
-        if (last.time_since_epoch().count() && now - last < std::chrono::seconds(2)) SkGraphics::SetResourceCacheTotalByteLimit(UNPACKED_MOST);
-        last = now;
+        note_unpacking(last);
         SkPixmap out(want.makeColorSpace(nullptr), px, row);
-        if (unpack) {
-            Unpacking job{data, way, out};
-            unpack(reinterpret_cast<uint64_t>(&job));
-            return job.done;
-        }
         auto unpack = [&](const SkPixmap& to) {
             auto r = codec->getPixels(to);
             return r == SkCodec::kSuccess || r == SkCodec::kIncompleteInput || r == SkCodec::kErrorInInput;
@@ -731,16 +755,25 @@ NK int32_t nk_image_bgra(SkImage* i, int32_t x, int32_t y, int32_t w, int32_t h,
     if (n < static_cast<size_t>(w) * h * 4) return 0;
     return i->readPixels(nullptr, SkImageInfo::Make(w, h, kBGRA_8888_SkColorType, kPremul_SkAlphaType), out, w * 4, x, y);
 }
-// The same, unpacked by whom `unpack` points to: it asks for the file and hands over the pixels.
-NK SkImage* nk_image_own(const uint8_t* p, size_t n, int32_t w, int32_t h, int32_t opaque, int32_t way, Unpack unpack) {
-    return FileImage::own(take(p, n), w, h, opaque, way >= 1 && way <= 8 ? way : 1, unpack).release();
+NK SkImage* nk_image_photo(uint64_t photo, int32_t w, int32_t h, int32_t opaque, Unpack unpack, Gone gone) {
+    SkGraphics::SetResourceCacheTotalByteLimit(std::max(UNPACKED, SkGraphics::GetResourceCacheTotalByteLimit()));
+    auto info = SkImageInfo::Make(w, h, kN32_SkColorType, opaque ? kOpaque_SkAlphaType : kPremul_SkAlphaType, SkColorSpace::MakeSRGB());
+    std::unique_ptr<PhotoImage> g(new PhotoImage(info, photo, unpack, gone));
+    auto* own = g.get();
+    auto i = SkImages::DeferredFromGenerator(std::move(g));
+    if (i) own->is_of(i->uniqueID());
+    return i.release();
+}
+NK uint64_t nk_image_photo_of(SkImage* i) {
+    std::lock_guard<std::mutex> hold(PhotoImage::names_lock());
+    auto at = PhotoImage::names().find(i->uniqueID());
+    return at == PhotoImage::names().end() ? 0 : at->second;
 }
 NK int32_t nk_image_own_wanted() {
     static const char* how = std::getenv("NAPKIN_CODECS");
     return !how || std::strcmp(how, "skia") != 0;
 }
-NK int32_t nk_unpack_way(Unpacking* u) { return u->way; }
-NK int64_t nk_unpack_file(Unpacking* u) { return give(u->file.get()); }
+NK uint64_t nk_unpack_photo(Unpacking* u) { return u->photo; }
 NK void nk_unpack_put(Unpacking* u, int32_t w, int32_t h, const uint8_t* px, size_t n) {
     if (w != u->to.width() || h != u->to.height() || n < static_cast<size_t>(w) * h * 4) return;
     auto alpha = u->to.alphaType() == kOpaque_SkAlphaType ? kOpaque_SkAlphaType : kUnpremul_SkAlphaType;

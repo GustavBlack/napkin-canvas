@@ -75,7 +75,7 @@ In columns, cells and `strip` rects are in the frame of `strip_base(k)`, from it
 
 ### Formulas
 
-MathML is a layout of its own, `Disp.Math`. `css/math.blood` turns elements and attributes into styles (`math-depth` and `math-style` give the sizes), `layout/math_build.blood` makes the boxes and finds out what each operator is (`operators.blood` is the dictionary, made by `tools/gen_operators.py`), and `layout/math.blood` measures and places them. What fonts have to say is read by `ot/math.blood` and asked for through `txt/math.blood`, which also makes up the measures of a font without a `MATH` table as Chrome does. Lines of fractions and roots are `GapLine`s. Where MathML Core leaves room, or Chrome does something else, Chrome decides; the comments say where.
+MathML is a layout of its own, `Disp.Math`. `css/math.blood` turns elements and attributes into styles (`math-depth` and `math-style` give the sizes), `layout/math_build.blood` makes the boxes and finds out what each operator is (`operators.blood` is the dictionary, made by `pkg/layout/tools/gen_operators.py`), and `layout/math.blood` measures and places them. What fonts have to say is read by `ot/math.blood` and asked for through `txt/math.blood`, which also makes up the measures of a font without a `MATH` table as Chrome does. Lines of fractions and roots are `GapLine`s. Where MathML Core leaves room, or Chrome does something else, Chrome decides; the comments say where.
 
 ## Memory
 

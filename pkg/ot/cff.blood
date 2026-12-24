@@ -36,7 +36,7 @@ fn Index.item(x: Index, d: [u8], i: u64) -> (u64, u64) {
 
 /// What the charstrings of one font of a CID-keyed font share.
 @derive(Copy)
-struct Private { subrs: Index, zone: u32 }
+struct Private { subrs: Index, zone: u32, at: u64 = 0, len: u64 = 0 }
 struct Cff { valid: bool, two: bool, strings: Index, shared: Index, select: u64, charset: u64, store: u64, privates: Vec<Private> }
 fn Cff.none() -> Cff { Cff { valid: false, two: false, strings: NO_INDEX, shared: NO_INDEX, select: NIL, charset: 0, store: NIL, privates: [] } }
 
@@ -86,7 +86,7 @@ priv fn read_dict(d: [u8], from: u64, to: u64) -> Dict {
 priv fn private_of(d: [u8], v: Dict, two: bool) -> Private {
     if v.private_len == 0 { return Private { subrs: NO_INDEX, zone: 0 } }
     let p = read_dict(d, v.private_at, v.private_at + v.private_len)
-    Private { subrs: if p.subrs == 0 { NO_INDEX } else { index_at(d, v.private_at + p.subrs, two) }, zone: p.zone }
+    Private { subrs: if p.subrs == 0 { NO_INDEX } else { index_at(d, v.private_at + p.subrs, two) }, zone: p.zone, at: v.private_at, len: v.private_len }
 }
 
 @overflow(wrap)
@@ -189,7 +189,8 @@ priv fn standard_glyph(d: [u8], c: Cff, code: i32) -> u32 {
 /// 0 for none and for fonts without such names.
 pub fn Face.glyph_of_code(f: Face, code: u32) -> u32 {
     if !f.cff.valid || f.cff.two || f.cff.select != NIL || code > 255 { return 0 }
-    standard_glyph(f.t(T_CFF), f.cff, code.to_i32())
+    if f.file == 0 { return standard_glyph(f.bulk(f.data.view_of(), T_CFF), f.cff, code.to_i32()) }
+    loop { if std.hot.try_with_box<std.ReadMap, u32>(f.file, |m: std.ReadMap| -> u32 { standard_glyph(f.bulk(m.view_of(), T_CFF), f.cff, code.to_i32()) }) is .Some(v) { return v } }
 }
 
 /// Draws charstrings. The stack and the frames of called subroutines are kept between glyphs.
@@ -255,6 +256,11 @@ priv fn draw_cff(f: Face, all: [u8], at: Instance, g: u32, mut m: Machine, mut o
     if m.st.is_empty() { for _ in 0..513 { m.st.push(0.0) } }
     m.n = 0
     m.bad = false
+    if o.stems.on {
+        let verb = o.verbs.len()
+        o.stems.part(verb, if seac { m.y } else { 0.0 })
+        if o.stems.parts.len() == 1 { read_lines(mut o.stems.lines, d, own, c, at) }
+    }
     let (p, end) = c.strings.item(d, g.to_u64())
     let backs: [u64; 20] = [0; 20]
     let depth: u64 = 0
@@ -344,14 +350,23 @@ priv fn draw_cff(f: Face, all: [u8], at: Instance, g: u32, mut m: Machine, mut o
                 }
                 return true
             },
-            1 | 3 | 18 | 23 => { stems += n / 2 },
+            1 | 3 | 18 | 23 => {
+                stems += n / 2
+                if o.stems.on && !hinted { o.stems.read(m, op == 1 || op == 18) }
+            },
             19 | 20 => {
-                if !hinted { stems += n / 2; hint_len = (stems + 7) >> 3; hinted = true }
+                if !hinted {
+                    stems += n / 2
+                    hint_len = (stems + 7) >> 3
+                    hinted = true
+                    if o.stems.on { o.stems.read(m, false) }
+                }
+                if o.stems.on && p + hint_len <= end { let verb = o.verbs.len() + (if o.stems.moved && !o.open { 1 } else { 0 }); o.stems.pick(d[p..p + hint_len], op == 20, verb) }
                 if p + hint_len <= end { p += hint_len } else { continue }
             },
-            21 => { let dy = m.pop(); let dx = m.pop(); m.x += dx; m.y += dy; o.close() },
-            22 => { let dx = m.pop(); m.x += dx; o.close() },
-            4 => { let dy = m.pop(); m.y += dy; o.close() },
+            21 => { let dy = m.pop(); let dx = m.pop(); m.x += dx; m.y += dy; o.close(); o.stems.moved = true },
+            22 => { let dx = m.pop(); m.x += dx; o.close(); o.stems.moved = true },
+            4 => { let dy = m.pop(); m.y += dy; o.close(); o.stems.moved = true },
             5 => { let i: u64 = 0; while i + 2 <= n { m.line(mut o, m.arg(i), m.arg(i + 1)); i += 2 } },
             6 | 7 => { for i in 0..n { if ((i & 1) == 0) == (op == 6) { m.line(mut o, m.arg(i), 0.0) } else { m.line(mut o, 0.0, m.arg(i)) } } },
             8 | 24 => {
@@ -467,4 +482,155 @@ priv fn flex(e: u32, mut m: Machine, mut o: Outline) -> bool {
         _ => {},
     }
     true
+}
+
+// Stems
+
+/// A group of stems chosen before the verb with number `verb`. `counters` ones are only placed first, not used.
+@derive(Copy)
+pub struct StemChoice { verb: u64, counters: bool, from: u64, len: u64 }
+/// Where the hints of a part of a glyph begin: those of most have one, letters made of two have two.
+@derive(Copy)
+pub struct StemPart { verb: u64, y: f64, stems: u64, chosen: u64, upright: u64 }
+/// The lines of a font that letters end at, in font units.
+pub struct Lines { blue: Vec<i32>, other: Vec<i32>, family: Vec<i32>, family_other: Vec<i32>, scale: f64, shift: i32, fuzz: i32, group: i32 }
+/// How the letters of a PostScript font want to be drawn when they are small.
+pub struct StemHints {
+    priv on: bool
+    /// The pen was moved since the last line or curve.
+    priv moved: bool
+    parts: Vec<StemPart>
+    /// The lower and the upper edge of level stems, in font units. -20 and -21 apart mean one edge only.
+    level: Vec<(f64, f64)>
+    chosen: Vec<StemChoice>
+    /// A bit for each stem of the part, first the level ones, the highest bit of a byte first.
+    bits: Vec<u8>
+    lines: Lines
+}
+fn StemHints.new() -> StemHints { StemHints { on: false, moved: false, parts: [], level: [], chosen: [], bits: [], lines: no_lines() } }
+priv fn no_lines() -> Lines { Lines { blue: [], other: [], family: [], family_other: [], scale: 0.039625, shift: 7, fuzz: 1, group: 0 } }
+fn StemHints.clear(mut s: StemHints) {
+    s.parts.clear()
+    s.level.clear()
+    s.chosen.clear()
+    s.bits.clear()
+    s.lines = no_lines()
+}
+fn StemHints.part(mut s: StemHints, verb: u64, y: f64) {
+    s.moved = false
+    s.parts.push(StemPart { verb, y, stems: s.level.len(), chosen: s.chosen.len(), upright: 0 })
+}
+fn StemHints.read(mut s: StemHints, m: Machine, level: bool) {
+    let i = m.n & 1
+    if !level { s.parts[s.parts.len() - 1].upright += m.n / 2; return }
+    let at: f64 = 0.0
+    while i + 2 <= m.n {
+        let a = at + m.arg(i)
+        at = a + m.arg(i + 1)
+        s.level.push((a, at))
+        i += 2
+    }
+}
+fn StemHints.pick(mut s: StemHints, bits: [u8], counters: bool, verb: u64) {
+    s.chosen.push(StemChoice { verb, counters, from: s.bits.len(), len: bits.len() })
+    for b in bits { s.bits.push(b) }
+}
+
+/// The lines in the private dict of a font.
+@overflow(wrap)
+priv fn read_lines(mut o: Lines, d: [u8], own: Private, c: Cff, at: Instance) {
+    let st: Vec<f64> = []
+    let zone = own.zone
+    let p = own.at
+    let end = std.num.min(own.at + own.len, d.len())
+    while p < end {
+        let k = r8(d, p)
+        p += 1
+        if k >= 32 || k == 28 || k == 29 || k == 30 {
+            let v: f64 = 0.0
+            if k == 28 { v = i16_at(d, p).to_f64(); p += 2 } else if k == 29 { v = i32_at(d, p).to_f64(); p += 4 } else if k == 30 {
+                let (r, q) = read_real(d, p, end)
+                v = r
+                p = q
+            } else if k <= 246 { v = (k.to_i32() - 139).to_f64() } else if k <= 250 { v = ((k.to_i32() - 247) * 256 + r8(d, p).to_i32() + 108).to_f64(); p += 1 } else if k <= 254 {
+                v = (-(k.to_i32() - 251) * 256 - r8(d, p).to_i32() - 108).to_f64()
+                p += 1
+            }
+            if st.len() < 513 { st.push(v) }
+            continue
+        }
+        if k == 12 { k = 256 + r8(d, p); p += 1 }
+        if k == 23 {
+            blend_dict(mut st, d, zone, c, at)
+            continue
+        }
+        let last = if st.len() > 0 { st[st.len() - 1] } else { 0.0 }
+        match k {
+            6 => { o.blue = heights(st, 14) },
+            7 => { o.other = heights(st, 10) },
+            8 => { o.family = heights(st, 14) },
+            9 => { o.family_other = heights(st, 10) },
+            22 => { zone = whole_part(last).to_u32() },
+            265 => { o.scale = std.f64.min(std.f64.max(last, 0.0), 32.0) },
+            266 => { let v = whole_part(last); o.shift = if v > 1000 { 7 } else { v } },
+            267 => { let v = whole_part(last); o.fuzz = if v > 1000 { 1 } else { v } },
+            273 => { o.group = whole_part(last) },
+            _ => {},
+        }
+        st.clear()
+    }
+}
+/// A whole number that is not negative and not large.
+priv fn whole_part(v: f64) -> i32 { if v >= 0.0 && v < 1e6 { v.to_i32() } else { 1000000 } }
+/// Differences, added up; pairs only.
+priv fn heights(st: Vec<f64>, most: u64) -> Vec<i32> {
+    let o: Vec<i32> = []
+    let v: f64 = 0.0
+    for i in 0..(std.num.min(st.len(), most) & 0xffff_fffe) {
+        // Whole numbers; mixed ones are rounded
+        v = std.f64.min(std.f64.max(v + std.f64.floor(st[i] + 0.5), -32000.0), 32000.0)
+        o.push(v.to_i32())
+    }
+    o
+}
+priv fn blend_dict(mut st: Vec<f64>, d: [u8], zone: u32, c: Cff, at: Instance) {
+    let k = whole_part(st.pop() ?? 0.0).to_u64()
+    if c.store == NIL || zone.to_u64() >= r16l(d, c.store + 6) { return }
+    let v = o32(d, c.store, c.store + 8 + zone.to_u64() * 4)
+    let regions = r16l(d, v + 4)
+    if k > 513 || (regions + 1) * k > st.len() { return }
+    let from = st.len() - (regions + 1) * k
+    if at.varied {
+        for i in 0..k {
+            for r in 0..regions {
+                let g = r16l(d, v + 6 + r * 2)
+                if g < at.cff.len() { st[from + i] += at.cff[g].to_f64() * st[from + k + i * regions + r] }
+            }
+        }
+    }
+    st.truncate(from + k)
+}
+/// A decimal number and where it ends.
+@overflow(wrap)
+priv fn read_real(d: [u8], from: u64, end: u64) -> (f64, u64) {
+    let p = from
+    let v: f64 = 0.0
+    let part: f64 = 0.0
+    let power: i32 = 0
+    let sign: i32 = 0
+    let less = false
+    let done = false
+    while p < end && !done {
+        let b = r8(d, p)
+        p += 1
+        for n in [b >> 4, b & 15] {
+            if done { continue }
+            if n < 10 {
+                if sign != 0 { if power < 1000 { power = power * 10 + n.to_i32() } } else if part > 0.0 { v += n.to_f64() * part; part /= 10.0 } else { v = v * 10.0 + n.to_f64() }
+            } else if n == 10 { part = 0.1 } else if n == 11 { sign = 1 } else if n == 12 { sign = -1 } else if n == 14 { less = true } else if n == 15 { done = true }
+        }
+    }
+    for _ in 0..std.num.min(power, 40) { if sign > 0 { v *= 10.0 } else { v /= 10.0 } }
+    if !(v < 1e9) { v = 1e9 }
+    (if less { -v } else { v }, p)
 }

@@ -1,0 +1,218 @@
+/// Where lines may break. The rules are state tables that ICU compiles from `line*.txt`; this runs them
+/// the way its RuleBasedBreakIterator does.
+namespace breaks
+
+/// Which of Chrome's rules, by `line-break` and the language. `Cj` is for Chinese, Japanese and Korean.
+@derive(Copy, Eq)
+pub enum Rules {
+    Normal
+    NormalCj
+    Loose
+    LooseCj
+    Strict
+}
+
+/// `word-break`.
+@derive(Copy, Eq)
+pub enum Word {
+    Normal
+    BreakAll
+    KeepAll
+}
+@derive(Copy)
+pub struct How {
+    rules: Rules = .Normal
+    word: Word = .Normal
+    /// `line-break: loose`, which `break-all` asks for by itself.
+    loose: bool = false
+}
+
+/// Text as the rules see it.
+priv struct Letters {
+    letters: Vec<u32>
+    /// Where each begins, and the end of the text.
+    bytes: Vec<u32>
+    kinds: Vec<u8>
+}
+priv fn read(text: str) -> Letters {
+    let n = text.len()
+    let letters: Vec<u32> = Vec.with_capacity(n)
+    let bytes: Vec<u32> = Vec.with_capacity(n + 1)
+    let kinds: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let d = text.decode_char(i)
+        let c: u32 = d.c
+        letters.push(c)
+        bytes.push(i.to_u32())
+        kinds.push(kind_of(c))
+        i += d.len
+    }
+    bytes.push(n.to_u32())
+    Letters { letters, bytes, kinds }
+}
+@inline
+priv fn kind_of(c: u32) -> u8 {
+    let m = KIND_TOP[c >> (KIND_LOW + KIND_UP)].to_u32() << KIND_UP | ((c >> KIND_LOW) & ((1 << KIND_UP) - 1))
+    KIND_LEAF[KIND_MID[m].to_u32() << KIND_LOW | (c & ((1 << KIND_LOW) - 1))]
+}
+
+/// ICU's answer: for every letter and the end, 1 if a line may break before it, which it also may after a forced
+/// break. The start of the text is none.
+priv fn found(t: Letters, rules: Rules) -> Vec<u8> {
+    let classes: Vec<u8> = Vec.with_capacity(t.kinds.len())
+    let strict = rules is .Strict
+    for k in t.kinds { classes.push(if strict { STRICT[CLASS[k]] } else { CLASS[k] }) }
+    let out: Vec<u32> = []
+    match rules {
+        .NormalCj => run(t.letters, classes, NORMAL_CJ, NORMAL_CJ_ACCEPT, NORMAL_CJ_LOOK, mut out)
+        .Loose => run(t.letters, classes, LOOSE, LOOSE_ACCEPT, LOOSE_LOOK, mut out)
+        .LooseCj => run(t.letters, classes, LOOSE_CJ, LOOSE_CJ_ACCEPT, LOOSE_CJ_LOOK, mut out)
+        _ => run(t.letters, classes, NORMAL, NORMAL_ACCEPT, NORMAL_LOOK, mut out)
+    }
+    let flags: Vec<u8> = Vec.filled(classes.len() + 1, 0)
+    for f in out { flags[f] = 1 }
+    flags
+}
+/// `found` for every byte of the text and its end.
+pub fn lines(text: str, rules: Rules) -> Vec<u8> {
+    let t = read(text)
+    let f = found(t, rules)
+    let out: Vec<u8> = Vec.filled(text.len() + 1, 0)
+    for i in 0..f.len() { out[t.bytes[i]] = f[i] }
+    out
+}
+
+/// For every byte of `text` and its end, 1 if a line may break before it in Chrome. Chrome does not ask ICU
+/// about two letters of Latin-1: they break as if nothing else were there, and in ASCII as they did before UAX 14.
+/// Lines break after spaces, not before. A control character is never next to a break.
+pub fn opportunities(text: str, how: How) -> Vec<u8> {
+    let t = read(text)
+    let by_rules = found(t, how.rules)
+    let out: Vec<u8> = Vec.filled(text.len() + 1, 0)
+    out[text.len()] = if text.is_empty() { 0 } else { 1 }
+    // The group of the last letter that was no mark: marks go with their letter.
+    let base: u8 = 0
+    for i in 0..t.letters.len() {
+        let c = t.letters[i]
+        if is_space(c) { continue }
+        let group = group_of(c, t.kinds[i])
+        if i > 0 {
+            let p = t.letters[i - 1]
+            let yes = is_space(p) || match how.word {
+                .Normal => between(t, i, by_rules)
+                .BreakAll => between(t, i, by_rules) || adds(base, group, c, how.loose)
+                .KeepAll => between(t, i, by_rules) && (!holds(t, i) || (p <= 0xff && c <= 0xff))
+            }
+            if yes { out[t.bytes[i]] = 1 }
+        }
+        if group != G_CM { base = group }
+    }
+    out
+}
+@inline
+priv fn is_space(c: u32) -> bool { c == ' ' || c == '\t' || c == '\n' }
+/// Without `word-break`, whether a line may break before letter `i`, which is no space and has none before it.
+@inline
+priv fn between(t: Letters, i: u64, by_rules: [u8]) -> bool {
+    let p = t.letters[i - 1]
+    let c = t.letters[i]
+    if p <= ' ' || c <= ' ' { return false }
+    // What comes after a hyphen depends on more than the two.
+    if p > 0xff || c > 0xff || (p == '-' && c >= 0x80) { return by_rules[i] == 1 }
+    if p >= 0x80 || c >= 0x80 { return pair(CLASS[t.kinds[i - 1]], CLASS[t.kinds[i]]) }
+    ascii(if i > 1 { t.letters[i - 2] } else { 0 }, p, c)
+}
+/// Whether the rules break between two classes when there is nothing else.
+priv fn pair(a: u8, b: u8) -> bool {
+    let one = NORMAL[START * COLUMNS + a.to_u32()].to_u32()
+    let two = NORMAL[one * COLUMNS + b.to_u32()].to_u32()
+    let hit = NORMAL_ACCEPT[two]
+    if hit == ACCEPT { return false }
+    if hit > ACCEPT && NORMAL_LOOK[one] == hit { return true }
+    if two == STOP { return true }
+    let end = NORMAL_ACCEPT[NORMAL[two * COLUMNS + COLUMNS - 1]]
+    end != ACCEPT && !(end > ACCEPT && NORMAL_LOOK[two] == end)
+}
+
+/// Rows of the table for the character before, from `!` to `~`.
+priv const AFTER_HYPHEN: [u8; 94] = b"0110111101101001111111111001110111111111111111111111111111110111111111111111111111111111111101"
+priv const AFTER_QUESTION: [u8; 94] = b"0011110101101001111111111001110111111111111111111111111111110111111111111111111111111111111101"
+@inline
+priv fn opens(c: u32) -> bool { c == '(' || c == '<' || c == '[' || c == '{' }
+@inline
+priv fn is_alnum(c: u32) -> bool { (c >= '0' && c <= '9') || ((c | 32) >= 'a' && (c | 32) <= 'z') }
+
+/// Whether a line may break between `p` and `c`, two ASCII characters that are no spaces; `pp` is before. This is
+/// what browsers did before UAX 14.
+@inline
+pub fn ascii(pp: u32, p: u32, c: u32) -> bool {
+    if is_alnum(p) || p <= 32 || c <= 32 || c >= 127 { return false }
+    if p == '-' {
+        // A minus sign stays with its number.
+        if c >= '0' && c <= '9' { return is_alnum(pp) }
+        return AFTER_HYPHEN[c - 33] == '1'
+    }
+    if p == '?' { return AFTER_QUESTION[c - 33] == '1' }
+    if !opens(c) { return false }
+    match p {
+        '!' | '"' | '#' | '%' | '&' | ')' | '*' | '+' | ',' | '.' | ':' | ';' | '=' | '>' | '\\' | ']' | '|' | '}' | '~' => true
+        _ => false
+    }
+}
+
+/// The groups of characters that `break-all` knows. A plus sign is a letter to it.
+@inline
+priv fn group_of(c: u32, kind: u8) -> u8 { if c == '+' { G_AL } else { EXTRA[kind] & 31 } }
+/// Whether `break-all` breaks where the rules do not: between groups `a` and `b`, of which the second is of `letter`.
+priv fn adds(a: u8, b: u8, letter: u32, loose: bool) -> bool {
+    if loose && (letter == 0x2010 || letter == 0x2013) { return a == G_NU || a == G_AL || a == G_SA || a == G_ID }
+    if b == G_BA && letter != '|' && !loose { return false }
+    (BREAK_ALL[a] >> b.to_u32()) & 1 == 1
+}
+/// Whether `keep-all` holds letter `i` to the one before it, or to the one that has the marks before it.
+priv fn holds(t: Letters, i: u64) -> bool {
+    let k = i - 1
+    if k > 0 && EXTRA[t.kinds[k]] & 64 != 0 { k -= 1 }
+    EXTRA[t.kinds[k]] & EXTRA[t.kinds[i]] & 32 != 0
+}
+
+/// The state every match begins with, and the one it ends with.
+priv const START: u32 = 1
+priv const STOP: u32 = 0
+/// What a state accepts: nothing, the text so far, or the text up to a place that was remembered.
+priv const ACCEPT: u8 = 1
+
+/// Goes from break to break. A match reads on as long as a longer one is possible, then the next one
+/// begins where the longest ended.
+priv fn run(letters: [u32], classes: [u8], next: [u8], accept: [u8], look: [u8], mut ends: Vec<u32>) {
+    let n = classes.len()
+    let places: Vec<u64> = Vec.filled(LOOKS, 0)
+    let from: u64 = 0
+    while from < n {
+        let state = START
+        let to = from
+        let i = from
+        let listed = false
+        loop {
+            let k = if i < n { classes[i] } else { (COLUMNS - 1).to_u8() }
+            if i < n && k >= FIRST_LISTED { listed = true }
+            state = next[state * COLUMNS + k.to_u32()].to_u32()
+            let here = std.num.min(i + 1, n)
+            let a = accept[state]
+            if a == ACCEPT {
+                to = here
+            } else if a > ACCEPT && places[a] > from {
+                to = places[a]
+                break
+            }
+            if look[state] > ACCEPT { places[look[state]] = here }
+            if state == STOP || i == n { break }
+            i += 1
+        }
+        if to == from { to = from + 1 }
+        if listed && to > from + 1 { words(letters, from, to, mut ends) }
+        ends.push(to.to_u32())
+        from = to
+    }
+}

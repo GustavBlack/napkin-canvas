@@ -34,9 +34,10 @@ From the bottom up. A package may use only those above it in this table.
 | `txt` | Font matching and fallback, shaping, bidirectional text, line breaking, inline boxes and decorations |
 | `layout` | Boxes: block, float, inline, flex, grid, table, positioned, and scroll areas |
 | `vg` | SVG: shapes, paths, gradients, patterns, masks, clips, filters, text, `<use>`, images |
-| `paint` | Draws a layout on a `gfx` canvas: stacking order, backgrounds, borders, shadows, filters, blending, transforms |
+| `paint` | Draws a layout into a recording of `gfx`: stacking order, backgrounds, borders, shadows, filters, blending, transforms |
 | `doc` | One loaded artboard: files and `data:` URLs (never the network), fonts, the engine run, inspect, hit testing, and the overflow report |
 | `gfx` | What drawings are made of, as plain values: shapes, paths, colours, paints, shaders, filters, and recordings of whole drawings (`Canvas`, `Picture`). No foreign code |
+| `pix` | Picture files: PNG, JPEG, WebP, GIF, BMP and ICO to pixels, and pixels to PNG and JPEG. No foreign code |
 | `ot` | Font files: faces, metrics, outlines, variable fonts, shaping. No foreign code |
 | `ras` | Turns `gfx` drawings into pixels on the CPU: screenshots, previews, PDFs' pictures, and what `gpu` cannot draw |
 | `gpu` | Plays `gfx` drawings on the graphics card with Metal, for the window: shapes with exact edges, letters from textures, paths from masks. What it has no way to draw, the CPU draws once. When it fails three times in a row, or cannot be used on a device, the CPU draws the whole window with `ras` until the program ends. `NAPKIN_GPU` tries that out: `cpu`, or `refuse`, which has `gpu` fail every time |
@@ -54,7 +55,7 @@ From the bottom up. A package may use only those above it in this table.
 
 ## How a page is drawn
 
-`dom.parse` makes a tree. `css` computes styles for it, `layout` makes boxes and asks `txt` for the lines of text inside them, and `paint` (with `vg` for SVG) draws the result on a `gfx` canvas. `doc.ArtboardDoc` holds all of this for one file. `doc.Engine` holds what outlives a file: fonts, images and shaped words. JPEGs and large PNGs stay the files they are; `shot` unpacks them when they are drawn and keeps a bounded amount of the pixels. There is one engine per thread, and nothing in it is shared.
+`dom.parse` makes a tree. `css` computes styles for it, `layout` makes boxes and asks `txt` for the lines of text inside them, and `paint` (with `vg` for SVG) draws the result into a recording. `doc.ArtboardDoc` holds all of this for one file. `doc.Engine` holds what outlives a file: fonts, images and shaped words. JPEGs and large PNGs stay the files they are; `pix` unpacks them when they are drawn, and a bounded amount of the pixels is kept. There is one engine per thread, and nothing in it is shared.
 
 The specifications are the design, and Chrome is the judge where they leave room. Glyphs are drawn with Chrome's own settings for macOS.
 

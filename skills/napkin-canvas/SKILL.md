@@ -5,7 +5,7 @@ description: Optional native macOS infinite HTML/CSS/SVG canvas with fast screen
 
 # Napkin Canvas
 
-`napkin-canvas` renders plain `.html`, `.css`, and `.svg` files as live artboards on a native GPU-accelerated infinite canvas (its own HTML and CSS engine on Skia: no Electron, Chromium, or JS runtime).
+`napkin-canvas` renders plain `.html`, `.css`, and `.svg` files as live artboards on a native GPU-accelerated infinite canvas (its own HTML and CSS engine: no Electron, Chromium, or JS runtime).
 
 Use it for **any** visual artifact: UI screens, landing pages, slides and decks, posters, social cards, architecture diagrams, brand sheets, side-by-side design explorations, or print-ready vector PDFs.
 

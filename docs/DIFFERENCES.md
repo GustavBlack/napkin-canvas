@@ -1,8 +1,8 @@
 # What looks or works differently
 
 Napkin Canvas draws pages with an engine of its own. Chrome is what it is measured against: of the 18,184 static tests
-for CSS, SVG and HTML in [Web Platform Tests](https://web-platform-tests.org) that Chrome passes, it passes 17,880. This page lists what a person can still
-notice, the likeliest first.
+for CSS, SVG and HTML in [Web Platform Tests](https://web-platform-tests.org) that we count, it passes 17,880. (They were chosen because Chrome passes them;
+on the Linux machine that judges, Chrome 159 fails some of the remaining ones too.) This page lists what a person can still notice, the likeliest first.
 
 ## Compared with Chrome
 
@@ -49,7 +49,7 @@ notice, the likeliest first.
 
 Boards, notes, claims, commands, tool names and the HTTP API are the same, and `board.json` is read and written byte for byte as before.
 
-- **Pages look more like Chrome, so some look different than they did.** The earlier engine passed 10,255 of the tests above. Among what it left out
+- **Pages look more like Chrome, so some look different than they did.** The earlier engine passed 11,059 of the tests above. Among what it left out
   and is drawn now: `position: sticky`, subgrid, columns, vertical writing, counters, 3D transforms and CSS on SVG. Work-arounds
   for these in old artboards may now show twice or shift things. A page that used to look right is worth one look.
 - **Text without a `font-family` is set in Times with the line height Chrome gives it.** Lines are a little higher than before (37 px where it was 32, in

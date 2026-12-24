@@ -129,6 +129,26 @@ priv fn stretch_rank(want: f32, min: f32, max: f32) -> f32 {
     let away = std.f32.abs(v - want)
     if (want <= 1.0) == (v < want) { away } else { 100.0 + away }
 }
+/// Whether fontconfig lists one font before another: by the names of their files, then as they are in there.
+priv fn comes_first(s: fonts.System, a: u32, b: u32) -> bool {
+    let (x, y) = (s.source(a).0, s.source(b).0)
+    if x == y { a < b } else { x < y }
+}
+/// Fontconfig goes by the slant, then by the weight on a scale of its own, then by the width.
+priv fn listed_rank(w: Want, s: sk.FaceStyle, weight: i32, wide: f32) -> f64 {
+    let heavy = std.f32.abs(system_weight(w.weight) - system_weight(weight.to_f32()))
+    // Of two as near the narrower one.
+    slant_rank(w.slant, s.slant).to_f64() * 1.0e8 + heavy.to_f64() * 1.0e5 + std.f32.abs(w.stretch - wide).to_f64() * 10.0 + wide.to_f64() * 0.01
+}
+priv const FC_WEIGHTS: [(f32, f32); 12] = [(100.0, 0.0), (200.0, 40.0), (300.0, 50.0), (350.0, 55.0), (380.0, 75.0), (400.0, 80.0), (500.0, 100.0), (600.0, 180.0), (700.0, 200.0), (800.0, 205.0), (900.0, 210.0), (1000.0, 215.0)]
+priv fn system_weight(w: f32) -> f32 {
+    let a = FC_WEIGHTS[0]
+    for b in FC_WEIGHTS {
+        if w <= b.0 { return if b.0 == a.0 { b.1 } else { a.1 + (b.1 - a.1) * (w - a.0) / (b.0 - a.0) } }
+        a = b
+    }
+    a.1
+}
 priv fn slant_rank(want: css.Slant, have: i32) -> f32 {
     let order: [f32; 3] = match want {
         .Normal => [0.0, 2.0, 1.0]
@@ -341,8 +361,8 @@ priv fn system_inst(mut f: Fonts, family: str, w: Want, variations: Vec<css.Sett
         let s = f.cache.known[k.to_u64()].styles[i]
         let weight = f.cache.known[k.to_u64()].weights[i]
         let wide = WIDTHS[std.num.clamp(s.width, 1, 9).to_u64()]
-        let r = rank(stretch_rank(w.stretch, wide, wide), slant_rank(w.slant, s.slant), weight_rank(w.weight, weight.to_f32(), weight.to_f32()))
-        if r < best {
+        let r = if std.os.target() is .MacOs { rank(stretch_rank(w.stretch, wide, wide), slant_rank(w.slant, s.slant), weight_rank(w.weight, weight.to_f32(), weight.to_f32())) } else { listed_rank(w, s, weight, wide) }
+        if r < best || r == best && !(std.os.target() is .MacOs) && comes_first(f.cache.store.system[0], f.cache.known[k.to_u64()].entries[i], f.cache.known[k.to_u64()].entries[at]) {
             best = r
             pick = s
             own = weight
@@ -358,7 +378,8 @@ priv fn system_inst(mut f: Fonts, family: str, w: Want, variations: Vec<css.Sett
 priv fn dress(mut c: FaceCache, face: sk.Face, have: sk.FaceStyle, w: Want, variations: Vec<css.Setting>) -> Inst needs { sk.Lib } {
     let axes = axes_of(mut c, face)
     let any_weight = false
-    for a in axes { if a.tag == T_WGHT && a.max >= 700.0 { any_weight = true } }
+    // Elsewhere than on macOS a font of the system stays at the named place it was found by.
+    if std.os.target() is .MacOs { for a in axes { if a.tag == T_WGHT && a.max >= 700.0 { any_weight = true } } }
     let moved = face
     if any_weight || !variations.is_empty() {
         moved = move_axes(mut c, face, if any_weight { w.weight } else { have.weight.to_f32() }, w.stretch, .None, w, [], variations)
@@ -606,9 +627,10 @@ priv fn first_with(mut f: Fonts, set: u32, cp: u32) -> u32 needs { sk.Lib } {
 }
 
 /// What the system draws `cp` with, or `NONE` when nothing has it.
-priv fn system_pick(mut f: Fonts, set: u32, cp: u32) -> u32 needs { sk.Lib } {
+priv fn system_pick(mut f: Fonts, set: u32, cp: u32, plain: bool) -> u32 needs { sk.Lib } {
     let si = set.to_u64()
-    if f.cache.sets[si].others.lookup(cp) is .Some(k) { return k }
+    let key = if plain { cp | PLAIN_KEY } else { cp }
+    if f.cache.sets[si].others.lookup(key) is .Some(k) { return k }
     let first = primary(mut f, set)
     let w = f.cache.sets[si].want
     let lang = f.cache.sets[si].lang.clone()
@@ -616,7 +638,7 @@ priv fn system_pick(mut f: Fonts, set: u32, cp: u32) -> u32 needs { sk.Lib } {
     // The standard font is the last of every list.
     if system_inst(mut f, standard_name(area), w, []) is .Some(k) {
         if has_char(mut f, k, cp) {
-            f.cache.sets[si].others.insert(cp, k)
+            f.cache.sets[si].others.insert(key, k)
             return k
         }
     }
@@ -631,15 +653,16 @@ priv fn system_pick(mut f: Fonts, set: u32, cp: u32) -> u32 needs { sk.Lib } {
             w.slant = .Normal
         }
     }
-    let face = fallback_face(mut f.cache, family, w, lang, cp)
+    let face = fallback_face(mut f.cache, family, w, lang, cp, plain)
     let k = if !face.is_none() && face_glyph(f.cache, face, cp) != 0 && face_family(f.cache, face) != ".LastResort" { other_inst(mut f, set, face) } else { NONE }
-    f.cache.sets[si].others.insert(cp, k)
+    f.cache.sets[si].others.insert(key, k)
     k
 }
 /// What the list says about a character that a family lacks.
-priv fn fallback_face(mut c: FaceCache, family: str, w: Want, lang: str, cp: u32) -> sk.Face needs { sk.Lib } {
+priv fn fallback_face(mut c: FaceCache, family: str, w: Want, lang: str, cp: u32, plain: bool) -> sk.Face needs { sk.Lib } {
     listed(mut c)
     let want = listed_want(w)
+    want.plain = plain
     let .Some(p) = c.store.system[0].for_char(family, want, lang, cp) else { return sk.NO_FACE }
     // The emoji font the system keeps for itself has the same pictures, but opened from its file it does not
     // grow at small sizes.
@@ -682,6 +705,8 @@ priv fn other_inst(mut f: Fonts, set: u32, face: sk.Face) -> u32 needs { sk.Lib 
 }
 /// Kept under a key that is no character.
 priv const EMOJI_KEY: u32 = 0x110000
+/// With the character: its text form.
+priv const PLAIN_KEY: u32 = 0x400000
 priv fn emoji_inst(mut f: Fonts, set: u32) -> u32 needs { sk.Lib } {
     let si = set.to_u64()
     if f.cache.sets[si].others.lookup(EMOJI_KEY) is .Some(k) { return k }

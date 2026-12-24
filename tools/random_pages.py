@@ -218,7 +218,122 @@ def nested(m, deep=0, around=""):
     return ["div", own, m.many(1, 5, lambda: nested(m, deep + 1, kind)) + ([m.text(1, 4)] if m.r.random() < .15 else [])]
 
 
-KINDS = {f.__name__: f for f in (grid, flex, nested, table, columns, floats, positioned, sticky, container, transform, clip, mask, decor)}
+def select(m):
+    """Rules of every kind over a small tree: selectors, layers, scopes, nesting, `!important`, variables."""
+    def simple():
+        return m.one("b", "i", "u", ".a", ".b", ".c", ".a", ".b", "[x]", "[x=one]", "[x~=two]", "[x^=O i]", "[x$=e]", "[x|=one]", "[x*=n]", ":first-child", ":last-child", ":only-child", ":empty", ":nth-child(2n+1)", ":nth-child(-n+2)",
+                     ":nth-last-child(2)", ":nth-of-type(odd)", ":last-of-type", ":only-of-type", ":nth-child(2 of .a)", ":nth-last-child(1 of b)", ":lang(de)", ":dir(rtl)", ":not(.a)", ":not(b,.c)", ":not(.a .b)", ":is(.a,i)", ":is(.a > .b,u)",
+                     ":where(.a,.b)", ":has(.a)", ":has(> b)", ":has(+ .b)", ":has(~ i)", ":not(:has(*))", ":is(:has(.c),.a)")
+
+    def compound():
+        parts = m.many(1, 3, simple)
+        return "".join(sorted(set(parts), key=lambda s: not s[0].isalpha())[:1] + [s for s in sorted(set(parts)) if not s[0].isalpha()][:1 if m.r.random() < .5 else 0])
+
+    def chain():
+        out = compound()
+        for _ in range(m.r.randrange(0, 3)): out += m.one(" ", " ", " > ", " + ", " ~ ") + compound()
+        return out
+
+    def says():
+        strong = m.one("", "", "", "", "!important")
+        return ";".join(d + strong for d in [m.one(m.color(), m.color(), m.color(), "background:var(--c,#444)", "background:inherit", "background:revert-layer"), *m.some(.4, "--c:" + m.one(*COLORS), "padding:5px", "border-left:4px solid #555", "margin-top:7px", "min-width:30px", "--c:initial", "padding:unset")])
+
+    def rule():
+        k, s, d = m.r.random(), ", ".join(m.many(1, 3, chain)), says()
+        if k < .4: return f".r§ :is({s}){{{d}}}" if "," in s else f".r§ {s}{{{d}}}"
+        if k < .55: return f".r§{{{m.one('', '& ', '> ')}{s}{{{d}}}}}" if "," not in s else f".r§{{{s}{{{d}}}}}"
+        if k < .65: return f".r§ {compound()}{{{says()};{m.one('&' + '.b', '& + &', '.a &', ':is(&,.c)', '> *', '&:not(:first-child)')}{{{d}}}}}"
+        if k < .8: return f"@scope (.r§{m.one('', ' .a', ' b')}){m.one('', ' to (.c)', ' to (:scope > i)')}{{{m.one(s, ':scope > ' + chain(), '& ' + chain(), ':scope')}{{{d}}}}}"
+        if k < .92: return f"@layer {m.one('one', 'two', 'one.in')}§{{.r§ {chain()}{{{d}}}}}"
+        return f"{m.one('@media (width > 1px)', '@media not print', '@media (width < 1px), screen', '@supports selector(:has(a))', '@supports not (colour:red)', '@media print')}{{.r§ {chain()}{{{d}}}}}"
+
+    def item(deep=0):
+        tag = m.one("b", "b", "i", "i", "u") + m.one("", " class=a", " class=b", " class='a b'", " class=c", " class='c a'") + m.one("", "", "", " x=one", " x='one two'", " x=one-more", " x=Ore") + m.one("", "", "", "", "", " lang=de", " dir=rtl", " lang=de-AT")
+        return [tag, [], m.many(1, 4, lambda: item(deep + 1)) if deep < 3 and m.r.random() < .75 else []]
+    base = ":where(.r§ *){display:inline-block;vertical-align:top;min-width:15px;min-height:15px;padding:2px;margin:1px;outline:1px solid #999;outline-offset:-1px}style{display:none!important}"
+    return ["div class=r§", [GRAY], [["style", [], [base]]] + [["style", [], [rule()]] for _ in range(m.r.randrange(4, 11))] + m.many(3, 6, item)]
+
+
+def values(m):
+    """Lengths and colours that have to be worked out."""
+    def number(deep=0):
+        if deep > 1 or m.r.random() < .5: return m.one("2", "1.5", ".5", "3", "0.25", "pi", "e")
+        a, b = number(deep + 1), number(deep + 1)
+        return m.one(f"sqrt({a})", f"pow({a},2)", f"sin({a}*30deg)", f"cos({a})", f"max({a},{b})", f"({a} + {b})", f"abs({a} - {b})", f"exp({a}/2)", f"log({a} + 1,2)", f"sign({a})", f"tan(atan({a}))", f"mod({a}*7,3)", f"hypot({a},{b})", f"round(down,{a}*3)", f"sibling-index()")
+
+    def length(deep=0):
+        if deep > 2 or m.r.random() < .3: return m.one(m.px(5, 90), m.px(5, 90), "3em", "2rem", "20%", "35%", "6vw", "5vh", "4vmin", "3vmax", "1in", "2cm", "20mm", "30pt", "4pc", "50Q", "3lh", "2rlh", "10svw", "10cqw", "calc(sibling-index()*9px)")
+        a, b, c = length(deep + 1), length(deep + 1), length(deep + 1)
+        return m.one(f"calc({a} + {b})", f"calc({a} - {b}/2)", f"calc({a}*{number()})", f"calc({a}/max(1,{number()}))", f"min({a},{b})", f"max({a},{b}/2)", f"clamp({a},{b},{c})", f"clamp(none,{a},{b})", f"round({a},{m.px(3, 20)})", f"round(up,{a},{m.px(3, 20)})", f"round(to-zero,{a},{m.px(3, 20)})",
+                     f"mod({a},{m.px(9, 40)})", f"rem({a},{m.px(9, 40)})", f"abs({a} - {b})", f"hypot({m.px(5, 60)},{m.px(5, 60)})", f"calc(sign({m.px(1, 9)} - 5px)*4px + {a})", f"var(--no,{a})", f"calc-size(auto,size + {m.px(5, 40)})" if not deep else a, f"calc({a}*({b}/{m.px(9, 90)})/2)" if "%" not in a + b else a)
+
+    def color(deep=0):
+        if deep > 1 or m.r.random() < .45:
+            h, a, b = m.r.randrange(0, 720), m.r.randrange(0, 101), m.r.randrange(20, 90)
+            return m.one(f"hsl({h} {a}% {b}%)", f"hwb({h} {a // 2}% {b // 2}%)", f"oklch({b}% {a / 400:.3f} {h})", f"oklab({b / 100} {(a - 50) / 200:.3f} {(b - 50) / 200:.3f})", f"lch({b}% {a} {h}deg)", f"lab({b} {a - 50} {b - 60})", f"rgb({a}% {b}% 40%/{b}%)", f"color(display-p3 .{b} .{a:02d} .5)",
+                         f"color(srgb-linear .{b} .2 .{a:02d})", f"color(xyz-d50 .3 .{b} .2)", f"color(rec2020 .{b} .4 .2)", f"color(a98-rgb .{b} .5 .1)", f"color(prophoto-rgb .{b} .3 .3)", "rebeccapurple", "tomato", "#3b82f680", f"hsl(none {a}% 50%)", f"oklch(.{b} .1 none)", "light-dark(teal,orange)")
+        a, b = color(deep + 1), color(deep + 1)
+        space = m.one("oklab", "oklch", "srgb", "hsl", "hwb", "lab", "lch", "srgb-linear", "xyz", "display-p3", "oklch longer hue", "hsl decreasing hue", "lch increasing hue")
+        return m.one(f"color-mix(in {space},{a},{b})", f"color-mix(in {space},{a} 30%,{b})", f"color-mix(in {space},{a} 20%,{b} 40%)", f"rgb(from {a} r g calc(b*.5))", f"rgb(from {a} b g r/80%)", f"hsl(from {a} calc(h + 90) s l)", f"hsl(from {a} h s calc(l*.8))",
+                     f"oklch(from {a} calc(l*.7) c h)", f"oklch(from {a} l calc(c + .05) calc(h - 60))", f"lab(from {a} l b a)", f"hwb(from {a} h w b)", f"color(from {a} srgb g r b)", f"color(from {a} display-p3 r g b/.7)", f"contrast-color({a})", f"alpha(from {a}/.5)")
+
+    def fill():
+        ways = m.one("", " in oklab", " in oklch", " in hsl longer hue", " in lch", " in srgb-linear", " in lab", " in hwb")
+        k = m.r.random()
+        if k < .5: return "background:" + color()
+        if k < .75: return f"background:linear-gradient({m.one('90deg', 'to right', '45deg')}{ways},{color()},{m.one('', '30%,', 'red 40%,')}{color()})"
+        return m.one(f"background:radial-gradient(circle{ways},{color()},{color()})", f"background:conic-gradient(from 40deg{ways},{color()},{color()})", f"background:repeating-linear-gradient(90deg{ways},{color()} 0 10px,{color()} 30px)")
+
+    def item():
+        return ["div", ["width:" + length(), "height:" + m.one(m.px(12, 40), length()), "max-height:50px", fill(), *m.some(.3, "margin-left:" + length(1), "border-left:" + m.px(1, 9) + " solid " + color(), "padding-top:min(20px," + length(1) + ")", "font-size:" + m.one("20px", "1.3em", "120%", "larger", "small"), "border-radius:" + length(1), "line-height:" + number(1))], []]
+    return ["div", [*m.some(.5, "font-size:17px", "line-height:1.2", "width:240px", "color-scheme:dark", "container-type:inline-size")], m.many(3, 7, item)]
+
+
+def pseudo(m):
+    """Boxes made by the style sheet: `::before`, `::after`, first letters and lines, lists, counters, quotes."""
+    def text():
+        return m.one("'ab'", "''", "'x' counter(n)", "counters(n,'.') ' '", "attr(x)", "open-quote", "close-quote", "counter(n,upper-roman)", "'one\\a two'", "linear-gradient(red,blue)", "attr(y,'none')", "'a' / 'alt'", "counter(n,decimal-leading-zero) ')'", "none", "normal")
+
+    def looks():
+        return ";".join([m.color(), *m.some(.4, "display:block", "display:inline-block", "display:flex", "display:table", "display:list-item", "display:contents"), *m.some(.35, "position:absolute;right:0;top:2px", "float:right", "float:left", "position:relative;top:4px", "vertical-align:middle", "vertical-align:super"),
+                         *m.some(.45, "width:30px;height:12px", "padding:3px 8px", "margin:0 6px", "border:2px solid #555", "font-size:20px", "counter-increment:n 2", "white-space:pre")])
+
+    def rule():
+        k, who = m.r.random(), m.one("p", "li", ".a", "p:nth-of-type(2n)", "li:first-child", "div", "q")
+        if k < .45: return f".r§ {who}::{m.one('before', 'after')}{{content:{text()};{looks()}}}"
+        if k < .6: return f".r§ {m.one('p', 'li', '.a', 'div')}::first-letter{{{m.color()};{m.one('float:left;padding:4px;font-size:30px', 'font-size:26px', 'padding:0 5px', 'margin-right:9px', 'border:2px solid #555', 'font-weight:700;vertical-align:top', 'line-height:1;font-size:40px;float:left', 'initial-letter:2')}}}"
+        if k < .7: return f".r§ {m.one('p', 'li', 'div')}::first-line{{{m.color()};{m.one('font-size:18px', 'letter-spacing:2px', 'font-weight:700', 'line-height:30px', 'word-spacing:6px', 'text-transform:uppercase')}}}"
+        if k < .8: return f".r§ {m.one('li', 'li:nth-child(2)')}::marker{{{m.one('font-size:20px', 'content:counter(list-item) &quot;: &quot;'.replace('&quot;', chr(39)), 'content:none', 'font-weight:700', 'content:' + chr(39) + 'mark' + chr(39))}}}"
+        return f".r§ {m.one('p', 'li', 'div', 'ol')}{{{m.one('counter-increment:n', 'counter-reset:n', 'counter-reset:n 4', 'counter-set:n 9', 'quotes:' + repr('<<') + ' ' + repr('>>'), 'list-style-position:inside', 'list-style-type:upper-alpha', 'list-style:none', 'display:list-item', 'text-indent:12px', 'list-style-type:' + repr('- '))}}}"
+
+    def item(deep=0):
+        k = m.r.random()
+        if k < .4: return [m.one("p", "p class=a", "p x=hey", "div class=a"), [m.color(), *m.some(.4, "position:relative", "padding:4px", "text-align:center", "width:130px", "margin:5px 0")], [m.text(1, 12), *([["q", [m.color()], [m.text(1, 3)]]] if m.r.random() < .3 else []), *([["b", [m.color()], [m.text(1, 3)]]] if m.r.random() < .2 else [])]]
+        if k < .75: return [m.one("ol", "ul", "ol start=5", "ol reversed", "menu"), [m.color(), *m.some(.4, "padding-left:30px", "margin:4px", "padding:0", "columns:2", "display:flex")],
+                            [["li" + m.one("", "", "", " value=7", " class=a", " x=yo"), [m.color(), *m.some(.15, "margin:3px 0", "display:block", "display:flex", "overflow:hidden")], [m.text(1, 7), *([item(deep + 1)] if deep < 1 and m.r.random() < .25 else [])]] for _ in range(m.r.randrange(1, 5))]]
+        return ["div", [m.color(), *m.some(.3, "display:flex", "display:grid", "display:inline-block")], m.many(1, 3, lambda: item(deep + 1)) if deep < 2 else [m.text(1, 5)]]
+    return ["div class=r§", [GRAY], [["style", [], [rule()]] for _ in range(m.r.randrange(3, 8))] + m.many(2, 5, item)]
+
+
+def inline(m):
+    """Lines: what stands in them and how it is placed."""
+    def piece(deep=0):
+        k = m.r.random()
+        if k < .4: return m.text(1, 5) + " "
+        kids = m.many(1, 4, lambda: piece(deep + 1)) if deep < 2 else [m.text(1, 3)]
+        if k < .75: return ["span", [m.color(), *m.some(.5, "padding:2px 6px", "border:2px solid #555", "margin:0 5px", "padding:3px;box-decoration-break:clone", "border-radius:6px", "margin:0 -4px"), *m.some(.35, "vertical-align:super", "vertical-align:sub", "vertical-align:middle", "vertical-align:top", "vertical-align:bottom", "vertical-align:5px", "vertical-align:text-top", "vertical-align:text-bottom", "vertical-align:-20%"),
+                                                *m.some(.35, "font-size:20px", "font-size:9px", "line-height:1", "line-height:30px", "line-height:2", "font-family:Times New Roman", "font-weight:700"), *m.some(.2, "position:relative;top:5px", "white-space:nowrap", "letter-spacing:2px", "display:inline-flex", "display:contents", "direction:rtl", "white-space:pre")], kids]
+        if k < .93: return ["i", [m.one("display:inline-block", "display:inline-block", "display:inline-flex", "display:inline-table", "float:left", "display:inline-grid"), m.color(), *m.some(.6, "width:30px;height:20px", "width:60px", "padding:4px", "margin:3px", "height:35px", "overflow:hidden", "max-width:50%"),
+                                     *m.some(.4, "vertical-align:middle", "vertical-align:top", "vertical-align:bottom", "vertical-align:-6px", "vertical-align:text-bottom"), *m.some(.2, "font-size:18px", "line-height:26px")], kids if m.r.random() < .7 else []]
+        return m.one("<br>", "<wbr>", "&shy;", "&nbsp;")
+
+    def block():
+        return ["p", [m.color(), *m.some(.6, "text-align:center", "text-align:right", "text-align:justify", "text-indent:20px", "text-indent:-10px", "text-align-last:end"), *m.some(.4, "line-height:1", "line-height:26px", "line-height:1.8", "line-height:normal"), *m.some(.35, "white-space:pre-wrap", "white-space:nowrap", "word-break:break-all", "overflow-wrap:anywhere;width:70px", "text-wrap:balance", "hyphens:manual", "line-break:anywhere"),
+                       *m.some(.25, "font-size:16px", "padding:5px", "margin:6px 0", "width:60%", "direction:rtl", "text-overflow:ellipsis;overflow:hidden;white-space:nowrap", "letter-spacing:1px", "word-spacing:5px", "tab-size:3")], m.many(2, 7, piece)]
+    return ["div", [GRAY], m.many(1, 4, block)]
+
+
+KINDS = {f.__name__: f for f in (grid, flex, nested, table, columns, floats, positioned, sticky, container, transform, clip, mask, decor, select, values, pseudo, inline)}
 
 
 def markup(node):

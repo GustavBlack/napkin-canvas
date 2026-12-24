@@ -46,9 +46,12 @@ priv struct Shape {
     cff: bool = false
     sx: f64 = 0.0
     sy: f64 = 0.0
+    /// The face whose letters are set onto rows of pixels, 0 for none.
+    hint: u32 = 0
 }
-/// A point as `k` has it, y upwards, in pixels.
-priv fn placed(k: Shape, x: f64, y: f64) -> (f64, f64) {
+/// A point as `k` has it, y upwards, in pixels; `ready` when it is in 64ths already.
+priv fn placed(k: Shape, ready: bool, x: f64, y: f64) -> (f64, f64) {
+    if ready { return (x / 64.0, y / 64.0) }
     if !k.grid { return (x * k.a + y * k.c, fitted(k, x * k.b + y * k.d)) }
     let u = x * k.sx / 65536.0
     let v = y * k.sy / 65536.0
@@ -59,8 +62,13 @@ priv fn placed(k: Shape, x: f64, y: f64) -> (f64, f64) {
         u = std.f64.round(u)
         v = std.f64.round(v)
     }
-    if k.a != 1.0 || k.b != 0.0 || k.c != 0.0 || k.d != 1.0 { return ((std.f64.round(u * k.a) + std.f64.round(v * k.c)) / 64.0, (std.f64.round(u * k.b) + std.f64.round(v * k.d)) / 64.0) }
-    (u / 64.0, v / 64.0)
+    let (p, q) = swung(k, u, v)
+    (p / 64.0, q / 64.0)
+}
+/// FT_Outline_Transform
+priv fn swung(k: Shape, u: f64, v: f64) -> (f64, f64) {
+    if k.a == 1.0 && k.b == 0.0 && k.c == 0.0 && k.d == 1.0 { return (u, v) }
+    (std.f64.round(u * k.a) + std.f64.round(v * k.c), std.f64.round(u * k.b) + std.f64.round(v * k.d))
 }
 /// Turns outlines into coverage.
 priv struct Tracer {
@@ -70,8 +78,29 @@ priv struct Tracer {
     /// Where each contour begins.
     from: Vec<u64>
     area: Vec<f64>
+    /// Whether the points of `out` are where they belong, in 64ths of a pixel.
+    ready: bool
+    hinter: Hinter
 }
-priv fn new_tracer() -> Tracer { Tracer { out: ot.Outline.new(), x: [], y: [], from: [], area: [] } }
+priv fn new_tracer() -> Tracer { Tracer { out: ot.Outline.new(), x: [], y: [], from: [], area: [], ready: false, hinter: new_hinter() } }
+/// Reads the outline of `g`. FreeType scales and moves the points before it draws curves through them.
+priv fn read_outline(mut t: Tracer, f: ot.Face, at: ot.Instance, g: u32, k: Shape) -> bool {
+    t.ready = k.grid && !k.cff
+    if !t.ready { return f.outline(at, g, mut t.out) }
+    if k.hint != 0 { if !hinted_outline(mut t.hinter, mut t.out, f, at, k.hint, g, k.sx.to_i32(), k.sy.to_i32()) { return false } } else if !f.knots(at, g, mut t.out) { return false }
+    for i in 0..t.out.knot_count() {
+        let p = t.out.knot(i)
+        let (u, v) = (p.x.to_f64(), p.y.to_f64())
+        if k.hint == 0 {
+            u = std.f64.round(u * k.sx / 65536.0)
+            v = std.f64.round(v * k.sy / 65536.0)
+        }
+        let (x, y) = swung(k, u, v)
+        t.out.set_knot(i, x.to_f32(), y.to_f32())
+    }
+    t.out.draw_knots()
+    true
+}
 
 priv fn dabs(x: f64) -> f64 { std.f64.abs(x) }
 priv fn dmax(a: f64, b: f64) -> f64 { if a < b { b } else { a } }
@@ -212,7 +241,7 @@ priv fn trace_glyph(mut t: Tracer, f: ot.Face, at: ot.Instance, g: u32, k: Shape
     t.x.clear()
     t.y.clear()
     t.from.clear()
-    if !f.outline(at, g, mut t.out) { return false }
+    if !read_outline(mut t, f, at, g, k) { return false }
     let i: u64 = 0
     let x: f64 = 0.0
     let y: f64 = 0.0
@@ -225,7 +254,7 @@ priv fn trace_glyph(mut t: Tracer, f: ot.Face, at: ot.Instance, g: u32, k: Shape
             let px = t.out.points[i].to_f64()
             let py = t.out.points[i + 1].to_f64()
             i += 2
-            let (u, v) = placed(k, px, py)
+            let (u, v) = placed(k, t.ready, px, py)
             q[2 * j] = u
             q[2 * j + 1] = v
         }
@@ -432,7 +461,7 @@ priv fn cover_traced(mut t: Tracer, box: gfx.IRect, x: f64, y: f64, bold: f64, t
 /// The outline as a path in pixels, y downwards.
 priv fn glyph_path(mut t: Tracer, f: ot.Face, at: ot.Instance, g: u32, k: Shape, mut o: gfx.Path) -> bool {
     o.clear()
-    if !f.outline(at, g, mut t.out) { return false }
+    if !read_outline(mut t, f, at, g, k) { return false }
     let i: u64 = 0
     let last = ORIGIN
     let first = ORIGIN
@@ -450,7 +479,7 @@ priv fn glyph_path(mut t: Tracer, f: ot.Face, at: ot.Instance, g: u32, k: Shape,
             let x = t.out.points[i].to_f64()
             let y = t.out.points[i + 1].to_f64()
             i += 2
-            let (u, v) = if k.grid { placed(k, x, y) } else { (x * k.a + y * k.c, x * k.b + y * k.d) }
+            let (u, v) = if k.grid { placed(k, t.ready, x, y) } else { (x * k.a + y * k.c, x * k.b + y * k.d) }
             q[j] = pt(u.to_f32(), (-v).to_f32())
             if q[j] != last { moves = true }
         }

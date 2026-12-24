@@ -1,0 +1,1464 @@
+/// Letters set onto rows of pixels, for most writings up and down only, as FreeType's automatic hinter does it for a light touch: what Chrome shows
+/// on Linux. The level edges of a letter are found, those near the lines of its writing (baseline, x-height, capitals) go onto whole
+/// rows, stems keep their thickness, and everything between is stretched along.
+///
+/// Han, and glyphs that no character stands for, have their own way, `hint_han`: stems move by a little to fall between rows and columns.
+///
+/// Ported from FreeType 2.13.2 (`aflatin.c`, `afcjk.c`, `afhints.c`, `afglobal.c`), Copyright (C) 2003-2023 by David Turner, Robert
+/// Wilhelm and Werner Lemberg, under the FreeType licence: see `LICENSE-THIRD-PARTY`. Only what a light touch uses is here.
+///
+/// Numbers are whole: font units, 64ths of a pixel, and scales in 65536ths.
+namespace ras
+
+priv const NEVER: u32 = 0xffff_ffff
+
+// What a line of a writing is
+
+priv const LINE_TOP: u32 = 1
+priv const LINE_SUB_TOP: u32 = 2
+priv const LINE_NEUTRAL: u32 = 4
+/// The height of small letters: the whole font is scaled so that it is a whole number of pixels.
+priv const LINE_SMALL: u32 = 8
+priv const LINE_LONG: u32 = 16
+
+/// A line that letters end at: flat ones at `level`, round ones at `over`.
+@derive(Copy)
+priv struct Zone { level: i32, over: i32, high: i32, low: i32, what: u32, to_level: i32 = 0, to_over: i32 = 0, on: bool = false }
+/// What there is to know of a font's letters of one writing.
+priv struct Writing { script: u32, plain: bool, widest: i32, near: i32, near_across: i32, zones: Vec<Zone> }
+/// What there is to know of a face, found when it is first drawn.
+priv struct HintedFace {
+    face: u32
+    /// The number of the writing of each glyph and one more, 0 for none, `MARK` added for marks.
+    of: Vec<u16>
+    writings: Vec<Writing>
+}
+priv const MARK: u16 = 0x4000
+
+// Directions
+
+priv const LEFTWARDS: i32 = -1
+priv const RIGHTWARDS: i32 = 1
+priv const UPWARDS: i32 = 2
+priv const DOWNWARDS: i32 = -2
+priv const NO_WAY: i32 = 4
+
+/// A point of the outline.
+@derive(Copy)
+priv struct Knot {
+    /// In font units.
+    fx: i32
+    fy: i32
+    /// Where it was and where it goes, in 64ths of a pixel.
+    oy: i32
+    y: i32
+    off: bool
+    weak: bool = false
+    done: bool = false
+    from: i32 = NO_WAY
+    to: i32 = NO_WAY
+    prev: u32 = 0
+    next: u32 = 0
+    /// The next and the last point that are not just beside it.
+    ahead: u32 = 0
+    behind: u32 = 0
+}
+/// A level piece of a contour.
+@derive(Copy)
+priv struct Piece {
+    way: i32
+    first: u32
+    last: u32
+    pos: i32 = 0
+    /// Half of how far its points are apart in height.
+    delta: i32 = 0
+    l: i32 = 0
+    r: i32 = 0
+    long: i32 = 0
+    /// How much of it the other side of the stem faces.
+    facing: i32 = 0
+    round: bool = false
+    score: i32 = 32000
+    /// The piece on the other side of the stem.
+    link: u32 = NEVER
+    /// The stem's piece that it is a serif of.
+    serif: u32 = NEVER
+    edge: u32 = NEVER
+    /// The next piece on the same edge.
+    mate: u32 = NEVER
+}
+/// All pieces at about one height.
+@derive(Copy)
+priv struct Rim {
+    fpos: i32
+    was: i32
+    pos: i32
+    way: i32
+    first: u32
+    last: u32
+    round: bool = false
+    done: bool = false
+    neutral: bool = false
+    /// Where the line that it lies on goes.
+    zone: Option<i32> = .None
+    link: u32 = NEVER
+    serif: u32 = NEVER
+    scale: i32 = 0
+}
+priv struct Hinter {
+    faces: Vec<HintedFace>
+    knots: Vec<Knot>
+    /// Where each contour begins, and the end of the last.
+    from: Vec<u32>
+    pieces: Vec<Piece>
+    edges: Vec<Rim>
+}
+priv fn new_hinter() -> Hinter { Hinter { faces: [], knots: [], from: [], pieces: [], edges: [] } }
+
+// FT_MulFix, FT_DivFix, FT_MulDiv
+
+priv fn narrow(v: i64) -> i32 { if v > 0x7fff_ffff { 0x7fff_ffff } else if v < -0x7fff_ffff { -0x7fff_ffff } else { v.to_i32() } }
+@overflow(wrap)
+priv fn mul_fix(a: i32, b: i32) -> i32 {
+    let v = a.to_i64() * b.to_i64()
+    narrow((v + 0x8000 + (v >> 63)) >> 16)
+}
+@overflow(wrap)
+priv fn mul_div(a: i32, b: i32, c: i32) -> i32 {
+    if c == 0 { return 0x7fff_ffff }
+    let v = a.to_i64() * b.to_i64()
+    let d = c.to_i64()
+    let less = (v < 0) != (d < 0)
+    if v < 0 { v = -v }
+    if d < 0 { d = -d }
+    let q = (v + (d >> 1)) / d
+    narrow(if less { -q } else { q })
+}
+priv fn div_fix(a: i32, b: i32) -> i32 { mul_div(a, 65536, b) }
+priv fn whole_pixel(v: i32) -> i32 { (v + 32) & -64 }
+
+// Fonts
+
+/// Faces kept; then all are forgotten.
+const HINTED_FACES: u64 = 64
+
+priv fn hinted_face(mut h: Hinter, f: ot.Face, face: u32) -> u64 {
+    for i in 0..h.faces.len() { if h.faces[i].face == face { return i } }
+    if h.faces.len() >= HINTED_FACES { h.faces.clear() }
+    h.faces.push(HintedFace { face, of: writings_of(f), writings: [] })
+    h.faces.len() - 1
+}
+/// af_face_globals_compute_style_coverage
+priv fn writings_of(f: ot.Face) -> Vec<u16> {
+    let of: Vec<u16> = []
+    let n = f.glyph_count.to_u64()
+    of.reserve(n)
+    for _ in 0..n { of.push(0) }
+    for i in 0..SCRIPTS.len() {
+        let s = SCRIPTS[i]
+        // Whatever no writing claims is hinted like Han
+        if s.han && s.line != s.lines { continue }
+        let no = (i + 1).to_u16()
+        for r in s.codes..s.marks_end {
+            let marks = r >= s.marks
+            for c in SCRIPT_CODES[2 * r.to_u64()]..(SCRIPT_CODES[2 * r.to_u64() + 1] + 1) {
+                let g = f.glyph(c).to_u64()
+                if g == 0 || g >= n { continue }
+                if marks { if of[g] == no { of[g] = no | MARK } } else if of[g] == 0 { of[g] = no }
+            }
+        }
+    }
+    of
+}
+/// af_latin_metrics_init. The hinter's own `pieces` are used for it.
+priv fn study_writing(mut h: Hinter, mut o: ot.Outline, f: ot.Face, at: ot.Instance, units: i32, script: u32) -> Writing {
+    let s = SCRIPTS[script.to_u64()]
+    let out = Writing { script, plain: false, widest: 0, near: 0, near_across: 0, zones: [] }
+    // Thickness of level strokes
+    let widths: Vec<i32> = []
+    let g: u32 = 0
+    for i in s.letter..s.letters {
+        g = f.glyph(SCRIPT_LETTERS[i.to_u64()])
+        if g != 0 { break }
+    }
+    let standard = [50 * units / 2048; 2]
+    for across in 0..2u64 {
+        if (across == 1 && !s.han) || g == 0 || !read_knots(mut h, mut o, f, at, g, units, 65536, across == 1) { continue }
+        find_pieces(mut h, units)
+        link_pieces(mut h, units, 0)
+        widths.clear()
+        for i in 0..h.pieces.len() {
+            let to = h.pieces[i].link
+            if to != NEVER && to.to_u64() > i && h.pieces[to.to_u64()].link.to_u64() == i && widths.len() < 16 { widths.push(iabs(h.pieces[i].pos - h.pieces[to.to_u64()].pos)) }
+        }
+        settle_widths(mut widths, units / 100)
+        standard[across] = widths[0]
+        if across == 0 { out.widest = widths[widths.len() - 1] }
+    }
+    out.near = standard[0] / 5
+    out.near_across = standard[1] / 5
+    for i in s.line..s.lines {
+        let k = 3 * i.to_u64()
+        if s.han { if han_zone(mut h, mut o, f, at, units, SCRIPT_LINES[k], SCRIPT_LINES[k + 1], SCRIPT_LINES[k + 2]) is .Some(z) { out.zones.push(z) } } else if zone_of(mut h, mut o, f, at, units, SCRIPT_LINES[k], SCRIPT_LINES[k + 1], SCRIPT_LINES[k + 2]) is .Some(z) { out.zones.push(z) }
+    }
+    if s.han { return out }
+    if out.zones.len() == 0 {
+        out.plain = true
+        return out
+    }
+    // No line may lie above the next one
+    let order: Vec<u64> = []
+    for i in 0..out.zones.len() {
+        order.push(i)
+        let j = i
+        while j > 0 && zone_order(out.zones[order[j]]) < zone_order(out.zones[order[j - 1]]) {
+            order.swap(j, j - 1)
+            j -= 1
+        }
+    }
+    for i in 1..order.len() {
+        let next = zone_reach(out.zones[order[i]])
+        let k = order[i - 1]
+        if zone_reach(out.zones[k]) > next { if zone_is_top(out.zones[k]) { out.zones[k].over = next } else { out.zones[k].level = next } }
+    }
+    out
+}
+priv fn zone_is_top(z: Zone) -> bool { z.what & (LINE_TOP | LINE_SUB_TOP) != 0 }
+priv fn zone_order(z: Zone) -> i32 { if zone_is_top(z) { z.level } else { z.over } }
+priv fn zone_reach(z: Zone) -> i32 { if zone_is_top(z) { z.over } else { z.level } }
+/// af_sort_and_quantize_widths, slips included
+priv fn settle_widths(mut t: Vec<i32>, near: i32) {
+    if t.len() == 1 { return }
+    if t.len() == 0 {
+        t.push(0)
+        return
+    }
+    sort_up(mut t)
+    let n = t.len()
+    let at: u64 = 0
+    let v = t[0]
+    let i: u64 = 1
+    while i < n {
+        if t[i] - v > near || i == n - 1 {
+            if t[i] - v <= near && i == n - 1 { i += 1 }
+            let sum: i32 = 0
+            for j in at..i {
+                sum += t[j]
+                t[j] = 0
+            }
+            t[at] = sum / i.to_i32()
+            if i + 1 < n {
+                at = i + 1
+                v = t[at]
+            }
+        }
+        i += 1
+    }
+    let k: u64 = 1
+    for j in 1..n {
+        if t[j] != 0 {
+            t[k] = t[j]
+            k += 1
+        }
+    }
+    t.truncate(k)
+}
+priv fn sort_up(mut t: Vec<i32>) {
+    for i in 1..t.len() {
+        let j = i
+        while j > 0 && t[j] < t[j - 1] {
+            t.swap(j, j - 1)
+            j -= 1
+        }
+    }
+}
+/// af_latin_metrics_init_blues, for one line: the letters from `a` to `b` say where it is.
+priv fn zone_of(mut h: Hinter, mut o: ot.Outline, f: ot.Face, at: ot.Instance, units: i32, what: u32, a: u32, b: u32) -> Option<Zone> {
+    let flats: Vec<i32> = []
+    let rounds: Vec<i32> = []
+    let high: i32 = 0
+    let low: i32 = 0
+    for i in a..b {
+        let g = f.glyph(SCRIPT_LETTERS[i.to_u64()])
+        if g == 0 || !read_knots(mut h, mut o, f, at, g, units, 65536, false) || h.knots.len() <= 2 { continue }
+        let (up, down, end) = letter_end(h, units, what)
+        high = imax(high, up)
+        low = imin(low, down)
+        if end is .Some((y, round)) {
+            if round {
+                if what & LINE_NEUTRAL == 0 { rounds.push(y) }
+            } else { flats.push(y) }
+        }
+    }
+    if flats.len() == 0 && rounds.len() == 0 { return .None }
+    sort_up(mut rounds)
+    sort_up(mut flats)
+    let level = if flats.len() > 0 { flats[flats.len() / 2] } else { rounds[rounds.len() / 2] }
+    let over = if rounds.len() > 0 { rounds[rounds.len() / 2] } else { level }
+    if over != level && (what & (LINE_TOP | LINE_SUB_TOP) != 0) != (over > level) {
+        level = (over + level) / 2
+        over = level
+    }
+    .Some(Zone { level, over, high, low, what })
+}
+/// How high and low the letter just read reaches, and where it ends at the side the line is on: whether round, or not
+/// at all.
+priv fn letter_end(h: Hinter, units: i32, what: u32) -> (i32, i32, Option<(i32, bool)>) {
+    let top = what & (LINE_TOP | LINE_SUB_TOP) != 0
+    let high: i32 = 0
+    let low: i32 = 0
+    let best: u32 = NEVER
+    let (first, last) = (0u32, 0u32)
+    let y: i32 = 0
+    for c in 0..(h.from.len() - 1) {
+        let (a, b) = (h.from[c], h.from[c + 1])
+        if b < a + 2 { continue }
+        let found = false
+        for i in a..b {
+            let v = h.knots[i.to_u64()].fy
+            if best == NEVER || (if top { v > y } else { v < y }) {
+                best = i
+                y = v
+                found = true
+                if top { high = imax(high, v) } else { low = imin(low, v) }
+            } else if top { low = imin(low, v) } else { high = imax(high, v) }
+        }
+        if found {
+            first = a
+            last = b - 1
+        }
+    }
+    if best == NEVER { return (high, low, .None) }
+    let x = h.knots[best.to_u64()].fx
+    let (seg_a, seg_b) = (best, best)
+    let (on_a, on_b) = if h.knots[best.to_u64()].off { (NEVER, NEVER) } else { (best, best) }
+    let i = best
+    loop {
+        i = if i > first { i - 1 } else { last }
+        let k = h.knots[i.to_u64()]
+        let d = iabs(k.fy - y)
+        if d > 5 && iabs(k.fx - x) <= 20 * d { break }
+        seg_a = i
+        if !k.off {
+            on_a = i
+            if on_b == NEVER { on_b = i }
+        }
+        if i == best { break }
+    }
+    i = best
+    let d: i32 = 0
+    loop {
+        i = if i < last { i + 1 } else { first }
+        let k = h.knots[i.to_u64()]
+        d = iabs(k.fy - y)
+        if d > 5 && iabs(k.fx - x) <= 20 * d { break }
+        seg_b = i
+        if !k.off {
+            on_b = i
+            if on_a == NEVER { on_a = i }
+        }
+        if i == best { break }
+    }
+    if what & LINE_LONG != 0 {
+        let long = units / 25
+        d = iabs(h.knots[seg_b.to_u64()].fx - h.knots[seg_a.to_u64()].fx)
+        if d < long && seg_b.to_i32() - seg_a.to_i32() + 2 <= last.to_i32() - first.to_i32() {
+            // Too short: there may be a longer one of the same way close by
+            let q = best
+            loop {
+                q = if q > first { q - 1 } else { last }
+                if h.knots[q.to_u64()].fx != x || q == best { break }
+            }
+            if q == best { return (high, low, .None) }
+            let way = h.knots[q.to_u64()].fx < x
+            let e = seg_b
+            let s = e
+            let (p_a, p_b) = (NEVER, NEVER)
+            let hit = false
+            loop {
+                if !hit {
+                    s = e
+                    if h.knots[s.to_u64()].off {
+                        p_a = NEVER
+                        p_b = NEVER
+                    } else {
+                        p_a = s
+                        p_b = s
+                    }
+                    hit = true
+                }
+                e = if e < last { e + 1 } else { first }
+                let ks = h.knots[s.to_u64()]
+                let ke = h.knots[e.to_u64()]
+                let far = iabs(y - ks.fy) > units / 4
+                if !far { d = iabs(ke.fy - ks.fy) }
+                if far || (d > 5 && iabs(ke.fx - ks.fx) <= 20 * d) {
+                    hit = false
+                    if e == seg_a { break }
+                    continue
+                }
+                if !ke.off {
+                    p_b = e
+                    if p_a == NEVER { p_a = e }
+                }
+                if (ks.fx < ke.fx) == way && iabs(ke.fx - ks.fx) >= long {
+                    loop {
+                        e = if e < last { e + 1 } else { first }
+                        let kn = h.knots[e.to_u64()]
+                        if iabs(kn.fy - ks.fy) > 5 && iabs(h.knots[i.to_u64()].fx - ks.fx) <= 20 * d {
+                            e = if e > first { e - 1 } else { last }
+                            break
+                        }
+                        p_b = e
+                        if !kn.off && p_a == NEVER { p_a = e }
+                        if e == seg_a { break }
+                    }
+                    y = ks.fy
+                    seg_a = s
+                    seg_b = e
+                    on_a = p_a
+                    on_b = p_b
+                    break
+                }
+                if e == seg_a { break }
+            }
+        }
+    }
+    let flat = on_a != NEVER && on_b != NEVER && iabs(h.knots[on_b.to_u64()].fx - h.knots[on_a.to_u64()].fx) > units / 14
+    (high, low, .Some((y, !flat && (h.knots[seg_a.to_u64()].off || h.knots[seg_b.to_u64()].off))))
+}
+
+// Outlines
+
+/// af_glyph_hints_reload: reads a glyph and finds out which way its lines run and which points are of no account. False when it has no
+/// points of the kind that are hinted. With `across`, right is up and up is right, so that all else can take it for heights.
+priv fn read_knots(mut h: Hinter, mut o: ot.Outline, f: ot.Face, at: ot.Instance, g: u32, units: i32, scale: i32, across: bool) -> bool {
+    h.knots.clear()
+    h.from.clear()
+    h.pieces.clear()
+    h.edges.clear()
+    if !f.knots(at, g, mut o) { return false }
+    let start: u32 = 0
+    h.from.push(0)
+    for i in 0..o.knot_count() {
+        let k = o.knot(i)
+        let fx = whole_unit(if across { k.y } else { k.x })
+        let fy = whole_unit(if across { k.x } else { k.y })
+        let y = mul_fix(fy, scale)
+        h.knots.push(Knot { fx, fy, oy: y, y, off: !k.on })
+        let no = i.to_u32()
+        h.knots[i].prev = if no > start { no - 1 } else { no }
+        h.knots[i].next = no + 1
+        if k.end {
+            h.knots[i].next = start
+            h.knots[start.to_u64()].prev = no
+            start = no + 1
+            h.from.push(start)
+        }
+    }
+    // Contours that do not end do not count
+    h.knots.truncate(start.to_u64())
+    if h.knots.len() == 0 { return false }
+    let near = 20 * units / 2048
+    for c in 0..(h.from.len() - 1) { find_ways(mut h, h.from[c], near) }
+    for i in 0..h.knots.len() {
+        let k = h.knots[i]
+        if k.weak || k.from != NO_WAY || k.to != NO_WAY { continue }
+        let n = h.knots[k.ahead.to_u64()]
+        let p = h.knots[k.behind.to_u64()]
+        if ((k.fx - p.fx) ^ (n.fx - k.fx)) >= 0 && ((k.fy - p.fy) ^ (n.fy - k.fy)) >= 0 {
+            h.knots[i].weak = true
+            h.knots[k.behind.to_u64()].ahead = k.ahead
+            h.knots[k.ahead.to_u64()].behind = k.behind
+        }
+    }
+    for i in 0..h.knots.len() {
+        let k = h.knots[i]
+        if k.weak { continue }
+        if k.off { h.knots[i].weak = true } else if k.to == k.from {
+            if k.to != NO_WAY { h.knots[i].weak = true } else {
+                let n = h.knots[k.ahead.to_u64()]
+                let p = h.knots[k.behind.to_u64()]
+                if corner_is_flat(k.fx - p.fx, k.fy - p.fy, n.fx - k.fx, n.fy - k.fy) {
+                    h.knots[k.behind.to_u64()].ahead = k.ahead
+                    h.knots[k.ahead.to_u64()].behind = k.behind
+                    h.knots[i].weak = true
+                }
+            }
+        } else if k.from == -k.to { h.knots[i].weak = true }
+    }
+    true
+}
+priv fn whole_unit(v: f32) -> i32 { std.f32.floor(fpin(v, -32000.0, 32000.0) + 0.5).to_i32() }
+priv fn find_ways(mut h: Hinter, start: u32, near: i32) {
+    let first = start
+    let i = start
+    let prev = h.knots[i.to_u64()].prev
+    while prev != start {
+        let (a, b) = (h.knots[i.to_u64()], h.knots[prev.to_u64()])
+        if iabs(a.fx - b.fx) + iabs(a.fy - b.fy) >= 2 * near - 1 { break }
+        i = prev
+        prev = b.prev
+    }
+    first = i
+    h.knots[first.to_u64()].ahead = first
+    h.knots[first.to_u64()].behind = first
+    let cur = first
+    let next = first
+    let x: i32 = 0
+    let y: i32 = 0
+    loop {
+        let k = h.knots[next.to_u64()]
+        next = k.next
+        x += h.knots[next.to_u64()].fx - k.fx
+        y += h.knots[next.to_u64()].fy - k.fy
+        if iabs(x) + iabs(y) < near { h.knots[next.to_u64()].weak = true } else {
+            h.knots[cur.to_u64()].ahead = next
+            h.knots[next.to_u64()].behind = cur
+            let way = way_of(x, y)
+            h.knots[cur.to_u64()].to = way
+            cur = h.knots[cur.to_u64()].next
+            while cur != next {
+                h.knots[cur.to_u64()].from = way
+                h.knots[cur.to_u64()].to = way
+                cur = h.knots[cur.to_u64()].next
+            }
+            h.knots[next.to_u64()].from = way
+            h.knots[cur.to_u64()].ahead = first
+            h.knots[first.to_u64()].behind = cur
+            x = 0
+            y = 0
+        }
+        if next == first { return }
+    }
+}
+/// af_direction_compute: which way a line runs, if nearly upright or level.
+priv fn way_of(x: i32, y: i32) -> i32 {
+    let (way, long, short) = if y >= x { if y >= -x { (UPWARDS, y, x) } else { (LEFTWARDS, -x, y) } } else if y >= -x { (RIGHTWARDS, x, y) } else { (DOWNWARDS, -y, x) }
+    if long <= 14 * iabs(short) { NO_WAY } else { way }
+}
+/// ft_corner_is_flat
+priv fn corner_is_flat(ax: i32, ay: i32, bx: i32, by: i32) -> bool {
+    let all = rough_length(ax + bx, ay + by)
+    rough_length(ax, ay) + rough_length(bx, by) - all < all >> 4
+}
+priv fn rough_length(x: i32, y: i32) -> i32 {
+    let (a, b) = (iabs(x), iabs(y))
+    if a > b { a + (3 * b >> 3) } else { b + (3 * a >> 3) }
+}
+/// FT_Outline_Get_Orientation: the way of pieces with black above them.
+priv fn main_way(h: Hinter) -> i32 {
+    let area: i64 = 0
+    for k in h.knots {
+        let p = h.knots[k.prev.to_u64()]
+        area += (k.fy - p.fy).to_i64() * (k.fx + p.fx).to_i64()
+    }
+    if area > 0 { RIGHTWARDS } else { LEFTWARDS }
+}
+
+// Pieces and edges
+
+/// How far a piece reaches while it is followed.
+@derive(Copy)
+priv struct Span { lo: i32, hi: i32, l: i32, r: i32, l_off: bool, r_off: bool, on_l: i32, on_r: i32 }
+priv const NO_SPAN: Span = Span { lo: 32000, hi: -32000, l: 32000, r: -32000, l_off: false, r_off: false, on_l: 32000, on_r: -32000 }
+priv fn Span.add(mut r: Span, k: Knot) {
+    r.lo = imin(r.lo, k.fy)
+    r.hi = imax(r.hi, k.fy)
+    if k.fx < r.l {
+        r.l = k.fx
+        r.l_off = k.off
+    }
+    if k.fx > r.r {
+        r.r = k.fx
+        r.r_off = k.off
+    }
+    if !k.off {
+        r.on_l = imin(r.on_l, k.fx)
+        r.on_r = imax(r.on_r, k.fx)
+    }
+}
+/// `a` widened by what was before it.
+priv fn Span.with(a: Span, b: Span) -> Span {
+    let o = a
+    o.lo = imin(a.lo, b.lo)
+    o.hi = imax(a.hi, b.hi)
+    if b.l < a.l {
+        o.l = b.l
+        o.l_off = b.l_off
+    }
+    if b.r > a.r {
+        o.r = b.r
+        o.r_off = b.r_off
+    }
+    o.on_l = imin(a.on_l, b.on_l)
+    o.on_r = imax(a.on_r, b.on_r)
+    o
+}
+priv fn Piece.set(mut p: Piece, r: Span, flat: i32) {
+    p.pos = (r.lo + r.hi) >> 1
+    p.delta = (r.hi - r.lo) >> 1
+    p.round = (r.l_off || r.r_off) && r.on_r - r.on_l < flat
+    p.l = r.l
+    p.r = r.r
+    p.long = r.r - r.l
+}
+priv fn is_level(way: i32) -> bool { way == LEFTWARDS || way == RIGHTWARDS }
+/// af_latin_hints_compute_segments
+priv fn find_pieces(mut h: Hinter, units: i32) {
+    h.pieces.clear()
+    let flat = units / 14
+    for c in 0..(h.from.len() - 1) {
+        let i = h.from[c]
+        let last = h.knots[i.to_u64()].prev
+        if is_level(h.knots[last.to_u64()].to) && is_level(h.knots[i.to_u64()].to) {
+            // It begins in the middle of a piece: go back to where that begins
+            last = i
+            loop {
+                i = h.knots[i.to_u64()].prev
+                if !is_level(h.knots[i.to_u64()].to) {
+                    i = h.knots[i.to_u64()].next
+                    break
+                }
+                if i == last { break }
+            }
+        }
+        last = i
+        let passed = false
+        let on = false
+        let way: i32 = 0
+        let now = NO_SPAN
+        let old = NO_SPAN
+        let has_old = false
+        loop {
+            let k = h.knots[i.to_u64()]
+            if on {
+                now.add(k)
+                if k.to != way || i == last {
+                    let n = h.pieces.len() - 1
+                    if !has_old || h.pieces[n].first != h.pieces[n - 1].last {
+                        h.pieces[n].last = i
+                        h.pieces[n].set(now, flat)
+                        old = now
+                        has_old = true
+                    } else {
+                        // Two pieces that touch become one
+                        if h.knots[h.pieces[n - 1].last.to_u64()].from == k.from {
+                            now = now.with(old)
+                            h.pieces[n - 1].last = i
+                            h.pieces[n - 1].set(now, flat)
+                        } else if iabs(old.r - old.l) > iabs(now.r - now.l) {
+                            old.lo = imin(old.lo, now.lo)
+                            old.hi = imax(old.hi, now.hi)
+                            h.pieces[n - 1].last = i
+                            h.pieces[n - 1].pos = (old.lo + old.hi) >> 1
+                            h.pieces[n - 1].delta = (old.hi - old.lo) >> 1
+                        } else {
+                            now.lo = imin(now.lo, old.lo)
+                            now.hi = imax(now.hi, old.hi)
+                            h.pieces[n].last = i
+                            h.pieces[n].set(now, flat)
+                            h.pieces[n - 1] = h.pieces[n]
+                            old = now
+                        }
+                        h.pieces.truncate(n)
+                    }
+                    on = false
+                }
+            }
+            if i == last {
+                if passed { break }
+                passed = true
+            }
+            if !on && (is_level(k.to) || k.prev == i) {
+                if h.pieces.len() > 1000 {
+                    h.pieces.clear()
+                    return
+                }
+                way = k.to
+                h.pieces.push(Piece { way, first: i, last: i })
+                now = NO_SPAN
+                now.add(k)
+                on = true
+                if k.prev == i {
+                    let n = h.pieces.len() - 1
+                    h.pieces[n].pos = k.fy
+                    h.pieces[n].round = k.off
+                    h.pieces[n].l = k.fx
+                    h.pieces[n].r = k.fx
+                    on = false
+                }
+            }
+            i = k.next
+        }
+    }
+    // Pieces grow by half of what comes before and after them
+    for p in mut h.pieces {
+        let a = h.knots[p.first.to_u64()]
+        let b = h.knots[p.last.to_u64()]
+        let x = h.knots[a.prev.to_u64()].fx
+        let y = h.knots[b.next.to_u64()].fx
+        if a.fx < b.fx {
+            if x < a.fx { p.long += (a.fx - x) >> 1 }
+            if y > b.fx { p.long += (y - b.fx) >> 1 }
+        } else {
+            if x > a.fx { p.long += (x - a.fx) >> 1 }
+            if y < b.fx { p.long += (b.fx - y) >> 1 }
+        }
+    }
+}
+/// af_latin_hints_link_segments: which two pieces make a stem.
+@overflow(wrap)
+priv fn link_pieces(mut h: Hinter, units: i32, widest: i32) {
+    let least = imax(8 * units / 2048, 1)
+    let long_score = 6000 * units / 2048
+    let main = main_way(h)
+    let n = h.pieces.len()
+    for i in 0..n {
+        if h.pieces[i].way != main { continue }
+        for j in 0..n {
+            let (a, b) = (h.pieces[i], h.pieces[j])
+            if a.way + b.way != 0 || b.pos <= a.pos { continue }
+            let len = imin(a.r, b.r) - imax(a.l, b.l)
+            if len < least { continue }
+            let far = b.pos - a.pos
+            let demerit = far
+            if widest != 0 {
+                let d = (far << 10) / widest - 1024
+                demerit = if d > 10000 { 32000 } else if d > 0 { d * d / 3000 } else { 0 }
+            }
+            let score = demerit + long_score / len
+            if score < a.score {
+                h.pieces[i].score = score
+                h.pieces[i].link = j.to_u32()
+            }
+            if score < b.score {
+                h.pieces[j].score = score
+                h.pieces[j].link = i.to_u32()
+            }
+        }
+    }
+    for i in 0..n {
+        let j = h.pieces[i].link
+        if j != NEVER {
+            let back = h.pieces[j.to_u64()].link
+            if back.to_u64() != i {
+                h.pieces[i].link = NEVER
+                h.pieces[i].serif = back
+            }
+        }
+    }
+}
+priv fn edge_near(h: Hinter, p: Piece, near: i32, same_way: bool) -> Option<u64> {
+    for e in 0..h.edges.len() { if iabs(p.pos - h.edges[e].fpos) < near && (!same_way || h.edges[e].way == p.way) { return .Some(e) } }
+    .None
+}
+priv fn join_edge(mut h: Hinter, e: u64, i: u64) {
+    h.pieces[i].mate = h.edges[e].first
+    h.pieces[h.edges[e].last.to_u64()].mate = i.to_u32()
+    h.edges[e].last = i.to_u32()
+}
+/// af_latin_hints_compute_edges
+priv fn find_edges(mut h: Hinter, w: Writing, scale: i32) {
+    h.edges.clear()
+    let down = SCRIPTS[w.script.to_u64()].down
+    let main = main_way(h)
+    let near = div_fix(imin(mul_fix(w.near, scale), 16), scale)
+    let thick = div_fix(32, scale)
+    for i in 0..h.pieces.len() {
+        let p = h.pieces[i]
+        if p.long < 0 || p.delta > thick || p.way == NO_WAY || (p.serif != NEVER && 2 * p.long < 0) { continue }
+        if edge_near(h, p, near, true) is .Some(e) {
+            join_edge(mut h, e, i)
+            continue
+        }
+        new_edge(mut h, i, scale, down, main)
+    }
+    // Pieces of a single point
+    for i in 0..h.pieces.len() { if h.pieces[i].way == NO_WAY { if edge_near(h, h.pieces[i], near, false) is .Some(e) { join_edge(mut h, e, i) } } }
+    link_edges(mut h)
+}
+/// An edge of its own for a piece; edges are kept in order.
+priv fn new_edge(mut h: Hinter, i: u64, scale: i32, down: bool, main: i32) {
+    let p = h.pieces[i]
+    let at = h.edges.len()
+    let was = mul_fix(p.pos, scale)
+    h.edges.push(Rim { fpos: p.pos, was, pos: was, way: p.way, first: i.to_u32(), last: i.to_u32() })
+    while at > 0 {
+        let f = h.edges[at - 1].fpos
+        if (if down { f > p.pos } else { f < p.pos }) || (f == p.pos && p.way == main) { break }
+        h.edges.swap(at, at - 1)
+        at -= 1
+    }
+    h.pieces[i].mate = i.to_u32()
+}
+/// Edges are partners when their pieces are.
+priv fn link_edges(mut h: Hinter) {
+    for e in 0..h.edges.len() {
+        let i = h.edges[e].first
+        loop {
+            h.pieces[i.to_u64()].edge = e.to_u32()
+            i = h.pieces[i.to_u64()].mate
+            if i == h.edges[e].first { break }
+        }
+    }
+    for e in 0..h.edges.len() {
+        let rounds: i32 = 0
+        let i = h.edges[e].first
+        loop {
+            let p = h.pieces[i.to_u64()]
+            rounds += if p.round { 1 } else { -1 }
+            let base = if p.serif == NEVER { NEVER } else { h.pieces[p.serif.to_u64()].edge }
+            let is_serif = base != NEVER && base.to_u64() != e
+            if is_serif || (p.link != NEVER && h.pieces[p.link.to_u64()].edge != NEVER) {
+                let other = if is_serif { p.serif } else { p.link }
+                let to = if is_serif { h.edges[e].serif } else { h.edges[e].link }
+                if to == NEVER || iabs(p.pos - h.pieces[other.to_u64()].pos) < iabs(h.edges[e].fpos - h.edges[to.to_u64()].fpos) { to = h.pieces[other.to_u64()].edge }
+                if is_serif { h.edges[e].serif = to } else { h.edges[e].link = to }
+            }
+            i = p.mate
+            if i == h.edges[e].first { break }
+        }
+        h.edges[e].round = rounds >= 0
+        if h.edges[e].link != NEVER { h.edges[e].serif = NEVER }
+    }
+}
+
+// Scales and lines
+
+/// af_latin_metrics_scale_dim: moves the lines onto rows, and says at which scale small letters are a whole number of them high.
+priv fn scale_zones(mut w: Writing, units: i32, asked: i32) -> i32 {
+    let scale = asked
+    for z in w.zones {
+        if z.what & LINE_SMALL == 0 { continue }
+        let v = mul_fix(z.over, scale)
+        let to = (v + 40) & -64
+        if v != to {
+            let new = mul_div(scale, to, v)
+            let tall = units
+            for y in w.zones { tall = imax(tall, imax(y.high, -y.low)) }
+            // Not if anything gets taller by two pixels for it
+            if iabs(mul_fix(tall, new - scale)) < 128 { scale = new }
+        }
+        break
+    }
+    for z in mut w.zones {
+        z.to_level = mul_fix(z.level, scale)
+        z.to_over = mul_fix(z.over, scale)
+        let d = mul_fix(z.level - z.over, scale)
+        z.on = d <= 48 && d >= -48
+        if z.on {
+            let k: i32 = if iabs(d) < 32 { 0 } else if iabs(d) < 48 { 32 } else { 64 }
+            z.to_level = whole_pixel(z.to_level)
+            z.to_over = z.to_level - (if d < 0 { -k } else { k })
+        }
+    }
+    // Tops of subscripts give way
+    for i in 0..w.zones.len() {
+        let z = w.zones[i]
+        if z.what & LINE_SUB_TOP == 0 || !z.on { continue }
+        let met = false
+        for b in w.zones { if b.what & LINE_SUB_TOP == 0 && b.on && b.to_level <= z.to_over && b.to_over >= z.to_level { met = true } }
+        w.zones[i].on = !met
+    }
+    scale
+}
+/// af_latin_hints_compute_blue_edges
+priv fn find_zones(mut h: Hinter, w: Writing, units: i32, scale: i32) {
+    let main = main_way(h)
+    for e in mut h.edges {
+        let best = imin(mul_fix(units / 40, scale), 32)
+        for z in w.zones {
+            if !z.on { continue }
+            let top = zone_is_top(z)
+            let neutral = z.what & LINE_NEUTRAL != 0
+            if top == (e.way == main) && !neutral { continue }
+            let d = mul_fix(iabs(e.fpos - z.level), scale)
+            if d < best {
+                best = d
+                e.zone = .Some(z.to_level)
+                e.neutral = neutral
+            }
+            if e.round && d != 0 && !neutral && top != (e.fpos < z.level) {
+                d = mul_fix(iabs(e.fpos - z.over), scale)
+                if d < best {
+                    best = d
+                    e.zone = .Some(z.to_over)
+                    e.neutral = neutral
+                }
+            }
+        }
+    }
+}
+
+// Moving
+
+/// The other edge of a stem goes with the first and keeps its distance.
+priv fn follow_edge(mut h: Hinter, base: u64, e: u64) { h.edges[e].pos = h.edges[base].pos + (h.edges[e].was - h.edges[base].was) }
+/// Whether an edge has overtaken the one before (`up`) or after it, and its partner is not right there.
+priv fn overtakes(h: Hinter, i: u64, n: u64, other: u64, down: bool) -> bool {
+    let e = h.edges[i]
+    let to = h.edges[n].pos
+    let past = if (n < i) != down { e.pos < to } else { e.pos > to }
+    past && e.link != NEVER && iabs(h.edges[e.link.to_u64()].pos - h.edges[other].pos) > 16
+}
+/// af_latin_hint_edges
+priv fn move_edges(mut h: Hinter, down: bool) {
+    let n = h.edges.len()
+    let anchor: u32 = NEVER
+    for i in 0..n {
+        if h.edges[i].done { continue }
+        let other = h.edges[i].link
+        if other != NEVER && !(h.edges[i].zone is .None) && !(h.edges[other.to_u64()].zone is .None) {
+            if h.edges[other.to_u64()].neutral {
+                h.edges[other.to_u64()].zone = .None
+                h.edges[other.to_u64()].neutral = false
+            } else if h.edges[i].neutral {
+                h.edges[i].zone = .None
+                h.edges[i].neutral = false
+            }
+        }
+        let one = i
+        let two = other
+        if h.edges[i].zone is .None {
+            if other == NEVER { continue }
+            one = other.to_u64()
+            two = i.to_u32()
+        }
+        let .Some(to) = h.edges[one].zone else { continue }
+        h.edges[one].pos = to
+        h.edges[one].done = true
+        if two != NEVER && h.edges[two.to_u64()].zone is .None {
+            follow_edge(mut h, one, two.to_u64())
+            h.edges[two.to_u64()].done = true
+        }
+        if anchor == NEVER { anchor = i.to_u32() }
+    }
+    let alone = false
+    for i in 0..n {
+        let e = h.edges[i]
+        if e.done { continue }
+        if e.link == NEVER {
+            alone = true
+            continue
+        }
+        let j = e.link.to_u64()
+        let o = h.edges[j]
+        if !(o.zone is .None) {
+            follow_edge(mut h, j, i)
+            h.edges[i].done = true
+            continue
+        }
+        let long = o.was - e.was
+        let up: i32 = if long <= 64 { 32 } else { 38 }
+        let below = 64 - up
+        if anchor == NEVER {
+            if long < 96 {
+                let mid = e.was + (long >> 1)
+                let at = whole_pixel(mid)
+                at += if iabs(mid - (at - up)) < iabs(mid - (at + below)) { -up } else { below }
+                h.edges[i].pos = at - long / 2
+            } else { h.edges[i].pos = whole_pixel(e.was) }
+            anchor = i.to_u32()
+            h.edges[i].done = true
+            follow_edge(mut h, i, j)
+        } else {
+            let a = h.edges[anchor.to_u64()]
+            let was = a.pos + (e.was - a.was)
+            let mid = was + (long >> 1)
+            if o.done { h.edges[i].pos = o.pos - long } else if long < 96 {
+                let at = whole_pixel(mid)
+                at += if iabs(mid - (at - up)) < iabs(mid - (at + below)) { -up } else { below }
+                h.edges[i].pos = at - long / 2
+                h.edges[j].pos = at + long / 2
+            } else {
+                let p = whole_pixel(was)
+                let q = whole_pixel(was + long) - long
+                let to = if iabs(p + (long >> 1) - mid) < iabs(q + (long >> 1) - mid) { p } else { q }
+                h.edges[i].pos = to
+                h.edges[j].pos = to + long
+            }
+            h.edges[i].done = true
+            h.edges[j].done = true
+            if i > 0 && overtakes(h, i, i - 1, i - 1, down) { h.edges[i].pos = h.edges[i - 1].pos }
+        }
+    }
+    if !alone && anchor != NEVER { return }
+    for i in 0..n {
+        let e = h.edges[i]
+        if e.done { continue }
+        if e.serif != NEVER && iabs(h.edges[e.serif.to_u64()].was - e.was) < 80 { follow_edge(mut h, e.serif.to_u64(), i) } else if anchor == NEVER {
+            h.edges[i].pos = whole_pixel(e.was)
+            anchor = i.to_u32()
+        } else {
+            let a = i
+            while a > 0 && !h.edges[a - 1].done { a -= 1 }
+            let b = i + 1
+            while b < n && !h.edges[b].done { b += 1 }
+            if a > 0 && b < n {
+                let (lo, hi) = (h.edges[a - 1], h.edges[b])
+                h.edges[i].pos = if hi.was == lo.was { lo.pos } else { lo.pos + mul_div(e.was - lo.was, hi.pos - lo.pos, hi.was - lo.was) }
+            } else {
+                let k = h.edges[anchor.to_u64()]
+                h.edges[i].pos = k.pos + ((e.was - k.was + 16) & -32)
+            }
+        }
+        h.edges[i].done = true
+        if i > 0 && overtakes(h, i, i - 1, i - 1, down) { h.edges[i].pos = h.edges[i - 1].pos }
+        // FreeType looks at the partner's distance from the edge before here too
+        if i + 1 < n && h.edges[i + 1].done && overtakes(h, i, i + 1, if i > 0 { i - 1 } else { i + 1 }, down) { h.edges[i].pos = h.edges[i + 1].pos }
+    }
+}
+/// The points on edges, then those that turn a corner, then all others: af_glyph_hints_align_edge_points and what follows it.
+priv fn move_knots(mut h: Hinter) {
+    for p in h.pieces {
+        if p.edge == NEVER { continue }
+        let to = h.edges[p.edge.to_u64()].pos
+        let i = p.first
+        loop {
+            h.knots[i.to_u64()].y = to
+            h.knots[i.to_u64()].done = true
+            if i == p.last { break }
+            i = h.knots[i.to_u64()].next
+        }
+    }
+    move_others(mut h)
+}
+/// af_glyph_hints_align_strong_points, af_glyph_hints_align_weak_points
+priv fn move_others(mut h: Hinter) {
+    let n = h.edges.len()
+    if n > 0 {
+        let (lo, hi) = (h.edges[0], h.edges[n - 1])
+        for k in mut h.knots {
+            if k.done || k.weak { continue }
+            k.done = true
+            if lo.fpos >= k.fy { k.y = lo.pos - (lo.was - k.oy) } else if k.fy >= hi.fpos { k.y = hi.pos + (k.oy - hi.was) } else {
+                let at: u64 = 0
+                if n <= 8 { while at < n - 1 && h.edges[at].fpos < k.fy { at += 1 } } else {
+                    let end = n
+                    while at < end {
+                        let mid = (at + end) / 2
+                        let f = h.edges[mid].fpos
+                        if k.fy < f { end = mid } else if k.fy > f { at = mid + 1 } else {
+                            at = mid
+                            break
+                        }
+                    }
+                    at = std.num.min(at, n - 1)
+                }
+                let b = h.edges[at]
+                if b.fpos == k.fy { k.y = b.pos } else if at > 0 {
+                    let a = h.edges[at - 1]
+                    if a.scale == 0 {
+                        a.scale = div_fix(b.pos - a.pos, b.fpos - a.fpos)
+                        h.edges[at - 1].scale = a.scale
+                    }
+                    k.y = a.pos + mul_fix(k.fy - a.fpos, a.scale)
+                }
+            }
+        }
+    }
+    for c in 0..(h.from.len() - 1) {
+        let (a, b) = (h.from[c].to_u64(), h.from[c + 1].to_u64())
+        let first = a
+        while first < b && !h.knots[first].done { first += 1 }
+        if first == b { continue }
+        let last = first
+        for i in (first + 1)..b {
+            if !h.knots[i].done { continue }
+            stretch_knots(mut h, last + 1, i, last, i)
+            last = i
+        }
+        if last == first {
+            let d = h.knots[first].y - h.knots[first].oy
+            for i in a..b { if i != first { h.knots[i].y = h.knots[i].oy + d } }
+        } else {
+            stretch_knots(mut h, last + 1, b, last, first)
+            stretch_knots(mut h, a, first, last, first)
+        }
+    }
+}
+/// af_iup_interp: puts the points from `a` to before `b` between `p` and `q`.
+priv fn stretch_knots(mut h: Hinter, a: u64, b: u64, p: u64, q: u64) {
+    if a >= b { return }
+    let (lo, hi) = (h.knots[p], h.knots[q])
+    if lo.oy > hi.oy { std.mem.swap(mut lo, mut hi) }
+    let same = lo.y == hi.y || lo.oy == hi.oy
+    let k = if same { 0 } else { div_fix(hi.y - lo.y, hi.oy - lo.oy) }
+    for i in a..b {
+        let v = h.knots[i].oy
+        h.knots[i].y = if v <= lo.oy { v + (lo.y - lo.oy) } else if v >= hi.oy { v + (hi.y - hi.oy) } else if same { lo.y } else { lo.y + mul_fix(v - lo.oy, k) }
+    }
+}
+
+// Han
+
+/// af_cjk_metrics_init_blues, for one line: the letters before the bar fill it, those behind it are flat there.
+priv fn han_zone(mut h: Hinter, mut o: ot.Outline, f: ot.Face, at: ot.Instance, units: i32, what: u32, a: u32, b: u32) -> Option<Zone> {
+    let fills: Vec<i32> = []
+    let flats: Vec<i32> = []
+    let flat = false
+    let top = what & LINE_TOP != 0
+    for i in a..b {
+        let letter = SCRIPT_LETTERS[i.to_u64()]
+        if letter == '|' {
+            flat = true
+            continue
+        }
+        let g = f.glyph(letter)
+        if g == 0 || !read_knots(mut h, mut o, f, at, g, units, 65536, false) || h.knots.len() <= 2 { continue }
+        let y = h.knots[0].fy
+        for k in h.knots { y = if top { imax(y, k.fy) } else { imin(y, k.fy) } }
+        if flat { flats.push(y) } else { fills.push(y) }
+    }
+    if flats.len() == 0 && fills.len() == 0 { return .None }
+    sort_up(mut fills)
+    sort_up(mut flats)
+    let level = if fills.len() > 0 { fills[fills.len() / 2] } else { flats[flats.len() / 2] }
+    let over = if flats.len() > 0 { flats[flats.len() / 2] } else { level }
+    if over != level && top != (over < level) {
+        level = (over + level) / 2
+        over = level
+    }
+    .Some(Zone { level, over, high: 0, low: 0, what })
+}
+/// af_cjk_metrics_scale_dim
+priv fn scale_han_zones(mut w: Writing, scale: i32) {
+    for z in mut w.zones {
+        z.to_level = mul_fix(z.level, scale)
+        z.to_over = mul_fix(z.over, scale)
+        let d = mul_fix(z.level - z.over, scale)
+        z.on = d <= 48 && d >= -48
+        if z.on {
+            z.to_level = whole_pixel(z.to_level)
+            let e = div_fix(z.to_level, scale) - z.over
+            let k = mul_fix(iabs(e), scale)
+            k = if k < 32 { 0 } else { whole_pixel(k) }
+            z.to_over = z.to_level - (if e < 0 { -k } else { k })
+        }
+    }
+}
+/// The pieces, and which make a stem: af_cjk_hints_compute_segments, af_cjk_hints_link_segments.
+@overflow(wrap)
+priv fn link_han(mut h: Hinter, units: i32, scale: i32) {
+    find_pieces(mut h, units)
+    for p in mut h.pieces {
+        p.round = false
+        let i = p.first
+        let was = h.knots[i.to_u64()].off
+        while i != p.last {
+            i = h.knots[i.to_u64()].next
+            let off = h.knots[i.to_u64()].off
+            if !was && !off { break }
+            if i == p.last { p.round = true }
+            was = off
+        }
+    }
+    let least = 8 * units / 2048
+    let far = div_fix(192, scale)
+    let main = main_way(h)
+    let n = h.pieces.len()
+    for i in 0..n {
+        if h.pieces[i].way != main { continue }
+        for j in 0..n {
+            let (a, b) = (h.pieces[i], h.pieces[j])
+            if a.way + b.way != 0 || b.pos < a.pos { continue }
+            let len = imin(a.r, b.r) - imax(a.l, b.l)
+            if len < least { continue }
+            let d = b.pos - a.pos
+            if d * 8 < a.score * 9 && (d * 8 < a.score * 7 || a.facing < len) {
+                h.pieces[i].score = d
+                h.pieces[i].facing = len
+                h.pieces[i].link = j.to_u32()
+            }
+            if d * 8 < b.score * 9 && (d * 8 < b.score * 7 || b.facing < len) {
+                h.pieces[j].score = d
+                h.pieces[j].facing = len
+                h.pieces[j].link = i.to_u32()
+            }
+        }
+    }
+    // Stems within others. A glyph made to be slow gives up here
+    let budget: i32 = 4096
+    for i in 0..n {
+        let a = h.pieces[i]
+        if a.link == NEVER || a.score >= far { continue }
+        let x = a.link
+        let ax = h.pieces[x.to_u64()]
+        if ax.link.to_u64() != i || ax.pos <= a.pos { continue }
+        for j in 0..n {
+            let b = h.pieces[j]
+            if b.pos > a.pos || i == j || b.link == NEVER { continue }
+            let y = b.link
+            let by = h.pieces[y.to_u64()]
+            if by.link.to_u64() != j || by.pos < ax.pos || (a.pos == b.pos && ax.pos == by.pos) || b.score <= a.score || a.score * 4 <= b.score { continue }
+            if a.facing < b.facing * 3 {
+                h.pieces[i].link = NEVER
+                h.pieces[x.to_u64()].link = NEVER
+                break
+            }
+            budget -= 1
+            if budget < 0 { return }
+            for p in mut h.pieces {
+                if p.link.to_u64() == j {
+                    p.link = NEVER
+                    p.serif = x
+                } else if p.link == y {
+                    p.link = NEVER
+                    p.serif = i.to_u32()
+                }
+            }
+        }
+    }
+    for i in 0..n {
+        let a = h.pieces[i]
+        if a.link == NEVER { continue }
+        let b = h.pieces[a.link.to_u64()]
+        if b.link.to_u64() != i {
+            h.pieces[i].link = NEVER
+            if b.score < far || a.score < b.score * 4 { h.pieces[i].serif = b.link }
+        }
+    }
+}
+/// af_cjk_hints_compute_edges
+priv fn find_han_edges(mut h: Hinter, near_units: i32, scale: i32) {
+    h.edges.clear()
+    let main = main_way(h)
+    let near = if mul_fix(near_units, scale) > 16 { div_fix(16, scale) } else { near_units }
+    for i in 0..h.pieces.len() {
+        let p = h.pieces[i]
+        let found: Option<u64> = .None
+        let best: i32 = 65535
+        for e in 0..h.edges.len() {
+            let d = iabs(p.pos - h.edges[e].fpos)
+            if h.edges[e].way != p.way || d >= near || d >= best { continue }
+            if p.link != NEVER {
+                // The other sides of the stems have to be close too
+                let gap: i32 = 0
+                let j = h.edges[e].first
+                loop {
+                    let q = h.pieces[j.to_u64()]
+                    if q.link != NEVER {
+                        gap = iabs(h.pieces[p.link.to_u64()].pos - h.pieces[q.link.to_u64()].pos)
+                        if gap >= near { break }
+                    }
+                    j = q.mate
+                    if j == h.edges[e].first { break }
+                }
+                if gap >= near { continue }
+            }
+            best = d
+            found = .Some(e)
+        }
+        if found is .Some(e) { join_edge(mut h, e, i) } else { new_edge(mut h, i, scale, false, main) }
+    }
+    link_edges(mut h)
+}
+/// af_cjk_hints_compute_blue_edges
+priv fn find_han_zones(mut h: Hinter, w: Writing, units: i32, scale: i32) {
+    let main = main_way(h)
+    for e in mut h.edges {
+        let best = imin(mul_fix(units / 40, scale), 32)
+        for z in w.zones {
+            if !z.on || (z.what & LINE_TOP != 0) == (e.way == main) { continue }
+            let over = iabs(e.fpos - z.level) > iabs(e.fpos - z.over)
+            let d = mul_fix(iabs(e.fpos - (if over { z.over } else { z.level })), scale)
+            if d < best {
+                best = d
+                e.zone = .Some(if over { z.to_over } else { z.to_level })
+            }
+        }
+    }
+}
+/// How far a light touch moves a stem at most.
+priv const LIGHT_MOVE: i32 = 14
+/// af_hint_normal_stem: moves a stem so that it covers as few rows as it can, and says by how much.
+priv fn move_stem(mut h: Hinter, i: u64, j: u64, by: i32, across: bool) -> i32 {
+    let (e, o) = (h.edges[i], h.edges[j])
+    let gap = if across { 15 } else { 9 }
+    let most = 64 - (if e.round && o.round { gap } else { gap / 3 })
+    let long = o.was - e.was
+    let a = (e.was + o.was) / 2 + by - long / 2
+    let b = a + long
+    let move_by = imax(-LIGHT_MOVE, imin(LIGHT_MOVE, stem_shift(long, a & 63, b & 63, most)))
+    let to = a + move_by
+    h.edges[i].pos = if e.was < o.was { to } else { to + long }
+    h.edges[j].pos = if e.was < o.was { to + long } else { to }
+    move_by
+}
+/// `a` and `b` say how far into a pixel the ends of a stem reach.
+priv fn stem_shift(long: i32, a: i32, b: i32, most: i32) -> i32 {
+    let (a_up, b_up) = (64 - a, 64 - b)
+    if a == 0 || b == 0 { return 0 }
+    if long <= most { return if b >= long { 0 } else if a_up <= b { a_up } else { -b } }
+    if a >= most || a_up >= most || b >= most || b_up >= most { return 0 }
+    let rest = long & 63
+    if rest < 32 { if a_up <= rest || b <= rest { return 0 } } else { rest = 64 - most }
+    let p = a_up - rest
+    if most - a_up <= p { p = a_up - most }
+    let q = most - b
+    if b - rest <= q { q = rest - b }
+    if iabs(p) <= iabs(q) { p } else { q }
+}
+/// af_cjk_hint_edges
+priv fn move_han_edges(mut h: Hinter, across: bool) {
+    let n = h.edges.len()
+    let anchored = false
+    for i in 0..n {
+        if h.edges[i].done { continue }
+        let one = i
+        let two = h.edges[i].link
+        if h.edges[i].zone is .None {
+            if two == NEVER { continue }
+            one = two.to_u64()
+            two = i.to_u32()
+        }
+        let .Some(to) = h.edges[one].zone else { continue }
+        h.edges[one].pos = to
+        h.edges[one].done = true
+        if two != NEVER && h.edges[two.to_u64()].zone is .None {
+            follow_edge(mut h, one, two.to_u64())
+            h.edges[two.to_u64()].done = true
+        }
+        anchored = true
+    }
+    let by: i32 = 0
+    let left: i32 = 0
+    let stem: Option<i32> = .None
+    for i in 0..n {
+        let e = h.edges[i]
+        if e.done { continue }
+        if e.link == NEVER {
+            left += 1
+            continue
+        }
+        let j = e.link.to_u64()
+        if stem is .Some(at) {
+            if e.pos < at + 64 || h.edges[j].pos < at + 64 {
+                left += 1
+                continue
+            }
+        }
+        if !(h.edges[j].zone is .None) || j < i {
+            let zoned = !(h.edges[j].zone is .None)
+            follow_edge(mut h, j, i)
+            h.edges[i].done = true
+            if !zoned { stem = .Some(h.edges[i].pos) }
+            continue
+        }
+        if across && !anchored { by = move_stem(mut h, i, j, 0, across) } else { let _ = move_stem(mut h, i, j, by, across) }
+        anchored = true
+        h.edges[i].done = true
+        h.edges[j].done = true
+        stem = .Some(h.edges[j].pos)
+    }
+    if across && (n == 6 || n == 12) { even_stems(mut h) }
+    if left == 0 { return }
+    for i in 0..n {
+        let e = h.edges[i]
+        if !e.done && e.serif != NEVER {
+            follow_edge(mut h, e.serif.to_u64(), i)
+            h.edges[i].done = true
+            left -= 1
+        }
+    }
+    if left == 0 { return }
+    for i in 0..n {
+        let e = h.edges[i]
+        if e.done { continue }
+        let a = i
+        while a > 0 && !h.edges[a - 1].done { a -= 1 }
+        let b = i + 1
+        while b < n && !h.edges[b].done { b += 1 }
+        if a > 0 && b < n {
+            let (lo, hi) = (h.edges[a - 1], h.edges[b])
+            h.edges[i].pos = if hi.fpos == lo.fpos { lo.pos } else { lo.pos + mul_div(e.fpos - lo.fpos, hi.pos - lo.pos, hi.fpos - lo.fpos) }
+        } else if a > 0 { follow_edge(mut h, a - 1, i) } else if b < n { follow_edge(mut h, b, i) }
+    }
+}
+/// Three stems side by side keep their distance.
+priv fn even_stems(mut h: Hinter) {
+    let n = h.edges.len()
+    let (a, b, c) = if n == 6 { (0u64, 2u64, 4u64) } else { (1u64, 5u64, 9u64) }
+    for i in [a, b, c] { if h.edges[i].link.to_u64() != i + 1 { return } }
+    if iabs((h.edges[b].was - h.edges[a].was) - (h.edges[c].was - h.edges[b].was)) >= 8 { return }
+    let d = h.edges[c].pos - (2 * h.edges[b].pos - h.edges[a].pos)
+    h.edges[c].pos -= d
+    h.edges[c + 1].pos -= d
+    if n == 12 {
+        h.edges[8].pos -= d
+        h.edges[11].pos -= d
+    }
+    h.edges[c].done = true
+    h.edges[c + 1].done = true
+}
+/// af_cjk_hints_apply, for one of the two ways. `h.knots` then say where the points go.
+priv fn hint_han(mut h: Hinter, w: Writing, units: i32, scale: i32, across: bool) {
+    link_han(mut h, units, scale)
+    find_han_edges(mut h, if across { w.near_across } else { w.near }, scale)
+    if !across { find_han_zones(mut h, w, units, scale) }
+    move_han_edges(mut h, across)
+    // Points move with their edge and keep their distance from it
+    for e in h.edges {
+        let i = e.first
+        loop {
+            let p = h.pieces[i.to_u64()]
+            let k = p.first
+            loop {
+                h.knots[k.to_u64()].y += e.pos - e.was
+                h.knots[k.to_u64()].done = true
+                if k == p.last { break }
+                k = h.knots[k.to_u64()].next
+            }
+            i = p.mate
+            if i == e.first { break }
+        }
+    }
+    move_others(mut h)
+}
+
+/// Reads the outline of a glyph into `o`, in 64ths of a pixel and with its heights set onto rows; `x_scale` and `y_scale` lead there from
+/// font units. False when the font's outlines are of another kind. af_loader_load_glyph
+priv fn hinted_outline(mut h: Hinter, mut o: ot.Outline, f: ot.Face, at: ot.Instance, face: u32, g: u32, x_scale: i32, y_scale: i32) -> bool {
+    let units = f.units_per_em.to_i32()
+    if units == 0 { return false }
+    let i = hinted_face(mut h, f, face)
+    let no = if g.to_u64() < h.faces[i].of.len() { h.faces[i].of[g.to_u64()] } else { 0u16 }
+    // What no writing claims is hinted like Han, which comes last
+    let script = if no & 0x3fff == 0 { SCRIPTS.len().to_u32() - 1 } else { (no & 0x3fff).to_u32() - 1 }
+    let n: u64 = 0
+    while n < h.faces[i].writings.len() && h.faces[i].writings[n].script != script { n += 1 }
+    if n == h.faces[i].writings.len() {
+        let new = study_writing(mut h, mut o, f, at, units, script)
+        h.faces[i].writings.push(move new)
+    }
+    let w = Writing { script: 0, plain: true, widest: 0, near: 0, near_across: 0, zones: [] }
+    std.mem.swap(mut w, mut h.faces[i].writings[n])
+    let xs: Vec<i32> = []
+    let ok = hint_glyph(mut h, mut o, f, at, g, mut w, units, x_scale, y_scale, no & MARK != 0, mut xs)
+    std.mem.swap(mut w, mut h.faces[i].writings[n])
+    if !ok { return false }
+    for k in 0..h.knots.len() { o.set_knot(k, (if xs.len() > 0 { xs[k] } else { mul_fix(h.knots[k].fx, x_scale) }).to_f32(), h.knots[k].y.to_f32()) }
+    true
+}
+priv fn hint_glyph(mut h: Hinter, mut o: ot.Outline, f: ot.Face, at: ot.Instance, g: u32, mut w: Writing, units: i32, x_scale: i32, y_scale: i32, mark: bool, mut xs: Vec<i32>) -> bool {
+    if SCRIPTS[w.script.to_u64()].han {
+        if !read_knots(mut h, mut o, f, at, g, units, x_scale, true) { return false }
+        hint_han(mut h, w, units, x_scale, true)
+        for k in h.knots { xs.push(k.y) }
+        let _ = read_knots(mut h, mut o, f, at, g, units, y_scale, false)
+        scale_han_zones(mut w, y_scale)
+        hint_han(mut h, w, units, y_scale, false)
+        return true
+    }
+    let scale = if w.plain { y_scale } else { scale_zones(mut w, units, y_scale) }
+    if !read_knots(mut h, mut o, f, at, g, units, scale, false) { return false }
+    if w.plain { return true }
+    find_pieces(mut h, units)
+    link_pieces(mut h, units, w.widest)
+    find_edges(mut h, w, scale)
+    if !mark { find_zones(mut h, w, units, scale) }
+    move_edges(mut h, SCRIPTS[w.script.to_u64()].down)
+    move_knots(mut h)
+    true
+}

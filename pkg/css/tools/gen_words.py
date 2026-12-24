@@ -93,7 +93,7 @@ safe-area-inset-top safe-area-inset-right safe-area-inset-bottom safe-area-inset
 plaintext isolate-override embed bidi-override
 bounding-box visiblepainted visiblefill visiblestroke painted
 aria-hidden on off each-line hanging inline-start inline-end block-start block-end small-caption alternate alternate-reverse
-last-baseline symbolic visiblestroke box fixed-position weight none-font loose over auto-phrase manual from-font under filled dot double-circle triangle sesame trim-start trim-end trim-both cap ex ideographic-ink cap-height ch-width ic-width ic-height ex-height light dark drop raise clone slice no-autospace space-all space-first inter-word inter-character distribute full-size-kana math-auto stylistic styleset character-variant swash ornaments annotation base-palette override-colors unicode balance-reverse
+last-baseline symbolic visiblestroke box fixed-position weight none-font loose over auto-phrase manual from-font under filled dot double-circle triangle sesame trim-start trim-end trim-both cap ex ideographic-ink cap-height ch-width ic-width ic-height ex-height light dark drop raise clone slice no-autospace grow shrink consistent per-line per-line-all space-all space-first inter-word inter-character distribute full-size-kana math-auto stylistic styleset character-variant swash ornaments annotation base-palette override-colors unicode balance-reverse
 inline-math block-math auto-add
 intersection around between overlap-join row-over-column column-over-row avoid avoid-column avoid-page avoid-region recto verso always
 geometricprecision datetime-local textfield searchfield menulist menulist-button listbox progress-bar push-button square-button slider-horizontal base-select antialiased subpixel-antialiased scroll-state anchored block-size min-block-size max-block-size max-inline-size min-inline-size crispedges align clear wrap start text x-start x-end y-start y-end auto-flow border padding content separate ellipsis important infinite bgcolor face cellpadding cellspacing valign hspace vspace nowrap noshade rows cols bordercolor compact marginwidth marginheight leftmargin topmargin frameborder value reversed checkbox radio submit reset range file summary tel email number password date month week time
@@ -114,7 +114,7 @@ text-align! text-align-last! text-indent! text-transform! white-space-collapse! 
 word-break! overflow-wrap! tab-size! text-shadow! -webkit-text-stroke-width! -webkit-text-stroke-color! -webkit-text-fill-color!
 visibility! list-style-type! list-style-position! list-style-image! border-spacing! border-collapse! quotes!
 writing-mode! text-orientation! text-combine-upright! caption-side! empty-cells! pointer-events! image-rendering! image-orientation! accent-color! -webkit-font-smoothing! text-underline-offset! text-decoration-skip-ink!
-line-break! hyphens! hyphenate-character! hyphenate-limit-chars! text-emphasis-style! text-emphasis-color! text-emphasis-position! text-underline-position! ruby-position! ruby-align! ruby-overhang! text-box-edge!
+line-break! hyphens! hyphenate-character! hyphenate-limit-chars! text-emphasis-style! text-emphasis-color! text-emphasis-position! text-underline-position! ruby-position! ruby-align! ruby-overhang! text-box-edge! text-fit!
 font-palette! font-synthesis-weight! font-synthesis-style! font-synthesis-small-caps! font-variant-emoji! font-language-override! text-autospace! text-spacing-trim! text-justify! math-style! math-shift!
 display container-type container-name appearance position top right bottom left inset-inline-start inset-inline-end z-index float clear box-sizing
 width height min-width min-height max-width max-height aspect-ratio
@@ -209,6 +209,8 @@ grid-gap gap
 grid-row-gap row-gap
 grid-column-gap column-gap
 font-width font-stretch
+-webkit-text-combine text-combine-upright
+-epub-text-combine text-combine-upright
 -webkit-hyphens hyphens
 -webkit-box-decoration-break box-decoration-break
 -webkit-hyphenate-character hyphenate-character
@@ -366,4 +368,6 @@ out.append(f"priv const PROP_NAMES: [str; {len(table)}] = [\n{strs([a for a, _ i
 out.append(f"priv const PROP_CODES: [u16; {len(table)}] = [\n" + "\n".join("    " + ", ".join(str(c) for _, c in table[i:i + 20]) + "," for i in range(0, len(table), 20)) + "\n]")
 out.append(f"priv const INHERITED: [bool; {len(long) + 2}] = [\n" + "\n".join("    " + ", ".join(str(c).lower() for c in ([False] + [i for _, i in long] + [True])[k:k + 16]) + "," for k in range(0, len(long) + 2, 16)) + "\n]")
 (HERE / "props.blood").write_text("\n".join(out) + "\n")
+room = int(re.search(r"let slots: \[u32; (\d+)\]", (HERE / "build.blood").read_text())[1])
+assert len(long) + 1 < room, "`slots` in build.blood is too short"
 print(len(words), "words", len(table), "properties", len(long), "longhands")

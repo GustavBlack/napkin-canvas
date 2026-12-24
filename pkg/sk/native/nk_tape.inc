@@ -612,6 +612,8 @@ private:
             SkPoint q[3] = {o + at[0], o + at[0] + SkPoint{w, 0}, o + at[0] - SkPoint{0, h}}, r[3];
             m.mapPoints({r, 3}, {q, 3});
             SkVector x = (r[1] - r[0]) * (1 / w), y = (r[0] - r[2]) * (1 / h);
+            // Much taller than wide, two equal letters are one that was drawn twice, to some readers.
+            if (y.length() > x.length() * 2) y *= x.length() * 2 / y.length();
             m = SkMatrix::MakeAll(x.x(), y.x(), r[0].x() - x.x() * q[0].x() - y.x() * q[0].y(), x.y(), y.y(), r[0].y() - x.y() * q[0].x() - y.y() * q[0].y(), 0, 0, 1);
         }
         if (!m.isFinite()) return;

@@ -220,6 +220,7 @@ def window_step(w, cmd):
         r = w.ask({"op": "element_rect", "card_id": card, "selector": cmd["selector"]})
         box = r.get("screen") or r.get("rect") or r
         x, y = box["x"] + min(20, box["w"] / 2), box["y"] + min(6, box["h"] / 2)
+        time.sleep(0.2)  # Nothing is found under the pointer until the camera has been still for 0.14 s.
         if cmd["op"] == "SELECT":
             return w.clean(w.ask({"op": "click", "x": x, "y": y}))
         return w.clean(w.ask({"op": "drag", "x1": x, "y1": y, "x2": x + cmd["dx"], "y2": y + cmd["dy"], "steps": 6}))

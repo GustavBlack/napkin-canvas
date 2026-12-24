@@ -16,8 +16,10 @@ priv struct FaceRec {
     heights: Heights
     /// Contours that run the wrong way round are turned, which CoreText does for Apple's own fonts only.
     even: bool
-    /// The font's own box around all its glyphs, in ems, y downwards.
+    /// The font's own box around all its glyphs, in ems, y downwards. Skia trusts it only when the glyphs are outlines that
+    /// do not vary.
     box: gfx.Rect
+    exact: bool
     /// Its outlines are of the `CFF` kind.
     cff: bool
     pictures: Pictures
@@ -43,7 +45,8 @@ pub fn Store.give_face(mut s: Store, f: gfx.Face, file: FontFile, settings: [(u3
     let tables = s.fonts[font].tables()
     let even = tables.contains(ot.tag("glyf")) && !tables.contains(ot.tag("fvar")) && stroke_of(s.fonts[font].table_copy(ot.tag("meta"))) > 0.0
     let _ = s.by.insert(f.id, s.faces.len().to_u32())
-    s.faces.push(FaceRec { font, at: move at, units, heights, even, box, cff: !tables.contains(ot.tag("glyf")), pictures: pictures_of(s.fonts[font]) })
+    s.faces.push(FaceRec { font, at: move at, units, heights, even, box,
+        exact: (tables.contains(ot.tag("glyf")) || tables.contains(ot.tag("CFF "))) && !tables.contains(ot.tag("fvar")) && !tables.contains(ot.tag("SVG ")), cff: !tables.contains(ot.tag("glyf")), pictures: pictures_of(s.fonts[font]) })
 }
 priv fn short_at(b: [u8], i: u64) -> f32 {
     let v = b[i].to_i32() << 8 | b[i + 1].to_i32()
@@ -413,7 +416,7 @@ priv fn find_strike(mut g: Glyphs, k: StrikeKey, r: FaceRec, fresh: bool) -> u64
 
 /// The place of a glyph in the strike's marks, drawn if it is new. `id` is the glyph, then two bits for
 /// quarters of a pixel down and two for quarters to the right.
-priv fn mark_of(mut g: Glyphs, n: u64, mut s: Scan, mut u: Blurs, mut pen: gfx.Stroker, mut dashed: gfx.Path, st: Store, r: FaceRec, p: gfx.Paint, id: u32) -> u64 {
+priv fn mark_of(mut g: Glyphs, n: u64, mut s: Scan, mut u: Blurs, mut ink: Blitter, mut pen: gfx.Stroker, mut dashed: gfx.Path, st: Store, r: FaceRec, p: gfx.Paint, id: u32) -> u64 {
     if g.strikes[n].at.lookup(id) is .Some(i) { return i.to_u64() }
     let k = g.strikes[n].key
     let x = (id & 3).to_f64() / 4.0
@@ -423,7 +426,7 @@ priv fn mark_of(mut g: Glyphs, n: u64, mut s: Scan, mut u: Blurs, mut pen: gfx.S
     // Letters whose baseline lies between two rows of pixels keep their heights
     if y != 0.0 { shape.small = 0.0 }
     if !(r.pictures is .Outlines) { m = picture_mark(mut g, n, st, r, id >> 4, x, y) } else if shape.a != 0.0 || shape.b != 0.0 || shape.c != 0.0 || shape.d != 0.0 {
-        if k.width >= 0.0 || p.has_dash() { m = stroked_mark(mut g, n, mut s, mut u, mut pen, mut dashed, st, r, p, id >> 4, x, y) } else if trace_glyph(mut g.tracer, st.fonts[r.font], r.at, id >> 4, shape) {
+        if k.width >= 0.0 || p.has_dash() { m = stroked_mark(mut g, n, mut s, mut u, mut ink, mut pen, mut dashed, st, r, p, id >> 4, x, y) } else if trace_glyph(mut g.tracer, st.fonts[r.font], r.at, id >> 4, shape) {
             let box = traced_box(g.tracer, x, y)
             if box.width().to_i64() * box.height().to_i64() <= MARK_PIXELS && !box.is_empty() {
                 m.box = box
@@ -442,7 +445,9 @@ priv fn mark_of(mut g: Glyphs, n: u64, mut s: Scan, mut u: Blurs, mut pen: gfx.S
             m.box = soft.box
         }
     }
-    g.strikes[n].bytes += g.strikes[n].px.len() - m.from + 4 * m.image.w.to_u64() * m.image.h.to_u64()
+    let size = g.strikes[n].px.len() - m.from + 4 * m.image.w.to_u64() * m.image.h.to_u64()
+    g.strikes[n].bytes += size
+    charge(mut ink, 1000 + size.to_i64() * 8, 1)
     g.strikes[n].marks.push(m)
     let at = g.strikes[n].marks.len() - 1
     let _ = g.strikes[n].at.insert(id, at.to_u32())
@@ -482,7 +487,7 @@ priv fn picture_mark(mut g: Glyphs, n: u64, st: Store, r: FaceRec, id: u32, x: f
     m
 }
 /// A glyph drawn with a pen: the outline goes back to the units it is stroked in, and forth again.
-priv fn stroked_mark(mut g: Glyphs, n: u64, mut s: Scan, mut u: Blurs, mut pen: gfx.Stroker, mut dashed: gfx.Path, st: Store, r: FaceRec, p: gfx.Paint, id: u32, x: f64, y: f64) -> Mark {
+priv fn stroked_mark(mut g: Glyphs, n: u64, mut s: Scan, mut u: Blurs, mut ink: Blitter, mut pen: gfx.Stroker, mut dashed: gfx.Path, st: Store, r: FaceRec, p: gfx.Paint, id: u32, x: f64, y: f64) -> Mark {
     let none = Mark { box: gfx.NO_IRECT, from: g.strikes[n].px.len() }
     if !glyph_path(mut g.tracer, st.fonts[r.font], r.at, id, g.strikes[n].shape, mut g.path) { return none }
     let k = g.strikes[n].key
@@ -492,6 +497,7 @@ priv fn stroked_mark(mut g: Glyphs, n: u64, mut s: Scan, mut u: Blurs, mut pen: 
     gfx.transform_into(g.path, back, mut g.local)
     let how = gfx.Paint { style: if k.width < 0.0 { gfx.FILL } else if k.inside { gfx.FILL_AND_STROKE } else { gfx.STROKE }, width: fmax(k.width, 0.0), miter: k.miter, cap: k.cap, join: k.join, ..p.clone() }
     let _ = gfx.outline_path(mut pen, mut dashed, g.local, how, gfx.IDENTITY, .None)
+    charge(mut ink, pen.outer.pts.len().to_i64() + 2 * pen.tries.to_i64(), 150)
     gfx.transform_into(pen.outer, m, mut g.path)
     let .Some(area) = gfx.bounds_of(g.path.pts) else { return none }
     if area.l < -32000.0 || area.t < -32000.0 || area.r > 32000.0 || area.b > 32000.0 { return none }
@@ -502,13 +508,13 @@ priv fn stroked_mark(mut g: Glyphs, n: u64, mut s: Scan, mut u: Blurs, mut pen: 
     g.path.convexity = gfx.CX_UNKNOWN
     if wide {
         gfx.transform_into(g.path, gfx.Matrix { sx: 4.0, tx: (-box.l * 4).to_f32(), ty: (-box.t).to_f32(), ..gfx.IDENTITY }, mut g.local)
-        let a = path_mask(mut s, mut u, st, g.local, false, gfx.IRect { l: 0, t: 0, r: box.width() * 4, b: box.height() })
+        let a = path_mask(mut s, mut u, mut ink, st, g.local, false, gfx.IRect { l: 0, t: 0, r: box.width() * 4, b: box.height() }, 0.0)
         let o = box.outset(1, 0)
         let table = g.strikes[n].table
         filter_wide(a, table, mut g.strikes[n].px)
         return Mark { box: o, from: none.from }
     }
-    let a = path_mask(mut s, mut u, st, g.path, false, box)
+    let a = path_mask(mut s, mut u, mut ink, st, g.path, false, box, 0.0)
     for v in a.px { g.strikes[n].px.push(g.strikes[n].table[v.to_u64()]) }
     Mark { box, from: none.from }
 }
@@ -556,7 +562,7 @@ priv fn draw_run(mut c: Canvas, ids: [u16], at: [gfx.Point], x: f32, y: f32, f: 
     if !c.apple && !(r.pictures is .Strikes) { r.pictures = .Outlines }
     if !(finite(f.size) && finite(f.scale_x) && finite(f.skew_x) && f.size > 0.0) { return }
     if !p.filter.is_none() {
-        let (k, how) = under_filter(mut c, run_box(r, at, x, y, f), p, st)
+        let (k, how) = under_filter(mut c, run_box(mut c, ids, r, at, x, y, f, p, st), p, st)
         if how > 0 { draw_run(mut c, ids, at, x, y, f, k, st) }
         if how > 1 { c.restore(st) }
         return
@@ -586,7 +592,7 @@ priv fn draw_run(mut c: Canvas, ids: [u16], at: [gfx.Point], x: f32, y: f32, f: 
         let id = ids[i].to_u32() << 4
         if sub_x { id |= ((a.x - gx + 1.0) * 4.0).to_u32() & 3 }
         if sub_y { id |= (((a.y - gy + 1.0) * 4.0).to_u32() & 3) << 2 }
-        let j = mark_of(mut c.glyphs, k, mut c.scan, mut c.blurs, mut c.pen, mut c.dashed, st, r, p, id)
+        let j = mark_of(mut c.glyphs, k, mut c.scan, mut c.blurs, mut c.blit, mut c.pen, mut c.dashed, st, r, p, id)
         let mark = c.glyphs.strikes[k].marks[j]
         if mark.box.is_empty() { continue }
         let box = mark.box.offset(gx.to_i32(), gy.to_i32())
@@ -608,6 +614,11 @@ priv fn draw_deep_pictures(mut c: Canvas, ids: [u16], at: [gfx.Point], x: f32, y
     let k: u64 = 0
     let drawn: Vec<u16> = []
     let where_to: Vec<gfx.Point> = []
+    let m = c.m.pre_translate(x, y)
+    // Which quarter of a pixel each lands on is part of its name here too
+    let sub_x = f.subpixel != 0
+    let sub_y = sub_x && f.baseline_snap == 0
+    let near = m.post_translate(if sub_x { 0.125 } else { 0.5 }, if sub_y { 0.125 } else { 0.5 })
     for turn in 0..2u32 {
         if turn == 1 {
             if drawn.len() > 0 { draw_large(mut c, drawn, where_to, x, y, f, p, st) }
@@ -619,7 +630,14 @@ priv fn draw_deep_pictures(mut c: Canvas, ids: [u16], at: [gfx.Point], x: f32, y
         k = find_strike(mut c.glyphs, key, r, p.has_dash())
         for i in 0..ids.len() {
             if !finite(at[i].x) || !finite(at[i].y) { continue }
-            let j = mark_of(mut c.glyphs, k, mut c.scan, mut c.blurs, mut c.pen, mut c.dashed, st, r, p, ids[i].to_u32() << 4)
+            let id = ids[i].to_u32() << 4
+            if turn == 1 {
+                let a = near.map(at[i])
+                if !finite(a.x) || !finite(a.y) { continue }
+                if sub_x { id |= ((a.x - std.f32.floor(a.x) + 1.0) * 4.0).to_u32() & 3 }
+                if sub_y { id |= (((a.y - std.f32.floor(a.y) + 1.0) * 4.0).to_u32() & 3) << 2 }
+            }
+            let j = mark_of(mut c.glyphs, k, mut c.scan, mut c.blurs, mut c.blit, mut c.pen, mut c.dashed, st, r, p, id)
             let mark = c.glyphs.strikes[k].marks[j]
             if mark.box.is_empty() { continue }
             let b = mark.box.to_rect()
@@ -633,7 +651,7 @@ priv fn draw_deep_pictures(mut c: Canvas, ids: [u16], at: [gfx.Point], x: f32, y
             if turn == 0 {
                 // Skia forgets to move it to where the glyph is, and so does this
                 let q = gfx.quad_of(b)
-                c.m.map_all(mut q)
+                m.map_all(mut q)
                 for e in 0..4u64 { most = fmax(most, plen(psub(q[(e + 1) & 3], q[e])) / (if e & 1 == 0 { b.width() } else { b.height() })) }
                 continue
             }
@@ -663,7 +681,21 @@ priv fn draw_picture(mut c: Canvas, k: u64, i: gfx.Image, box: gfx.IRect, paint:
     std.mem.swap(mut st, mut c.glyphs.strikes[k].pictures)
 }
 /// The font's box around each glyph: glyphrun_source_bounds.
-priv fn run_box(r: FaceRec, at: [gfx.Point], x: f32, y: f32, f: gfx.Font) -> Option<gfx.Rect> {
+priv fn run_box(mut c: Canvas, ids: [u16], r: FaceRec, at: [gfx.Point], x: f32, y: f32, f: gfx.Font, p: gfx.Paint, st: Store) -> Option<gfx.Rect> {
+    if !r.exact || (c.apple && !(r.pictures is .Outlines)) {
+        let key = strike_key(mut c.blit, f, p, gfx.IDENTITY, c.contrast, c.gamma, c.apple)
+        let k = find_strike(mut c.glyphs, key, r, p.has_dash())
+        let o = gfx.NO_RECT
+        for i in 0..std.num.min(ids.len(), at.len()) {
+            if !finite(at[i].x) || !finite(at[i].y) { continue }
+            let j = mark_of(mut c.glyphs, k, mut c.scan, mut c.blurs, mut c.blit, mut c.pen, mut c.dashed, st, r, p, ids[i].to_u32() << 4)
+            let b = c.glyphs.strikes[k].marks[j].box
+            if b.is_empty() { continue }
+            let q = b.to_rect().offset(at[i].x + x, at[i].y + y)
+            o = if o.is_empty() { q } else { o.join(q) }
+        }
+        return .Some(o)
+    }
     let .Some(b) = gfx.bounds_of(at) else { return .None }
     let k = text_matrix(f, f.size).map_rect(r.box)
     .Some(gfx.Rect { l: b.l + k.l + x, t: b.t + k.t + y, r: b.r + k.r + x, b: b.b + k.b + y })

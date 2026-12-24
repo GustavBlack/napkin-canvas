@@ -15,8 +15,8 @@ Written in Blood, in `pkg/`: the HTML parser, CSS, text layout, page layout, SVG
 
 Two things are used through a thin C interface:
 
-- **Skia** (`pkg/sk`): rasterizing on the CPU and on Metal, drawing glyphs, finding where lines and words break (ICU), encoding JPEG and WebP. The wrapper is one C++ file, `pkg/sk/native/nk_skia.cpp`, over prebuilt static libraries that `pkg/sk/native/build.sh` downloads and checks.
-- **AppKit and Metal** (`pkg/mac`): the window, input events, input methods, menus, dialogs, the clipboard, and Metal in small calls. All of it is Blood that sends messages through the Objective-C runtime.
+- **The system** (`pkg/sk`): threads, files and the fonts of macOS, in a few lines of C and calls of CoreFoundation and CoreText.
+- **AppKit and Metal** (`pkg/mac`): the window, input events, input methods, menus, dialogs and the clipboard, in Blood through the Objective-C runtime.
 
 HTTPS requests that the program itself makes (Google Fonts, a remote server) go through the system's `curl`.
 
@@ -34,14 +34,15 @@ From the bottom up. A package may use only those above it in this table.
 | `txt` | Font matching and fallback, shaping, bidirectional text, line breaking, inline boxes and decorations |
 | `layout` | Boxes: block, float, inline, flex, grid, table, positioned, and scroll areas |
 | `vg` | SVG: shapes, paths, gradients, patterns, masks, clips, filters, text, `<use>`, images |
-| `paint` | Draws a layout on a Skia canvas: stacking order, backgrounds, borders, shadows, filters, blending, transforms |
+| `paint` | Draws a layout on a `gfx` canvas: stacking order, backgrounds, borders, shadows, filters, blending, transforms |
 | `doc` | One loaded artboard: files and `data:` URLs (never the network), fonts, the engine run, inspect, hit testing, and the overflow report |
 | `gfx` | What drawings are made of, as plain values: shapes, paths, colours, paints, shaders, filters, and recordings of whole drawings (`Canvas`, `Picture`). No foreign code |
 | `ot` | Font files: faces, metrics, outlines, variable fonts, shaping. No foreign code |
-| `ras` | Turns `gfx` drawings into pixels, on the way to replacing Skia. Not used by the program yet, except for blurs in PDFs |
-| `gpu` | Plays `gfx` drawings on the graphics card with Metal, for the window: shapes with exact edges, letters from textures, paths from masks. What it has no way to draw, the CPU draws once. `NAPKIN_GPU=skia` has Skia draw the window instead |
+| `ras` | Turns `gfx` drawings into pixels on the CPU: screenshots, previews, PDFs' pictures, and what `gpu` cannot draw |
+| `gpu` | Plays `gfx` drawings on the graphics card with Metal, for the window: shapes with exact edges, letters from textures, paths from masks. What it has no way to draw, the CPU draws once. |
+| `shot` | Pictures as pixels: which photos, fonts and glyphs `ras` needs for one, and what it keeps for the next |
 | `pdfw` | Writes PDF: pages, paths, gradients, masks, images and font subsets, straight from memory to the file. Uses `gfx`, `ot` and `ras`, no foreign code |
-| `pdf` | Makes a PDF smaller (`lossless`, `share`). It also repairs the ones Skia writes, which only `NAPKIN_PDF=skia` asks for |
+| `pdf` | Makes a PDF smaller (`lossless`, `share`). |
 | `render` | The picture and texture caches, PNG and PDF export, and all of the interface: the board, tool bars, panels and the home screen |
 | `watcher` | Finds artboards in a folder and reports changes, and tells the program's own writes from outside ones |
 | `web` | HTTP and SSE: connections, limits, streams |
@@ -53,7 +54,7 @@ From the bottom up. A package may use only those above it in this table.
 
 ## How a page is drawn
 
-`dom.parse` makes a tree. `css` computes styles for it, `layout` makes boxes and asks `txt` for the lines of text inside them, and `paint` (with `vg` for SVG) draws the result on a Skia canvas. `doc.ArtboardDoc` holds all of this for one file. `doc.Engine` holds what outlives a file: fonts, images and shaped words. JPEGs and large PNGs stay the files they are; Skia unpacks them when they are drawn and keeps a bounded amount of the pixels. There is one engine per thread, and nothing in it is shared.
+`dom.parse` makes a tree. `css` computes styles for it, `layout` makes boxes and asks `txt` for the lines of text inside them, and `paint` (with `vg` for SVG) draws the result on a `gfx` canvas. `doc.ArtboardDoc` holds all of this for one file. `doc.Engine` holds what outlives a file: fonts, images and shaped words. JPEGs and large PNGs stay the files they are; `shot` unpacks them when they are drawn and keeps a bounded amount of the pixels. There is one engine per thread, and nothing in it is shared.
 
 The specifications are the design, and Chrome is the judge where they leave room. Glyphs are drawn with Chrome's own settings for macOS.
 
@@ -61,7 +62,7 @@ The specifications are the design, and Chrome is the judge where they leave room
 
 ## Memory
 
-Blood frees its own values. Pictures, images, surfaces and fonts belong to Skia, so whoever owns one calls `free` on it, and the documentation comment of a function that returns one says who that is. `sk.live_pool()` counts what is alive; the tests use it to check that a frame leaves nothing behind.
+Blood frees its own values. Images are shared between threads and counted, so whoever owns one calls `free` on it, and the documentation comment of a function that returns one says who that is. `sk.live_pool()` counts what is alive; the tests use it to check that a frame leaves nothing behind.
 
 ## The server
 

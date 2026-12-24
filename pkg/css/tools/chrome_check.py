@@ -9,7 +9,9 @@ get ours, asks headless Chrome for `getComputedStyle` of every element (remember
 writes the `.expected` files from ours: look at the differences first."""
 import collections, difflib, html, json, math, os, pathlib, re, shutil, subprocess, sys, tempfile
 
-CHROME = os.environ.get("CHROME", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3] / "tools"))
+import chrome_guard  # noqa: E402
+
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 SCRATCH = ROOT / ".scratch"
@@ -44,10 +46,9 @@ def chrome(page, src):
         at = m.end() if m else 0
         (tmp / "p.html").write_text(src[:at] + head + src[at:] + JS % (json.dumps(PROPS), live(src)))
         for _ in range(4):
-          r = subprocess.run([CHROME, "--headless=new", "--use-mock-keychain", "--disable-gpu", "--no-first-run", "--hide-scrollbars", "--allow-file-access-from-files",
-                            "--force-device-scale-factor=1", f"--user-data-dir={tmp}/profile", "--window-size=1280,800", "--virtual-time-budget=3000",
-                            f"--blink-settings=preferredColorScheme={0 if '<!-- dark -->' in src else 1}", "--dump-dom", (tmp / "p.html").as_uri()],
-                           capture_output=True, text=True, timeout=90)
+          r = chrome_guard.run("css", ["--headless=new", "--use-mock-keychain", "--disable-gpu", "--no-first-run", "--hide-scrollbars", "--allow-file-access-from-files",
+                            "--force-device-scale-factor=1", "--window-size=1280,800", "--virtual-time-budget=3000",
+                            f"--blink-settings=preferredColorScheme={0 if '<!-- dark -->' in src else 1}", "--dump-dom", (tmp / "p.html").as_uri()])
           if '__out">' in r.stdout:
               break
         return json.loads(re.search(r'<script type="application/json" id="__out">(.*?)</script>', r.stdout, re.S)[1])

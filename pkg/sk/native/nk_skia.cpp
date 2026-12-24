@@ -837,6 +837,10 @@ NK void nk_path_rrect(Path* p, const float* r, size_t, int32_t ccw) {
     p->b.addRRect(rr(r), ccw ? SkPathDirection::kCCW : SkPathDirection::kCW);
 }
 NK void nk_path_oval(Path* p, float x, float y, float w, float h) { p->b.addOval(SkRect::MakeXYWH(x, y, w, h)); }
+NK void nk_path_bounds(Path* p, float* o, size_t) {
+    SkRect r = p->b.snapshot().computeTightBounds();
+    o[0] = r.x(); o[1] = r.y(); o[2] = r.width(); o[3] = r.height();
+}
 // op: 0 difference, 1 intersect, 2 union, 3 xor, 4 reverse difference
 NK Path* nk_path_op(Path* a, Path* b, int32_t op) {
     std::optional<SkPath> r = Op(a->b.snapshot(), b->b.snapshot(), static_cast<SkPathOp>(op));

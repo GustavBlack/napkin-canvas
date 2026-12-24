@@ -1,5 +1,5 @@
-/// PDFs without Skia's writer: recorded pages become `gfx.Picture`s, which `pdfw` plays. Skia still
-/// makes the pixels of what no page description has words for.
+/// PDFs without Skia's writer: `pdfw` plays the recorded pages. A page with something no page
+/// description has words for goes through Skia first, which makes pixels of it.
 namespace render
 
 /// Gives the file to `take` in parts, as they are done. `quality` is for opaque images as JPEGs, above
@@ -8,21 +8,63 @@ priv fn write_pdf_own(pages: [PdfPage], title: str, quality: i32, wanted: () -> 
     let c = pdfw.Canvas.new(title, PDF_CREATOR, PDF_RASTER_DPI)
     // By what tells font files apart.
     let files: Map<u64, pdfw.FontFile> = Map.new()
-    let how = sk.Pixels { scale: PDF_RASTER_DPI / 72.0 * PDF_POINTS_PER_CSS_PX, contrast: text_contrast(), gamma: text_gamma() }
     for p in pages {
         if !wanted() { return false }
         let (width, height) = (p.viewport[0].to_f32(), p.viewport[1].to_f32())
         c.page(width * PDF_POINTS_PER_CSS_PX, height * PDF_POINTS_PER_CSS_PX)
         c.scale(PDF_POINTS_PER_CSS_PX, PDF_POINTS_PER_CSS_PX)
-        let r = p.picture.record(width, height, how)
-        supply(mut c, mut files, r.picture, r.handles, quality)
-        c.play(r.picture)
+        put_recorded(mut c, mut files, p.picture, width, height, quality)
         c.end_page()
-        r.free()
         if !take(c.drain()) { return false }
     }
     if !wanted() { return false }
     take(c.finish())
+}
+
+priv fn put_recorded(mut c: pdfw.Canvas, mut files: Map<u64, pdfw.FontFile>, r: sk.Recorded, width: f32, height: f32, quality: i32) needs { sk.Lib } {
+    r.with({ p, handles => put_page(mut c, mut files, p, handles, width, height, quality) })
+}
+priv fn put_page(mut c: pdfw.Canvas, mut files: Map<u64, pdfw.FontFile>, p: gfx.Picture, h: sk.Handles, width: f32, height: f32, quality: i32) needs { sk.Lib } {
+    if !needs_pixels(p, h) {
+        supply(mut c, mut files, p, h, quality)
+        c.play(p)
+        return
+    }
+    let whole = sk.Picture.of(p, sk.Rect { x: 0.0, y: 0.0, w: width, h: height }, h)
+    let r = whole.record(width, height, sk.Pixels { scale: PDF_RASTER_DPI / 72.0 * PDF_POINTS_PER_CSS_PX, contrast: text_contrast(), gamma: text_gamma() })
+    supply(mut c, mut files, r.picture, r.handles, quality)
+    c.play(r.picture)
+    r.free()
+    whole.free()
+}
+
+/// Whether there is something in it that `pdfw` leaves out: filters, backdrops, noise, perspective, and
+/// colour filters other than the one for luminance masks.
+priv fn needs_pixels(p: gfx.Picture, h: sk.Handles) -> bool needs { sk.Lib } {
+    if p.matrices.len() > 0 { return true }
+    for l in p.layers { if !l.backdrop.is_none() { return true } }
+    for i in 0..p.paints.len() {
+        let q = p.paints[i]
+        if !q.filter.is_none() || (q.blur > 0.0 && !q.shader.is_none()) { return true }
+        if !q.color_filter.is_none() {
+            // Luminance is for what a layer holds.
+            let of_layer = false
+            for l in p.layers { of_layer = of_layer || l.paint.to_u64() == i }
+            if !of_layer { return true }
+            for s in q.color_filter.steps { if !(s is .Luma) { return true } }
+        }
+        match q.shader {
+            .Noise { .. } => { return true }
+            .Picture { picture, .. } => { if needs_pixels(picture.view(), h) { return true } }
+            _ => {}
+        }
+    }
+    // Blurred emoji.
+    for o in p.ops {
+        if o is .Glyphs { run, paint } { if p.paints[paint.to_u64()].blur > 0.0 && has_colors(h.face_of(p.runs[run.to_u64()].font.face)) { return true } }
+    }
+    for k in p.pictures { if needs_pixels(k, h) { return true } }
+    false
 }
 
 /// Hands over the images, faces and glyphs a picture needs.
@@ -36,7 +78,7 @@ priv fn supply(mut c: pdfw.Canvas, mut files: Map<u64, pdfw.FontFile>, p: gfx.Pi
                 .Face(face) => {
                     let f = h.face_of(face)
                     let file = take_file(mut c, mut files, f)
-                    let colour = f.has_table("sbix") || f.has_table("CBDT") || f.has_table("COLR") || f.has_table("SVG ")
+                    let colour = has_colors(f)
                     let at = f.position()
                     if colour { at.clear() }
                     c.give_face(face, f.postscript_name(), file, at, colour)
@@ -70,30 +112,38 @@ priv fn take_file(mut c: pdfw.Canvas, mut files: Map<u64, pdfw.FontFile>, f: sk.
     for t in FONT_TABLES { mark.push_u64(f.table_size(t)); mark.push(' ') }
     let key = std.hash.xxh64(mark, 0)
     if files.lookup(key) is .Some(have) { return have }
-    let tables: Vec<(u32, Vec<u8>)> = []
-    for t in FONT_TABLES { if f.has_table(t) { tables.push((sk.tag(t), f.table(sk.tag(t)))) } }
-    let .Some(font) = ot.Face.from_bytes(sfnt_of(tables), 0) else { return pdfw.NO_FONT_FILE }
+    let .Some(font) = ot.Face.from_bytes(sfnt_of(f), 0) else { return pdfw.NO_FONT_FILE }
     let made = c.add_font(move font)
     files.insert(key, made)
     made
 }
 /// What writing a font takes. Pictures of glyphs, which can be a hundred megabytes, stay out.
 priv const FONT_TABLES: [str; 15] = ["head", "hhea", "maxp", "OS/2", "post", "cmap", "hmtx", "loca", "glyf", "CFF ", "CFF2", "fvar", "avar", "gvar", "HVAR"]
+/// A font file with those tables. They come one at a time: together they can be many megabytes.
 @overflow(wrap)
-priv fn sfnt_of(tables: [(u32, Vec<u8>)]) -> Vec<u8> {
-    let o: Vec<u8> = []
+priv fn sfnt_of(f: sk.Face) -> Vec<u8> needs { sk.Lib } {
+    let tables: Vec<str> = []
+    let all: u64 = 0
+    for t in FONT_TABLES {
+        if !f.has_table(t) { continue }
+        tables.push(t.clone())
+        all += f.table_size(t) + 3
+    }
+    let at = 12 + tables.len() * 16
+    let o: Vec<u8> = Vec.with_capacity(at + all)
     word(mut o, 0x00010000)
     word(mut o, tables.len().to_u32() << 16)
     word(mut o, 0)
-    let at = 12 + tables.len() * 16
-    for (tag, body) in tables {
-        word(mut o, tag)
-        word(mut o, 0)
-        word(mut o, at.to_u32())
-        word(mut o, body.len().to_u32())
-        at += (body.len() + 3) / 4 * 4
-    }
-    for (_, body) in tables {
+    let entries = o.len()
+    for _ in 0..tables.len() * 4 { word(mut o, 0) }
+    for i in 0..tables.len() {
+        let body = f.table(sk.tag(tables[i]))
+        let entry: Vec<u8> = []
+        word(mut entry, sk.tag(tables[i]))
+        word(mut entry, 0)
+        word(mut entry, o.len().to_u32())
+        word(mut entry, body.len().to_u32())
+        for k in 0..16u64 { o[entries + i * 16 + k] = entry[k] }
         o.append_copy(body)
         while o.len() % 4 != 0 { o.push(0) }
     }

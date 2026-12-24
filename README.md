@@ -116,7 +116,7 @@ Requirements: macOS on Apple Silicon (the window uses Metal), the Xcode command 
 curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
 sh install.sh --version 0.0.19
 
-# Build (about a minute; the first build also downloads Skia, 20 MB).
+# Build (about a minute).
 scripts/build.sh
 export PATH="$PWD/target/release:$PATH"
 
@@ -552,13 +552,13 @@ docker compose up -d --build
 
 ## Architecture
 
-Everything is written in Blood, in `pkg/`, except two thin wrappers: `sk` over Skia, which holds images and on macOS still draws screenshots and previews, and `mac` over AppKit and Metal.
+Everything is written in Blood, in `pkg/`. Two packages ask the system for what it has: `mac` for the window, its events and Metal, and `sk` for memory and hyphens, with a few lines of C.
 
 | Packages | Responsibility |
 |---|---|
 | [`model`](pkg/model), [`src`](pkg/src) | The board as data (cards, edges, areas, claims, mentions, card codes, wires, undo, the atomic `board.json`), and one HTML file as bytes (every element and text run mapped to its exact span, the surgical patches, the inline text editor). |
 | [`dom`](pkg/dom), [`css`](pkg/css), [`txt`](pkg/txt), [`layout`](pkg/layout), [`vg`](pkg/vg), [`paint`](pkg/paint), [`doc`](pkg/doc) | The engine: HTML5 parser, cascade, text shaping and line breaking, boxes, SVG, drawing. `doc` puts them together for one artboard and answers inspect and hit tests. |
-| [`gfx`](pkg/gfx), [`gpu`](pkg/gpu), [`ras`](pkg/ras), [`ot`](pkg/ot), [`pix`](pkg/pix) | Drawings as plain values, what plays them on the graphics card (the window) and on the CPU (everything on Linux), font files (outlines, metrics, shaping) and picture files. |
+| [`gfx`](pkg/gfx), [`gpu`](pkg/gpu), [`ras`](pkg/ras), [`ot`](pkg/ot), [`pix`](pkg/pix) | Drawings as plain values, what plays them on the graphics card (the window) and on the CPU (screenshots, previews and the pictures in PDFs), font files (outlines, metrics, shaping) and picture files. |
 | [`render`](pkg/render), [`pdfw`](pkg/pdfw), [`pdf`](pkg/pdf) | The picture and texture caches, PNG and PDF export, and the interface: board, tool bars, panels, home screen. |
 | [`watcher`](pkg/watcher), [`web`](pkg/web), [`server`](pkg/server), [`mcp`](pkg/mcp) | The file watcher, HTTP and SSE, every operation agents call, and the stdio MCP bridge. |
 | [`app`](pkg/app), [`napkin`](pkg/napkin) | The native macOS app, and the `napkin` binary with its commands. |

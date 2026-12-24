@@ -80,15 +80,13 @@ Automatic Let's Encrypt TLS on a public domain with SSE streaming (`flush_interv
 
 ### Option C: Bare-metal Ubuntu 24.04 or Debian 13 (or newer) + systemd
 
-1. **Install build dependencies (clang 16 or newer), runtime font libraries, and fonts:**
+1. **Install build dependencies (clang 16 or newer) and fonts:**
    ```bash
    sudo apt-get update
    sudo apt-get install -y --no-install-recommends \
      build-essential ca-certificates clang curl git \
-     libfontconfig1 libfontconfig1-dev libfreetype6 libfreetype6-dev \
      xz-utils \
-     fontconfig fonts-dejavu-core fonts-liberation fonts-noto-core
-   sudo fc-cache -f
+     fontconfig-config fonts-dejavu-core fonts-liberation fonts-noto-core
    ```
 
 2. **Install Blood** (the version named in `workspace.blood`):

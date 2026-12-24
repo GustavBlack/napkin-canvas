@@ -4,8 +4,8 @@ Thanks for looking. Bug reports, rendering mismatches and pull requests are all 
 
 ## Build and test
 
-You need [Blood](https://blood-lang.org), in the version `workspace.blood` names, and a C++ compiler
-(the Xcode command line tools, or `clang` with the fontconfig and freetype headers on Linux). The
+You need [Blood](https://blood-lang.org), in the version `workspace.blood` names, and a C compiler
+(the Xcode command line tools, or `clang` on Linux). The
 native app builds on macOS (Apple Silicon); every headless command also builds on Linux.
 
 ```bash
@@ -14,7 +14,6 @@ sh install.sh --version 0.0.19
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood pkg fetch                 # the packages of the standard distribution
-pkg/sk/native/build.sh          # downloads Skia and compiles the wrapper
 blood check && scripts/test.sh
 scripts/build.sh                # target/release/napkin
 ```

@@ -3,7 +3,7 @@
 
 Compares, on the *same generated HTML slide files*:
 
-  1. napkin-canvas  -- `target/release/napkin` (its own engine + Skia, no browser)
+  1. napkin-canvas  -- `target/release/napkin` (its own engine, no browser)
   2. Chromium DOM -- live HTML/CSS documents in Chromium (the engine Paper's
      Electron shell embeds), driven by Playwright through a throwaway Bun/Node
      script. Playwright is borrowed read-only from an existing node_modules
@@ -1245,7 +1245,7 @@ CAVEATS = [
     "breakdown is reported separately so those costs can be discounted.",
     "Chromium gets its best case by default: --disable-frame-rate-limit and --disable-gpu-vsync, so rAF "
     "cadence measures throughput rather than display refresh. Pass --chromium-vsync for real-world pacing.",
-    "Pan/zoom: napkin-canvas numbers come from `napkin bench` (its own camera path, Skia raster surface). The "
+    "Pan/zoom: napkin-canvas numbers come from `napkin bench` (its own camera path; `panZoom.backend` names what drew it). The "
     "Chromium page sweeps a comparable zoom-fit <-> 0.5x Lissajous path over N live iframes. rAF deltas "
     "reflect main-thread + commit/raster throughput; Chromium may still present low-res or checkerboarded "
     "tiles during motion, which rAF timing cannot see.",

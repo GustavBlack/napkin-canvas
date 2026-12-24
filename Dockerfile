@@ -7,8 +7,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     clang \
     curl \
     git \
-    libfontconfig1-dev \
-    libfreetype6-dev \
     xz-utils \
     && rm -rf /var/lib/apt/lists/*
 
@@ -27,14 +25,10 @@ FROM debian:trixie-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
-    fontconfig \
+    fontconfig-config \
     fonts-dejavu-core \
     fonts-liberation \
     fonts-noto-core \
-    libfontconfig1 \
-    libfreetype6 \
-    libstdc++6 \
-    && fc-cache -f \
     && rm -rf /var/lib/apt/lists/*
 
 RUN groupadd --gid 1000 canvas \

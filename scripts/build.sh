@@ -1,7 +1,5 @@
 #!/bin/sh
-# Builds target/release/napkin. Needs Blood (blood-lang.org) and a C++ compiler.
-#
-# The first run downloads the prebuilt Skia libraries (about 20 MB) to ~/.cache/napkin-build.
+# Builds target/release/napkin. Needs Blood (blood-lang.org) and a C compiler.
 set -eu
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"

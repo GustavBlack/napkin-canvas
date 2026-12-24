@@ -54,6 +54,8 @@ async def ask_chrome(pages, out):
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="chrome-pages-"))
     chrome = subprocess.Popen(
         [CHROME, "--headless=new", "--use-mock-keychain", "--disable-gpu", "--no-first-run", "--hide-scrollbars", "--host-resolver-rules=MAP * ~NOTFOUND", "--font-render-hinting=none", "--disable-lcd-text", "--allow-file-access-from-files",
+         # In one piece: Chrome cuts curves where its tiles of 256 px meet, which moves their edges a little.
+         *(f"--{a}-{b}=8192" for a in ("default-tile", "max-untiled-layer") for b in ("width", "height")),
          "--force-color-profile=srgb", "--remote-debugging-port=0", f"--user-data-dir={tmp}/profile", "about:blank"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:

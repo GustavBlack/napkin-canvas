@@ -22,7 +22,7 @@ if not os.environ.get('END_MAC'):  # The watcher: all of it is one process group
     while p.poll() is None and not why:
         o = [l.split(None, 2) for l in subprocess.run(['ps', '-axo', 'pgid=,rss=,command='], capture_output=True, text=True, errors='replace').stdout.splitlines()]
         mine = sorted(((int(l[1]) // 1024, l[2][:90]) for l in o if len(l) == 3 and l[0] == str(p.pid)), reverse=True); used = sum(x[0] for x in mine); high = max(high, used)
-        if used > 3072: why = 'over 3 GB, most of it %s' % mine[:4]
+        if used > 9216: why = 'over 9 GB, most of it %s' % mine[:4]
         if time.time() > END + 20: why = 'over its time'
         time.sleep(.3)
     end(); p.wait(); clean(); print('at most %d MB in use at once, %.0f s' % (high, time.time() - T0))

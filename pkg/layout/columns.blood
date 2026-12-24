@@ -26,6 +26,9 @@ priv struct Cell {
     lead: f32 = 0.0
     /// The margin above the forced break it ends with.
     tail: f32 = 0.0
+    /// How much higher it is than its row, and the box that is for.
+    more: f32 = 0.0
+    by: u32 = NONE
 }
 
 /// Cells side by side: columns between spanners, or in one column of an outer strip.
@@ -128,6 +131,9 @@ priv struct Strip {
     /// First and last baseline in spanners.
     first: f32 = std.f32.NAN
     last: f32 = std.f32.NAN
+    /// Highest and lowest baseline of a line in any column.
+    base_up: f32 = std.f32.INFINITY
+    base_down: f32 = std.f32.NEG_INFINITY
     /// Margins of the spanner that came last.
     strut: Strut = Strut {}
     strut_in: u32 = NONE
@@ -138,7 +144,11 @@ priv struct Strip {
     /// Breaks taken early so that a later one need not be in a bad place.
     cuts: Vec<Cut> = []
     /// Cells that are higher than their row, for something in them that cannot be broken.
-    tall_cells: Vec<(u32, f32)> = []
+    tall_cells: Vec<(u32, f32, u32)> = []
+    /// There are such cells. What boxes have of them, and of the box being laid out.
+    grown: bool = false
+    holes: Vec<Hole> = []
+    open: Vec<Narrowed> = []
     /// The best place for a break in the cell `best_cell` so far.
     best: Cut = Cut {}
     best_cell: u32 = NONE
@@ -207,7 +217,7 @@ priv fn column_x(e: Eng, k: u64, i: u32) -> f32 {
 priv fn next_cell(mut e: Eng, k_: u32, c: u32) -> u32 {
     let k = k_.to_u64()
     if c.to_u64() + 1 < e.strips[k].cells.len() {
-        return c + 1
+        return if is_filled(e, k, c.to_u64() + 1) { next_cell(mut e, k_, c + 1) } else { c + 1 }
     }
     let at = c.to_u64()
     if e.strips[k].cells.len() >= MOST_CELLS {
@@ -293,7 +303,13 @@ priv fn add_cell(mut e: Eng, k: u64, q_: Cell) {
             }
         }
     }
-    q.h = stretched(e, k, c, q.h)
+    for t in e.strips[k].tall_cells {
+        if t.0 != c || t.1 <= q.h { continue }
+        q.more += t.1 - q.h
+        q.h = t.1
+        q.by = t.2
+        e.strips[k].grown = true
+    }
     e.strips[k].cells.push(q)
     less_heard(mut e, k, c, gone.0 + gone.1 > 0.0, gone.0, gone.1)
 }
@@ -416,15 +432,9 @@ priv fn insets_out(e: Eng, k: u32, c: u32, id: u64) -> (f32, f32) {
     out
 }
 
-priv fn stretched(e: Eng, k: u64, c: u32, h: f32) -> f32 {
-    let out = h
-    for q in e.strips[k].tall_cells { if q.0 == c { out = max(out, q.1) } }
-    out
-}
-
 /// Something that cannot be broken goes down to `bottom` in cell `c`, where it stays. The cell gets as
 /// high as that takes, for what it is in, and what comes after goes on in the next one.
-priv fn make_room(mut e: Eng, k: u32, c: u32, bottom: f32) {
+priv fn make_room(mut e: Eng, k: u32, c: u32, bottom: f32, by: u32) {
     let i = k.to_u64()
     let q = e.strips[i].cells[c.to_u64()]
     if q.h == std.f32.INFINITY || bottom <= q.start + q.h + HAIR || bottom > e.strips[i].deaf { return }
@@ -432,10 +442,20 @@ priv fn make_room(mut e: Eng, k: u32, c: u32, bottom: f32) {
     if r + 1 == e.strips[i].plan.len() && e.strips[i].rows[r].first == c { e.strips[i].tight = true }
     if c.to_u64() + 1 == e.strips[i].cells.len() {
         e.strips[i].cells[c.to_u64()].h = bottom - q.start
+        e.strips[i].cells[c.to_u64()].more += bottom - q.start - q.h
+        e.strips[i].cells[c.to_u64()].by = by
+        e.strips[i].grown = true
         return
     }
+    for p in e.strips[i].open {
+        // Something beside it made it high enough already.
+        if p.hole.cell == c && p.hole.from > p.start + HAIR && bottom <= p.hole.to + HAIR {
+            e.strips[i].cells[c.to_u64()].h = bottom - q.start
+            return
+        }
+    }
     // Others are in the next cell already: again, with this one as high from the start.
-    e.strips[i].tall_cells.push((c, bottom - q.start))
+    e.strips[i].tall_cells.push((c, bottom - q.start, by))
     e.strips[i].halt = true
 }
 
@@ -508,6 +528,9 @@ priv fn is_solid(mut e: Eng, k: u32, c: u32, h: f32) {
     }
 }
 
+/// Whether there is no good place for a break in the cell so far.
+priv fn no_better(e: Eng, k: u32, c: u32) -> bool { e.strips[k.to_u64()].best_cell != c || e.strips[k.to_u64()].best_grade < GRADE_FINE }
+
 /// Remembers a place where the cell could be broken.
 priv fn could_cut(mut e: Eng, k: u32, c: u32, id: u32, line: u32, grade: u8) {
     let i = k.to_u64()
@@ -574,7 +597,7 @@ priv fn start_edge(mut e: Eng, sp: Space, edge: f32, movable: bool, all: bool) -
     }
     if there {
         if all { lacks(mut e, sp.ctx, sp.cell, to - row_end(e, sp.ctx, sp.cell)) }
-        make_room(mut e, sp.ctx, sp.cell, to)
+        make_room(mut e, sp.ctx, sp.cell, to, NONE)
         bad_cut(mut e, sp.ctx, sp.cell)
     }
     true
@@ -598,7 +621,7 @@ priv fn move_edge(mut e: Eng, k: u32, c: u32, y: f32, edge: f32) -> (u32, f32) {
         v = cell_start(e, k, at)
     }
     if v + edge > cell_end(e, k, at) + HAIR {
-        make_room(mut e, k, at, v + edge)
+        make_room(mut e, k, at, v + edge, NONE)
         bad_cut(mut e, k, at)
     }
     (at, v)
@@ -610,10 +633,16 @@ priv fn whole_edge(mut e: Eng, sp: Space, id: u64, o: Out) -> Out {
     let y = sp.cy + o.h - edge
     let c = sp.cell
     while y > cell_end(e, sp.ctx, c) + HAIR && c.to_u64() + 1 < e.strips[sp.ctx.to_u64()].cells.len() { c += 1 }
+    // In a column of flex items it has another one go with it, if there is one.
+    if e.nd[id].disp == .Flex && !is_row(e.st[id].dir) {
+        let best = e.strips[sp.ctx.to_u64()].best.id
+        if e.strips[sp.ctx.to_u64()].best_cell != c || best == NONE || best == id.to_u32() || !inside_of(e, best.to_u64(), id.to_u32()) { return o }
+    }
     // What ends higher up does not mind.
     if o.raw >= o.h - HAIR { keep_edge(mut e, sp.ctx, c, y, edge) }
     let (cell, down) = move_edge(mut e, sp.ctx, c, y, edge)
     if cell == c { return o }
+    e.nd[id].edge_at = max(o.h, o.raw) - edge
     let out = o
     out.h += down - y
     out.raw += down - y
@@ -813,12 +842,17 @@ priv fn layout_columns(mut e: Eng, s: css.Styles, id: u64, sp: Space) -> Out {
         e.strips[k].cells.clear()
         e.strips[k].clones.clear()
         e.strips[k].insets.clear()
+        e.strips[k].holes.clear()
+        e.strips[k].open.clear()
+        e.strips[k].grown = false
         e.strips[k].after_span = 0
         e.strips[k].rows.clear()
         e.strips[k].low = 0.0
         e.strips[k].strut = Strut {}
         e.strips[k].first = std.f32.NAN
         e.strips[k].last = std.f32.NAN
+        e.strips[k].base_up = std.f32.INFINITY
+        e.strips[k].base_down = std.f32.NEG_INFINITY
         // A pass that was cut off may have found the least that was lacking.
         if !e.strips[k].halt { e.strips[k].short = std.f32.INFINITY }
         e.strips[k].tall = 0.0
@@ -832,6 +866,7 @@ priv fn layout_columns(mut e: Eng, s: css.Styles, id: u64, sp: Space) -> Out {
         let apart = e.apart
         if !fills || high == std.f32.INFINITY { e.apart = true }
         o = layout_flow(mut e, s, id, Space { w: cw, h: sp.h, fw: cw, perform: sp.perform, bfc: sp.bfc, ctx: k_, spans: true })
+        close_holes(mut e, k_, e.strips[k].open.len().to_u32())
         e.apart = apart
         // That was a cell of its own strip, not of the one it is in.
         e.nd[id].beyond = 0
@@ -862,6 +897,9 @@ priv fn layout_columns(mut e: Eng, s: css.Styles, id: u64, sp: Space) -> Out {
     }
     o.first = base_in_cells(e, k, o.first)
     o.last = base_in_cells(e, k, o.last)
+    // The first baseline is the highest of all columns, the last one the lowest.
+    if !o.first.is_nan() { o.first = min(o.first, e.strips[k].base_up) }
+    if !o.last.is_nan() { o.last = max(o.last, e.strips[k].base_down) }
     if o.first.is_nan() || e.strips[k].first < o.first { o.first = e.strips[k].first }
     if o.last.is_nan() || e.strips[k].last > o.last { o.last = e.strips[k].last }
     let last = e.strips[k].rows[own_rows - 1]
@@ -910,6 +948,20 @@ priv fn want_room(mut e: Eng, q: Want) {
     c = cell_down(mut e, q.k, c, y)
     if y >= cell_end(e, q.k, c) - HAIR { c = next_cell(mut e, q.k, c) }
     let _ = cell_of_end(mut e, q.k, c, y + q.h)
+}
+
+/// Remembers the baselines of the first `n` lines of a paragraph at `y` in the strip.
+priv fn note_bases(mut e: Eng, k_: u32, at: u64, fi: u64, n: u64, y: f32) {
+    let k = k_.to_u64()
+    for i in 0..std.num.min(n, e.falls[fi].len()) {
+        let l = e.text[at].lines[i]
+        if l.h <= 0.0 { continue }
+        let (c, shift) = e.falls[fi][i]
+        let q = e.strips[k].cells[c.to_u64()]
+        let base = y + l.baseline + shift - q.start + q.y
+        e.strips[k].base_up = min(e.strips[k].base_up, base)
+        e.strips[k].base_down = max(e.strips[k].base_down, base)
+    }
 }
 
 /// A baseline in the strip, on the page.

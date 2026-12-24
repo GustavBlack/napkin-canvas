@@ -1,0 +1,238 @@
+/// The entropy coded part of a JPEG, read as libjpeg-turbo reads it: damage costs the rest of a stretch,
+/// not the picture.
+namespace pix
+
+/// Where the reader is in the file.
+struct Bits {
+    at: u64
+    buf: u64 = 0
+    left: u32 = 0
+    /// The marker the data ran into. Zeros follow it.
+    marker: u32 = 0
+    /// The file is over.
+    ended: bool = false
+    /// More was asked for than there was.
+    short: bool = false
+    next_restart: u32 = 0
+}
+
+/// Goes past the next marker, which is not zero unless the file ends first.
+fn Bits.next_marker(mut b: Bits, d: [u8]) -> u32 {
+    while true {
+        while b.at < d.len() && d[b.at] != 0xff { b.at += 1 }
+        while b.at < d.len() && d[b.at] == 0xff { b.at += 1 }
+        if b.at >= d.len() {
+            b.ended = true
+            return 0
+        }
+        let c = d[b.at].to_u32()
+        b.at += 1
+        if c != 0 { return c }
+    }
+    0
+}
+
+@overflow(wrap)
+fn Bits.fill(mut b: Bits, d: [u8]) {
+    while b.left <= 48 && b.marker == 0 {
+        if b.at >= d.len() { return }
+        let c = d[b.at]
+        b.at += 1
+        if c == 0xff {
+            while b.at < d.len() && d[b.at] == 0xff { b.at += 1 }
+            if b.at >= d.len() { return }
+            if d[b.at] != 0 {
+                b.marker = d[b.at].to_u32()
+                b.at += 1
+                return
+            }
+            b.at += 1
+        }
+        b.buf = (b.buf << 8) | c.to_u64()
+        b.left += 8
+    }
+}
+/// `n` is at most 16.
+@inline @overflow(wrap)
+fn Bits.take(mut b: Bits, d: [u8], n: u32) -> i32 {
+    if b.left < n { b.need(d, n) }
+    b.left -= n
+    ((b.buf >> b.left) & ((1u64 << n) - 1)).to_i32()
+}
+@overflow(wrap)
+fn Bits.need(mut b: Bits, d: [u8], n: u32) {
+    b.fill(d)
+    if b.left >= n { return }
+    b.short = true
+    if b.marker == 0 { b.ended = true }
+    b.buf <<= 32
+    b.left += 32
+}
+@inline @overflow(wrap)
+fn extend(v: i32, bits: u32) -> i32 {
+    let n = bits.to_i32()
+    if n > 0 && v < (1i32 << (n - 1)) { v - (1i32 << n) + 1 } else { v }
+}
+
+/// At the end of a stretch between restart markers: finds the next one. False when no more data follows.
+fn Bits.restart(mut b: Bits, d: [u8]) -> bool {
+    b.left = 0
+    let want = b.next_restart
+    b.next_restart = (want + 1) & 7
+    if b.marker == 0 { b.marker = b.next_marker(d) }
+    while b.marker != 0 {
+        let m = b.marker
+        if m >= 0xc0 && (m < 0xd0 || m > 0xd7) { return false }
+        let ahead = (m + 16 - 0xd0 - want) & 7
+        if m >= 0xc0 && (ahead == 1 || ahead == 2) {
+            // Part of the file is missing: this stretch stays empty
+            b.short = true
+            return true
+        }
+        if m >= 0xc0 && ahead != 6 && ahead != 7 {
+            b.marker = 0
+            b.short = false
+            return true
+        }
+        b.marker = b.next_marker(d)
+    }
+    false
+}
+
+/// Codes of up to eight bits are looked up, longer ones compared.
+struct Huffman {
+    there: bool = false
+    /// Length and symbol.
+    look: [u16; 256] = [0; 256]
+    last: [i32; 18] = [-1; 18]
+    from: [i32; 18] = [0; 18]
+    symbols: [u8; 256] = [0; 256]
+}
+/// None when the lengths make no code.
+@overflow(wrap)
+fn huffman(counts: [u8], symbols: [u8]) -> Option<Huffman> {
+    let h = Huffman { there: true }
+    for i in 0..symbols.len() { h.symbols[i] = symbols[i] }
+    let code: i32 = 0
+    let k: i32 = 0
+    for n in 1..17i32 {
+        let c = counts[n.to_u64() - 1].to_i32()
+        h.from[n.to_u64()] = k - code
+        for _ in 0..c {
+            if n <= 8 {
+                let first = code << (8 - n)
+                for i in 0..(1i32 << (8 - n)) { if first + i < 256 { h.look[(first + i).to_u64()] = (n * 256).to_u16() | symbols[k.to_u64()].to_u16() } }
+            }
+            code += 1
+            k += 1
+        }
+        if c > 0 {
+            if code > (1i32 << n) { return .None }
+            h.last[n.to_u64()] = code - 1
+        }
+        code <<= 1
+    }
+    .Some(h)
+}
+@overflow(wrap)
+fn Bits.symbol(mut b: Bits, d: [u8], h: Huffman) -> u32 {
+    if b.left < 16 { b.fill(d) }
+    let n: u32 = 1
+    if b.left >= 8 {
+        let e = h.look[(b.buf >> (b.left - 8)) & 0xff].to_u32()
+        if e != 0 {
+            b.left -= e >> 8
+            return e & 0xff
+        }
+        n = 9
+    }
+    let code = b.take(d, n)
+    while n <= 16 && code > h.last[n.to_u64()] {
+        code = (code << 1) | b.take(d, 1)
+        n += 1
+    }
+    // No such code: a zero is the least harm
+    if n > 16 { 0 } else { h.symbols[((code + h.from[n.to_u64()]) & 255).to_u64()].to_u32() }
+}
+
+/// One scan: which coefficients of the blocks it has, and how exactly.
+@derive(Copy)
+struct Band { ss: u32 = 0, se: u32 = 63, ah: u32 = 0, al: u32 = 0 }
+
+@inline
+fn natural(k: u32) -> u64 { image.jpeg.NATURAL_PAD[(k & 127).to_u64()].to_u64() }
+
+@overflow(wrap)
+fn Bits.whole_block(mut b: Bits, d: [u8], mut c: [i16], dc: Huffman, ac: Huffman, last: i32) -> i32 {
+    let n = b.symbol(d, dc) & 15
+    let v = last + extend(b.take(d, n), n)
+    c[0] = v.to_i16()
+    let k: u32 = 1
+    while k < 64 {
+        let s = b.symbol(d, ac)
+        let (run, size) = (s >> 4, s & 15)
+        if size == 0 {
+            if run != 15 { break }
+            k += 16
+            continue
+        }
+        k += run
+        c[natural(k)] = extend(b.take(d, size), size).to_i16()
+        k += 1
+    }
+    v
+}
+@overflow(wrap)
+fn Bits.ac_first(mut b: Bits, d: [u8], mut c: [i16], h: Huffman, w: Band) -> u32 {
+    let k = w.ss
+    while k <= w.se {
+        let s = b.symbol(d, h)
+        let (run, size) = (s >> 4, s & 15)
+        if size == 0 {
+            if run != 15 { return (1u32 << run) + b.take(d, run).to_u32() }
+            k += 16
+            continue
+        }
+        k += run
+        c[natural(k)] = (extend(b.take(d, size), size) << w.al.to_i32()).to_i16()
+        k += 1
+    }
+    0
+}
+@inline @overflow(wrap)
+fn Bits.more_exact(mut b: Bits, d: [u8], v: i16, step: i32) -> i16 {
+    if b.take(d, 1) == 0 || v.to_i32() & step != 0 { return v }
+    (v.to_i32() + (if v >= 0 { step } else { -step })).to_i16()
+}
+@overflow(wrap)
+fn Bits.ac_refine(mut b: Bits, d: [u8], mut c: [i16], h: Huffman, w: Band, run_of_ends: u32) -> u32 {
+    let step = 1i32 << w.al.to_i32()
+    let k = w.ss
+    let ends = run_of_ends
+    while ends == 0 && k <= w.se {
+        let s = b.symbol(d, h)
+        let (run, size) = ((s >> 4).to_i32(), s & 15)
+        let put: i32 = 0
+        if size != 0 { put = if b.take(d, 1) != 0 { step } else { -step } } else if run != 15 {
+            ends = (1u32 << run.to_u32()) + b.take(d, run.to_u32()).to_u32()
+            break
+        }
+        while k <= w.se {
+            let at = natural(k)
+            if c[at] != 0 { c[at] = b.more_exact(d, c[at], step) } else {
+                run -= 1
+                if run < 0 { break }
+            }
+            k += 1
+        }
+        if put != 0 { c[natural(k)] = put.to_i16() }
+        k += 1
+    }
+    if ends == 0 { return 0 }
+    while k <= w.se {
+        let at = natural(k)
+        if c[at] != 0 { c[at] = b.more_exact(d, c[at], step) }
+        k += 1
+    }
+    ends - 1
+}

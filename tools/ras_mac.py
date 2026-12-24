@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""ras_mac.py [MINUTES]: may `ras` draw by default on a Mac? Run it as `python3 -I tools/ras_mac.py` in the repository.
+
+What only a Mac can tell: emoji, letters and pages against Skia with CoreText, speed, memory, the package tests with NAPKIN_RASTER=blood, and WPT where
+it is. It opens no window, holds everything it starts under 3 GB and MINUTES (15 at first), and leaves nothing running. A line PASS or FAIL for each
+part, at the end VERDICT: PASS only if none failed. Raw numbers, pictures of the worst and crash reports are in $OUT, else .scratch/mac-check.
+Works the same on GitHub's Mac: main/ghmac 12 'python3 -I tools/ras_mac.py 11'. What is not there (WPT, the test pages) is named as SKIP."""
+import concurrent.futures as cf, glob, gzip, json, os, re, shutil, signal, subprocess, sys, threading, time
+os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')); MAC = sys.platform == 'darwin'; MAIN = '../../main'
+if len(sys.argv) > 1 and not sys.argv[1].isdigit(): sys.exit(__doc__)
+if MAC and os.path.exists(MAIN + '/slot') and not os.environ.get('NAPKIN_SLOT'): os.execv(MAIN + '/slot', [MAIN + '/slot', sys.executable, '-I', 'tools/ras_mac.py', *sys.argv[1:]])
+MOST = 3072; T0 = time.time(); END = T0 + 60 * int(sys.argv[1] if len(sys.argv) > 1 else 15)
+if not os.environ.get('RAS_MAC'):  # The watcher: all of it is one process group, which ends as a whole
+    p = subprocess.Popen([sys.executable, '-I', 'tools/ras_mac.py', *sys.argv[1:]], start_new_session=True, env={**os.environ, 'RAS_MAC': '1'}); why = None; high = 0
+    def end(*_):
+        try: os.killpg(p.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError): pass
+    def stop(*_): end(); sys.exit(143)
+    signal.signal(signal.SIGTERM, stop); signal.signal(signal.SIGINT, stop)
+    while p.poll() is None and not why:
+        o = [l.split(None, 2) for l in subprocess.run(['ps', '-axo', 'pgid=,rss=,command='], capture_output=True, text=True, errors='replace').stdout.splitlines()]
+        mine = sorted(((int(l[1]) // 1024, l[2][:90]) for l in o if len(l) == 3 and l[0] == str(p.pid)), reverse=True); used = sum(x[0] for x in mine); high = max(high, used)
+        if used > MOST: why = 'over %d MB, most of it %s' % (MOST, mine[:4])
+        if time.time() > END + 20: why = 'over its time'
+        time.sleep(.3)
+    end(); p.wait(); print('at most %d MB in use at once, %.0f s' % (high, time.time() - T0))
+    if why: print('VERDICT: FAIL, stopped by the watcher:', why)
+    sys.exit(1 if why else p.returncode)
+
+OUT = os.path.abspath(os.environ.get('OUT') or '.scratch/mac-check'); BIN = '.scratch/mac-bin'
+for d in (OUT, BIN): shutil.rmtree(d, ignore_errors=True) if d != os.path.abspath(os.environ.get('OUT') or '') else None; os.makedirs(d, exist_ok=True)
+os.environ['PATH'] = os.path.expanduser('~/.blood/bin:') + os.environ['PATH']; os.environ['BLOOD_DEV_JIT'] = '0'
+R, N = BIN + '/rascmp-mac', BIN + '/napkin-mac'; C = min(4, os.cpu_count() or 1); failed = []; skipped = []
+def say(*a): print('%5.0f' % (time.time() - T0), *a, flush=True)
+def part(ok, name, text): print('PASS ' if ok else 'FAIL ', name + ':', text, '[%.0f s]' % (time.time() - T0), flush=True); None if ok else failed.append(name)
+def left(): return END - time.time()
+def run(a, t, keep=None, **e):
+    """Exit code, output, errors, seconds, MB. A negative code is the signal that ended it, 'limit' our own time limit."""
+    s = time.time(); f = open(keep or os.path.join(BIN, 'out-%d-%d' % (threading.get_ident(), int(s * 1e6))), 'w+'); g = open(f.name + '.err', 'w+'); late = []
+    p = subprocess.Popen(a, stdout=f, stderr=g, stdin=subprocess.DEVNULL, env={**os.environ, **e})
+    def kill(): late.append(1); p.kill()
+    k = threading.Timer(max(1, min(t, left())), kill); k.start(); _, st, u = os.wait4(p.pid, 0); k.cancel(); p.returncode = os.waitstatus_to_exitcode(st)
+    f.seek(0); g.seek(0); o, x = f.read(), g.read(); f.close(); g.close()
+    for q in [f.name + '.err'] * (not x or not keep) + [f.name] * (not keep): os.remove(q)
+    return 'limit' if late else p.returncode, o, x, time.time() - s, u.ru_maxrss >> (20 if MAC else 10)
+def how(r): return {'limit': 'ended by OUR time limit'}.get(r[0]) or ('ended by signal %s' % signal.Signals(-r[0]).name if r[0] < 0 else 'exit code %d' % r[0]) + ' after %.1f s, %d MB' % (r[3], r[4])
+def reports(name):  # What macOS wrote down about a crash
+    if not MAC: return []
+    for _ in range(20):
+        l = [f for f in glob.glob(os.path.expanduser('~/Library/Logs/DiagnosticReports/*.ips')) if os.path.getmtime(f) > T0 and os.path.basename(f).startswith(name)]
+        if l: break
+        time.sleep(1)
+    for f in l: shutil.copy(f, OUT)
+    return [os.path.basename(f) for f in l]
+
+if shutil.disk_usage('.').free < 1500 << 20: print('VERDICT: FAIL, less than 1.5 GB of disk is free, nothing was run'); sys.exit(1)
+if MAC: say(run(['sw_vers', '-productVersion'], 9)[1].strip(), run(['sysctl', '-n', 'machdep.cpu.brand_string'], 9)[1].strip(), '%d cores' % os.cpu_count(), run(['git', 'log', '-1', '--format=%h %s'], 9)[1].strip())
+# With BASH_ENV and the like out of the way the build needs nothing but the Skia libraries
+run(['bash', 'scripts/native.sh'], 300)
+def build(pkg, to): r = run(['blood', 'build', '--release', pkg, '-o', to], 400); return os.path.exists(to), (r[1] + r[2]).strip()[-300:]
+ok, text = build('pkg/rascmp', R)
+if not ok: print(text); print('VERDICT: FAIL, rascmp does not build'); sys.exit(1)
+say('rascmp built'); E = cf.ThreadPoolExecutor(C)
+
+# 1. All scenes with emoji in one process, in one thread and in eight: on 24 December one ended after two scenes, which was a trap of ours
+def whole(cmd, f, n, *more):
+    r = run([R, cmd, f, str(n), *map(str, more)], 90, OUT + '/%s-%s.txt' % (cmd, f)); done = set(re.findall(r'^(\d+) \d+ \d+', r[1], re.M)); begun = set(re.findall(r'^begin (\d+)', r[1], re.M))
+    t = '%s %s: %d of %d scenes, %s' % (cmd, f, len(done), n, how(r)); ok = r[0] == 0 and len(done) == n
+    if not ok: t += '; not finished: %s; %s; reports: %s' % (sorted(begun - done, key=int) or 'the one after the last', ' '.join(r[2].split())[:300], reports('rascmp-mac'))
+    return ok, t
+for x in [E.submit(whole, *a) for a in (('seeds', 'emojis', 600), ('seeds', 'emoji', 300), ('seeds', 'd_emoji', 300))]: part(x.result()[0], 'whole', x.result()[1])
+for a in (('threads', 'emojis', 1500, 8), ('threads', 'emoji', 600, 8), ('threads', 'texts', 600, 8)): part(*(lambda r: (r[0], 'whole', r[1]))(whole(*a)))
+
+# 2. Emoji, digits and signs as pages have them
+r = run([R, 'emoji-sizes', OUT], 90, OUT + '/emoji-sizes.txt'); l = [(float(a), k, int(b), int(c), int(d), int(e)) for a, k, b, c, d, e in re.findall(r'^([\d.]+)\t(\w+)\tdigits and signs: (\d+) over 8, most (\d+)\tpictures: (\d+) over 8, most (\d+)', r[1], re.M)]
+big = [x for x in l if x[0] >= 11]; bad = [x for x in big if x[3] > 24 or x[5] > 12]
+part(r[0] == 0 and len(l) == 336 and len(bad) <= 6, 'emoji', '%d of %d sizes from 11 px on have a pixel of a picture off by more than 12 or of a digit by more than 24 (at most 6 may); below 11 px at most by %d; %s' % (len(bad), len(big), max([max(x[3], x[5]) for x in l if x[0] < 11] or [0]), how(r)))
+for x in sorted(bad, key=lambda x: -max(x[3], x[5]))[:8]: say('      %.2f px %s: digits and signs %d pixels, most %d; pictures %d, most %d' % x)
+
+# 3. Made-up text: not more pixels off than in the second run on GitHub's Mac, before the last fixes
+def letters(f, two, eight):
+    r = run([R, f, '300'], 90); m = re.search(r'of (\d+) pixels with ink, (\d+) are off by more than 2, (\d+) by more than 8, (\d+) by more than 32', r[1])
+    if not m: return False, f, how(r) + ' ' + r[2][:300]
+    a, b, c, d = map(int, m.groups()); return b <= two * 1.05 + 20 and c <= eight * 1.05 + 20, f, 'of %d pixels %d over 2 (was %d), %d over 8 (was %d), %d over 32' % (a, b, two, c, eight, d)
+for x in [E.submit(letters, *a) for a in (('textplain', 456, 182), ('textui', 7431, 2149), ('text', 8302, 2594), ('texts', 5927, 2665), ('textbig', 714, 278))]: part(*x.result())
+
+# 4. Shapes, colours, pictures, filters: nothing over 2
+def plain(f): r = run([R, 'seeds', f, '300'], 90); l = [int(x) for x in re.findall(r'^\d+ (\d+) \d+', r[1], re.M)]; return r[0] == 0 and len(l) == 300 and sum(x > 2 for x in l) <= 3, f, sum(x > 2 for x in l), max(l or [0]), how(r)
+l = [x.result() for x in [E.submit(plain, f) for f in 'fill- stroke- clip image nine tiles- linear radial conical sweep layers noise filters d_fill- d_image- d_linear- d_text'.split()]]
+part(all(x[0] for x in l), 'shapes', '%d kinds of 300 scenes, scenes over 2: %d, most %d %s' % (len(l), sum(x[2] for x in l), max(x[3] for x in l), [x[1:] for x in l if not x[0]] or ''))
+
+# 5. Heights of letters: every face of the families pages use most, 9 to 32 px, raw rows in heights.txt.gz
+S = '/System/Library/Fonts/'; want = [f for k in ('Helvetica.ttc', 'HelveticaNeue.ttc', 'Avenir*.ttc', 'Menlo.ttc', 'Hiragino*', '*W[0-9].ttc', '*ProN*.ttc', 'PingFang*', 'SFNS*.ttf', 'Supplemental/Arial*.ttf', 'Supplemental/Georgia*.ttf', 'Supplemental/Verdana*.ttf', 'Times.ttc', 'Supplemental/Times New Roman*.ttf', 'Courier.ttc') for f in sorted(glob.glob(S + k))]
+want += glob.glob('/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/Reserved/PingFang*') + glob.glob('/System/Library/AssetsV2/com_apple_MobileAsset_Font*/*/AssetData/PingFang*')
+if not MAC: want = glob.glob('/usr/share/fonts/truetype/liberation/*.ttf')
+want = list(dict.fromkeys(want)); got = list(E.map(lambda f: (f, run([R, 'heights', f], 120)), want)); faces = {}
+with gzip.open(OUT + '/heights.txt.gz', 'wt', compresslevel=3) as z:
+    for f, r in got: z.write(r[1])
+for f, r in got:
+    face = None
+    for q in r[1].split('\n'):
+        q = q.split('\t')
+        if q[0] == 'F': face = q[2] or q[1]; faces.setdefault(face, {})
+        elif q[0] == 'R': k = (int(q[1]), int(q[2])); faces[face][k] = faces[face].get(k, True) and len(q) == 5
+    if r[0] != 0: part(False, 'heights', '%s: %s %s' % (os.path.basename(f), how(r), r[2][:200]))
+all_, right = sum(len(v) for v in faces.values()), sum(sum(v.values()) for v in faces.values()); weak = sorted((sum(v.values()) / len(v), k, sorted({a for (a, b), y in v.items() if not y})) for k, v in faces.items() if v and sum(v.values()) < len(v) * .9)
+part(all_ > 0 and right >= .95 * all_, 'heights', '%d of %d sizes right in %d faces of %d files (95%% must be); PingFang: %s' % (right, all_, len(faces), len(want), 'yes' if any('PingFang' in k for k in faces) else 'NOT FOUND'))
+for x in weak[:12]: say('      %.0f%% %s, wrong at %s' % (100 * x[0], x[1], x[2][:16]))
+
+# 6. Whole pages, both ways in one process
+pages = [(f, 1920, 1080) for f in sorted(glob.glob('examples/*/*.html') + glob.glob(MAIN + '/pages/*.html') + glob.glob(MAIN + '/tiles/tiles.html'))] + [(f, 500, 300) for f in sorted(glob.glob('pkg/paint/fixtures/*.html'))]
+if not os.path.isdir(MAIN + '/pages'): skipped.append('the test pages, which are not here')
+def page(a):
+    r = run([R, 'page', *map(str, a)], 60); m = re.search(r'most (\d+)\s+off \d+\s+over 2: (\d+)\s+over 8: (\d+)\s+over 32: (\d+)', r[1])
+    return a, (100 * int(m[4]) / a[1] / a[2], 100 * int(m[3]) / a[1] / a[2], int(m[1])) if m and r[0] == 0 else None, how(r) + ' ' + r[2][:200]
+l = list(E.map(page, pages)); open(OUT + '/pages.txt', 'w').write('\n'.join('%s %s' % (a[0], b or c) for a, b, c in l))
+# There the edge of a small picture is drawn as Chrome draws it, and Skia through pkg/sk is what differs
+good = [(b, a) for a, b, _ in l if b and 'background-repeat' not in a[0]]; gone = [(a[0], c) for a, b, c in l if not b]; mean = sum(b[0] for b, _ in good) / max(1, len(good)); far = sorted((x for x in good if x[0][0] > .25), reverse=True)
+part(not gone and mean <= .008 and not far, 'pages', '%d pages, pixels off by more than 32: %.4f%% on average (at most 0.008), %d pages over 0.25%%, %d without a pixel over 2 %s' % (len(good), mean, len(far), sum(b[2] <= 2 for b, _ in good), gone[:4] or ''))
+os.makedirs(OUT + '/worst', exist_ok=True)
+for b, a in sorted(good, reverse=True)[:6]: say('      %.3f%% over 32, %.3f%% over 8, most %d: %s' % (*b, a[0])); run([R, 'page', *map(str, a), OUT + '/worst'], 60)
+
+# 7. Speed and memory of the program itself
+ok, text = build('pkg/napkin', N)
+if not ok: part(False, 'napkin', text)
+else:
+    worst = 0; total = {'skia': 0, 'blood': 0}
+    for f in sorted(glob.glob('examples/*/*.html')):
+        t = {k: min(run([N, 'shot', f, '-o', '%s/%s.png' % (BIN, k)], 30, NAPKIN_RASTER=k)[3] for _ in range(7)) for k in total}; worst = max(worst, t['blood'] / t['skia'])
+        for k in total: total[k] += t[k] * 1000
+    part(worst <= 1.15, 'shots', 'ten slides, best of seven: Skia %.0f ms, ras %.0f ms, the worst takes %.2f times as long (1.15 at most)' % (total['skia'], total['blood'], worst))
+    def server(r, port, step):
+        d = os.path.abspath(BIN + '/srv'); shutil.rmtree(d, ignore_errors=True); shutil.copytree(MAIN + '/pages' if os.path.isdir(MAIN + '/pages') else 'pkg/paint/fixtures', d); home = d + '-home'; shutil.rmtree(home, ignore_errors=True); os.makedirs(home)
+        some = sorted(glob.glob(d + '/deck-*.html')) or sorted(glob.glob(d + '/*.html')); slides = sorted(glob.glob('examples/*/*.html')); [shutil.copy(f, d) for f in slides]
+        twenty = [os.path.basename(f) for f in (slides + some)[:20]]; e = {**os.environ, 'NAPKIN_RASTER': r, 'HOME': home, 'NAPKIN_HOME': home + '/.napkin'}
+        p = subprocess.Popen([N, 'serve', d, '--port', str(port)], env=e, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); peak = [0]; on = [1]
+        def rss(): return int(subprocess.run(['ps', '-o', 'rss=', '-p', str(p.pid)], capture_output=True, text=True).stdout.strip() or 0) // 1024
+        def call(op, **a): return subprocess.run([N, 'api', op, json.dumps(a), '--url', 'http://127.0.0.1:%d' % port], env=e, capture_output=True, text=True, timeout=60).returncode
+        def watch():
+            while on[0]: peak[0] = max(peak[0], rss()); time.sleep(.03)
+        try:
+            for _ in range(100):
+                if call('artboard.list') == 0: break
+                time.sleep(.1)
+            threading.Thread(target=watch, daemon=True).start(); t = []; bad = 0
+            for k in range(8):
+                s = time.time()
+                with cf.ThreadPoolExecutor(8) as x: bad += sum(c != 0 for c in x.map(lambda f: call('artboard.shot', cardId=f, scale=1 + (k / 100 if step else 1e-4 * k)), twenty))
+                t.append(1000 * (time.time() - s))
+            time.sleep(12); return min(t), peak[0], rss(), bad
+        finally: on[0] = 0; p.kill(); p.wait()
+    port = 4473
+    for step in (0, 1):
+        a, b = server('skia', port, step), server('blood', port + 1, step); port += 2
+        part(b[3] == 0 and b[1] <= 1.1 * a[1] and b[0] <= 1.15 * a[0], 'server', 'twenty slides, eight at a time, %s: Skia %.0f ms, peak %d MB, at rest %d; ras %.0f ms, peak %d MB (at most 1.1 times Skia), at rest %d; failed %d' % ('sizes vary' if step else 'one size', *a[:3], *b))
+parts = 'rrects blobs noise photo photo-near grad-linear shadows text text-new text-big'.split(); print(run([R, 'bench', *parts], 60, OUT + '/parts.txt')[1].strip())
+
+# 8. The package tests, drawing with ras
+r = run(['bash', 'scripts/test.sh', 'ras', 'sk', 'render', 'paint', 'app'], 400, OUT + '/tests.txt', NAPKIN_RASTER='blood'); f = re.search(r'^failed: .*', r[1] + r[2], re.M)
+part(r[0] == 0, 'tests', 'ras sk render paint app with NAPKIN_RASTER=blood: %s' % (f[0] if f else 'all pass' if r[0] == 0 else how(r)))
+if r[0] != 0: print('\n'.join(re.findall(r'^(?:  fail|refused).*(?:\n.*){0,3}', r[1], re.M)[:6])[:2500])
+
+# 9. WPT with either, where it is and as long as there is time
+if not os.path.isdir('../../wpt'): skipped.append('WPT, which is not here')
+elif left() < 200: skipped.append('WPT (no time left)')
+else:
+    ok, text = build('pkg/reftest', 'target/release/reftest'); res = {}
+    for k in ('skia', 'blood') if ok else ():
+        r = run([sys.executable, '-I', 'tools/wpt.py', 'run', '../../wpt', 'css', 'svg', 'html/rendering', '-j', str(C), '-o', '%s/wpt-%s.json' % (OUT, k)], 1200, OUT + '/wpt-%s.txt' % k, NAPKIN_RASTER=k)
+        if r[0] != 'limit' and os.path.exists('%s/wpt-%s.json' % (OUT, k)): res[k] = json.load(open('%s/wpt-%s.json' % (OUT, k)))
+    if not ok: part(False, 'WPT', text)
+    elif len(res) < 2: skipped.append('WPT (no time left)')
+    else: a, b = res['skia'], res['blood']; lost = [n for n in a if a[n]['pass'] and not b.get(n, {}).get('pass')]; part(len(lost) <= 3, 'WPT', 'of %d Skia passes %d, ras %d, lost %d %s' % (len(a), sum(x['pass'] for x in a.values()), sum(x['pass'] for x in b.values()), len(lost), lost[:8]))
+shutil.rmtree(BIN, ignore_errors=True)
+for s in skipped: print('SKIP  ', s)
+print('VERDICT:', 'FAIL: ' + ', '.join(dict.fromkeys(failed)) if failed else 'PASS' + (' without ' + ' and '.join(skipped) if skipped else '')); sys.exit(bool(failed))

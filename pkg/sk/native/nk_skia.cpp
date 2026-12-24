@@ -1282,13 +1282,16 @@ NK void* nk_gpu_upload(void*, void*, int32_t) { return nullptr; }
 
 NK uint64_t nk_live_pool() { return pool().paths.size() + pool().flats.size(); }
 NK uint64_t nk_unpacked() { return SkGraphics::GetResourceCacheTotalBytesUsed(); }
-NK void nk_purge_pixels() {
-    SkGraphics::PurgeResourceCache();
-    SkGraphics::SetResourceCacheTotalByteLimit(UNPACKED);
-    // Large blocks that were freed stay with the process until it is asked for them.
+// Large blocks that were freed stay with the process until it is asked for them.
+NK void nk_give_back() {
 #if defined(__APPLE__)
     malloc_zone_pressure_relief(nullptr, 0);
 #elif defined(__GLIBC__)
     malloc_trim(0);
 #endif
+}
+NK void nk_purge_pixels() {
+    SkGraphics::PurgeResourceCache();
+    SkGraphics::SetResourceCacheTotalByteLimit(UNPACKED);
+    nk_give_back();
 }

@@ -1,4 +1,4 @@
-/// The same frames through Skia's Metal backend and through `gpu`.
+/// The same frames through `gpu` and through `ras`, on the CPU.
 namespace render
 
 /// How two pictures of a frame differ.
@@ -48,7 +48,6 @@ fn apart(x: [u8], y: [u8], w: u64) -> Apart {
 struct Pair {
     device: u64
     queue: u64
-    skia: sk.Gpu
     ours: gpu.Gpu
     /// What the CPU had to draw of the last one.
     by_hand: gpu.ByHand = gpu.ByHand {}
@@ -65,46 +64,38 @@ fn Pair.new() -> Option<Pair> needs { gpu.Metal, sk.Lib } {
             return .None
         }
     }
-    .Some(Pair { device, queue, skia: sk.Gpu.new(device, queue), ours: move ours })
+    .Some(Pair { device, queue, ours: move ours })
 }
 fn Pair.free(move p: Pair) needs { gpu.Metal, sk.Lib } {
-    let Pair { device, queue, skia, ours, .. } = move p
+    let Pair { device, queue, ours, .. } = move p
     ours.free()
-    skia.free()
     mac.metal.free(queue)
     mac.metal.free(device)
 }
 
-/// Draws `p` through Skia's Metal backend, through `gpu`, and with Skia on the CPU, which works edges out
-/// more exactly.
-fn Pair.shoot(mut t: Pair, p: gfx.Picture, images: sk.Handles, w: i32, h: i32) -> (Vec<u8>, Vec<u8>, Vec<u8>) needs { gpu.Metal, sk.Lib } {
-    let s = t.skia.surface(w, h, text_contrast(), text_gamma())
-    s.canvas().play(p, images)
-    let _ = t.skia.flush(true)
-    let theirs = s.bgra(0, 0, w, h)
-    s.free()
+/// Draws `p` through `gpu`, and on the CPU, which works edges out more exactly.
+fn Pair.shoot(mut t: Pair, p: gfx.Picture, images: sk.Handles, w: i32, h: i32) -> (Vec<u8>, Vec<u8>) needs { gpu.Metal, sk.Lib } {
     let target = mac.metal.new_texture(t.device, mac.PX_COLOR, w.to_u32(), h.to_u32(), 0, 1)
     let ours = Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4)
-    provide { SkiaPixels(images) } { assert t.ours.draw(target, w, h, p, gfx.IDENTITY) }
+    provide { CpuPixels(images) } { assert t.ours.draw(target, w, h, p, gfx.IDENTITY) }
     t.ours.wait()
     t.by_hand = t.ours.by_hand()
     assert mac.metal.read_texture(target, 0, 0, w.to_u32(), h.to_u32(), mut ours) == 1
     mac.metal.free(target)
-    let e = sk.Surface.raster(w, h, text_contrast(), text_gamma())
-    e.canvas().play(p, images)
-    let exact = e.bgra(0, 0, w, h)
-    e.free()
-    (move theirs, move ours, move exact)
+    let i = shot.image_of_picture(p, images, w, h)
+    let exact = i.bgra()
+    i.free()
+    (move ours, move exact)
 }
 
 /// Pictures of both and of the difference, eight times as strong, side by side.
-fn keep(name: str, a: [u8], b: [u8], e: [u8], w: i32, h: i32) needs { sk.Lib, std.sys.Fs, std.sys.Env } {
+fn keep(name: str, b: [u8], e: [u8], w: i32, h: i32) needs { sk.Lib, std.sys.Fs, std.sys.Env } {
     let dir = std.sys.Env.var("GPU_PICTURES") ?? ""
     if dir == "" { return }
-    for (what, px) in [("skia", a), ("ours", b), ("exact", e)] { save_png("$dir/$name-$what.png", px, w, h) }
-    let d: Vec<u8> = Vec.with_capacity(a.len())
-    for i in 0..a.len() {
-        if i % 4 == 3 { d.push(255) } else { d.push(std.num.min((std.num.max(a[i], b[i]) - std.num.min(a[i], b[i])).to_i32() * 8, 255).to_u8()) }
+    for (what, px) in [("ours", b), ("exact", e)] { save_png("$dir/$name-$what.png", px, w, h) }
+    let d: Vec<u8> = Vec.with_capacity(b.len())
+    for i in 0..b.len() {
+        if i % 4 == 3 { d.push(255) } else { d.push(std.num.min((std.num.max(e[i], b[i]) - std.num.min(e[i], b[i])).to_i32() * 8, 255).to_u8()) }
     }
     save_png("$dir/$name-diff.png", d, w, h)
 }
@@ -142,28 +133,19 @@ fn Pair.judge(mut t: Pair, name: str, p: gfx.Picture, images: sk.Handles, w: i32
 }
 /// `whole`: the CPU may draw all of it.
 fn Pair.compare(mut t: Pair, name: str, p: gfx.Picture, images: sk.Handles, w: i32, h: i32, whole: bool) needs { gpu.Metal, sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let (a, b, e) = t.shoot(p, images, w, h)
-    let d = apart(a, b, w.to_u64())
-    // Where Skia's two ways of drawing differ, either will do
-    let near = apart(e, b, w.to_u64())
+    let (b, e) = t.shoot(p, images, w, h)
+    let d = apart(e, b, w.to_u64())
     if std.sys.Env.var("GPU_PICTURES") is .Some(_) {
-        told("$name ${t.by_hand}", d, a.len() / 4)
-        told("    from exact", near, a.len() / 4)
-        keep(name, a, b, e, w, h)
+        told("$name ${t.by_hand}", d, b.len() / 4)
+        keep(name, b, e, w, h)
         return
     }
     assert whole || !t.by_hand.whole
-    // Skia darkens the edges of a transparent image that lies between pixels: it multiplies with alpha after
-    // mixing
-    if name.starts_with("page-body-background") || name.starts_with("page-background-layers") { return }
-    assert std.f64.min(d.place, near.place) < 13.0
-    // On a small page the edges are many of the pixels: Skia's two ways differ there as well
-    let own = apart(a, e, w.to_u64()).c
-    if std.num.min(d.c, near.c) >= a.len() / 8000 + 2 * own { told("$name, Skia's own two ways $own", d, a.len() / 4) }
-    assert std.num.min(d.c, near.c) < a.len() / 8000 + 2 * own
+    if d.place >= 13.0 || d.c >= b.len() / 2000 { told(name, d, b.len() / 4) }
+    assert d.place < 13.0 && d.c < b.len() / 2000
 }
 
-test "a full board looks the same through Skia and through gpu" {
+test "a full board looks the same through gpu and on the CPU" {
     provide { sk.Lib, gpu.Metal, std.sys.Host } {
         if Pair.new() is .Some(pair) {
             let f = Fixture.new()
@@ -405,7 +387,7 @@ test "wild numbers, sizes and pictures neither stop gpu nor break it" {
                 state.viewport = (w.to_f32(), h.to_f32())
                 let p = scene_frame(state, 1.0, mut ui)
                 let target = mac.metal.new_texture(pair.device, mac.PX_COLOR, w.to_u32(), h.to_u32(), 0, 1)
-                provide { SkiaPixels(ui.images) } { assert pair.ours.draw(target, w, h, p, gfx.IDENTITY) }
+                provide { CpuPixels(ui.images) } { assert pair.ours.draw(target, w, h, p, gfx.IDENTITY) }
                 mac.metal.free(target)
             }
             let target = mac.metal.new_texture(pair.device, mac.PX_COLOR, 300, 200, 0, 1)
@@ -434,7 +416,7 @@ test "wild numbers, sizes and pictures neither stop gpu nor break it" {
                     c.draw_circle(5.0, 5.0, 3.0, pen)
                     c.restore()
                     let p = c.finish()
-                    provide { SkiaPixels(ui.images) } {
+                    provide { CpuPixels(ui.images) } {
                         let _ = pair.ours.draw(target, 300, 200, p, gfx.IDENTITY)
                         let _ = pair.ours.draw(target, 300, 200, p, gfx.Matrix { sx: a, sy: b })
                         assert !pair.ours.draw(target, 0, -5, p, gfx.IDENTITY) && !pair.ours.draw(0, 300, 200, p, gfx.IDENTITY)
@@ -446,7 +428,7 @@ test "wild numbers, sizes and pictures neither stop gpu nor break it" {
             let c = gfx.Canvas.new(gfx.Rect.xywh(0.0, 0.0, 300.0, 200.0))
             c.clear(gfx.rgb(0x204060))
             let px = Vec.zeroed_u8(300 * 200 * 4)
-            provide { SkiaPixels(ui.images) } { assert pair.ours.draw(target, 300, 200, c.finish(), gfx.IDENTITY) }
+            provide { CpuPixels(ui.images) } { assert pair.ours.draw(target, 300, 200, c.finish(), gfx.IDENTITY) }
             pair.ours.wait()
             assert !pair.ours.is_broken()
             assert mac.metal.read_texture(target, 0, 0, 300, 200, mut px) == 1
@@ -477,7 +459,7 @@ test "textures made by workers are drawn until they are let go" {
                 let c = gfx.Canvas.new(gfx.Rect.xywh(0.0, 0.0, 16.0, 16.0))
                 c.clear(gfx.rgb(0x000000))
                 c.draw_image(name, gfx.Rect.xywh(0.0, 0.0, 64.0, 64.0), gfx.Rect.xywh(0.0, 0.0, 16.0, 16.0), gfx.MIPMAP, gfx.Paint.fill(gfx.BLACK))
-                provide { SkiaPixels(none) } { let _ = pair.ours.draw(target, 16, 16, c.finish(), gfx.IDENTITY) }
+                provide { CpuPixels(none) } { let _ = pair.ours.draw(target, 16, 16, c.finish(), gfx.IDENTITY) }
                 pair.ours.wait()
                 let px = Vec.zeroed_u8(16 * 16 * 4)
                 assert mac.metal.read_texture(target, 0, 0, 16, 16, mut px) == 1

@@ -3,7 +3,6 @@
 set -eu
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH" BLOOD_DEV_JIT=0
-scripts/native.sh
 [ $# -gt 0 ] || set -- $(ls pkg)
 failed=""
 for name in "$@"; do

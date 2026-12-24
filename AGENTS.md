@@ -19,8 +19,7 @@ in it. [ARCHITECTURE.md](ARCHITECTURE.md) has the long version.
 ## Commands
 
 Install the Blood toolchain named in `workspace.blood` (see [CONTRIBUTING.md](CONTRIBUTING.md)) and put
-`$HOME/.blood/bin` on `PATH`. Run `blood pkg fetch` and `pkg/sk/native/build.sh` once: the second one
-downloads Skia and compiles the wrapper.
+`$HOME/.blood/bin` on `PATH`. Run `blood pkg fetch` once.
 
 | When | Run |
 |---|---|
@@ -33,8 +32,8 @@ downloads Skia and compiles the wrapper.
 | The engine against Chrome | `tools/pages.py` for a folder of pages, `tools/wpt.py` for Web Platform Tests (see [Tools](#tools)) |
 
 - A whole build takes seconds, so build and look instead of guessing.
-- After changing `pkg/sk/native` run its `build.sh` again. `scripts/test.sh` sets `BLOOD_DEV_JIT=0`,
-  because `blood test` otherwise keeps using the old library.
+- `scripts/test.sh` sets `BLOOD_DEV_JIT=0`, because `blood test` otherwise keeps using an old copy of
+  `pkg/sk/native/shared.c` after a change to it.
 - Tests that compare with Chrome's pictures run on macOS only: the fonts are Apple's. Boxes recorded on Linux go into a page
   named `*-linux`, which macOS skips, unless they come out the same with a font the page brings itself.
 - CI (`.github/workflows/ci.yml`) runs `blood check`, the tests, the build and the smoke test on macOS
@@ -51,16 +50,16 @@ downloads Skia and compiles the wrapper.
 | `doc` | One loaded artboard: its files and fonts, inspect, hit testing, the overflow report | `document.blood`, `inspect.blood` |
 | `render` | Caches, PNG and PDF export, and everything drawn around artboards: the board, the toolbar and panels, the home screen | `scene.blood`, `hud.blood`, `home.blood`, `export.blood` |
 | `pdfw` | Writing PDF from drawing calls, with embedded font subsets | `canvas.blood`, `draw.blood`, `font.blood` |
-| `pdf` | Shrinking a finished PDF (`lossless`, `share`), and repairing Skia's | `optimize.blood`, `share.blood` |
+| `pdf` | Shrinking a finished PDF (`lossless`, `share`) | `optimize.blood`, `share.blood` |
 | `watcher` | The debounced file watcher, and telling the app's own writes from outside edits | `lib.blood` |
 | `web`, `server` | HTTP and SSE, and every operation agents call | `routes.blood`, `collab.blood` |
 | `mcp` | The stdio MCP bridge: tool names, schemas, descriptions, the `initialize` instructions | `tools.blood`, `server.blood` |
 | `app` | The macOS window: event loop, input, edit mode, home screen, saving | `shell.blood`, `board.blood`, `input.blood`, `home.blood` |
 | `napkin` | The `napkin` binary and its subcommands | `main.blood` |
-| `gfx`, `gpu` | Drawings as plain values, and playing them on the graphics card for the window. `render/gpu_tests.blood` compares the result with Skia's | `gfx/canvas.blood`, `gpu/play.blood` |
-| `ras`, `ot`, `pix` | Pixels on the CPU, font files and shaping, picture files | `ras/canvas.blood`, `ot/face.blood`, `pix/photo.blood` |
-| `sk`, `mac` | The C interfaces to Skia, and to AppKit and Metal | `sk/sk.blood`, `mac/window.blood` |
-| `reftest`, `rascmp`, `otcmp`, `pixcmp` | Programs that compare: pages with each other, and `ras`, `ot` and `pix` with Skia | `main.blood` of each |
+| `gfx`, `gpu` | Drawings as plain values, and playing them on the graphics card for the window. `render/gpu_tests.blood` compares the result with `ras` | `gfx/canvas.blood`, `gpu/play.blood` |
+| `ras`, `shot`, `ot`, `pix` | Pixels on the CPU, a recording as a finished picture, font files and shaping, picture files | `ras/canvas.blood`, `shot/shot.blood`, `ot/face.blood`, `pix/photo.blood` |
+| `sk`, `mac` | What the system is asked for, and AppKit and Metal | `sk/system.blood`, `mac/window.blood` |
+| `reftest` | A program that compares pages with each other | `main.blood` |
 
 Also: `examples/` (two sets that the README, the tests and CI all use), `skills/napkin-canvas/`
 (the skill agents load to use the product), `recipes/` (optional starter CSS and SVG),

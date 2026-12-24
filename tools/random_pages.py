@@ -6,7 +6,8 @@
 KIND is one of the generators below (`grid`, `flex`, `table`, `columns`, ...) or `all`. The same kind,
 seed and number always give the same page. With --reduce each page that differs is made as small as it
 can be while it still does: elements and declarations are taken away one at a time. What is left is
-written to DIR/reduced.txt with Chrome's boxes, pages with the same declarations only once.
+written to DIR/reduced.txt with Chrome's boxes, pages with the same declarations only once, and side by side to
+DIR/reduced.png in the same order.
 $CHROME is the Chrome to compare with."""
 import argparse, copy, json, os, pathlib, random, re, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
@@ -235,6 +236,16 @@ def sheet(at, pages):
     return out
 
 
+def picture(results, name):
+    """Ours beside Chrome's, three pages in a row."""
+    out = Image.new("RGB", (2 * W * 3 + 20, max(1, (len(results) + 2) // 3) * (H + 6)), "#888")
+    for j, r in enumerate(results):
+        at, x, y = r["picture"]
+        for side, file in enumerate(("ours.png", "chrome.png")):
+            with Image.open(at / file) as im: out.paste(im.convert("RGB").crop((x, y, x + W, y + H)), (j % 3 * (2 * W + 10) + side * W, j // 3 * (H + 6)))
+    out.save(OUT / name)
+
+
 def split(boxes):
     """The boxes in each tile."""
     out = []
@@ -272,7 +283,8 @@ def smaller(page):
         return p
     for at, node in paths(page):
         for i, k in enumerate(node[2]):
-            yield edit(at, lambda n: n[2].pop(i))
+            # An element whose text is taken away is another page altogether: a text only gets shorter.
+            if not isinstance(k, str) or len(node[2]) > 1 or node[0] == "style": yield edit(at, lambda n: n[2].pop(i))
             if isinstance(k, str) and " " in k and node[0] != "style":
                 words = k.split()
                 yield edit(at, lambda n: n[2].__setitem__(i, " ".join(words[:len(words) // 2])))
@@ -332,22 +344,18 @@ for k in kinds:
     off = [(n, p, differs(r), r) for n, p, r in own if differs(r) and o.only in (None, differs(r))]
     print(f"{k}: {len(own) - len(off)} of {len(own)} alike; boxes differ in {sum(d == 'boxes' for _, _, d, _ in off)}, only pixels in {sum(d == 'pixels' for _, _, d, _ in off)}")
     bad += off
-# What was seen stays, the sheets are used again.
-picture = Image.new("RGB", (2 * W * 3 + 20, max(1, (len(bad[:60]) + 2) // 3) * (H + 6)), "#888")
-for j, (n, p, d, r) in enumerate(bad[:60]):
-    at, x, y = r["picture"]
-    for side, name in enumerate(("ours.png", "chrome.png")):
-        with Image.open(at / name) as im: picture.paste(im.convert("RGB").crop((x, y, x + W, y + H)), (j % 3 * (2 * W + 10) + side * W, j // 3 * (H + 6)))
-picture.save(OUT / "different.png")
+picture([r for *_, r in bad[:60]], "different.png")
 for n, p, d, r in bad[:40]: print(f"  {n[0]} {n[1]}: {d}, {r['off']} px, {r['dots']} pixels")
 if o.reduce and bad:
     small = reduce([(p, d, r) for _, p, d, r in bad])
-    seen, text = {}, []
+    seen, text, least = {}, [], []
     for (n, *_), (p, d, r) in zip(bad, small):
         seen.setdefault((d, cause(p)), []).append((len(markup(p)), n, p, r))
     for (d, _), same in sorted(seen.items(), key=lambda s: -len(s[1])):
         _, n, p, r = min(same, key=lambda t: t[0])
         text.append(f"== {len(same)} pages, first {n[0]} {n[1]} (seed {o.seed}): {d}, {r['off']} px, {r['dots']} pixels\n{markup(p)}\n" + "".join(
             f"   {t[0]:6} Chrome {t[1:]}" + ("" if u == t else f"   ours {u[1:]}") + "\n" for t, u in zip(r["boxes"], r["ours"])))
+        least.append(p)
     (OUT / "reduced.txt").write_text("\n".join(text))
+    picture(compare(least[:60]), "reduced.png")
     print(f"{len(seen)} causes at most, in {OUT / 'reduced.txt'}")

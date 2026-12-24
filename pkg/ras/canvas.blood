@@ -22,6 +22,9 @@ pub struct Canvas {
     look: Look
     blurs: Blurs
     layers: Vec<Layer>
+    /// Pixels in all layers there are now, and how many there may be.
+    held: i64 = 0
+    may_hold: i64 = LAYER_PIXELS
     work: Store
     spare: Vec<Vec<u32>>
     /// Back from pixels of `dev` to those of the lowest canvas.
@@ -34,6 +37,16 @@ pub struct Canvas {
     gamma: f32 = 0.0
     priv apple: bool
 }
+/// Pixels in layers at once, 1 GB; larger canvases may have sixteen times their own.
+const LAYER_PIXELS: i64 = 268435456
+/// Work for a canvas, see `Blitter.work`: half a minute, and more for a large one.
+const MOST_WORK: i64 = 20000000000
+const MOST_EACH: i64 = 5000
+/// Whether drawing took so much work that the rest was left out.
+pub fn Canvas.gave_up(c: Canvas) -> bool { spent(c.blit) }
+/// How much work it was, about in nanoseconds, and how much it may be.
+pub fn Canvas.work(c: Canvas) -> i64 { c.blit.work }
+pub fn Canvas.set_most_work(mut c: Canvas, most: i64) { c.blit.most = most }
 /// What `restore` brings back; the clip only when it has changed since.
 priv struct Save {
     m: gfx.Matrix
@@ -43,10 +56,12 @@ pub fn Canvas.new(w: i32, h: i32) -> Canvas {
     let dev = Bitmap.new(w, h)
     let blit = new_blitter()
     blit.rc = box_clip(gfx.IRect { l: 0, t: 0, r: dev.w, b: dev.h })
+    let all = area_of(dev.w, dev.h)
+    blit.most = MOST_WORK + all * MOST_EACH
     Canvas {
         dev: move dev, m: gfx.Matrix {}, world: gfx.Matrix {}, to_dev: gfx.Matrix {}, blit: move blit, saves: [], cutter: new_blitter(),
         scan: new_scan(), path: gfx.Path.new(), made: gfx.Path.new(), pen: gfx.new_stroker(), dashed: gfx.Path.new(), look: Look {}, blurs: new_blurs(),
-        layers: [], work: Store.new(), spare: [], from_dev: gfx.Matrix {}, fx: [], glyphs: new_glyphs(), apple: std.os.target() is .MacOs,
+        layers: [], may_hold: std.num.max(LAYER_PIXELS, 16 * all), work: Store.new(), spare: [], from_dev: gfx.Matrix {}, fx: [], glyphs: new_glyphs(), apple: std.os.target() is .MacOs,
     }
 }
 /// Letters as a Mac draws them, or as FreeType does. Without this, as Skia has them on this system.
@@ -135,6 +150,14 @@ pub fn Canvas.draw_path(mut c: Canvas, p: gfx.Path, paint: gfx.Paint, st: Store)
 /// SkDraw::drawPath; `m` is the canvas's matrix unless the shape has one of its own.
 priv fn draw_outline(mut c: Canvas, p: gfx.Path, paint: gfx.Paint, m: gfx.Matrix, st: Store) {
     if c.blit.rc.box.is_empty() { return }
+    if is_vast(c) {
+        let k = (if paint.style == gfx.FILL { m } else { c.m }).map_rect(grown(gfx.loose_bounds(p), paint))
+        if tiles_of(mut c, k) is .Some(t0) {
+            let t = move t0
+            while next_tile(mut c, mut t) { draw_outline(mut c, p, paint, m.post_translate(-t.x.to_f32(), -t.y.to_f32()), st) }
+            return end_tiles(mut c, move t)
+        }
+    }
     if as_hairline(paint, c.m) is .Some(cover) {
         if paint.width != 0.0 && (cover == 1.0 || fades_by_alpha(paint.blend)) {
             let k = gfx.Paint { width: 0.0, ..paint.clone() }
@@ -154,6 +177,8 @@ priv fn put_outline(mut c: Canvas, p: gfx.Path, k: gfx.Paint, m: gfx.Matrix, st:
         // Filling takes the plain transform, which does not know ovals and rounded rectangles
         if !m.is_scale_translate() { c.path.convexity = gfx.CX_UNKNOWN }
     }
+    // Dashes and curves become many points on the way
+    charge(mut c.blit, (p.pts.len() + c.path.pts.len()).to_i64(), 40)
     if !gfx.p_finite(c.path) || too_big(gfx.loose_bounds(c.path)) { return }
     let convex = gfx.resolve_convexity(mut c.path)
     set_ink(mut c.blit, st, k, c.m, gfx.loose_bounds(c.path), c.look)
@@ -222,6 +247,8 @@ pub fn Canvas.clip_bounds(c: Canvas) -> gfx.Rect { seen_box(c) ?? gfx.NO_RECT }
 priv fn take_clip(mut c: Canvas, move k: Clip) {
     let now = move k
     settle(mut now)
+    charge(mut c.blit, c.cutter.work + (now.rects.len() + now.rows.len() + now.runs.len()).to_i64() * 8, 1)
+    c.cutter.work = 0
     let n = c.saves.len()
     std.mem.swap(mut now, mut c.blit.rc)
     c.blit.soft = c.blit.rc.aa
@@ -231,7 +258,7 @@ priv fn take_clip(mut c: Canvas, move k: Clip) {
 /// Keeps drawing inside a rectangle, or outside it with `diff`. `sk.Canvas.clip_rect` and
 /// `clip_out_rect` are this with `aa`.
 pub fn Canvas.clip_rect(mut c: Canvas, r0: gfx.Rect, diff: bool, aa: bool) {
-    if !r0.is_finite() { return }
+    if !r0.is_finite() || spent(c.blit) { return }
     let r = r0.sorted()
     if !c.m.is_scale_translate() {
         let p = gfx.Path.new()
@@ -257,6 +284,9 @@ pub fn Canvas.clip_path(mut c: Canvas, p: gfx.Path, diff: bool, aa: bool) {
     clip_outline(mut c, p, diff, aa)
 }
 priv fn clip_outline(mut c: Canvas, p: gfx.Path, diff: bool, aa: bool) {
+    if spent(c.blit) { return }
+    c.cutter.most = c.blit.most - c.blit.work
+    charge(mut c.cutter, p.pts.len().to_i64(), 40)
     gfx.transform_into(p, c.m, mut c.path)
     let k = clip_path_to(mut c.scan, mut c.cutter, mut c.dev, Store.new(), c.blit.rc, mut c.path, diff, aa)
     take_clip(mut c, move k)

@@ -5,7 +5,7 @@
 
 Boxes are [{path, tag, id, class, x, y, w, h}] in document order; path is the child index of each
 ancestor from <html>. Runs headless with a throwaway profile."""
-import argparse, html, json, os, pathlib, re, shutil, subprocess, tempfile
+import argparse, html, json, os, pathlib, re, shutil, struct, subprocess, tempfile, zlib
 
 CHROME = os.environ.get("CHROME", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
 SCRIPT = """<script id="__ref">addEventListener('load',async()=>{await document.fonts.ready;
@@ -14,6 +14,25 @@ out.push({path:p,tag:e.localName,id:e.id,class:e.getAttribute('class')||'',x:r.x
 [...e.children].forEach((c,i)=>walk(c,p+'/'+i))};walk(document.documentElement,'0');
 const s=document.createElement('script');s.type='application/json';s.id='__out';s.textContent=JSON.stringify({inner:[innerWidth,innerHeight],out});
 document.documentElement.append(s)})</script>"""
+
+
+def top_rows(png, rows):
+    """The first rows of a PNG: they do not depend on those below."""
+    at, data, rest = 8, b"", []
+    while at < len(png):
+        n, kind = struct.unpack(">I4s", png[at:at + 8])
+        body = png[at + 8:at + 8 + n]
+        at += n + 12
+        if kind == b"IHDR":
+            w, _, depth, color = struct.unpack(">IIBB", body[:10])
+            body = struct.pack(">II", w, rows) + body[8:]
+            line = 1 + w * depth * {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[color] // 8
+        if kind == b"IDAT":
+            data += body
+        elif kind != b"IEND":
+            rest.append((kind, body))
+    rest += [(b"IDAT", zlib.compress(zlib.decompress(data)[:line * rows])), (b"IEND", b"")]
+    return png[:8] + b"".join(struct.pack(">I", len(b)) + k + b + struct.pack(">I", zlib.crc32(k + b)) for k, b in rest)
 
 
 def main():
@@ -34,9 +53,17 @@ def main():
             # Chrome can fail while shutting down, with the picture long written: only that counts.
             png = pathlib.Path(o.png).resolve()
             png.unlink(missing_ok=True)
-            r = subprocess.run(base + [f"--screenshot={png}", page.as_uri()], capture_output=True, text=True, timeout=90)
+            url, size = page.as_uri(), []
+            if o.H < 300:
+                # Chrome 159 leaves out the last rows of pictures up to about 200 px high.
+                host = tmp / "host.html"
+                host.write_text(f'<!doctype html><body style="margin:0"><iframe src="{html.escape(url)}" style="display:block;border:0;width:{o.W}px;height:{o.H}px">')
+                url, size = host.as_uri(), [f"--window-size={o.W},300"]
+            r = subprocess.run(base + size + [f"--screenshot={png}", url], capture_output=True, text=True, timeout=90)
             if not png.exists():
                 raise SystemExit(f"Chrome made no picture of {page}: {r.stderr[-500:]}")
+            if size:
+                png.write_bytes(top_rows(png.read_bytes(), o.H))
         if o.boxes:
             src = page.read_text(encoding="utf-8")
             head = f'<base href="{html.escape(page.as_uri())}">'

@@ -5,9 +5,11 @@
 
 Boxes are [{path, tag, id, class, x, y, w, h}] in document order; path is the child index of each
 ancestor from <html>. Runs headless with a throwaway profile."""
-import argparse, html, json, os, pathlib, re, shutil, struct, subprocess, tempfile, zlib
+import argparse, html, json, pathlib, re, shutil, struct, subprocess, sys, tempfile, zlib
 
-CHROME = os.environ.get("CHROME", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import chrome_guard  # noqa: E402
+
 SCRIPT = """<script id="__ref">addEventListener('load',async()=>{await document.fonts.ready;
 const out=[];const walk=(e,p)=>{if(e.id==='__ref'||e.id==='__out')return;const r=e.getBoundingClientRect();
 out.push({path:p,tag:e.localName,id:e.id,class:e.getAttribute('class')||'',x:r.x,y:r.y,w:r.width,h:r.height});
@@ -45,9 +47,9 @@ def main():
     o = a.parse_args()
     page = pathlib.Path(o.page).resolve()
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="chrome-ref-"))
-    base = [CHROME, "--headless=new", "--use-mock-keychain", "--disable-gpu", "--no-first-run", "--hide-scrollbars",
+    base = ["--headless=new", "--use-mock-keychain", "--disable-gpu", "--no-first-run", "--hide-scrollbars",
             "--allow-file-access-from-files", "--force-device-scale-factor=1", "--force-color-profile=srgb",
-            f"--user-data-dir={tmp}/profile", f"--window-size={o.W},{o.H}", "--virtual-time-budget=3000"]
+            f"--window-size={o.W},{o.H}", "--virtual-time-budget=3000"]
     try:
         if o.png:
             # Chrome can fail while shutting down, with the picture long written: only that counts.
@@ -59,7 +61,7 @@ def main():
                 host = tmp / "host.html"
                 host.write_text(f'<!doctype html><body style="margin:0"><iframe src="{html.escape(url)}" style="display:block;border:0;width:{o.W}px;height:{o.H}px">')
                 url, size = host.as_uri(), [f"--window-size={o.W},300"]
-            r = subprocess.run(base + size + [f"--screenshot={png}", url], capture_output=True, text=True, timeout=90)
+            r = chrome_guard.run("ref", base + size + [f"--screenshot={png}", url])
             if not png.exists():
                 raise SystemExit(f"Chrome made no picture of {page}: {r.stderr[-500:]}")
             if size:
@@ -76,7 +78,7 @@ def main():
             # (200 px in 159): ask again for a window that much larger, or `vh` and percentages are wrong.
             size = [o.W, o.H]
             for _ in range(3):
-                r = subprocess.run(base + [f"--window-size={size[0]},{size[1]}", "--dump-dom", copy.as_uri()], capture_output=True, text=True, timeout=90)
+                r = chrome_guard.run("ref", base + [f"--window-size={size[0]},{size[1]}", "--dump-dom", copy.as_uri()])
                 m = re.search(r'<script type="application/json" id="__out">(.*?)</script>', r.stdout, re.S)
                 if not m:
                     raise SystemExit(f"Chrome gave no boxes for {page}: {r.stderr[-500:]}")
@@ -88,6 +90,8 @@ def main():
                 raise SystemExit(f"Chrome's window for {page} is {got['inner']}, not {[o.W, o.H]}")
             boxes = [b for b in got["out"] if not (b["tag"] == "base")]
             pathlib.Path(o.boxes).write_text(json.dumps(boxes, indent=0))
+    except (chrome_guard.TooMuchMemory, subprocess.TimeoutExpired) as e:
+        raise SystemExit(f"Chrome cannot draw {page}: {type(e).__name__} {e if isinstance(e, chrome_guard.TooMuchMemory) else '90 s'}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

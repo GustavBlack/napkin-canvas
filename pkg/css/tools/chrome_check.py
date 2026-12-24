@@ -100,7 +100,7 @@ def norm(p, v):
     v=re.sub(r'file://[^")]*/','',v.strip())
     v=re.sub(r'\b(oklab|oklch|lab|lch|color)\(([^()]*)\)',fcol,v)
     v=re.sub(r'(?<=, )(0?\.\d+)\)',lambda m:'%.2f)'%float(m[1]),v)
-    if p=='font-family': v=v.replace('"','').replace("'",'').replace('BlinkMacSystemFont','system-ui')
+    if p=='font-family': v=v.replace('"','').replace("'",'').replace('Times New Roman','Times').replace('BlinkMacSystemFont','system-ui')
     if p.startswith(('align','justify')): v=v.replace('flex-start','flow-start').replace('flex-end','flow-end')
     if p=='clip-path': v=re.sub(r'(?<=[A-Za-z]) (?=[-\d])','',v)
     if p in('column-gap','row-gap'): v={'0px':'normal'}.get(v,v)

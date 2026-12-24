@@ -64,6 +64,8 @@ report and do the closest thing that works.
   differ, follow the specification and note it.
 - **How to compare:** `napkin shot page.html -o out.png` for pixels and `napkin inspect page.html`
   for the box of every element, from the reference binary. Within 0.5 px per box is the aim.
+- **Boxes recorded on Linux** go into a page named `*-linux`, which macOS skips, unless they come out the same with a font the
+  page brings itself.
 - **Chrome is the judge:** `tools/chrome_ref.py page.html -W 1920 -H 1080 --png a.png --boxes a.json`
   gives its pixels and the border box of every element (a throwaway profile, about 5 s a run; one at a
   time, memory is short too).

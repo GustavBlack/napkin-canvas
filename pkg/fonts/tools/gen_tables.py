@@ -248,7 +248,7 @@ for k in range(10):
 styles.pop(".AppleSDGothicNeoI-Heavy", None)
 marks = "|".join(f"{n}={w}/{d}/{i}" for n, (w, d, i) in sorted(styles.items()))
 o += f"/// Fonts whose style the system takes to be another than the file says: PostScript name, weight, width, italic.\npriv const STYLES: str = \"{marks}\"\n"
-o += f"/// Families that macOS finds by name but does not list.\npriv const UNLISTED: str = \"{'|'.join(hidden)}\"\n"
+o += f"/// Families that macOS finds by name but did not list when this was made: they come last in a fallback.\npriv const UNLISTED: str = \"{'|'.join(hidden)}\"\n"
 open(out_path, "w").write(o)
 print(len(names), "names,", len(classes), "classes,", len(flat), "cascade entries,", len(sets) // 2, "runs in sets,", len(beyond), "runs beyond,", len(hidden), "unlisted,", len(styles), "styles")
 for i, m in enumerate(classes): print(i, sum(1 for c in of_class.values() if c == i), m["en"][:3])

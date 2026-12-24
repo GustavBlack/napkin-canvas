@@ -525,7 +525,7 @@ The server binds to `127.0.0.1` by default and rejects cross-origin browser requ
 
 ## Self-hosting and the Web UI
 
-The same binary runs headless on a Linux VM, with CPU Skia and no display server. It serves a Web UI at `/` that works on a Mac, a Windows PC, an iPad or a phone, and renders artboards on the server with the engine the native app uses. Remote agents connect with `NAPKIN_URL` and `NAPKIN_TOKEN` and read and write artboards over HTTPS, with no SSH and no shared filesystem.
+The same binary runs headless on a Linux VM, with its own rasterizer on the CPU and no display server. It serves a Web UI at `/` that works on a Mac, a Windows PC, an iPad or a phone, and renders artboards on the server with the engine the native app uses. Remote agents connect with `NAPKIN_URL` and `NAPKIN_TOKEN` and read and write artboards over HTTPS, with no SSH and no shared filesystem.
 
 ```bash
 cp deploy/.env.example deploy/.env      # set NAPKIN_TOKEN to the output of: openssl rand -hex 32
@@ -548,7 +548,7 @@ docker compose up -d --build
 
 ## Architecture
 
-Everything is written in Blood, in `pkg/`, except two thin wrappers: `sk` over Skia and HarfBuzz, and `mac` over AppKit and Metal.
+Everything is written in Blood, in `pkg/`, except two thin wrappers: `sk` over Skia, and `mac` over AppKit and Metal.
 
 | Packages | Responsibility |
 |---|---|
@@ -647,4 +647,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Report security problems privately, as d
 
 ## License
 
-[MIT](LICENSE). Dependencies keep their own licences; Skia is BSD-3-Clause and HarfBuzz has the Old MIT licence.
+[MIT](LICENSE). Dependencies keep their own licences; Skia is BSD-3-Clause. `pkg/ot` shapes text as HarfBuzz does and has its Old MIT licence beside it.

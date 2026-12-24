@@ -7,7 +7,6 @@ lib="$here/../lib"
 cache="${NAPKIN_CACHE:-$HOME/.cache/napkin-build}"
 tag=0.157.0
 skia_tag=m157.2
-hb=14.5.1
 
 case "$(uname -sm)" in
   "Darwin arm64") target=aarch64-apple-darwin; features=ganesh-jpegd-jpege-metal-pdf-textlayout ;;
@@ -29,12 +28,6 @@ if [ ! -s "$cache/skia-$skia_tag/include/core/SkCanvas.h" ]; then
   git -C "$cache/skia-$skia_tag" sparse-checkout set include modules/skunicode/include modules/skcms src/base src/core src/shaders
 fi
 [ -d "$cache/skia-$skia_tag/src/shaders" ] || git -C "$cache/skia-$skia_tag" sparse-checkout add src/shaders
-if [ ! -s "$cache/harfbuzz-$hb/hb.h" ]; then
-  get "https://github.com/harfbuzz/harfbuzz/releases/download/$hb/harfbuzz-$hb.tar.xz" "$cache/harfbuzz-$hb.tar.xz"
-  mkdir -p "$cache/harfbuzz-$hb"
-  tar xJf "$cache/harfbuzz-$hb.tar.xz" -C "$cache/harfbuzz-$hb" --strip-components=2 "harfbuzz-$hb/src/hb.h" "harfbuzz-$hb/src/hb-*.h" 2>/dev/null ||
-    tar xJf "$cache/harfbuzz-$hb.tar.xz" -C "$cache/harfbuzz-$hb" --strip-components=2 --wildcards "harfbuzz-$hb/src/hb*.h"
-fi
 
 if [ ! -s "$lib/libskia.a" ]; then
   tmp=$(mktemp -d "$lib/.unpack.XXXXXX")
@@ -46,7 +39,7 @@ fi
 flags="-std=c++20 -O2 -DNDEBUG -fvisibility=hidden -fno-rtti -Wall"
 [ "$(uname -s)" = Darwin ] && flags="$flags -DSK_GANESH -DSK_METAL -mmacosx-version-min=15.0"
 # shellcheck disable=SC2086
-${CXX:-clang++} $flags -I"$cache/skia-$skia_tag" -I"$cache/harfbuzz-$hb" -c "$here/nk_skia.cpp" -o "$lib/nk_skia.o"
+${CXX:-clang++} $flags -I"$cache/skia-$skia_tag" -c "$here/nk_skia.cpp" -o "$lib/nk_skia.o"
 rm -f "$lib/libnkskia.a"
 ar rcs "$lib/libnkskia.a" "$lib/nk_skia.o"
 rm -f "$lib/nk_skia.o"

@@ -20,7 +20,7 @@ in it. [ARCHITECTURE.md](ARCHITECTURE.md) has the long version.
 
 Install the Blood toolchain named in `workspace.blood` (see [CONTRIBUTING.md](CONTRIBUTING.md)) and put
 `$HOME/.blood/bin` on `PATH`. Run `blood pkg fetch` and `pkg/sk/native/build.sh` once: the second one
-downloads Skia and HarfBuzz and compiles the wrapper.
+downloads Skia and compiles the wrapper.
 
 | When | Run |
 |---|---|
@@ -56,7 +56,7 @@ downloads Skia and HarfBuzz and compiles the wrapper.
 | `app` | The macOS window: event loop, input, edit mode, home screen, saving | `shell.blood`, `app.blood`, `input.blood`, `home.blood` |
 | `napkin` | The `napkin` binary and its subcommands | `main.blood` |
 | `gfx`, `gpu` | Drawings as plain values, and playing them on the graphics card for the window. `render/gpu_tests.blood` compares the result with Skia's | `gfx/canvas.blood`, `gpu/play.blood` |
-| `sk`, `mac` | The C interfaces to Skia and HarfBuzz, and to AppKit and Metal | `sk/sk.blood`, `mac/window.blood` |
+| `sk`, `mac` | The C interfaces to Skia, and to AppKit and Metal | `sk/sk.blood`, `mac/window.blood` |
 
 Also: `examples/` (two sets that the README, the tests and CI all use), `skills/napkin-canvas/`
 (the skill agents load to use the product), `recipes/` (optional starter CSS and SVG),

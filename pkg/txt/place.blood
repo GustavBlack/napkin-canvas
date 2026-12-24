@@ -60,6 +60,10 @@ priv struct Node {
     /// Baseline below the parent's; after `settle`, below the line's.
     shift: f32 = 0.0
     hold: Hold = .Parent
+    /// Something is in what is in it.
+    full: bool = false
+    /// Inline-blocks and images are directly in it.
+    atoms: bool = false
     first: bool = false
     last: bool = false
     leaves: u32 = 0
@@ -118,6 +122,14 @@ priv fn has_edges(st: css.Style) -> bool {
     false
 }
 
+/// Whether an inline box is more to Chrome than the text in it.
+priv fn is_real(st: css.Style) -> bool {
+    if has_edges(st) || !(st.position is .Static) || st.opacity < 1.0 || st.outline.width > 0.0 || !st.shadows.is_empty() || !st.backgrounds.is_empty() || st.background.a > 0.0 { return true }
+    for m in st.margin { if !(m is .Px(v) && v == 0.0) { return true } }
+    for b in st.border { if b.width > 0.0 { return true } }
+    false
+}
+
 priv fn push_node(mut d: Desk, p: Prepared, s: css.Styles, box: u32, parent: u32, first: bool) -> u32 {
     let look: u32 = 0
     let style = p.style
@@ -161,7 +173,9 @@ priv fn align_shift(p: Prepared, s: css.Styles, style: u32, parent: Node, up: f3
 
 priv fn close_node(mut d: Desk, p: Prepared, s: css.Styles, i: u32) {
     let n = d.nodes[i.to_u64()]
-    if n.parent == NONE || !(n.hold is .Parent) { return }
+    if n.parent == NONE { return }
+    if n.leaves > 0 || n.full { d.nodes[n.parent.to_u64()].full = true }
+    if !(n.hold is .Parent) { return }
     let up = d.nodes[n.parent.to_u64()]
     let empty = n.up == std.f32.NEG_INFINITY
     let shift = align_shift(p, s, n.style, up, if empty { 0.0 } else { n.up }, if empty { 0.0 } else { n.down })
@@ -311,6 +325,7 @@ priv fn place_line(p: Prepared, s: css.Styles, mut d: Desk, mut out: Paragraph, 
                     let me = d.leaves.len().to_u32()
                     d.leaves.push(Leaf { kind: .Atom, item: k, a: it.start, b: it.end, w: a.w, node: at, level: it.level })
                     d.nodes[at.to_u64()].leaves += 1
+                    d.nodes[at.to_u64()].atoms = true
                     let n = d.nodes[at.to_u64()]
                     let hold = if a.combined != NONE { Hold.Parent } else { match s.all[it.style.to_u64()].valign {
                         .Top => Hold.Top
@@ -512,7 +527,7 @@ priv fn place_line(p: Prepared, s: css.Styles, mut d: Desk, mut out: Paragraph, 
     }
     let run_count = out.runs.len().to_u32() - first_run
     if !d.spots.is_empty() { emit_notes(p, s, d, mut out, baseline, f) }
-    out.lines.push(Line { x: left, y: top, w, h: up + down, baseline, runs: first_run, run_count })
+    out.lines.push(Line { x: left, y: top, w, h: up + down, baseline, runs: first_run, run_count, spread: spread.to_f32() })
     top + up + down - slot.y
 }
 
@@ -668,6 +683,9 @@ priv fn trailing(p: Prepared, cut: Cut) -> u32 {
     end
 }
 
+/// The box what is in `node` aligns with when it is at the top or the bottom.
+priv fn holder_of(d: Desk, over: Vec<u32>, node: u32) -> u32 { if d.nodes[node.to_u64()].hold is .Parent { over[node.to_u64()] } else { node } }
+
 /// Heights of the line, and every node's baseline relative to the line's.
 priv fn settle(mut d: Desk, p: Prepared, s: css.Styles) -> (f32, f32) {
     for n in mut d.nodes {
@@ -676,36 +694,88 @@ priv fn settle(mut d: Desk, p: Prepared, s: css.Styles) -> (f32, f32) {
             n.down = 0.0
         }
     }
-    let up = d.nodes[0].up
-    let down = d.nodes[0].down
-    // `top` and `bottom` align with the line the rest makes, and stretch it when they are taller.
-    for n in d.nodes {
-        if n.hold is .Parent { continue }
-        if n.up + n.down > up + down { if n.hold is .Top { down = n.up + n.down - up } else { up = n.up + n.down - down } }
-    }
-    for h in d.held {
-        if h.2 is .Parent { continue }
-        let a = p.atoms[p.items[d.leaves[h.0.to_u64()].item.to_u64()].inst.to_u64()]
-        if a.h > up + down { if h.2 is .Top { down = a.h - up } else { up = a.h - down } }
-    }
+    // `top` and `bottom` align with what the rest makes of the nearest box around them that is aligned
+    // so itself, or of the line, and stretch it when they are taller.
+    let over: Vec<u32> = [0]
     for i in 1..d.nodes.len() {
-        let n = d.nodes[i]
-        d.nodes[i].shift = match n.hold {
-            .Parent => d.nodes[n.parent.to_u64()].shift + n.shift
-            .Top => n.up - up
-            .Bottom => down - n.down
-        }
+        let k = d.nodes[i].parent
+        over.push(if d.nodes[k.to_u64()].hold is .Parent { over[k.to_u64()] } else { k })
     }
+    let some = false
+    for n in d.nodes { if !(n.hold is .Parent) { some = true } }
+    let holder = d.nodes.len()
+    while holder > 0 {
+        holder -= 1
+        let me = d.nodes[holder]
+        if holder > 0 && me.hold is .Parent { continue }
+        let (up, down) = (me.up, me.down)
+        // As in Chrome, inline boxes in what is aligned count here with the place they had before that.
+        if some {
+            for i in holder + 1..d.nodes.len() {
+                let n = d.nodes[i]
+                if !(n.hold is .Parent) || n.leaves == 0 && !n.full || !n.atoms && !is_real(s.all[n.style.to_u64()]) { continue }
+                let at: f32 = 0.0
+                let k = i
+                let inside = false
+                while k > holder {
+                    if !(d.nodes[k].hold is .Parent) { inside = true }
+                    at += d.nodes[k].shift
+                    k = d.nodes[k].parent.to_u64()
+                }
+                if k != holder || !inside { continue }
+                let own = room_of(p.looks[n.look.to_u64()])
+                up = std.f32.max(up, own.0 - at)
+                down = std.f32.max(down, own.1 + at)
+            }
+        }
+        // The tallest stretches it.
+        let (tall, top) = (up + down, true)
+        for i in holder + 1..d.nodes.len() {
+            let n = d.nodes[i]
+            if n.hold is .Parent || over[i] != holder.to_u32() { continue }
+            if n.up + n.down > tall {
+                tall = n.up + n.down
+                top = n.hold is .Top
+            }
+        }
+        for h in d.held {
+            let leaf = d.leaves[h.0.to_u64()]
+            if h.2 is .Parent || holder_of(d, over, leaf.node) != holder.to_u32() { continue }
+            let a = p.atoms[p.items[leaf.item.to_u64()].inst.to_u64()]
+            if a.h > tall {
+                tall = a.h
+                top = h.2 is .Top
+            }
+        }
+        if tall > up + down { if top { down = tall - up } else { up = tall - down } }
+        let (high, low) = (me.up, me.down)
+        for i in holder + 1..d.nodes.len() {
+            let n = d.nodes[i]
+            if n.hold is .Parent || over[i] != holder.to_u32() { continue }
+            let by = if n.hold is .Top { n.up - up } else { down - n.down }
+            d.nodes[i].shift = by
+            high = std.f32.max(high, n.up - by)
+            low = std.f32.max(low, n.down + by)
+        }
+        for i in 0..d.held.len() {
+            let h = d.held[i]
+            let leaf = d.leaves[h.0.to_u64()]
+            if h.2 is .Parent || holder_of(d, over, leaf.node) != holder.to_u32() { continue }
+            let a = p.atoms[p.items[leaf.item.to_u64()].inst.to_u64()]
+            let by = if h.2 is .Top { a.baseline - up } else { down - (a.h - a.baseline) }
+            d.held[i] = (h.0, by, .Parent)
+            high = std.f32.max(high, a.baseline - by)
+            low = std.f32.max(low, a.h - a.baseline + by)
+        }
+        d.nodes[holder].up = high
+        d.nodes[holder].down = low
+    }
+    let (up, down) = (d.nodes[0].up, d.nodes[0].down)
+    // The boxes between move it as well.
+    for i in 1..d.nodes.len() { d.nodes[i].shift += d.nodes[d.nodes[i].parent.to_u64()].shift }
     for i in 0..d.held.len() {
         let h = d.held[i]
-        let leaf = d.leaves[h.0.to_u64()]
-        let a = p.atoms[p.items[leaf.item.to_u64()].inst.to_u64()]
-        let at = match h.2 {
-            .Parent => d.nodes[leaf.node.to_u64()].shift + h.1
-            .Top => a.baseline - up
-            .Bottom => down - (a.h - a.baseline)
-        }
-        d.held[i] = (h.0, at, h.2)
+        d.held[i] = (h.0, d.nodes[d.leaves[h.0.to_u64()].node.to_u64()].shift + h.1, h.2)
     }
     (up, down)
 }

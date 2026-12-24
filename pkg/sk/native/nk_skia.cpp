@@ -1,4 +1,4 @@
-// Flat C ABI over Skia m157 + HarfBuzz for the Blood package `sk`.
+// Flat C ABI over Skia m157 for the Blood package `sk`.
 //
 // Ownership has two kinds of handle:
 //   counted  Image, Picture, Surface, Context, Recorder, Pdf: released by the caller.
@@ -92,9 +92,6 @@
 #include "src/shaders/gradients/SkGradientBaseShader.h"
 #include "modules/skunicode/include/SkUnicode.h"
 #include "modules/skunicode/include/SkUnicode_icu.h"
-
-#include "hb.h"
-#include "hb-ot.h"
 
 #ifdef __APPLE__
 #include "include/gpu/ganesh/GrBackendSurface.h"
@@ -249,8 +246,6 @@ struct Face {
     int upem() { return tf()->getUnitsPerEm(); }
     std::once_flag plain_once;
     sk_sp<SkTypeface> plain;  // tf without the curve
-    std::once_flag hb_once;
-    hb_font_t* hb = nullptr;
 };
 
 std::mutex face_mutex;
@@ -340,37 +335,6 @@ Face* face_numbered(uint32_t id) {
     std::lock_guard<std::mutex> lock(face_mutex);
     auto at = faces().find(id);
     return at == faces().end() ? nullptr : at->second.get();
-}
-
-hb_blob_t* table_blob(hb_face_t*, hb_tag_t tag, void* user) {
-    auto* tf = static_cast<SkTypeface*>(user);
-    sk_sp<SkData> d = tf->copyTableData(tag);
-    if (!d) return nullptr;
-    SkData* raw = d.release();
-    return hb_blob_create(static_cast<const char*>(raw->data()), raw->size(), HB_MEMORY_MODE_READONLY, raw,
-                          [](void* p) { static_cast<SkData*>(p)->unref(); });
-}
-
-hb_font_t* hb_of(Face* f) {
-    std::call_once(f->hb_once, [f] {
-        hb_face_t* face = hb_face_create_for_tables(table_blob, f->tf().get(), nullptr);
-        hb_face_set_upem(face, f->upem());
-        hb_font_t* font = hb_font_create(face);
-        hb_face_destroy(face);
-        hb_font_set_scale(font, f->upem() * 64, f->upem() * 64);
-        hb_ot_font_set_funcs(font);
-        int n = f->tf()->getVariationDesignPosition({});
-        if (n > 0) {
-            std::vector<SkFontArguments::VariationPosition::Coordinate> c(n);
-            n = f->tf()->getVariationDesignPosition({c.data(), c.size()});
-            std::vector<hb_variation_t> v;
-            for (int i = 0; i < n; i++) v.push_back({c[i].axis, c[i].value});
-            hb_font_set_variations(font, v.data(), v.size());
-        }
-        hb_font_make_immutable(font);
-        f->hb = font;
-    });
-    return f->hb;
 }
 
 const sk_sp<SkTypeface>& plain_of(Face* f) {
@@ -1237,60 +1201,6 @@ NK void nk_draw_glyphs(SkCanvas* c, const uint16_t* ids, size_t n, const float* 
     if (n == 0) return;
     c->drawGlyphs({ids, n}, {reinterpret_cast<const SkPoint*>(xy), n}, {x, y}, to_font(f), to_paint(p));
 }
-
-struct NkGlyph {
-    uint32_t id, cluster;  // cluster: byte offset into the text given
-    float dx, dy, ax, ay;  // offset and advance, y down, in px at `size`
-};
-// Shapes text[start, end) of one face, script and direction; `text` around it is context.
-// `way` is 0 left to right, 1 right to left, 2 upright letters downwards: `ax` is then how far down each
-// goes, and `dx, dy` where its horizontal origin is, from the middle of the line at its top. A face
-// that says nothing about vertical text has letters `tall` px high with their baseline `up` px down.
-// Features: tag, value pairs. Returns the glyph count; read them with nk_take_bytes.
-NK int64_t nk_shape(Face* f, float size, const char* text, size_t n, uint32_t start, uint32_t end, uint32_t script,
-                    const char* lang, size_t nl, int32_t way, const uint32_t* feat, size_t nf, float up, float tall) {
-    hb_font_t* font = hb_of(f);
-    if (size > 0) {
-        hb_font_t* sized = hb_font_create_sub_font(font);
-        hb_font_set_ptem(sized, size);
-        font = sized;
-    }
-    hb_buffer_t* b = hb_buffer_create();
-    hb_buffer_set_cluster_level(b, HB_BUFFER_CLUSTER_LEVEL_MONOTONE_CHARACTERS);
-    hb_buffer_add_utf8(b, text, static_cast<int>(n), start, static_cast<int>(end - start));
-    hb_buffer_set_direction(b, way == 2 ? HB_DIRECTION_TTB : way ? HB_DIRECTION_RTL : HB_DIRECTION_LTR);
-    hb_buffer_set_script(b, script ? hb_script_from_iso15924_tag(script) : HB_SCRIPT_COMMON);
-    if (nl) hb_buffer_set_language(b, hb_language_from_string(lang, static_cast<int>(nl)));
-    std::vector<hb_feature_t> fs;
-    for (size_t i = 0; i + 1 < nf; i += 2)
-        fs.push_back({feat[i], feat[i + 1], HB_FEATURE_GLOBAL_START, HB_FEATURE_GLOBAL_END});
-    hb_shape(font, b, fs.data(), fs.size());
-    unsigned count = 0;
-    hb_glyph_info_t* info = hb_buffer_get_glyph_infos(b, &count);
-    hb_glyph_position_t* pos = hb_buffer_get_glyph_positions(b, &count);
-    float k = (size > 0 ? size : 1.0f) / (f->upem() * 64.0f);
-    std::vector<NkGlyph> out(count);
-    for (unsigned i = 0; i < count; i++)
-        out[i] = {info[i].codepoint, info[i].cluster, pos[i].x_offset * k, -pos[i].y_offset * k,
-                  pos[i].x_advance * k, -pos[i].y_advance * k};
-    if (way == 2) {
-        bool own = f->tf()->getTableSize(SkSetFourByteTag('v', 'm', 't', 'x')) > 0;
-        for (auto& g : out) {
-            if (!own && g.ay != 0) {
-                g.ay = tall;
-                g.dy = up;
-            }
-            g.ax = g.ay;
-            g.ay = 0;
-        }
-    }
-    hb_buffer_destroy(b);
-    if (size > 0) hb_font_destroy(font);
-    give(out.data(), out.size() * sizeof(NkGlyph));
-    return count;
-}
-
-NK void nk_take_glyphs(NkGlyph* out, size_t n) { nk_take_bytes(reinterpret_cast<uint8_t*>(out), n * sizeof(NkGlyph)); }
 
 // Per UTF-8 byte of `t`: SkUnicode::CodeUnitFlags in `flags`, bidi level in `levels`.
 NK int32_t nk_text_analyze(const char* t, size_t n, int32_t rtl, uint32_t* flags, size_t, uint8_t* levels, size_t) {

@@ -88,8 +88,6 @@
 #include "src/shaders/SkPictureShader.h"
 #include "src/shaders/SkShaderBase.h"
 #include "src/shaders/gradients/SkGradientBaseShader.h"
-#include "modules/skunicode/include/SkUnicode.h"
-#include "modules/skunicode/include/SkUnicode_icu.h"
 
 #include "hb.h"
 #include "hb-ot.h"
@@ -222,11 +220,6 @@ sk_sp<SkFontMgr>& mgr() {
 #endif
     }());
     return *m;
-}
-
-sk_sp<SkUnicode>& unicode() {
-    static sk_sp<SkUnicode> u = SkUnicodes::ICU::Make();
-    return u;
 }
 
 struct Later {
@@ -1302,21 +1295,6 @@ NK int64_t nk_shape(Face* f, float size, const char* text, size_t n, uint32_t st
 
 NK void nk_take_glyphs(NkGlyph* out, size_t n) { nk_take_bytes(reinterpret_cast<uint8_t*>(out), n * sizeof(NkGlyph)); }
 
-// Per UTF-8 byte of `t`: SkUnicode::CodeUnitFlags in `flags`, bidi level in `levels`.
-NK int32_t nk_text_analyze(const char* t, size_t n, int32_t rtl, uint32_t* flags, size_t, uint8_t* levels, size_t) {
-    if (n == 0) return 1;
-    skia_private::TArray<SkUnicode::CodeUnitFlags, true> fl;
-    std::string copy(t, n);
-    if (!unicode()->computeCodeUnitFlags(copy.data(), static_cast<int>(n), false, &fl)) return 0;
-    for (size_t i = 0; i < n; i++) flags[i] = i < static_cast<size_t>(fl.size()) ? static_cast<uint32_t>(fl[i]) : 0;
-    memset(levels, rtl ? 1 : 0, n);
-    std::vector<SkUnicode::BidiRegion> regions;
-    if (unicode()->getBidiRegions(t, static_cast<int>(n),
-                                  rtl ? SkUnicode::TextDirection::kRTL : SkUnicode::TextDirection::kLTR, &regions))
-        for (auto& r : regions)
-            for (size_t i = r.start; i < r.end && i < n; i++) levels[i] = r.level;
-    return 1;
-}
 
 // Where the system's dictionary of language `lang` lets the word `t` be hyphenated: UTF-8 offsets as u32.
 // Nothing outside macOS.

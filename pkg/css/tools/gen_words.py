@@ -8,7 +8,7 @@ HERE = pathlib.Path(__file__).resolve().parent.parent
 WORDS = """
 initial inherit unset revert revert-layer
 auto none normal hidden visible both left right top bottom center start end stretch baseline first last safe unsafe
-block inline inline-block flow flow-root flex inline-flex grid inline-grid table inline-table contents list-item run-in ruby block-ruby ruby-text spaces math
+block inline inline-block flow flow-root flex inline-flex grid inline-grid table inline-table contents list-item flow-root-list-item inline-list-item inline-block-list-item run-in ruby block-ruby ruby-text spaces math
 table-row-group table-header-group table-footer-group table-row table-cell table-column table-column-group table-caption
 -webkit-box -webkit-inline-box -webkit-flex -webkit-inline-flex
 static relative absolute fixed sticky -webkit-sticky
@@ -59,7 +59,7 @@ linear-gradient radial-gradient conic-gradient repeating-linear-gradient repeati
 -webkit-linear-gradient -webkit-radial-gradient -webkit-repeating-linear-gradient -webkit-repeating-radial-gradient -webkit-gradient linear radial color-stop
 image-set -webkit-image-set image cross-fade element
 rgb rgba hsla color-mix light-dark contrast-color r g b h s l w c a x y z
-calc min max clamp mod rem sin cos tan asin acos atan atan2 pow sqrt hypot log exp abs sign up down nearest to-zero e pi infinity -infinity nan calc-size progress size -webkit-calc
+calc min max clamp mod rem sin cos tan asin acos atan atan2 pow sqrt hypot log exp abs sign up down nearest to-zero e pi infinity -infinity nan calc-size progress size any -webkit-calc
 px em ex ch cap ic lh rlh rex rch rcap ric vw vh vi vb vmin vmax svw svh svi svb svmin svmax lvw lvh lvi lvb lvmin lvmax dvw dvh dvi dvb dvmin dvmax cqw cqh cqi cqb cqmin cqmax
 cm mm q in pt pc deg grad rad turn ms hz khz dpi dpcm dppx fr
 matrix matrix3d translate translatex translatey translatez translate3d scalex scaley scalez scale3d scale rotate rotatex rotatey rotatez rotate3d skew skewx skewy perspective
@@ -79,7 +79,7 @@ markers stroke
 use-script no-change reset-size central hanging mathematical ideographic alphabetic text-after-edge text-before-edge
 root empty link any-link visited checked disabled read-only read-write required optional valid invalid placeholder-shown default indeterminate focus focus-within focus-visible target defined
 is where has matches -webkit-any -moz-any nth-child nth-last-child nth-of-type nth-last-of-type first-child last-child only-child first-of-type last-of-type only-of-type lang dir host host-context open popover-open modal fullscreen autofill -webkit-autofill user-valid user-invalid in-range out-of-range playing paused target-within local-link past future current state picture-in-picture -webkit-full-screen seeking stalled buffering muted volume-locked
-before after marker placeholder first-line first-letter selection backdrop -webkit-input-placeholder -webkit-file-upload-button -webkit-slider-runnable-track -webkit-slider-thumb -webkit-progress-bar -webkit-progress-value -webkit-meter-bar -webkit-meter-optimum-value -webkit-meter-suboptimum-value -webkit-meter-even-less-good-value -moz-placeholder file-selector-button cue grammar-error spelling-error target-text highlight part slotted details-content
+before after marker placeholder first-line first-letter selection backdrop -webkit-input-placeholder -webkit-file-upload-button palette-mix -webkit-calendar-picker-indicator -webkit-slider-runnable-track -webkit-slider-thumb -webkit-progress-bar -webkit-progress-value -webkit-meter-bar -webkit-meter-optimum-value -webkit-meter-suboptimum-value -webkit-meter-even-less-good-value -moz-placeholder file-selector-button cue grammar-error spelling-error target-text highlight part slotted details-content
 n odd even of
 button-face canvas canvastext linktext visitedtext activetext buttonface buttontext buttonborder field fieldtext highlighttext selecteditem selecteditemtext mark marktext graytext accentcolor accentcolortext -webkit-link -webkit-activelink
 buttonhighlight buttonshadow activeborder activecaption appworkspace background captiontext inactiveborder inactivecaption inactivecaptiontext infobackground infotext menutext scrollbar threeddarkshadow threedface threedhighlight threedlightshadow threedshadow window windowframe windowtext -webkit-focus-ring-color
@@ -136,7 +136,7 @@ unicode-bidi text-box-trim box-decoration-break initial-letter
 object-fit object-position
 border-image-source border-image-slice border-image-width border-image-outset border-image-repeat
 corner-top-left-shape corner-top-right-shape corner-bottom-right-shape corner-bottom-left-shape
-perspective perspective-origin backface-visibility transform-style clip object-view-box resize overflow-clip-margin
+perspective perspective-origin backface-visibility transform-style clip object-view-box resize field-sizing overflow-clip-margin
 offset-path offset-distance offset-rotate offset-anchor offset-position
 shape-outside shape-margin shape-image-threshold anchor-name anchor-scope position-anchor position-area margin-trim baseline-source
 column-count column-width column-fill column-span
@@ -145,7 +145,7 @@ row-rule-width row-rule-style row-rule-color row-rule-break row-rule-inset-cap-s
 rule-overlap
 column-height column-wrap break-before break-after break-inside orphans! widows!
 content counter-reset counter-increment counter-set
--webkit-box-orient -webkit-box-align -webkit-box-pack
+-webkit-box-flex -webkit-box-orient -webkit-box-align -webkit-box-pack
 animation-name animation-duration animation-delay animation-iteration-count animation-direction animation-fill-mode animation-play-state animation-timing-function animation-timeline
 fill! fill-opacity! fill-rule! clip-rule! stroke! stroke-width! stroke-opacity! stroke-linecap! stroke-linejoin! stroke-miterlimit! stroke-dasharray! stroke-dashoffset!
 text-anchor! paint-order! marker-start! marker-mid! marker-end! color-interpolation! shape-rendering! color-interpolation-filters!
@@ -273,7 +273,7 @@ font-width font-stretch
 IGNORED = """
 align-tracks alignment-baseline animation-composition animation-range app-region buffered-rendering caret-color
 caret-shape color-interpolation color-rendering
-cursor empty-cells field-sizing font-palette font-size-adjust font-synthesis font-synthesis-weight
+cursor empty-cells font-palette font-size-adjust font-synthesis font-synthesis-weight
 font-synthesis-style font-synthesis-small-caps font-variant-emoji forced-color-adjust hanging-punctuation hyphenate-character
 hyphens interactivity interpolate-size line-break mask-border mask-type math-depth math-shift math-style overflow-anchor
 overscroll-behavior overscroll-behavior-x overscroll-behavior-y page

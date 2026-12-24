@@ -1,0 +1,116 @@
+/// Where files say what their colours mean.
+namespace pix
+
+/// The profile of a file's colours; none when they are sRGB or nobody knows.
+fn profile_of(d: [u8]) -> Option<Profile> {
+    if is_jpeg(d) { return jpeg_profile(d) }
+    if is_png(d) { return png_profile(d) }
+    if d.len() > 12 && d[0..4].eq(b"RIFF") && d[8..12].eq(b"WEBP") { return webp_profile(d) }
+    .None
+}
+priv const LARGEST: u64 = 16 * 1024 * 1024
+
+priv fn jpeg_profile(d: [u8]) -> Option<Profile> {
+    let pieces: Vec<(u32, u64, u64)> = []
+    let at: u64 = 2
+    let channels: u32 = 0
+    while at + 4 <= d.len() && d[at] == 0xff {
+        let m = d[at + 1]
+        if m == 0xff {
+            at += 1
+            continue
+        }
+        if m == 0xda || m == 0xd9 { break }
+        let end = at + 2 + be2(d, at + 2).to_u64()
+        if end < at + 4 || end > d.len() { break }
+        if m == 0xe2 && end >= at + 18 && d[at + 4..at + 16].eq(b"ICC_PROFILE\0") { pieces.push((d[at + 16].to_u32(), at + 18, end)) }
+        if m >= 0xc0 && m <= 0xcf && m != 0xc4 && m != 0xc8 && m != 0xcc && end >= at + 10 { channels = d[at + 9].to_u32() }
+        at = end
+    }
+    if pieces.is_empty() { return .None }
+    pieces.sort()
+    let all: Vec<u8> = []
+    for (_, a, b) in pieces { all.push_bytes(d[a..b]) }
+    let .Some(p) = read_profile(move all) else { return .None }
+    let fits = match channels { 1 => p.space != .Cmyk, 3 => p.space == .Rgb, 4 => p.space == .Cmyk, _ => false }
+    if fits { .Some(p) } else { .None }
+}
+
+priv fn webp_profile(d: [u8]) -> Option<Profile> {
+    if d.len() < 30 || !d[12..16].eq(b"VP8X") || d[20] & 32 == 0 || !d[30..std.num.min(34u64, d.len())].eq(b"ICCP") { return .None }
+    let end = 38 + std.bytes.load_u32_le(d, 34).to_u64()
+    if d.len() < 38 || end > d.len() { return .None }
+    let .Some(p) = read_profile(d[38..end].to_vec()) else { return .None }
+    if p.space == .Rgb { .Some(p) } else { .None }
+}
+
+priv fn png_profile(d: [u8]) -> Option<Profile> {
+    let icc: Option<Profile> = .None
+    let srgb = false
+    let gamma: u32 = 0
+    let corners: Option<[f32; 9]> = .None
+    let at: u64 = 8
+    while at + 12 <= d.len() {
+        let n = be4(d, at).to_u64()
+        if n > d.len() - at - 12 { break }
+        let name = d[at + 4..at + 8]
+        let body = d[at + 8..at + 8 + n]
+        if name.eq(b"IDAT") { break }
+        if std.hash.crc32(d[at + 4..at + 8 + n]) == be4(d, at + 8 + n) {
+            if name.eq(b"cICP") && n == 4 && body[2] == 0 && body[3] == 1 { if known_colors(body[0], body[1]) is .Some(p) { return .Some(p) } } else if name.eq(b"iCCP") {
+                let k: u64 = 0
+                while k < n && k < 80 && body[k] != 0 { k += 1 }
+                if k + 2 < n && body[k] == 0 && body[k + 1] == 0 {
+                    if read_profile(inflate_some(body[k + 2..n], LARGEST)) is .Some(p) {
+                        let gray = d.len() > 25 && d[25] is 0 | 4
+                        if p.space == .Rgb || (gray && p.space == .Gray) { icc = .Some(p) }
+                    }
+                }
+            } else if name.eq(b"sRGB") && n == 1 { srgb = true } else if name.eq(b"gAMA") && n == 4 { gamma = be4(body, 0) } else if name.eq(b"cHRM") && n == 32 {
+                let v: [f32; 8] = [0.0; 8]
+                for i in 0..8u64 { v[(i + 6) % 8] = be4(body, 4 * i).to_f32() / 100000.0 }
+                corners = primaries(v)
+            }
+        }
+        at += 12 + n
+    }
+    if icc.is_some() { return icc }
+    if srgb || gamma == 0 || gamma > 10_000_000 { return .None }
+    // Alone and close to 1/2.2 it only means what everybody means
+    if corners is .None && gamma > 43181 && gamma < 47728 { return .None }
+    .Some(Profile { curves: [Curve { g: 100000.0 / gamma.to_f32() }; 3], to_xyz: .Some(corners ?? SRGB_TO_XYZ) })
+}
+const SRGB_TO_XYZ: [f32; 9] = [0.43606567, 0.3851471, 0.1430664, 0.22248840, 0.71687317, 0.06060791, 0.01391602, 0.09707642, 0.71409607]
+
+/// By the numbers of H.273.
+priv fn known_colors(corners: u8, curve: u8) -> Option<Profile> {
+    let d65x: f32 = 0.3127
+    let d65y: f32 = 0.329
+    let p: [f32; 8] = match corners {
+        1 => [0.64, 0.33, 0.3, 0.6, 0.15, 0.06, d65x, d65y]
+        4 => [0.67, 0.33, 0.21, 0.71, 0.14, 0.08, 0.31, 0.316]
+        5 => [0.64, 0.33, 0.29, 0.6, 0.15, 0.06, d65x, d65y]
+        6 | 7 => [0.63, 0.34, 0.31, 0.595, 0.155, 0.07, d65x, d65y]
+        8 => [0.681, 0.319, 0.243, 0.692, 0.145, 0.049, 0.31, 0.316]
+        10 => [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.33333333, 0.33333333]
+        9 => [0.708, 0.292, 0.17, 0.797, 0.131, 0.046, d65x, d65y]
+        11 => [0.68, 0.32, 0.265, 0.69, 0.15, 0.06, 0.314, 0.351]
+        12 => [0.68, 0.32, 0.265, 0.69, 0.15, 0.06, d65x, d65y]
+        22 => [0.63, 0.34, 0.295, 0.605, 0.155, 0.077, d65x, d65y]
+        _ => { return .None }
+    }
+    let k = match curve {
+        // As screens show it, not as cameras take it
+        1 | 6 | 14 | 15 => Curve { g: 2.4 }
+        4 => Curve { g: 2.2 }
+        5 => Curve { g: 2.8 }
+        7 => Curve { g: 1.0 / 0.45, a: 1.0 / 1.1115, b: 0.1115 / 1.1115, c: 0.25, d: 0.0912 }
+        8 => Curve {}
+        13 => SRGB
+        16 => pq_curve()
+        17 => Curve { g: 2.6, a: 1.034108 }
+        18 => Curve { kind: HLG }
+        _ => { return .None }
+    }
+    .Some(Profile { curves: [k; 3], to_xyz: primaries(p) })
+}

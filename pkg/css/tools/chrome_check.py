@@ -18,7 +18,7 @@ PROPS = re.findall(r'"([-a-z]+)"', re.search(r"PAGE_PROPS: \[str; \d+\] = \[(.*?
 # The root is not displayed while values are read, so that they are computed and not used ones. A
 # page with containers or animations has to be laid out, and there the properties that show used values are left out.
 JS="""<script id="__ref">addEventListener('load',async()=>{const P=%s;const out=[];
-for(const a of document.getAnimations({subtree:true})){if(!(a.timeline instanceof DocumentTimeline)){a.cancel();continue}if(a.playState==='paused')continue;const t=a.effect.getComputedTiming();if(t.endTime===Infinity){a.pause();a.currentTime=Math.max(0,t.delay)}else a.finish()}await new Promise(requestAnimationFrame);
+for(const a of document.getAnimations({subtree:true})){if(!(a.timeline instanceof DocumentTimeline)){a.cancel();continue}if(a.playState==='paused')continue;const t=a.effect.getComputedTiming();if(t.endTime===Infinity){a.pause();a.currentTime=Math.max(0,t.delay)}else a.finish()}await new Promise(r=>{requestAnimationFrame(r);setTimeout(r,300)});
 const TF=new Map();for(const e of document.querySelectorAll('*')){const c=getComputedStyle(e);if(c.translate==='none'&&c.rotate==='none'&&c.scale==='none')TF.set(e,c.transform)}
 const LIVE=%d;if(!LIVE)document.documentElement.style.setProperty('display','none','important');const CQ=[];if(LIVE){let k=0;for(const e of document.querySelectorAll('*')){if(e.id==='__ref'||e.id==='__base')continue;const c=getComputedStyle(e);if(c.containerType!=='normal')CQ.push([k,parseFloat(c.width)-(c.boxSizing==='border-box'?parseFloat(c.paddingLeft)+parseFloat(c.paddingRight)+parseFloat(c.borderLeftWidth)+parseFloat(c.borderRightWidth):0),parseFloat(c.height)-(c.boxSizing==='border-box'?parseFloat(c.paddingTop)+parseFloat(c.paddingBottom)+parseFloat(c.borderTopWidth)+parseFloat(c.borderBottomWidth):0)].join(':'));k++}}
 const one=(e,ps)=>{const c=getComputedStyle(e,ps||null);const o={n:e.localName+(ps||'')};for(const p of P)o[p]=c.getPropertyValue(p);o.content=c.content;o.transform=ps?'skip':(TF.get(e)??'skip');
@@ -156,7 +156,7 @@ def main():
             for i, tag, x, y in l:
                 if (x, y) not in seen and len(seen) < (40 if "-v" in flags else 3):
                     seen.add((x, y))
-                    print(f"   {p} ({len(l)}) #{i} {tag}: Chrome {x[:200]!r}, ours {y[:200]!r}")
+                    print(f"   {p} ({len(l)}) #{i} {tag}: Chrome {x[:400]!r}, ours {y[:400]!r}")
         if "--bless" in flags and page.parent == HERE.parent / "fixtures":
             shutil.copy(out / f"{name}.expected", page.with_suffix(".expected"))
     print(f"{total} values, {wrong} differ")

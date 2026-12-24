@@ -61,12 +61,14 @@ priv struct Match {
     key: u64
     rule: u32
     only: Only = .All
+    /// Steps up to the root of its `@scope`.
+    hops: u32 = NONE
 }
 
 priv struct Walk {
     index: Index
     /// By pseudo-element.
-    hits: [Vec<Match>; 18] = [[], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], []]
+    hits: [Vec<Match>; 20] = [[], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], []]
     /// Declarations of the user agent's blocks, parsed when first needed.
     ua: Vec<(u32, u32)>
     /// Declarations of `style` attributes and presentational attributes by their text.
@@ -90,6 +92,8 @@ priv struct Walk {
     kept: Map<u64, Kept> = Map.new()
     any_line: bool = false
     owners: Vec<Owner> = []
+    /// Whether an element is a root of an `@scope`.
+    roots: Map<u64, bool> = Map.new()
 }
 @derive(Copy)
 priv struct Shared {
@@ -100,7 +104,7 @@ priv struct Shared {
 }
 
 priv fn collect(mut g: Eng, t: dom.Tree, doc: Doc, mut w: Walk, e: u32) {
-    for i in 0..18 {
+    for i in 0..20 {
         w.hits[i].clear()
     }
     let el = doc.elems[e.to_u64()]
@@ -121,7 +125,7 @@ priv fn collect(mut g: Eng, t: dom.Tree, doc: Doc, mut w: Walk, e: u32) {
         chain(mut g, t, doc, mut w, w.index.heads[(el.tag * 3 + 2).to_u64()], e)
     }
     chain(mut g, t, doc, mut w, w.index.rest, e)
-    for i in 0..18 {
+    for i in 0..20 {
         sort_matches(mut w.hits[i])
     }
 }
@@ -130,8 +134,9 @@ priv fn chain(mut g: Eng, t: dom.Tree, doc: Doc, mut w: Walk, head: u32, e: u32)
     while at != NONE {
         let l = w.index.links[at.to_u64()]
         let s = g.d.sels[l.sel.to_u64()]
-        if matches(g.d, t, doc, s, e, NONE) {
-            let r = g.d.rules[l.rule.to_u64()]
+        let r = g.d.rules[l.rule.to_u64()]
+        let hops = if r.within == NONE { NONE } else { hops_to(g.d, t, doc, mut w, r.within, s, e) }
+        if if r.within == NONE { matches(g.d, t, doc, s, e, NONE) } else { hops != NONE } {
             // A pseudo-element may ask its own element, which has no style yet: `pseudo_style` does.
             if r.query != NONE && s.pseudo == .None && !answer(mut g, mut w, r.query, near_above(doc, w, e), doc.elems[e.to_u64()].parent) {
                 at = l.next
@@ -140,7 +145,7 @@ priv fn chain(mut g: Eng, t: dom.Tree, doc: Doc, mut w: Walk, head: u32, e: u32)
             let rank = g.d.layers[r.layer.to_u64()].rank
             let key = (rank.to_u64() << 52) | (s.spec.to_u64() << 22) | l.rule.to_u64()
             let slot = pseudo_slot(s.pseudo, s.of)
-            w.hits[slot].push(Match { key, rule: l.rule, only: if g.d.any_visited { only_of(g.d, t, s, e) } else { Only.All } })
+            w.hits[slot].push(Match { key, rule: l.rule, hops, only: if g.d.any_visited { only_of(g.d, t, s, e) } else { Only.All } })
         }
         at = l.next
     }
@@ -205,6 +210,55 @@ priv fn pseudo_slot(p: Pseudo, of: Pseudo) -> u64 {
         .MeterGood => 15
         .MeterFair => 16
         .MeterPoor => 17
+        .Picker => 18
+        .Details => 19
+    }
+}
+/// What is nearer to the root of its `@scope` wins before what comes later.
+priv fn is_after(a: Match, b: Match) -> bool {
+    if a.hops == b.hops || a.key >> 22 != b.key >> 22 { a.key > b.key } else { a.hops < b.hops }
+}
+/// How far up the nearest root is for which a selector in an `@scope` matches, or `NONE`.
+priv fn hops_to(d: Db, t: dom.Tree, doc: Doc, mut w: Walk, k: u32, s: Sel, e: u32) -> u32 {
+    let hops: u32 = 0
+    let root = e
+    while root != NONE {
+        if is_scope_root(d, t, doc, mut w, k, root, 0) && matches(d, t, doc, s, e, root) && !beyond(d, t, doc, d.scopes[k.to_u64()].to, root, e) { return hops }
+        hops += 1
+        root = doc.elems[root.to_u64()].parent
+    }
+    NONE
+}
+priv fn is_scope_root(d: Db, t: dom.Tree, doc: Doc, mut w: Walk, k: u32, e: u32, depth: u32) -> bool {
+    let key = (k.to_u64() << 32) | e.to_u64()
+    if w.roots.get_cloned(key) is .Some(yes) { return yes }
+    let r = d.scopes[k.to_u64()]
+    let yes = false
+    if r.outer == NONE {
+        yes = starts(d, t, doc, r, e, NONE)
+    } else if depth < 64 {
+        let up = e
+        while up != NONE && !yes {
+            yes = is_scope_root(d, t, doc, mut w, r.outer, up, depth + 1) && starts(d, t, doc, r, e, up) && !beyond(d, t, doc, d.scopes[r.outer.to_u64()].to, up, e)
+            up = doc.elems[up.to_u64()].parent
+        }
+    }
+    w.roots.insert(key, yes)
+    yes
+}
+priv fn starts(d: Db, t: dom.Tree, doc: Doc, r: Reach, e: u32, scope: u32) -> bool {
+    if r.from != NONE { return any_of(d, t, doc, r.from, e, scope) }
+    if r.owner == NONE { doc.elems[e.to_u64()].parent == NONE } else { r.owner == e }
+}
+/// Whether the lower end of a scope is at `e` or between it and the root.
+priv fn beyond(d: Db, t: dom.Tree, doc: Doc, to: u32, root: u32, e: u32) -> bool {
+    if to == NONE { return false }
+    let at = e
+    loop {
+        if any_of(d, t, doc, to, at, root) { return true }
+        if at == root { return false }
+        at = doc.elems[at.to_u64()].parent
+        if at == NONE { return false }
     }
 }
 /// There are few, and mostly in order already.
@@ -212,7 +266,7 @@ priv fn sort_matches(mut v: Vec<Match>) {
     for i in 1..v.len() {
         let x = v[i]
         let k = i
-        while k > 0 && v[k - 1].key > x.key {
+        while k > 0 && is_after(v[k - 1], x) {
             v[k] = v[k - 1]
             k -= 1
         }
@@ -371,6 +425,8 @@ priv fn tag_kind(tag: str, svg: bool) -> TagKind {
         "input" | "select" | "meter" | "progress" => .Control
         "img" | "canvas" | "video" | "audio" | "iframe" | "embed" | "object" | "br" | "wbr" => .Replaced
         "body" => .Body
+        "fieldset" => .Fieldset
+        "legend" => .Legend
         _ => if svg { .Replaced } else { .Plain }
     }
 }
@@ -401,7 +457,14 @@ priv fn page_scheme(mut d: Db, t: dom.Tree, doc: Doc) -> W {
 
 /// Cascades the user agent sheet, `input.sheets` and `style` attributes over the document.
 pub fn compute(t: dom.Tree, input: Input) -> Styles {
-    let d = Db { env: input.env, quirks: t.quirks, bases: [input.base.clone()], layers: [LayerNode { name: "", parent: NONE, rank: 0 }] }
+    let (styles, again) = styles_of(t, input, false)
+    if !again { return styles }
+    styles_of(t, input, true).0
+}
+/// Answers true when a variable or an attribute brought in a number that goes by the font, which the
+/// elements before did not keep theirs for; `font_math` does.
+priv fn styles_of(t: dom.Tree, input: Input, font_math: bool) -> (Styles, bool) {
+    let d = Db { env: input.env, quirks: t.quirks, any_font_math: font_math, bases: [input.base.clone()], layers: [LayerNode { name: "", parent: NONE, rank: 0 }] }
     if !input.target.is_empty() { d.target = intern(mut d, input.target) }
     for s in input.sheets {
         read_sheet(mut d, s, input.imports)
@@ -417,7 +480,8 @@ pub fn compute(t: dom.Tree, input: Input) -> Styles {
     let w = Walk { index, ua: Vec.filled(UA_COUNT, nothing), unlayered: d.layers[0].rank }
     let f = Flow { list_item: intern(mut d, "list-item") }
     let scheme = page_scheme(mut d, t, doc)
-    let e = Eng { d, out, aux: [], units: input.units.clone(), envs: [EnvNode { parent: NONE, at: 0, n: 0, depth: 0 }], vars: [], page_scheme: scheme, cq: [input.env.width / 100.0, input.env.height / 100.0] }
+    let e = Eng { d, out, aux: [], font: blank_text(BLACK), units: input.units.clone(), envs: [EnvNode { parent: NONE, at: 0, n: 0, depth: 0 }], vars: [], page_scheme: scheme, cq: [input.env.width / 100.0, input.env.height / 100.0] }
+    let kept = e.d.any_font_math
     if e.d.queries.len() > 0 || e.d.any_cq {
         w.near = Vec.filled(t.nodes.len(), NONE)
         w.above = Vec.filled(t.nodes.len(), NONE)
@@ -439,8 +503,9 @@ pub fn compute(t: dom.Tree, input: Input) -> Styles {
     direct_root(mut e, t)
     e.out.fonts = std.mem.take(mut e.d.fonts)
     e.out.counters = std.mem.take(mut e.d.counters)
+    let again = e.d.any_font_math && !kept
     let Eng { out: styles, .. } = e
-    styles
+    (styles, again)
 }
 
 /// The root goes the way `<body>` does; what its children inherited stays as it was.
@@ -623,7 +688,7 @@ priv fn open(mut e: Eng, t: dom.Tree, doc: Doc, mut w: Walk, at: u32) {
     let above = near_above(doc, w, at)
     enter_container(mut e, mut w, above)
     let up = doc.elems[i].parent
-    let parent = if up == NONE { NONE } else { e.out.entries[up.to_u64()].style }
+    let parent = if up == NONE { NONE } else if e.out.entries[up.to_u64()].details != NONE && !(t.nodes[i].tag == "summary" && is_first_summary(t, at)) { e.out.entries[up.to_u64()].details } else { e.out.entries[up.to_u64()].style }
     let svg = t.nodes[i].ns == .Svg
     let outer = svg && (up == NONE || t.nodes[up.to_u64()].ns != .Svg || (t.nodes[i].tag == "svg" && t.nodes[up.to_u64()].tag == "foreignObject"))
     let runs: Vec<Run> = Vec.with_capacity(12)
@@ -690,11 +755,14 @@ priv fn open(mut e: Eng, t: dom.Tree, doc: Doc, mut w: Walk, at: u32) {
     }
     nested_marker(mut e, mut w, at, entry.before, .Before)
     nested_marker(mut e, mut w, at, entry.after, .After)
-    if e.out.all[style.to_u64()].outside == .ListItem {
+    if e.out.all[style.to_u64()].is_item() {
         entry.marker = pseudo_style(mut e, mut w, at, style, .Marker, .None, UA_MARKER)
     }
     if (t.nodes[i].tag == "input" || t.nodes[i].tag == "textarea") && has_attr(t, at, "placeholder") {
         entry.placeholder = pseudo_style(mut e, mut w, at, style, .Placeholder, .None, UA_PLACEHOLDER)
+    }
+    if t.nodes[i].tag == "details" {
+        entry.details = pseudo_style(mut e, mut w, at, style, .Details, .None, if has_attr(t, at, "open") { UA_DETAILS } else { UA_DETAILS_SHUT })
     }
     let (bar, value) = parts(mut e, mut w, t, at, style)
     entry.bar = bar
@@ -719,6 +787,8 @@ priv fn parts(mut e: Eng, mut w: Walk, t: dom.Tree, at: u32, style: u32) -> (u32
     match t.nodes[at.to_u64()].tag {
         "input" => match input_kind(t, at) {
             .Range => (pseudo_style(mut e, mut w, at, style, .SliderTrack, .None, UA_TRACK), pseudo_style(mut e, mut w, at, style, .SliderThumb, .None, UA_THUMB))
+            .Date | .Month | .Week | .DatetimeLocal => (NONE, pseudo_style(mut e, mut w, at, style, .Picker, .None, UA_PICKER))
+            .Time => (NONE, pseudo_style(mut e, mut w, at, style, .Picker, .None, UA_CLOCK))
             _ => (NONE, NONE)
         }
         "progress" => (pseudo_style(mut e, mut w, at, style, .ProgressBar, .None, UA_BAR), pseudo_style(mut e, mut w, at, style, .ProgressValue, .None, UA_BAR_VALUE))
@@ -733,7 +803,7 @@ priv fn parts(mut e: Eng, mut w: Walk, t: dom.Tree, at: u32, style: u32) -> (u32
 }
 
 priv fn nested_marker(mut e: Eng, mut w: Walk, at: u32, style: u32, of: Pseudo) {
-    if style != NONE && e.out.all[style.to_u64()].outside == .ListItem {
+    if style != NONE && e.out.all[style.to_u64()].is_item() {
         let m = pseudo_style(mut e, mut w, at, style, .Marker, of, UA_MARKER)
         e.out.markers.insert(item_key(at, of), m)
     }
@@ -818,7 +888,7 @@ priv fn finish(mut e: Eng, t: dom.Tree, mut f: Flow, at: u32, depth: u32) {
 priv fn generate(mut e: Eng, t: dom.Tree, mut f: Flow, style: u32, el: u32, which: Pseudo, depth: u32) -> u32 {
     let s = style.to_u64()
     let x = e.aux[s]
-    let is_item = e.out.all[s].outside == .ListItem
+    let is_item = e.out.all[s].is_item()
     for how in 0..3 {
         if how == 1 && is_item && !names_counter(e.d, x.increment, f.list_item) {
             let k = counter_at(mut f, f.list_item, depth)

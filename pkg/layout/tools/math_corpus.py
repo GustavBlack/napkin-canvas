@@ -130,4 +130,8 @@ _n = [r(PO), r(PO, TX), r(r(PO, TX)), r(r(r(PO, TX))), r(r(PO, TX), SM), r(r(PO)
   r(r(LP, sp(5, 40, 5)), sp(5, 5, 40)), r(LP, sp(5, 40, 5)), r(r(r(PO, TX), SM), SM, PO), ov(WX, BR), ov(BR, WX), ov(BR, BR), ov(WX, ov(BR, SM)), ov(ov(BR, WX), sp(200, 5, 5)), ov(ov(BR, WX), SM), uo(WX, BR, BR), uo(BR, BR, WX)]
 for _f in (lambda c: frac(c, SM), lambda c: sup(c, SM), lambda c: ss(c, SM, SM), lambda c: f"<mmultiscripts>{c}{SM}{SM}</mmultiscripts>", lambda c: ov(c, SM), lambda c: f"<mpadded>{c}</mpadded>", lambda c: f"<mstyle>{c}</mstyle>", lambda c: f"<semantics>{c}</semantics>", lambda c: sq(c)):
     _n += [r(_f(PO), TX), ov(WX, _f(BR))]
+# The form of an operator goes by its neighbours, whatever they are.
+_m, _g, _b, _hid = o("−"), sp(8, 60, 20), o("|"), '<mi style="display:none">y</mi>'
+_n += [r(r(_m), two), r(sup(_m, two), two), r(two, sup(_m, two), two), r(two, r(_m, sp(0, 1, 0)), two), r(two, r(sp(0, 1, 0), _m), two), r(two, r(sp(0, 1, 0), _m, sp(0, 1, 0)), two), r(two, f"<semantics>{_m}<annotation>x</annotation></semantics>", two), r(two, r(_m, _hid), two),
+  r(_b, _g), r(_g, _b), r(_g, _b, _g), r(r(_b), _g), r(ov(_b, two), _g), r(_hid, _b, _g), f"<mrow> <!-- x --> {_b}{_g} </mrow>", r(o("(", 'minsize="7em"'), x, o("‖", 'minsize="7em"')), r(sq(sp(9, 90, 90)))]
 NEST = {f"n{i}": v for i, v in enumerate(_n)}

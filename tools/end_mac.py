@@ -6,7 +6,7 @@ the speed of drawing, frames of the window, the CPU in place of a broken graphic
 napkin, else BASE (blood-rewrite) is built in a worktree of its own. PAIRS=FOLDER has Chrome's pictures. Everything together stays under 3 GB and
 MINUTES (20). PARTS='window tests' runs those alone (pages speed window tests wpt). A window opens only on GitHub or with WINDOW=1: it takes the keyboard for half a minute. A line PASS or FAIL for each part, SKIP for what
 is not there, then VERDICT. The rest is in $OUT, else .scratch/end-mac."""
-import concurrent.futures as cf, glob, json, os, re, shutil, signal, socket, statistics as st, struct, subprocess, sys, time, zlib
+import concurrent.futures as cf, glob, json, multiprocessing, os, re, shutil, signal, socket, statistics as st, struct, subprocess, sys, time, zlib
 os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')); MAC = sys.platform == 'darwin'; T0 = time.time(); MINUTES = int(sys.argv[1]) if len(sys.argv) > 1 else 20
 END = T0 + 60 * MINUTES; OUT = os.path.abspath(os.environ.get('OUT') or '.scratch/end-mac'); BIN = os.path.abspath('.scratch/end-bin'); BASE_TREE = os.path.abspath('../end-base')
 if not os.environ.get('END_MAC'):  # The watcher: all of it is one process group, which ends as a whole
@@ -103,7 +103,8 @@ def page(a):
     return n, off(got['new'], got['old']), chrome and (off(got['new'], chrome), off(got['old'], chrome))
 seen = []
 if 'pages' in PARTS:
-    with cf.ProcessPoolExecutor(min(4, os.cpu_count() or 1)) as x: seen = list(x.map(page, PAGES))
+    # Forked: a Mac would else run this whole file again in each worker, and that begins by deleting the builds
+    with cf.ProcessPoolExecutor(min(4, os.cpu_count() or 1), mp_context=multiprocessing.get_context('fork')) as x: seen = list(x.map(page, PAGES))
 bad = [n for n, a, _ in seen if a is None or a[0] > .06]
 if seen: part(not bad, 'pages', 'against the landed pictures, pixels off by more than 24: ' + ', '.join('%s %.3f%%' % (n, a[0]) if a else '%s FAILED %s' % (n, why) for n, a, why in seen))
 both = [(n, c) for n, a, c in seen if a and c]

@@ -333,7 +333,111 @@ def inline(m):
     return ["div", [GRAY], m.many(1, 4, block)]
 
 
-KINDS = {f.__name__: f for f in (grid, flex, nested, table, columns, floats, positioned, sticky, container, transform, clip, mask, decor, select, values, pseudo, inline)}
+def sizes(m, deep=0):
+    """Plain blocks in each other: margins that meet, widths and heights of all sorts, ratios."""
+    def item():
+        length = lambda: m.one("50%", "80px", "120px", "fit-content", "min-content", "max-content", "calc(100% - 30px)", "clamp(40px,30%,90px)", "min(100%,150px)", "stretch", "30%")
+        style = [*m.some(.6, m.color()), *m.some(.5, "margin:8px 0", "margin:12px", "margin-top:-6px", "margin-bottom:14px", "margin:0 auto", "margin:5% 0", "margin:0 -10px", "margin-left:auto", "margin-bottom:-8px", "margin-block:1em"),
+                 *m.some(.3, "padding:6px", "padding:4px 12px", "padding-top:1px", "padding:5%", "border-top:2px solid #555", "border:1px solid #555"), *m.some(.35, "width:" + length()), *m.some(.15, "max-width:" + length()), *m.some(.15, "min-width:" + length()),
+                 *m.some(.3, "height:40px", "height:50%", "min-height:30px", "max-height:20px", "height:0", "min-height:50%", "height:fit-content", "min-height:2lh"), *m.some(.12, "aspect-ratio:2", "aspect-ratio:1", "aspect-ratio:16/9"), *m.some(.1, "box-sizing:content-box"),
+                 *m.some(.2, "overflow:hidden", "display:flow-root", "display:inline-block", "float:left", "float:right", "clear:both", "position:relative;top:4px", "display:table", "contain:layout")]
+        kids = sizes(m, deep + 1)[2] if deep < 3 and m.r.random() < .55 else [m.text(1, 9)] if m.r.random() < .7 else []
+        return [m.one("div", "div", "section", "p") if all(isinstance(k, str) for k in kids) else "div", style, kids]
+    return ["div", [GRAY, *m.some(.4, "padding:8px", "height:200px", "width:220px", "display:flow-root")], m.many(1, 5, item)]
+
+
+def layers(m, deep=0):
+    """What lies over what: positions, `z-index`, opacity, blending, things that stick out."""
+    def item():
+        style = [m.color(), "width:" + m.one("90px", "60%", "140px"), "height:" + m.px(30, 80), *m.some(.6, "position:relative", "position:absolute", "position:relative;left:30px;top:-14px", "position:absolute;right:10px;top:12px", "position:absolute;inset:20px 40px"),
+                 *m.some(.5, "z-index:1", "z-index:-1", "z-index:2", "z-index:0", "z-index:10"), *m.some(.4, "margin-top:-16px", "margin-left:24px", "margin:6px"), *m.some(.12, "float:left", "float:right", "display:inline-block"),
+                 *m.some(.4, "opacity:.6", "opacity:.99", "transform:translate(10px,6px)", "mix-blend-mode:multiply", "mix-blend-mode:difference", "isolation:isolate", "filter:grayscale(1)", "will-change:transform", "overflow:hidden", "backdrop-filter:blur(3px)", "contain:paint", "clip-path:inset(4px)", "perspective:200px"),
+                 *m.some(.3, "border:3px solid #555", "outline:4px solid #e11", "box-shadow:0 0 0 5px #36c8", "border-radius:14px", "box-shadow:0 8px 12px #0007")]
+        return ["div", style, layers(m, deep + 1)[2] if deep < 2 and m.r.random() < .5 else [m.text(1, 4)]]
+    return ["div", [GRAY, "padding:16px", *m.some(.5, "position:relative", "display:flex", "display:grid", "isolation:isolate", "position:relative;z-index:0")], m.many(2, 5, item)]
+
+
+def lists(m, deep=0):
+    kind = lambda: m.one("disc", "circle", "square", "decimal", "upper-roman", "lower-alpha", "none", "'- '", "decimal-leading-zero", "'\\1F449 '", "lower-greek")
+
+    def item():
+        kids = [m.text(1, 9)]
+        if m.r.random() < .25: kids = [["p", m.some(.5, "margin:6px 0", "font-size:20px"), kids], ["p", [], [m.text(1, 6)]]]
+        if deep < 2 and m.r.random() < .25: kids.append(lists(m, deep + 1)[2][0])
+        return ["li" + m.one("", "", "", " value=7"), [*m.some(.5, m.color()), *m.some(.4, "margin:6px 0", "padding-left:10px", "display:flex", "list-style-position:inside", "font-size:18px", "line-height:30px", "text-align:right", "break-inside:avoid", "overflow:hidden", "position:relative", "display:block"), *m.some(.1, "list-style-type:" + kind())], kids]
+    one = [m.one("ul", "ol", "ol reversed", "ol start=5"), [*m.some(.5, "list-style:" + kind(), "list-style:inside " + kind(), "list-style-type:" + kind()), *m.some(.5, "margin:0", "padding:0", "padding-left:20px", "margin:10px 0"), *m.some(.25, "columns:2", "display:flex;flex-wrap:wrap;gap:4px 24px", "display:grid;gap:6px", "direction:rtl", "display:grid;grid-template-columns:1fr 1fr")], m.many(2, 6, item)]
+    return ["div", [GRAY], [one] + ([["dl", m.some(.5, "margin:4px"), [["dt", [m.color()], [m.text(1, 3)]], ["dd", m.some(.4, "margin:0 0 4px 12px"), [m.text(2, 9)]]]]] if m.r.random() < .2 else [])]
+
+
+def images(m):
+    """Drawings and gradients as pictures: how they are fitted, placed and repeated."""
+    svg = lambda: m.one("viewBox='0 0 60 30'", "width='60' height='30'", "width='40' height='40' viewBox='0 0 20 20'", "viewBox='0 0 20 40' preserveAspectRatio='none'", "width='50'", "viewBox='0 0 30 30' preserveAspectRatio='xMinYMax slice'")
+    url = lambda: "data:image/svg+xml," + f"<svg xmlns='http://www.w3.org/2000/svg' {svg()}><rect width='100%' height='100%' fill='%23fcd34d'/><rect width='14' height='14' fill='%23e11'/><circle cx='20' cy='15' r='8' fill='%2336c'/></svg>"
+    place = lambda: m.one("center", "0 0", "100% 100%", "20px 30%", "right 10px bottom 5px", "left 20% top")
+    size = lambda: m.one("cover", "contain", "auto", "40px", "50% 60%", "auto 30px", "100% 100%", "30px 20px")
+    repeat = lambda: m.one("no-repeat", "repeat", "repeat-x", "space", "round", "round space")
+    box = lambda: ["width:" + m.one("120px", "70%", "90px"), "height:" + m.px(40, 100), *m.some(.4, "border:5px solid #5558", "padding:8px", "border-radius:16px", "border:4px dashed #555"), *m.some(.3, "margin:6px")]
+
+    def item():
+        k = m.r.random()
+        if k < .45: return [f'img src="{url()}"', [*m.some(.6, "width:" + m.one("100px", "50%", "auto")), *m.some(.6, "height:" + m.one("50px", "90px", "auto")), *m.some(.6, "object-fit:contain", "object-fit:cover", "object-fit:none", "object-fit:scale-down"), *m.some(.4, "object-position:" + place()),
+                                                  *m.some(.3, "max-width:80px", "max-height:30px", "min-width:90px", "aspect-ratio:1", "aspect-ratio:auto 3/1"), *m.some(.3, "border:4px solid #555", "padding:6px", "border-radius:12px", "display:block", "vertical-align:middle", "display:block;margin:0 auto"), "background:#cde"], []]
+        if k < .8: return ["div", [f'background:#cde url(&quot;{url()}&quot;) {place()}/{size()} {repeat()}', *m.some(.3, "background-origin:content-box", "background-clip:padding-box", "background-clip:content-box", "background-origin:border-box"), *box()], []]
+        if k < .9: return ["div", [f'border:12px solid #999;border-image:url(&quot;{url()}&quot;) {m.one("8", "10 fill", "30%")} {m.one("stretch", "round", "repeat", "space")}', "width:120px", "height:70px"], []]
+        return ["div", [f"background:linear-gradient({m.one('90deg', '30deg', 'to top right')},#6366f1,#f472b6 40%,#fde68a) {place()}/{size()} {repeat()}", *box()], []]
+    return ["div", [GRAY, "padding:8px", *m.some(.3, "display:flex;gap:6px", "display:grid;gap:6px;grid-template-columns:1fr 1fr", "display:flex;align-items:center")], m.many(1, 5, item)]
+
+
+def spans(m):
+    """Columns with headings across them, also deep in other boxes, with lists, tables, floats and pictures between them."""
+    across = lambda: ["h4", ["column-span:all", m.color(), *m.some(.6, "margin:8px 0", "margin-top:14px", "padding:4px", "margin:0 0 10px", "border-bottom:2px solid #555")], [m.text(1, 5)]]
+
+    def item(deep=0):
+        k = m.r.random()
+        if k < .16: return across()
+        if k < .3 and deep < 2: return [m.one("div", "section", "article"), [*m.some(.5, m.color()), *m.some(.6, "margin:10px 0", "padding:5px", "border:2px solid #555", "margin-bottom:12px")], m.many(1, 4, lambda: item(deep + 1))]
+        if k < .4: return ["ul", m.some(.6, "margin:6px 0", "padding-left:18px"), m.many(2, 5, lambda: ["li", m.some(.4, m.color(), "break-inside:avoid", "margin:4px 0"), [m.text(1, 7)]])]
+        if k < .5: return ["div", [m.one("float:left", "float:right"), m.color(), "width:" + m.one("30px", "40%"), "height:" + m.px(15, 50), *m.some(.5, "margin:4px")], []]
+        if k < .57: return ["div", ["display:" + m.one("flex", "grid"), m.color(), "gap:4px", *m.some(.5, "break-inside:avoid")], m.many(1, 4, lambda: ["div", [m.color()], [m.text(1, 3)]])]
+        if k < .65: return ["div", ["height:" + m.px(20, 70), m.color(), *m.some(.6, "margin:6px 0", "break-inside:avoid")], []]
+        if k < .7: return ["div", ["position:relative", m.color()], [m.text(1, 6), ["i", ["position:absolute", "right:2px", "top:2px", "width:10px", "height:10px", m.color()], []]]]
+        return ["p", [*m.some(.7, m.color()), *m.some(.6, "margin:8px 0", "margin-bottom:10px", "margin-top:12px"), *m.some(.15, "break-after:column", "break-before:column", "break-after:avoid", "break-inside:avoid", "text-indent:12px")], [m.text(3, 20)]]
+    return ["div", [GRAY, m.one("columns:2", "columns:3", "columns:100px", "columns:2 120px"), *m.some(.6, "column-gap:8px", "column-gap:24px"), *m.some(.35, "column-rule:1px solid #888", "column-rule:4px dotted #36c"), *m.some(.2, "padding:6px", "height:200px", "max-height:150px")], m.many(3, 9, item)]
+
+
+def page(m):
+    """Pieces of real pages: bars, cards, badges, buttons, prices, quotes, forms, as people write them."""
+    round_ = lambda: m.one("border-radius:6px", "border-radius:12px", "border-radius:999px")
+    shade = lambda: m.one("box-shadow:0 1px 3px #0003", "box-shadow:0 10px 25px -5px #0004", "border:1px solid #d4d4d8")
+    words = lambda a, b, *s: [m.one("p", "span", "div"), [*s], [m.text(a, b)]]
+    badge = lambda: ["span", ["display:" + m.one("inline-block", "inline-flex", "inline"), m.color(), "padding:2px 8px", "font-size:11px", round_(), *m.some(.3, "position:absolute;top:-8px;right:8px", "margin-left:6px", "vertical-align:middle", "line-height:1", "text-transform:uppercase;letter-spacing:.08em")], [m.text(1, 3)]]
+    button = lambda: [m.one("a", "button", "button"), [m.color(), "padding:" + m.one("6px 14px", "8px", ".5em 1em"), "border:0", round_(), *m.some(.5, "display:inline-flex;align-items:center;gap:6px", "display:block;width:100%", "font:inherit", "white-space:nowrap", "margin-top:auto", "flex-shrink:0")], [*([["i", ["width:12px", "height:12px", "border-radius:50%", "background:#555", *m.some(.6, "display:inline-block", "flex:none")], []]] if m.r.random() < .3 else []), m.text(1, 3)]]
+    title = lambda: [m.one("h2", "h3", "h4"), [m.one("margin:0", "margin:0 0 8px", "margin:.5em 0"), "font-size:" + m.one("22px", "clamp(16px,6cqw,28px)", "1.4em", "18px"), "line-height:" + m.one("1.1", "1.25", "normal"), *m.some(.4, "text-wrap:balance", "letter-spacing:-.02em", "max-width:12ch", "font-weight:500")], [m.text(1, 7)]]
+    avatar = lambda: ["i", ["width:28px", "height:28px", "flex:none", "border-radius:50%", m.color(), *m.some(.5, "margin-left:-8px", "border:2px solid #fff", "outline:2px solid #fff"), *m.some(.4, "display:inline-block", "display:block")], []]
+
+    def bar():
+        return ["nav", ["display:flex", "align-items:center", *m.some(.8, "gap:12px", "justify-content:space-between", "gap:4px 16px;flex-wrap:wrap"), "padding:" + m.one("8px 12px", "10px", "0"), *m.some(.5, m.color(), shade()), *m.some(.2, "position:sticky;top:0")],
+                [words(1, 2, "font-weight:700", *m.some(.5, "margin-right:auto")), ["ul", ["display:flex", "gap:10px", "list-style:none", "margin:0", "padding:0"], m.many(2, 4, lambda: ["li", [], [["a", m.some(.4, "padding:4px 6px", "border-bottom:2px solid #36c", "display:block"), [m.text(1, 2)]]]])], *([button()] if m.r.random() < .6 else [])]]
+
+    def card():
+        parts = [title(), words(3, 12, *m.some(.5, "margin:4px 0 10px", "color:#555", "font-size:12px", "overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical", "overflow:hidden;text-overflow:ellipsis;white-space:nowrap")), *m.many(0, 2, badge), *m.many(0, 2, button)]
+        if m.r.random() < .35: parts.insert(0, ["div", ["aspect-ratio:" + m.one("16/9", "3/1", "2"), "background:linear-gradient(120deg,#6366f1,#f472b6)", *m.some(.6, "margin:-12px -12px 10px", "border-radius:6px")], []])
+        return ["article", ["padding:12px", "background:#fff", round_().replace("999px", "10px"), shade(), *m.some(.4, "position:relative", "overflow:hidden", "display:flex;flex-direction:column;gap:6px", "display:flex;flex-direction:column;align-items:flex-start", "border-left:4px solid #36c")], parts]
+
+    def piece():
+        k = m.r.random()
+        if k < .2: return bar()
+        if k < .4: return card()
+        if k < .55: return ["div", ["display:grid", "grid-template-columns:" + m.one("repeat(auto-fit,minmax(90px,1fr))", "1fr 1fr", "2fr 1fr", "repeat(3,1fr)"), "gap:" + m.one("8px", "12px", "1px")], m.many(2, 4, card)]
+        if k < .65: return ["div", ["display:flex", "align-items:center", *m.some(.6, "gap:8px", "flex-wrap:wrap", "justify-content:center")], [*m.many(1, 4, avatar), words(1, 6, *m.some(.5, "flex:1;min-width:0", "margin-left:auto")), *m.many(0, 2, badge)]]
+        if k < .75: return ["blockquote", [m.one("margin:0", "margin:8px 0"), "padding:4px 0 4px 14px", "border-left:3px solid #36c", *m.some(.4, "font-size:17px;line-height:1.4", "font-style:italic")], [words(4, 14), ["footer", ["margin-top:6px", "font-size:11px"], [m.text(1, 4)]]]]
+        if k < .85: return ["form", ["display:" + m.one("flex", "grid", "block"), "gap:6px", *m.some(.4, "max-width:220px", "align-items:end")], [["label", ["display:" + m.one("block", "grid", "inline")], [m.text(1, 2), ["input", [m.one("width:100%", "width:120px", "display:block"), "padding:6px 8px", "border:1px solid #aaa", "border-radius:6px", "font:inherit"], []]]], button()]]
+        if k < .93: return ["div", ["display:flex", "align-items:baseline", "gap:4px"], [["span", ["font-size:30px", "font-weight:700", *m.some(.5, "line-height:1")], ["$" + str(m.r.randrange(9, 99))]], ["span", ["font-size:12px"], ["/month"]], *m.many(0, 2, badge)]]
+        return ["hr", m.some(.7, "border:0;border-top:1px solid #aaa", "margin:12px 0", "border:0;height:1px;background:#aaa", "width:40px;margin:10px auto"), []]
+    return ["main", ["container-type:inline-size", *m.some(.7, "padding:12px", "display:grid;gap:10px", "display:flex;flex-direction:column;gap:12px"), *m.some(.5, "background:#f4f4f5")], m.many(1, 4, piece)]
+
+
+KINDS = {f.__name__: f for f in (grid, flex, nested, table, columns, floats, positioned, sticky, container, transform, clip, mask, decor, select, values, pseudo, inline, sizes, layers, lists, images, spans, page)}
 
 
 def markup(node):

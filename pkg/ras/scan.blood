@@ -29,6 +29,11 @@ priv fn new_acc() -> Acc { Acc { mask: [], aa: [], runs: [], slant: [], cut: [],
 
 priv fn room_u8(mut v: Vec<u8>, n: u64) { while v.len() < n { v.push(0) } }
 priv fn room_u32(mut v: Vec<u32>, n: u64) { while v.len() < n { v.push(0) } }
+@inline
+priv fn fill_u8(mut row: [u8], v: u8) { for i in 0..row.len() { row[i] = v } }
+/// `n` places of the mask from `at`, as far as there are so many.
+@inline(always)
+priv fn mask_part(a: Acc, at: u64, n: i32) -> u64 { std.num.min(at + imax(n, 0).to_u64(), a.mask.len()) }
 priv fn acc_mask(mut a: Acc, r: gfx.IRect) {
     a.kind = A_MASK
     a.mb = r
@@ -36,7 +41,7 @@ priv fn acc_mask(mut a: Acc, r: gfx.IRect) {
     a.mask.clear()
     let n = ((r.b - r.t) * a.stride + 2).to_u64()
     room_u8(mut a.mask, n)
-    for i in 0..n { a.mask[i] = 0 }
+    fill_u8(mut a.mask.slice_mut(0, n), 0)
 }
 priv fn acc_runs(mut a: Acc, r: gfx.IRect, safe: bool) {
     a.kind = if safe { A_SAFE } else { A_RUNS }
@@ -105,10 +110,10 @@ priv fn mask_at(a: Acc, x: i32, y: i32) -> u64 { ((y - a.mb.t).to_i64() * a.stri
 priv fn acc_add(mut a: Acc, mut b: Blitter, mut d: Bitmap, st: Store, x: i32, y: i32, n: i32, v: u32) {
     if a.kind == A_MASK {
         let at = mask_at(a, x, y)
-        for i in 0..n {
-            if at < a.mask.len() { a.mask[at] = add_wrapped(a.mask[at], v) }
-            at += 1
-        }
+        let end = mask_part(a, at, n)
+        if at >= end { return }
+        let row = a.mask.slice_mut(at, end)
+        for i in 0..row.len() { row[i] = add_wrapped(row[i], v) }
         return
     }
     acc_row(mut a, mut b, mut d, st, y)
@@ -119,6 +124,28 @@ priv fn acc_add(mut a: Acc, mut b: Blitter, mut d: Bitmap, st: Store, x: i32, y:
     }
     if l.to_u64() < a.off { a.off = 0 }
     if n <= 0 || l + n > a.width { return }
+    let from = l.to_u64()
+    let to = from + n.to_u64()
+    // The run it lies in, which it seldom leaves
+    let s = a.off
+    let k = a.runs[s].to_u64()
+    while k != 0 && s + k <= from {
+        s += k
+        k = a.runs[s].to_u64()
+    }
+    a.off = s
+    if s + k >= to {
+        let was = a.aa[s]
+        if s + k > to {
+            a.runs[to] = (s + k - to).to_u32()
+            a.aa[to] = was
+        }
+        if from > s { a.runs[s] = (from - s).to_u32() }
+        a.runs[from] = n.to_u32()
+        a.aa[from] = if a.kind == A_SAFE { add_capped(was, v) } else { add_wrapped(was, v) }
+        a.off = to
+        return
+    }
     let at = acc_split(mut a, l.to_u64(), n.to_u64())
     let end = at + n.to_u64()
     while at < end {
@@ -178,7 +205,8 @@ priv fn real_sides(mut a: Acc, mut b: Blitter, mut d: Bitmap, st: Store, x: i32,
     mask_v(mut a, x + 1 + w, y, h, ra)
     for i in 0..h {
         let at = mask_at(a, x + 1, y + i)
-        for j in 0..w.to_u64() { if at + j < a.mask.len() { a.mask[at + j] = 255 } }
+        let end = mask_part(a, at, w)
+        if at < end { fill_u8(mut a.mask.slice_mut(at, end), 255) }
     }
 }
 
@@ -269,7 +297,11 @@ priv fn strip_two(mut a: Acc, mut b: Blitter, mut d: Bitmap, st: Store, s: Strip
 priv fn strip_full(mut a: Acc, mut b: Blitter, mut d: Bitmap, st: Store, s: Strip, x: i32, n: i32) {
     if a.kind == A_MASK {
         let at = mask_at(a, x, s.y)
-        for i in 0..n.to_u64() { mask_add(mut a, at + i, s.full) }
+        let end = mask_part(a, at, n)
+        if at >= end { return }
+        let row = a.mask.slice_mut(at, end)
+        if s.full == 255 { return fill_u8(mut row, 255) }
+        for i in 0..row.len() { row[i] = add_capped(row[i], s.full) }
     } else if s.direct { blit_h(mut b, mut d, st, x, s.y, n) } else { acc_add(mut a, mut b, mut d, st, x, s.y, n, s.full) }
 }
 @inline
@@ -543,6 +575,10 @@ priv fn back_to(e: Vec<Edge>, from: u32, x: i32, mut steps: i64) -> u32 {
 }
 /// What going past an edge costs.
 const STEP: i64 = 4
+/// The same in a list of `n`: long ones are more than the caches hold.
+priv fn step_cost(n: u64) -> i64 { if n > 131072 { 25 * STEP } else if n > 16384 { 4 * STEP } else { STEP } }
+/// How many of them there is time for.
+priv fn steps_left(b: Blitter, hop: i64) -> i64 { (b.most - b.work) / hop }
 @inline(always)
 priv fn sooner(y: i32, next: i32, mut nn: i32) { if y > next && y < nn { nn = y } }
 @inline(always)
@@ -603,6 +639,31 @@ priv fn close_by(e: Vec<Edge>, p: u32, n: u32, low: i32) -> bool {
     let q = e[n.to_u64()]
     q.upper_y < low && e[p.to_u64()].x + FIX1 >= q.x - wabs(q.dx)
 }
+/// Down to `next`, a whole row, a half (`ys` 1) or a quarter (2) on; where it was and its slope.
+@inline(always)
+@overflow(wrap)
+priv fn edge_move(mut q: Edge, next: i32, ys: i32) -> (i32, i32) {
+    let x = q.x
+    q.y = next
+    q.x = x + (q.dx >> ys)
+    (x, q.dy)
+}
+/// The next pieces of a curve whose piece ended; where it is then and where that one ends.
+@inline(always)
+priv fn edge_turn(mut q: Edge, next: i32) -> (i32, i32) {
+    while q.lower_y <= next {
+        if q.count < 0 {
+            q.cx = q.x
+            q.snap_y = q.y
+            if !next_cubic(mut q) { break }
+        } else if q.count > 0 {
+            q.snap_x = q.x
+            q.snap_y = q.y
+            if !next_quad(mut q) { break }
+        } else { break }
+    }
+    (q.x, q.lower_y)
+}
 @overflow(wrap)
 priv fn walk_edges(mut a: Acc, mut b: Blitter, mut d: Bitmap, st: Store, mut e: Vec<Edge>, even_odd: bool, start: i32, stop: i32, lc: i32, rc: i32, force: bool, skip: bool) {
     e[0].x = lc
@@ -621,7 +682,8 @@ priv fn walk_edges(mut a: Acc, mut b: Blitter, mut d: Bitmap, st: Store, mut e: 
     sooner(e[i.to_u64()].upper_y, y, mut nn)
     let wmask: i32 = if even_odd { 1 } else { -1 }
     // Many edges are more than the cache holds
-    let (visit, hop) = if e.len() > 16384 { (200i64, 4 * STEP) } else { (24i64, STEP) }
+    let visit: i64 = if e.len() > 16384 { 200 } else { 24 }
+    let hop = step_cost(e.len())
     while true {
         let w: i32 = 0
         let inside = false
@@ -645,43 +707,28 @@ priv fn walk_edges(mut a: Acc, mut b: Blitter, mut d: Bitmap, st: Store, mut e: 
             let k = c.to_u64()
             many += 1
             w += e[k].winding
+            let (x0, dy) = edge_move(mut e[k], next, ys)
             let was = inside
             inside = w & wmask != 0
             if !inside && was {
-                let r = imin(rc, e[k].x)
-                e[k].y = next
-                e[k].x += e[k].dx >> ys
+                let r = imin(rc, x0)
+                let x1 = e[k].x
                 let lx = e[le.to_u64()].x
                 let shy = force || (full == 255 && (prev_r > left >> 16 || prev_r > lx >> 16 || close_by(e, c, e[k].next, next)))
-                strip(mut a, mut b, mut d, st, Strip { y: y >> 16, full, direct: full == 255 && !shy }, left, r, imax(lc, lx), imin(rc, e[k].x), left_dy, e[k].dy)
-                prev_r = fix_ceil(imax(r, e[k].x))
-            } else {
-                if inside && !was {
-                    left = imax(e[k].x, lc)
-                    left_dy = e[k].dy
-                    le = c
-                }
-                e[k].y = next
-                e[k].x += e[k].dx >> ys
+                strip(mut a, mut b, mut d, st, Strip { y: y >> 16, full, direct: full == 255 && !shy }, left, r, imax(lc, lx), imin(rc, x1), left_dy, dy)
+                prev_r = fix_ceil(imax(r, x1))
+            } else if inside && !was {
+                left = imax(x0, lc)
+                left_dy = dy
+                le = c
             }
             let after = e[k].next
-            while e[k].lower_y <= next {
-                if e[k].count < 0 {
-                    e[k].cx = e[k].x
-                    e[k].snap_y = e[k].y
-                    if !next_cubic(mut e[k]) { break }
-                } else if e[k].count > 0 {
-                    e[k].snap_x = e[k].x
-                    e[k].snap_y = e[k].y
-                    if !next_quad(mut e[k]) { break }
-                } else { break }
-            }
-            if e[k].lower_y <= next { unlink(mut e, c) } else {
-                sooner(e[k].lower_y, next, mut nn)
-                let x = e[k].x
+            let (x, low) = edge_turn(mut e[k], next)
+            if low <= next { unlink(mut e, c) } else {
+                sooner(low, next, mut nn)
                 if x < prev_x {
                     let p = back_to(e, e[k].prev, x, mut steps)
-                    if steps > b.most / STEP { break }
+                    if steps > steps_left(b, hop) { break }
                     if e[p.to_u64()].next != c {
                         unlink(mut e, c)
                         link_after(mut e, c, p)
@@ -701,7 +748,7 @@ priv fn walk_edges(mut a: Acc, mut b: Blitter, mut d: Bitmap, st: Store, mut e: 
         charge(mut b, steps, hop)
         if y >= stop << 16 || spent(b) { return }
         steps = 0
-        add_edges(mut e, c, y, mut nn, mut steps, b.most / STEP)
+        add_edges(mut e, c, y, mut nn, mut steps, steps_left(b, hop))
         charge(mut b, steps, hop)
         if spent(b) { return }
     }

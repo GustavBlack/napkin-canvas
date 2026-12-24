@@ -7,6 +7,9 @@ First families by name at two weights, upright and slanted; then the fonts for c
 import json, os, shutil, subprocess, sys, tempfile, time, unicodedata
 from collections import Counter
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../../tools"))
+import chrome_guard  # noqa: E402
+
 OURS = sys.argv[1]
 SENTINEL = "Unifont"
 FAMILIES = """sans-serif;serif;monospace;system-ui;cursive;fantasy;math;emoji;ui-sans-serif;ui-serif;ui-monospace;ui-rounded;Arial;Helvetica;Helvetica Neue;Arial Black;Arial Narrow
@@ -39,8 +42,8 @@ def chrome(html, ids):
         os.dup2(to_r, 63); os.dup2(from_w, 64)
         os.dup2(63, 3); os.dup2(64, 4)
 
-    p = subprocess.Popen([os.environ.get("CHROME", "google-chrome"), "--headless=new", "--use-mock-keychain", "--disable-gpu", "--no-first-run", "--no-sandbox", "--remote-debugging-pipe",
-                          f"--user-data-dir={tmp}/profile", "about:blank"], pass_fds=(3, 4, to_r, from_w), preexec_fn=wire, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    held = chrome_guard.Chrome("fonts", ["--headless=new", "--use-mock-keychain", "--disable-gpu", "--no-first-run", "--no-sandbox", "--remote-debugging-pipe",
+                          "about:blank"], pass_fds=(3, 4, to_r, from_w), preexec_fn=wire)
     os.close(to_r); os.close(from_w)
     inbox, n, buf = os.fdopen(from_r, "rb", 0), 0, b""
 
@@ -55,7 +58,7 @@ def chrome(html, ids):
             while b"\0" not in buf:
                 more = inbox.read(1 << 20)
                 if not more:
-                    raise SystemExit("Chrome went away")
+                    raise SystemExit(f"Chrome went away, at {held.too_much()} MB" if held.too_much() else "Chrome went away")
                 buf += more
             one, buf = buf.split(b"\0", 1)
             one = json.loads(one)
@@ -78,7 +81,7 @@ def chrome(html, ids):
             out[i] = max(f, key=lambda x: x["glyphCount"])["postScriptName"] if f else "-"
         return out
     finally:
-        p.kill(); p.wait(); shutil.rmtree(tmp, ignore_errors=True)
+        held.stop(); shutil.rmtree(tmp, ignore_errors=True)
 
 
 def main():

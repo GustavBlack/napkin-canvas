@@ -548,7 +548,7 @@ docker compose up -d --build
 
 ## Architecture
 
-Everything is written in Blood, in `pkg/`, except two thin wrappers: `sk` over Skia and HarfBuzz, and `mac` over AppKit and Metal.
+Everything is written in Blood, in `pkg/`, except two thin wrappers: `sk` over Skia, and `mac` over AppKit and Metal.
 
 | Packages | Responsibility |
 |---|---|
@@ -647,4 +647,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Report security problems privately, as d
 
 ## License
 
-[MIT](LICENSE). Dependencies keep their own licences; Skia is BSD-3-Clause and HarfBuzz has the Old MIT licence.
+[MIT](LICENSE). Dependencies keep their own licences; Skia is BSD-3-Clause. `pkg/ot` shapes text as HarfBuzz does and has its Old MIT licence beside it.

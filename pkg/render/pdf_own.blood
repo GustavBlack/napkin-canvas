@@ -1,5 +1,5 @@
 /// PDFs without Skia's writer: `pdfw` plays the recorded pages. A page with something no page
-/// description has words for goes through Skia first, which makes pixels of it.
+/// description has words for becomes pixels first (`flat.blood`).
 namespace render
 
 /// Gives the file to `take` in parts, as they are done. `quality` is for opaque images as JPEGs, above
@@ -30,41 +30,10 @@ priv fn put_page(mut c: pdfw.Canvas, mut files: Map<u64, pdfw.FontFile>, p: gfx.
         c.play(p)
         return
     }
-    let whole = sk.Picture.of(p, sk.Rect { x: 0.0, y: 0.0, w: width, h: height }, h)
-    let r = whole.record(width, height, sk.Pixels { scale: PDF_RASTER_DPI / 72.0 * PDF_POINTS_PER_CSS_PX, contrast: text_contrast(), gamma: text_gamma() })
+    let r = flattened(p, h, width, height, FlatHow { scale: PDF_RASTER_DPI / 72.0 * PDF_POINTS_PER_CSS_PX, text: true })
     supply(mut c, mut files, r.picture, r.handles, quality)
     c.play(r.picture)
     r.free()
-    whole.free()
-}
-
-/// Whether there is something in it that `pdfw` leaves out: filters, backdrops, noise, perspective, and
-/// colour filters other than the one for luminance masks.
-priv fn needs_pixels(p: gfx.Picture, h: sk.Handles) -> bool needs { sk.Lib } {
-    if p.matrices.len() > 0 { return true }
-    for l in p.layers { if !l.backdrop.is_none() { return true } }
-    for i in 0..p.paints.len() {
-        let q = p.paints[i]
-        if !q.filter.is_none() || (q.blur > 0.0 && !q.shader.is_none()) { return true }
-        if !q.color_filter.is_none() {
-            // Luminance is for what a layer holds.
-            let of_layer = false
-            for l in p.layers { of_layer = of_layer || l.paint.to_u64() == i }
-            if !of_layer { return true }
-            for s in q.color_filter.steps { if !(s is .Luma) { return true } }
-        }
-        match q.shader {
-            .Noise { .. } => { return true }
-            .Picture { picture, .. } => { if needs_pixels(picture.view(), h) { return true } }
-            _ => {}
-        }
-    }
-    // Blurred emoji.
-    for o in p.ops {
-        if o is .Glyphs { run, paint } { if p.paints[paint.to_u64()].blur > 0.0 && has_colors(h.face_of(p.runs[run.to_u64()].font.face)) { return true } }
-    }
-    for k in p.pictures { if needs_pixels(k, h) { return true } }
-    false
 }
 
 /// Hands over the images, faces and glyphs a picture needs.
@@ -76,21 +45,16 @@ priv fn supply(mut c: pdfw.Canvas, mut files: Map<u64, pdfw.FontFile>, p: gfx.Pi
             match w {
                 .Image { image, gray } => give_image(mut c, image, gray, h.image_of(image), quality)
                 .Face(face) => {
-                    let f = h.face_of(face)
-                    if txt.face_source(face) is .Some(s) {
-                        let file = own_file(mut c, mut files, s)
-                        let colour = has_colors(f)
-                        if colour { s.place.clear() }
-                        c.give_face(face, c.name_at(file, s.name, s.place), file, s.place, colour)
+                    let .Some(s) = txt.face_source(face) else {
+                        c.give_face(face, "", pdfw.NO_FONT_FILE, [], false)
                         continue
                     }
-                    let file = take_file(mut c, mut files, f)
-                    let colour = has_colors(f)
-                    let at = f.position()
-                    if colour { at.clear() }
-                    c.give_face(face, f.postscript_name(), file, at, colour)
+                    let file = own_file(mut c, mut files, s)
+                    let colour = has_colors(face)
+                    if colour { s.place.clear() }
+                    c.give_face(face, c.name_at(file, s.name, s.place), file, s.place, colour)
                 }
-                .Glyph { face, id, px } => draw_glyph(mut c, h.face_of(face), face, px, id)
+                .Glyph { face, id, px } => draw_glyph(mut c, h, face, px, id)
             }
         }
     }
@@ -129,86 +93,39 @@ priv fn own_file(mut c: pdfw.Canvas, mut files: Map<u64, pdfw.FontFile>, s: txt.
     files.insert(key, made)
     made
 }
-/// The file of a face that Skia found, once for all sizes and weights of a variable font.
-priv fn take_file(mut c: pdfw.Canvas, mut files: Map<u64, pdfw.FontFile>, f: sk.Face) -> pdfw.FontFile needs { sk.Lib } {
-    // The head table has a checksum of the whole file.
-    let mark = f.table(sk.tag("head"))
-    for t in FONT_TABLES { mark.push_u64(f.table_size(t)); mark.push(' ') }
-    let key = std.hash.xxh64(mark, 0)
-    if files.lookup(key) is .Some(have) { return have }
-    let .Some(font) = ot.Face.from_bytes(sfnt_of(f, FONT_TABLES), 0) else { return pdfw.NO_FONT_FILE }
-    let made = c.add_font(move font)
-    files.insert(key, made)
-    made
-}
-/// What writing a font takes. Pictures of glyphs, which can be a hundred megabytes, stay out.
-priv const FONT_TABLES: [str; 15] = ["head", "hhea", "maxp", "OS/2", "post", "cmap", "hmtx", "loca", "glyf", "CFF ", "CFF2", "fvar", "avar", "gvar", "HVAR"]
-/// A font file with the tables of `names`. They come one at a time: together they can be many megabytes.
-@overflow(wrap)
-priv fn sfnt_of(f: sk.Face, names: [str]) -> Vec<u8> needs { sk.Lib } {
-    let tables: Vec<str> = []
-    let all: u64 = 0
-    for t in names {
-        if !f.has_table(t) { continue }
-        tables.push(t.clone())
-        all += f.table_size(t) + 3
-    }
-    let at = 12 + tables.len() * 16
-    let o: Vec<u8> = Vec.with_capacity(at + all)
-    word(mut o, 0x00010000)
-    word(mut o, tables.len().to_u32() << 16)
-    word(mut o, 0)
-    let entries = o.len()
-    for _ in 0..tables.len() * 4 { word(mut o, 0) }
-    for i in 0..tables.len() {
-        let body = f.table(sk.tag(tables[i]))
-        let entry: Vec<u8> = []
-        word(mut entry, sk.tag(tables[i]))
-        word(mut entry, 0)
-        word(mut entry, o.len().to_u32())
-        word(mut entry, body.len().to_u32())
-        for k in 0..16u64 { o[entries + i * 16 + k] = entry[k] }
-        o.append_copy(body)
-        while o.len() % 4 != 0 { o.push(0) }
-    }
-    o
-}
-
-@overflow(wrap)
-priv fn word(mut o: Vec<u8>, v: u32) { for i in 0..4u32 { o.push((v >> (24 - i * 8)).to_u8()) } }
-
 /// Gives the document a glyph it cannot make: its outline, or a picture of it.
-priv fn draw_glyph(mut c: pdfw.Canvas, face: sk.Face, made: gfx.Face, px: i32, id: u16) needs { sk.Lib } {
-    let em: f32 = 1000.0
-    let f = sk.Font { face, size: em }
-    let ids: [u16; 1] = [id]
-    let width = f.widths(ids)[0] / em
-    let mark = sk.pool_begin()
-    defer sk.pool_end(mark)
+priv fn draw_glyph(mut c: pdfw.Canvas, h: sk.Handles, made: gfx.Face, px: i32, id: u16) needs { sk.Lib } {
+    let one = gfx.Font { face: made, size: 1.0 }
+    let .Some(l) = txt.Letters.open(one) else { return }
+    let width = l.advance(id)
+    let p = gfx.Path.new()
+    let _ = l.add(id, 0.0, 0.0, mut p)
+    let b = l.room(id)
+    l.done()
     if px > 0 {
         let k = px.to_f32()
-        let small = sk.Font { face, size: k }
-        let b = small.bounds(ids)[0]
-        let (l, t) = (std.f32.floor(b.x) - 1.0, std.f32.floor(b.y) - 1.0)
-        let (wide, tall) = (std.f32.ceil(b.x + b.w) + 1.0 - l, std.f32.ceil(b.y + b.h) + 1.0 - t)
-        if b.w > 0.0 && b.h > 0.0 && wide < 4000.0 && tall < 4000.0 {
-            let s = sk.Surface.raster(wide.to_i32(), tall.to_i32(), text_contrast(), text_gamma())
-            if !s.is_none() {
-                let xy: [f32; 2] = [0.0, 0.0]
-                s.canvas().draw_glyphs(ids, xy, -l, -t, small, sk.Paint.fill(sk.BLACK))
-                let shot = s.snapshot()
-                s.free()
-                let bytes = shot.pixels(0, 0, wide.to_i32(), tall.to_i32())
+        let r = gfx.Rect { l: b.l * k, t: b.t * k, r: b.r * k, b: b.b * k }.outset(1.0, 1.0).round_out()
+        let (w, t) = (r.width(), r.height())
+        if !b.is_empty() && w < 4000 && t < 4000 {
+            let d = gfx.Canvas.new(gfx.Rect.xywh(0.0, 0.0, w.to_f32(), t.to_f32()))
+            d.draw_glyphs([id], [0.0f32, 0.0], -r.l.to_f32(), -r.t.to_f32(), gfx.Font { size: k, ..one }, gfx.Paint.fill(gfx.BLACK))
+            let shot = image_of_picture(d.finish(), h, w, t)
+            let part = if shot.is_none() { gfx.NO_IRECT } else { ink_box(shot.words(), gfx.IRect { l: 0, t: 0, r: w, b: t }) }
+            if !part.is_empty() {
+                // A clear pixel around it: some readers draw to the edge of an image what lies on it
+                part = part.outset(1, 1).intersect(gfx.IRect { l: 0, t: 0, r: w, b: t }) ?? part
+                let bytes = shot.pixels(part.l, part.t, part.width(), part.height())
                 shot.free()
                 // Black all over: a plain glyph, which is better as a shape.
                 if !only_black(bytes) {
-                    c.give_glyph_picture(made, px, id, wide.to_u32(), tall.to_u32(), bytes, gfx.Rect { l: l / k, t: t / k, r: (l + wide) / k, b: (t + tall) / k }, width)
+                    let at = part.to_rect().offset(r.l.to_f32(), r.t.to_f32())
+                    c.give_glyph_picture(made, px, id, part.width().to_u32(), part.height().to_u32(), bytes, gfx.Rect { l: at.l / k, t: at.t / k, r: at.r / k, b: at.b / k }, width)
                     return
                 }
-            }
+            } else { shot.free() }
         }
     }
-    c.give_glyph_path(made, px, id, f.glyph_path(id).to_gfx().transformed(gfx.Matrix.scale(1.0 / em, 1.0 / em)), width)
+    c.give_glyph_path(made, px, id, p, width)
 }
 priv fn only_black(px: [u8]) -> bool {
     let i: u64 = 0

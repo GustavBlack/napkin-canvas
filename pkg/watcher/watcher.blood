@@ -29,6 +29,11 @@ priv const SWEEP_DUTY: u64 = 50
 /// How soon [[watcher.WorkspaceWatcher.run]] notices `stop` and `rescan`.
 priv const CONTROL_POLL_MS: u64 = 40
 
+/// With one place to run, how long the loop sleeps between two looks: for `LIVELY` after something happened, and later.
+priv const LOOK_MS: u64 = 10
+priv const QUIET_LOOK_MS: u64 = 80
+priv const LIVELY: std.time.Duration = std.time.Duration { ns: 2000000000 }
+
 /// A content-level change in the watched workspace.
 @derive(Eq, Show)
 pub enum WatchEvent {
@@ -412,6 +417,8 @@ priv struct Hub {
     priv sinks: Vec<std.sync.Sink<WatchEvent>>,
     priv rescan: bool,
     priv stopped: bool,
+    /// When something happened last ([[watcher.WorkspaceWatcher.stir]]).
+    priv stirred: u64,
 }
 
 priv fn Hub.publish(mut h: Hub, events: Vec<WatchEvent>) {
@@ -442,7 +449,7 @@ priv fn Hub.close_all(mut h: Hub) {
 /// let w = watcher.WorkspaceWatcher.start(dir)?
 /// let events = w.subscribe()
 /// scope {
-///     let loop_task = fork { watcher.watch_until_stopped(w) }   // borrows `w`
+///     let loop_task = fork { watcher.watch_until_stopped(w, false) }   // borrows `w`
 ///     ...                       // events.recv(), w.artboards(), w.mark_self_write(..)
 ///     w.stop()
 ///     let _ = std.tasks.Task.join_ok(move loop_task)
@@ -468,7 +475,7 @@ pub fn WorkspaceWatcher.start(root: str) -> WorkspaceWatcher needs { std.sys.Fs 
     WorkspaceWatcher {
         root: canonical,
         state: std.sync.Shared.new_mutex(state),
-        hub: std.sync.Shared.new_mutex(Hub { sinks: Vec.new_linear<std.sync.Sink<WatchEvent>>(), rescan: false, stopped: false }),
+        hub: std.sync.Shared.new_mutex(Hub { sinks: Vec.new_linear<std.sync.Sink<WatchEvent>>(), rescan: false, stopped: false, stirred: 0 }),
         guard: SelfWriteGuard.new(),
     }
 }
@@ -492,7 +499,7 @@ pub fn WorkspaceWatcher.close(move w: WorkspaceWatcher) {
 }
 
 priv fn release_hub(move h: Hub) {
-    let Hub { sinks, rescan: _, stopped: _ } = move h
+    let Hub { sinks, rescan: _, stopped: _, stirred: _ } = move h
     std.Vec.drain_with(move sinks, { move sink => std.sync.Sink.release(move sink) })
 }
 
@@ -536,6 +543,17 @@ pub fn WorkspaceWatcher.dependents_of(w: WorkspaceWatcher, asset: str) -> Vec<st
 /// Asks the loop to re-scan the whole workspace and emit whatever changed.
 pub fn WorkspaceWatcher.rescan(w: WorkspaceWatcher) {
     std.sync.Shared.with_mutex(w.hub, { mut h => h.rescan = true })
+}
+
+/// Says that somebody is at work, so changes of files are likely: for a moment the loop looks for them more often where it
+/// has to look at all.
+pub fn WorkspaceWatcher.stir(w: WorkspaceWatcher) needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    std.sync.Shared.with_mutex(w.hub, { mut h => h.stirred = now })
+}
+priv fn WorkspaceWatcher.is_lively(w: WorkspaceWatcher) -> bool needs { std.sys.Clock } {
+    let last: u64 = std.sync.Shared.with_mutex(w.hub, { mut h => h.stirred })
+    last != 0 && std.sys.Clock.now().saturating_sub(last) < LIVELY.ns.to_u64()
 }
 
 /// Ends [[watcher.WorkspaceWatcher.run]] and closes every subscription.
@@ -590,7 +608,19 @@ priv fn poll_os(mut os: watch.Watch, wait_ms: u64, mut paths: Set<str>, mut resc
     batch.len() > 0 || dropped > 0
 }
 
-priv fn watch_loop(w: WorkspaceWatcher, mut os: watch.Watch) needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+/// The same for a pool with one place to run, as on one processor. `poll_os` keeps it while it waits, as
+/// `watch.Watch.next_batch` does not tell the pool. So this sleeps, which gives the place back, and looks without
+/// waiting every `every_ms`.
+priv fn look_os(mut os: watch.Watch, wait_ms: u64, every_ms: u64, mut paths: Set<str>, mut rescan: bool) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let end: u64 = std.sys.Clock.now() + wait_ms * 1000000
+    loop {
+        std.time.sleep(std.time.Duration { ns: std.num.min(end.saturating_sub(std.sys.Clock.now()), every_ms * 1000000).to_i64() })
+        if poll_os(mut os, 0, mut paths, mut rescan) { return true }
+        if std.sys.Clock.now() >= end { return false }
+    }
+}
+
+priv fn watch_loop(w: WorkspaceWatcher, mut os: watch.Watch, one_place: bool) needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
     // Whatever changed between the scan and attaching is caught here.
     let _ = w.sweep()
     let sweep_every: u64 = SWEEP_INTERVAL.ns.to_u64()
@@ -599,7 +629,13 @@ priv fn watch_loop(w: WorkspaceWatcher, mut os: watch.Watch) needs { std.os.Libc
         if w.stopped() { break }
         let rescan: bool = w.take_rescan()
         let paths: Set<str> = Set.new()
-        let seen: bool = poll_os(mut os, CONTROL_POLL_MS, mut paths, mut rescan)
+        let seen: bool = if !one_place {
+            poll_os(mut os, CONTROL_POLL_MS, mut paths, mut rescan)
+        } else if w.is_lively() {
+            look_os(mut os, CONTROL_POLL_MS, LOOK_MS, mut paths, mut rescan)
+        } else {
+            look_os(mut os, QUIET_LOOK_MS, QUIET_LOOK_MS, mut paths, mut rescan)
+        }
         if !seen && !rescan {
             if std.sys.Clock.now() - quiet_since >= sweep_every {
                 let took: u64 = w.sweep()
@@ -614,16 +650,18 @@ priv fn watch_loop(w: WorkspaceWatcher, mut os: watch.Watch) needs { std.os.Libc
             if elapsed >= MAX_BATCH_DELAY.ns.to_u64() { break }
             let remaining: u64 = (MAX_BATCH_DELAY.ns.to_u64() - elapsed + 999999) / 1000000
             let window: u64 = std.num.min(DEBOUNCE_WINDOW.ns.to_u64() / 1000000, remaining)
-            if !poll_os(mut os, window, mut paths, mut rescan) { break }
+            let more: bool = if one_place { look_os(mut os, window, LOOK_MS, mut paths, mut rescan) } else { poll_os(mut os, window, mut paths, mut rescan) }
+            if !more { break }
         }
+        w.stir()
         w.process(paths, rescan)
         quiet_since = std.sys.Clock.now()
     }
 }
 
 /// Watches the workspace on the calling thread until [[watcher.WorkspaceWatcher.stop]], then
-/// returns. Run it once per watcher.
-pub fn WorkspaceWatcher.run(w: WorkspaceWatcher) needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { WatchError } {
+/// returns. Run it once per watcher. `one_place` is for a pool with a single place to run, which this loop must not keep.
+pub fn WorkspaceWatcher.run(w: WorkspaceWatcher, one_place: bool) needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { WatchError } {
     let config: watch.Config = watch.Config.new()
     config.coalesce_ms = 0
     let os: watch.Watch = try { watch.Watch.open(move config)? } catch {
@@ -637,14 +675,14 @@ pub fn WorkspaceWatcher.run(w: WorkspaceWatcher) needs { std.os.Libc, std.sys.Fs
         w.stop()
         fail WatchError.Notify { message: "cannot watch ${w.root}" }
     }
-    watch_loop(w, mut os)
+    watch_loop(w, mut os, one_place)
 }
 
 /// [[watcher.WorkspaceWatcher.run]] as the body of a `fork`: the failure, if any, is returned as
 /// text instead of a typed failure.
-pub fn watch_until_stopped(w: WorkspaceWatcher) -> Option<str> needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+pub fn watch_until_stopped(w: WorkspaceWatcher, one_place: bool) -> Option<str> needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
     try {
-        w.run()?
+        w.run(one_place)?
         Option<str>.None
     } catch {
         e => Option<str>.Some("${e}"),

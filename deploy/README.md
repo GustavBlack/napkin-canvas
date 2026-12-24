@@ -1,6 +1,6 @@
 # Deploying Napkin Canvas on Linux / Cloud VMs
 
-`napkin-canvas` builds as a single headless Linux binary (its own HTML and CSS engine and CPU Skia, no X11/Wayland/Chromium/Electron) that serves:
+`napkin-canvas` builds as a single headless Linux binary (its own HTML and CSS engine, drawing on the CPU, no X11/Wayland/Chromium/Electron) that serves:
 
 - **Embedded multi-device Web UI** at `GET /` (Mac, Windows, Linux, iPad, iPhone — sign-in screen, project switcher, live SSE sync, Artboard Edit mode, vector PDF download)
 - **HTTP + SSE collaboration API** at `POST /api/{op}` and `GET /api/events`
@@ -98,7 +98,7 @@ Automatic Let's Encrypt TLS on a public domain with SSE streaming (`flush_interv
    export PATH="$HOME/.blood/bin:$PATH"
    ```
 
-3. **Build the binary** (on Linux it has no window: CPU Skia and PDF, no X11 or Wayland):
+3. **Build the binary** (on Linux it has no window and needs no X11 or Wayland):
    ```bash
    scripts/build.sh
    sudo install -m 0755 target/release/napkin /usr/local/bin/napkin
@@ -143,7 +143,7 @@ Open your server URL (`https://canvas.example.com` or `https://<machine>.<tailne
 - **Projects:** Switch boards or create new projects from the **project switcher** in the top bar.
 - **Artboard Edit mode:** Double-click (or double-tap) an artboard to inspect elements, nudge/resize, edit text inline, and apply lossless byte-range patches directly on the server workspace.
 - **Live collaboration:** All connected browsers and agents stay in sync over Server-Sent Events (`/api/events`).
-- **PDF export:** Click **PDF** in the toolbar to download a multi-page vector PDF with selectable text rendered by Skia.
+- **PDF export:** Click **PDF** in the toolbar to download a multi-page vector PDF with selectable text.
 
 ---
 

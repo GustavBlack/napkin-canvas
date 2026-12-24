@@ -15,7 +15,7 @@ Written in Blood, in `pkg/`: the HTML parser, CSS, text layout, page layout, SVG
 
 Two things are used through a thin C interface:
 
-- **Skia** (`pkg/sk`): rasterizing on the CPU and on Metal, drawing glyphs, holding images. Off macOS `ras` does the rasterizing; there Skia still opens the font files and holds the images. The wrapper is one C++ file, `pkg/sk/native/nk_skia.cpp`, over prebuilt static libraries that `pkg/sk/native/build.sh` downloads and checks.
+- **Skia** (`pkg/sk`): holds images, and on macOS draws screenshots and previews. Fonts (`ot`), picture files (`pix`), the window (`gpu`), PDFs (`pdfw`) and all drawing elsewhere (`ras`) do without it. The wrapper is one C++ file, `pkg/sk/native/nk_skia.cpp`, over prebuilt static libraries that `pkg/sk/native/build.sh` downloads and checks.
 - **AppKit and Metal** (`pkg/mac`): the window, input events, input methods, menus, dialogs, the clipboard, and Metal in small calls. All of it is Blood that sends messages through the Objective-C runtime.
 
 HTTPS requests that the program itself makes (Google Fonts, a remote server) go through the system's `curl`.
@@ -34,9 +34,10 @@ From the bottom up. A package may use only those above it in this table.
 | `txt` | Font matching and fallback, shaping, bidirectional text, line breaking, inline boxes and decorations |
 | `layout` | Boxes: block, float, inline, flex, grid, table, positioned, and scroll areas |
 | `vg` | SVG: shapes, paths, gradients, patterns, masks, clips, filters, text, `<use>`, images |
-| `paint` | Draws a layout on a Skia canvas: stacking order, backgrounds, borders, shadows, filters, blending, transforms |
+| `paint` | Draws a layout into a recording of `gfx`: stacking order, backgrounds, borders, shadows, filters, blending, transforms |
 | `doc` | One loaded artboard: files and `data:` URLs (never the network), fonts, the engine run, inspect, hit testing, and the overflow report |
 | `gfx` | What drawings are made of, as plain values: shapes, paths, colours, paints, shaders, filters, and recordings of whole drawings (`Canvas`, `Picture`). No foreign code |
+| `pix` | Picture files: PNG, JPEG, WebP, GIF, BMP and ICO to pixels, and pixels to PNG and JPEG. No foreign code |
 | `ot` | Font files: faces, metrics, outlines, variable fonts, shaping. No foreign code |
 | `ras` | Turns `gfx` drawings into pixels on the CPU. Draws screenshots and previews everywhere but on macOS, where Skia still does; `NAPKIN_RASTER=skia` or `blood` chooses |
 | `gpu` | Plays `gfx` drawings on the graphics card with Metal, for the window: shapes with exact edges, letters from textures, paths from masks. What it has no way to draw, the CPU draws once. When it fails three times in a row, or cannot be used on a device, the CPU draws the whole window with `ras` until the program ends. `NAPKIN_GPU` chooses: `skia`, `cpu`, or `refuse`, which has `gpu` fail every time to try that out |
@@ -53,7 +54,7 @@ From the bottom up. A package may use only those above it in this table.
 
 ## How a page is drawn
 
-`dom.parse` makes a tree. `css` computes styles for it, `layout` makes boxes and asks `txt` for the lines of text inside them, and `paint` (with `vg` for SVG) draws the result on a Skia canvas. `doc.ArtboardDoc` holds all of this for one file. `doc.Engine` holds what outlives a file: fonts, images and shaped words. JPEGs and large PNGs stay the files they are; Skia unpacks them when they are drawn and keeps a bounded amount of the pixels. There is one engine per thread, and nothing in it is shared.
+`dom.parse` makes a tree. `css` computes styles for it, `layout` makes boxes and asks `txt` for the lines of text inside them, and `paint` (with `vg` for SVG) draws the result into a recording. `doc.ArtboardDoc` holds all of this for one file. `doc.Engine` holds what outlives a file: fonts, images and shaped words. JPEGs and large PNGs stay the files they are; `pix` unpacks them when they are drawn, and a bounded amount of the pixels is kept. There is one engine per thread, and nothing in it is shared.
 
 The specifications are the design, and Chrome is the judge where they leave room. Glyphs are drawn with Chrome's own settings for macOS.
 

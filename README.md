@@ -212,14 +212,14 @@ Every way to export a PDF uses the same exporter: `napkin pdf --compression MODE
 - **Text copies as it was written.** The exporter knows the characters behind every glyph, so ligatures, contextual punctuation (`10-20` in Inter), Arabic, Chinese and emoji come out of the PDF as they went in.
 - **Fonts are embedded as subsets.** Only the glyphs the deck uses go into the file.
 - **Links work:** `http(s)`, `mailto` and `tel`.
-- **Files are small.** The four slides of `examples/demo-deck` take 122 KB. Nothing is written twice: a photo or a logo on every page is in the file once.
-- **JPEG photos are not touched.** `original` and `lossless` put the file itself into the PDF, at its full size and quality. Photos turned by their EXIF data and CMYK ones are the exception: those are encoded again.
+- **Files are small.** The four slides of `examples/demo-deck` take 65 KB. Nothing is written twice: a photo or a logo on every page is in the file once.
+- **JPEG files are not touched.** `original` and `lossless` put the file itself into the PDF, at its full size and quality, also when its EXIF data says to turn it. The exception is a JPEG in CMYK or with a colour profile PDF cannot hold: that one is stored as the pixels you see, like a picture in any other format.
 - **Large decks work.** `original` goes to disk page by page, and files past 2 GB are valid.
 
 | Mode | What it does |
 |---|---|
-| `original` *(default)* | The file as it is drawn. Photos in other files than JPEG (an opaque PNG or WebP) are stored as JPEG at quality 90 with full colour. Logos, drawings, screenshots, small images and everything with transparency are stored without loss. |
-| `lossless` | The same pictures, packed harder. Usually a few percent smaller. Files over 1 GB are left as they are. |
+| `original` *(default)* | JPEG files as they are, other photos (an opaque PNG or WebP) as JPEG at quality 90 with full colour, everything else exact: logos, drawings, screenshots, small images and all that is partly transparent. |
+| `lossless` | Every pixel of every picture exact, JPEG files as they are. The rest of the file is packed harder, so it is usually a few percent smaller than `original`; with photos in PNG or WebP it is larger. 16-bit pictures are stored with 8 bits a colour, as they are shown. Files over 1 GB are not packed further. |
 | `share` | For sending: photos larger than `2880×1620` (75% of 4K) are scaled down to fit, and photos are stored as JPEG at quality 86 when that is smaller. QR codes, line art, small images and transparency are left alone. Files over 4 GB are refused with a message; export fewer slides at a time. |
 
 ---
@@ -539,7 +539,7 @@ docker compose up -d --build
 ## Limits
 
 - **No JavaScript.** Artboards are rendered, never executed. Charts and anything else a script would draw have to be inline SVG or an image.
-- **It is not a browser.** The engine is our own and young. It is judged against Chrome with the reference tests of [Web Platform Tests](https://web-platform-tests.org): of the 18,184 static tests for CSS, SVG and HTML rendering that Chrome passes, it passes 17,152 (94%). What designs are made of is in there: flexbox, grid with subgrid, tables, floats, `position: sticky`, container queries, custom properties, gradients, shadows, masks, filters, blending, 2D and 3D transforms, counters, columns, vertical writing, anchor positioning, CSS on SVG, formulas in MathML and pages in `<iframe>`s. Running animations are not: a page is drawn as it looks once its animations have finished. If a design has to match Chrome pixel for pixel, check it in Chrome.
+- **It is not a browser.** The engine is our own and young. It is judged against Chrome with the reference tests of [Web Platform Tests](https://web-platform-tests.org): of the 18,184 static tests for CSS, SVG and HTML rendering that Chrome passes, it passes 17,798 (98%). What designs are made of is in there: flexbox, grid with subgrid, tables, floats, `position: sticky`, container queries, custom properties, gradients, shadows, masks, filters, blending, 2D and 3D transforms, counters, columns, vertical writing, anchor positioning, CSS on SVG, formulas in MathML and pages in `<iframe>`s. Running animations are not: a page is drawn as it looks once its animations have finished. If a design has to match Chrome pixel for pixel, check it in Chrome.
 - **The native app is macOS on Apple Silicon only.** Linux and Windows get the headless commands and the Web UI.
 - **No installer yet.** You build it from source, and it assumes you already run a coding agent.
 - **Version 0.1.** The HTTP API, the MCP tool names and `board.json` can still change.

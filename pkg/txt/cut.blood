@@ -180,7 +180,7 @@ priv fn hyphenated(p: Prepared, from: u32, at: u32) -> bool {
 /// A `<wbr>` lets a line end also where text does not wrap.
 priv fn is_wbr(p: Prepared, it: Item) -> bool {
     let at = it.start.to_u64()
-    it.id == css.NONE && it.end - it.start == 3 && p.text.byte(at) == 0xe2 && p.text.byte(at + 1) == 0x80 && p.text.byte(at + 2) == 0x8b
+    it.kind is .Control && it.end - it.start == 3 && p.text.byte(at) == 0xe2 && p.text.byte(at + 1) == 0x80 && p.text.byte(at + 2) == 0x8b
 }
 
 /// Whether a line may end where an item starts; `l` is the style of the text before it.
@@ -193,6 +193,13 @@ priv fn may_break(p: Prepared, at: u32, l: Look) -> bool {
     p.marks.flags[at.to_u64()] & B_SOFT != 0
 }
 
+/// Whether the box that item `k` opens starts with something out of the flow that holds it on the line.
+priv fn opens_here(p: Prepared, k: u32) -> bool {
+    let j = k.to_u64()
+    while j < p.items.len() && p.items[j].kind is .Open { j += 1 }
+    j < p.items.len() && p.items[j].held
+}
+
 /// Whether spaces that never wrap start at item `k`, after one that does. Within one style, spaces
 /// stay together.
 priv fn before_kept(p: Prepared, k: u32, l: Look) -> bool {
@@ -203,12 +210,26 @@ priv fn before_kept(p: Prepared, k: u32, l: Look) -> bool {
     j < p.items.len() && p.items[j].kind is .Text | .Tab && !p.looks[p.items[j].look.to_u64()].wrap && is_space_at(p, p.items[j].start)
 }
 
+/// Where the line that starts at `from` may not end though the text would allow it: after a hyphen it
+/// begins with. Chrome looks for breaks from the start of the line, and there the hyphen begins a word.
+priv fn after_dash(p: Prepared, from: Pos) -> u32 {
+    let b: [u8] = p.text
+    let a = from.byte.to_u64()
+    if a == 0 || a + 1 >= b.len() || b[a] != '-' { return NONE }
+    let c = decode(b, a + 1).0
+    let l = look_at(p, from.byte)
+    if l.line_break is .Anywhere || !is_word(c) || c > 0x2000 || c < 128 && (c > '9' || l.word_break is .BreakAll) { NONE } else { from.byte + 1 }
+}
+
 /// The line that starts at `from` in `avail` px; `indent` only moves tab stops.
 priv fn next_line(p: Prepared, from: Pos, avail: f32, indent: f32, fit: Fit) -> Cut {
     let n = main_items(p)
+    let stuck = after_dash(p, from)
     let w = repeated(p, from)
     // Of `w`, the spaces at its end.
     let hang: f32 = 0.0
+    // Of those, what text that does not wrap ends with: it must fit too when the line breaks there.
+    let stiff: f32 = 0.0
     // What the text before those spaces gains without them, for `Ends`.
     let gain: f32 = 0.0
     let best = Cut { from, to: from, w: 0.0 }
@@ -248,7 +269,8 @@ priv fn next_line(p: Prepared, from: Pos, avail: f32, indent: f32, fit: Fit) -> 
     }
     while k < n {
         let it = p.items[k.to_u64()]
-        if content && !opened && can && !(it.kind is .Close | .Float | .Control | .Newline | .Noted) && !(it.kind is .Base && it.inst == NONE) && !(fit is .Min && joined_ruby(p, k)) && (may_break(p, it.start, p.looks[last.to_u64()]) || before_kept(p, k, p.looks[last.to_u64()])) {
+        // An empty box after the space leaves the break before it.
+        if content && !opened && can && it.start != stuck && !(found && best.to.byte == it.start) && !(it.kind is .Open && opens_here(p, k)) && !(it.kind is .Close | .Float | .Control | .Newline | .Noted) && !(it.kind is .Base && it.inst == NONE) && !(fit is .Min && joined_ruby(p, k)) && (may_break(p, it.start, p.looks[last.to_u64()]) || before_kept(p, k, p.looks[last.to_u64()])) {
             let c = Cut { from, to: Pos { item: k, byte: it.start }, w: w - hang + owed, hang }
             // Where only the font changes, the text ends as it does anywhere else.
             if hang == 0.0 && !(fit is .Min) && k > from.item && p.items[(k - 1).to_u64()].kind is .Text { c.w += end_fix(p, it.start) }
@@ -259,10 +281,15 @@ priv fn next_line(p: Prepared, from: Pos, avail: f32, indent: f32, fit: Fit) -> 
                 if c.hyphen { c.w += hyphen_width(p, last) }
             }
             if c.w > avail && hang == 0.0 && !p.trims.is_empty() && fit is .Show | .Ends { tighten(p, mut c, it.start, avail) }
-            if c.w <= avail {
+            let rest = c.w + std.f32.min(stiff, hang)
+            if fit is .Word {
+                c.hang -= rest - c.w
+                c.w = rest
+            }
+            if rest <= avail {
                 best = c
                 found = true
-            } else if edges > 0.0 && c.w - edges <= avail {
+            } else if edges > 0.0 && rest - edges <= avail {
                 return Cut { over: edges, ..c }
             } else {
                 return overflow(p, if found { best } else { c }, found, avail, fit)
@@ -294,7 +321,7 @@ priv fn next_line(p: Prepared, from: Pos, avail: f32, indent: f32, fit: Fit) -> 
                         let c = a + 1
                         while c < it.end {
                             let fl = p.marks.flags[c.to_u64()]
-                            if fl & B_SOFT == 0 && !(every && after_space(p, c)) && !(fl & B_DASH != 0 && dash_at(p, from.byte, c, it)) {
+                            if (fl & B_SOFT == 0 || c == stuck) && !(every && after_space(p, c)) && !(fl & B_DASH != 0 && dash_at(p, from.byte, c, it)) {
                                 c += 1
                                 continue
                             }
@@ -307,7 +334,7 @@ priv fn next_line(p: Prepared, from: Pos, avail: f32, indent: f32, fit: Fit) -> 
                                 cut.w += hyphen_width(p, it.look)
                             }
                             if cut.w > avail && t == c && !p.trims.is_empty() && fit is .Show | .Ends { tighten(p, mut cut, c, avail) }
-                            if cut.w <= avail {
+                            if cut.w + (if t == a { std.f32.min(stiff, hang) } else { 0.0 }) <= avail {
                                 best = cut
                                 found = true
                             } else {
@@ -333,10 +360,12 @@ priv fn next_line(p: Prepared, from: Pos, avail: f32, indent: f32, fit: Fit) -> 
                         gain = if fit is .Ends { end_fix(p, t) } else { 0.0 }
                         owed = 0.0
                     }
+                    if t != a { stiff = 0.0 }
+                    if !l.wrap && vanishes(l) && !(fit is .Min | .Max) { stiff = hang }
                     w += all
                     content = true
                     opened = false
-                    can = l.wrap || is_wbr(p, it)
+                    can = l.wrap
                 }
             }
             .Tab => {
@@ -362,8 +391,11 @@ priv fn next_line(p: Prepared, from: Pos, avail: f32, indent: f32, fit: Fit) -> 
                 w += start_edge(p.boxes[it.parent.to_u64()])
                 opened = true
             }
+            .Float => if it.held { opened = false }
             .Close => {
                 let b = p.boxes[it.parent.to_u64()]
+                // As in Chrome, the text has to fit before a negative margin draws the end in.
+                if found && hang == 0.0 && !opened && end_edge(b) < 0.0 && w > avail && fit is .Show | .Ends { return overflow(p, best, true, avail, fit) }
                 w += end_edge(b)
                 if hang > 0.0 && fit is .Show | .Ends { edges += end_edge(b) }
                 opened = false
@@ -378,7 +410,11 @@ priv fn next_line(p: Prepared, from: Pos, avail: f32, indent: f32, fit: Fit) -> 
                 let c = Cut { from, to: Pos { item: e, byte: it.end }, w: w - hang + if hang > 0.0 { gain } else { 0.0 }, forced: true }
                 return if c.w <= avail { c } else { overflow(p, if found { best } else { c }, found, avail, fit) }
             }
-            .Control => if p.text.byte(it.start.to_u64()) == 0xe2 && p.text.byte(it.start.to_u64() + 1) == 0x80 && p.text.byte(it.start.to_u64() + 2) == 0x8b { can = p.looks[it.look.to_u64()].wrap }
+            .Control => if is_wbr(p, it) {
+                can = true
+                content = true
+                opened = false
+            }
             .Base => if it.inst != NONE {
                 let c = p.columns[it.inst.to_u64()].clone()
                 let wide = column_width(c)
@@ -425,6 +461,53 @@ priv fn tighten(p: Prepared, mut c: Cut, at: u32, avail: f32) {
 /// anywhere breaks where the line is full.
 priv fn overflow(p: Prepared, c: Cut, found: bool, avail: f32, fit: Fit) -> Cut {
     if found || c.w <= avail { return c }
+    let b = break_word(p, c, avail, fit)
+    if b.to == c.to || fit is .Min { b } else { with_spaces(p, b) }
+}
+/// The line with what may follow its last letter: spaces that vanish or hang, and a `<wbr>` or forced break
+/// after them.
+priv fn with_spaces(p: Prepared, c: Cut) -> Cut {
+    let out = c
+    let k = c.to.item
+    let at = c.to.byte
+    while k < main_items(p) {
+        let it = p.items[k.to_u64()]
+        match it.kind {
+            .Text => {
+                let l = p.looks[it.look.to_u64()]
+                if !l.wrap || !hangs(l) || !is_space_at(p, at) { return out }
+                while at < it.end && is_space_at(p, at) { at += 1 }
+                if at < it.end { return Cut { to: Pos { item: k, byte: at }, ..out } }
+            }
+            .Tab => { if !p.looks[it.look.to_u64()].wrap || !hangs(p.looks[it.look.to_u64()]) { return out } }
+            .Close => {}
+            .Control => if !is_wbr(p, it) { return out }
+            .Newline => if out.to != c.to { out.forced = true } else { return out }
+            _ => return out,
+        }
+        k += 1
+        at = it.end
+        // Edges that close boxes go with what is before them.
+        if !(it.kind is .Close) || out.to.item == k - 1 && out.to != c.to { out.to = Pos { item: k, byte: at } }
+        if out.forced {
+            while k < main_items(p) && p.items[k.to_u64()].kind is .Close { k += 1 }
+            out.to = Pos { item: k, byte: at }
+            return out
+        }
+    }
+    if out.to.item == main_items(p) { out.to = Pos { item: main_items(p), byte: main_end(p) } }
+    out
+}
+priv fn break_word(p: Prepared, c: Cut, avail: f32, fit: Fit) -> Cut {
+    let b = fill_line(p, c, avail, fit)
+    if b.to == c.to || fit is .Min { return b }
+    // At a soft hyphen where the letters fit and the hyphen does not, some letters go along with it.
+    let h = hyphen_width(p, look_before(p, if b.hyphen { b.to } else { c.to }))
+    if b.hyphen && b.w + h > avail || c.hyphen && c.w - h <= avail { b = fill_line(p, c, avail - h, fit) }
+    if b.hyphen && b.to != c.to { b.w += h }
+    b
+}
+priv fn fill_line(p: Prepared, c: Cut, avail: f32, fit: Fit) -> Cut {
     let any = false
     for l in p.looks { if l.wrap && breaks_anywhere(l, fit) { any = true } }
     if !any { return c }
@@ -459,7 +542,7 @@ priv fn overflow(p: Prepared, c: Cut, found: bool, avail: f32, fit: Fit) -> Cut 
                             let t = if !hangs(l) { b } else if fit is .Min { trim_plain(p, a, b) } else { trim_to(p, l, c.from.byte, a, b) }
                             let bw = w + if (t == b && !(fit is .Min)) || fit is .Ends { end_width(p, g, a, t, lead) } else { span_width(p, g, a, t, lead) }
                             if bw > avail && have { return best }
-                            best = Cut { from: c.from, to: Pos { item: k, byte: b }, w: bw }
+                            best = Cut { from: c.from, to: Pos { item: k, byte: b }, w: bw, hyphen: !(fit is .Min) && p.marks.flags[b.to_u64()] & B_HYPHEN != 0 && !p.hyphens.is_empty() }
                             if bw > avail { return best }
                             have = true
                         }

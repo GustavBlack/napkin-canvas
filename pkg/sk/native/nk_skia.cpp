@@ -88,8 +88,6 @@
 #include "src/shaders/SkPictureShader.h"
 #include "src/shaders/SkShaderBase.h"
 #include "src/shaders/gradients/SkGradientBaseShader.h"
-#include "modules/skunicode/include/SkUnicode.h"
-#include "modules/skunicode/include/SkUnicode_icu.h"
 
 #ifdef __APPLE__
 #include "include/gpu/ganesh/GrBackendSurface.h"
@@ -219,11 +217,6 @@ sk_sp<SkFontMgr>& mgr() {
 #endif
     }());
     return *m;
-}
-
-sk_sp<SkUnicode>& unicode() {
-    static sk_sp<SkUnicode> u = SkUnicodes::ICU::Make();
-    return u;
 }
 
 struct Later {
@@ -1208,64 +1201,6 @@ NK void nk_draw_glyphs(SkCanvas* c, const uint16_t* ids, size_t n, const float* 
     c->drawGlyphs({ids, n}, {reinterpret_cast<const SkPoint*>(xy), n}, {x, y}, to_font(f), to_paint(p));
 }
 
-// Per UTF-8 byte of `t`: SkUnicode::CodeUnitFlags in `flags`, bidi level in `levels`.
-NK int32_t nk_text_analyze(const char* t, size_t n, int32_t rtl, uint32_t* flags, size_t, uint8_t* levels, size_t) {
-    if (n == 0) return 1;
-    skia_private::TArray<SkUnicode::CodeUnitFlags, true> fl;
-    std::string copy(t, n);
-    if (!unicode()->computeCodeUnitFlags(copy.data(), static_cast<int>(n), false, &fl)) return 0;
-    for (size_t i = 0; i < n; i++) flags[i] = i < static_cast<size_t>(fl.size()) ? static_cast<uint32_t>(fl[i]) : 0;
-    memset(levels, rtl ? 1 : 0, n);
-    std::vector<SkUnicode::BidiRegion> regions;
-    if (unicode()->getBidiRegions(t, static_cast<int>(n),
-                                  rtl ? SkUnicode::TextDirection::kRTL : SkUnicode::TextDirection::kLTR, &regions))
-        for (auto& r : regions)
-            for (size_t i = r.start; i < r.end && i < n; i++) levels[i] = r.level;
-    return 1;
-}
-
-// Where the system's dictionary of language `lang` lets the word `t` be hyphenated: UTF-8 offsets as u32.
-// Nothing outside macOS.
-NK int64_t nk_text_hyphens(const char* t, size_t n, const char* lang, size_t nl) {
-    std::vector<uint32_t> v;
-#ifdef __APPLE__
-    static std::mutex lock;
-    static std::unordered_map<std::string, CFLocaleRef> locales;
-    std::lock_guard<std::mutex> guard(lock);
-    std::string key(lang, nl);
-    auto it = locales.find(key);
-    if (it == locales.end()) {
-        CFLocaleRef made = nullptr;
-        if (CFStringRef id = CFStringCreateWithBytes(nullptr, reinterpret_cast<const UInt8*>(lang), static_cast<CFIndex>(nl), kCFStringEncodingUTF8, false)) {
-            made = CFLocaleCreate(nullptr, id);
-            CFRelease(id);
-        }
-        if (made && !CFStringIsHyphenationAvailableForLocale(made)) {
-            CFRelease(made);
-            made = nullptr;
-        }
-        it = locales.emplace(key, made).first;
-    }
-    CFStringRef word = it->second ? CFStringCreateWithBytes(nullptr, reinterpret_cast<const UInt8*>(t), static_cast<CFIndex>(n), kCFStringEncodingUTF8, false) : nullptr;
-    if (word) {
-        // Asked from every index: going back from one answer to the next skips some.
-        CFIndex len = CFStringGetLength(word), last = len;
-        for (CFIndex at = len; at > 1; at--) {
-            CFIndex next = CFStringGetHyphenationLocationBeforeIndex(word, at, CFRangeMake(0, len), 0, it->second, nullptr);
-            if (next == kCFNotFound || next <= 0 || next >= last) continue;
-            CFIndex bytes = 0;
-            CFStringGetBytes(word, CFRangeMake(0, next), kCFStringEncodingUTF8, 0, false, nullptr, 0, &bytes);
-            v.push_back(static_cast<uint32_t>(bytes));
-            last = next;
-        }
-        CFRelease(word);
-    }
-#else
-    (void)t, (void)n, (void)lang, (void)nl;
-#endif
-    std::reverse(v.begin(), v.end());
-    return give(v.data(), v.size() * 4);
-}
 
 // ---- PDF
 

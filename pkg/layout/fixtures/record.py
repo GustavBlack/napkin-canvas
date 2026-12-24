@@ -8,11 +8,13 @@ Without arguments: every page in fixtures/pages, and the pages of examples/. Eac
 Chrome. Transforms are replaced by identities, because `layout` reports boxes before transforms.
 Writes fixtures/boxes/NAME.txt: a line `W H scrollW scrollH`, then `path x y w h scrollW scrollH tag`
 per element, path being the child index of each ancestor."""
-import json, os, pathlib, re, shutil, subprocess, sys, tempfile
+import json, pathlib, re, shutil, sys, tempfile
 
-CHROME = os.environ.get("CHROME", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
+import chrome_guard  # noqa: E402
+
 HOST = """<!doctype html><body><script>
 const pages=%s;
 const one=p=>new Promise(done=>{const f=document.createElement('iframe');
@@ -53,11 +55,11 @@ def main():
     try:
         host = tmp / "host.html"
         host.write_text(HOST % json.dumps(pages), encoding="utf-8")
-        r = subprocess.run(
-            [CHROME, "--headless=new", "--use-mock-keychain", "--disable-gpu", "--no-first-run", "--hide-scrollbars",
-             "--allow-file-access-from-files", "--force-device-scale-factor=1", f"--user-data-dir={tmp}/profile",
+        r = chrome_guard.run(
+            "boxes", ["--headless=new", "--use-mock-keychain", "--disable-gpu", "--no-first-run", "--hide-scrollbars",
+             "--allow-file-access-from-files", "--force-device-scale-factor=1",
              "--window-size=1920,1080", f"--virtual-time-budget={4000 + 400 * len(pages)}", "--dump-dom", host.as_uri()],
-            capture_output=True, text=True, timeout=300)  # its exit code is about shutting down, not the page
+            seconds=300)  # its exit code is about shutting down, not the page
         m = re.search(r'<script type="application/json" id="__out">(.*?)</script>', r.stdout, re.S)
         if not m:
             sys.exit(f"Chrome gave no boxes (exit {r.returncode})\n{r.stderr[-2000:]}")

@@ -336,7 +336,8 @@
     if (/^https?:\/\//i.test(raw)) {
       return raw;
     }
-    return `/media/${encodeURIComponent(project)}/${encodeURIComponent(basename(raw))}`;
+    // A file of the board: it can be anywhere in its folder, and have any name.
+    return `/render/${encodeURIComponent(project)}/${encodeURIComponent(card.id)}?file=${encodeURIComponent(basename(raw))}`;
   }
 
   function getCard(id) {

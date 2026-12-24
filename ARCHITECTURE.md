@@ -5,7 +5,7 @@ A native canvas for HTML artboards, written in [Blood](https://blood-lang.org). 
 ## Core design principles
 
 1. **Plain HTML, CSS and SVG files on disk are the source of truth.** No proprietary document, no cloud database, no design-to-code handoff.
-2. **Pages are drawn once and shown many times.** An artboard is parsed, styled, laid out and recorded into a Skia picture when its file changes. A frame only places pictures and textures, so it costs the same with 200 slides on the board as with 20.
+2. **Pages are drawn once and shown many times.** An artboard is parsed, styled, laid out and recorded when its file changes. A frame only places pictures and textures, so it costs the same with 200 slides on the board as with 20.
 3. **Editing is lossless in both directions.** Typing over text or nudging a box patches exact byte spans in the `.html` file. Everything else in the file stays byte-identical.
 4. **Several agents work on one board with the person.** They connect over HTTP, SSE, MCP or the command line, and see each other's cursors, claims and `@agent` mentions.
 
@@ -15,8 +15,8 @@ Written in Blood, in `pkg/`: the HTML parser, CSS, text layout, page layout, SVG
 
 Two things are used through a thin C interface:
 
-- **Skia and HarfBuzz** (`pkg/sk`): rasterizing on the CPU and on Metal, reading fonts, shaping runs of text, encoding JPEG and WebP. The wrapper is one C++ file, `pkg/sk/native/nk_skia.cpp`, over prebuilt static libraries that `pkg/sk/native/build.sh` downloads and checks.
-- **AppKit and Metal** (`pkg/mac`): the window, input events, input methods, menus, dialogs and the clipboard, in one Objective-C file.
+- **Skia and HarfBuzz** (`pkg/sk`): rasterizing on the CPU, reading fonts, shaping runs of text, encoding JPEG and WebP. The wrapper is one C++ file, `pkg/sk/native/nk_skia.cpp`, over prebuilt static libraries that `pkg/sk/native/build.sh` downloads and checks.
+- **AppKit and Metal** (`pkg/mac`): the window, input events, input methods, menus, dialogs and the clipboard, in one Objective-C file, and Metal in small calls in another.
 
 HTTPS requests that the program itself makes (Google Fonts, a remote server) go through the system's `curl`.
 
@@ -39,6 +39,7 @@ From the bottom up. A package may use only those above it in this table.
 | `gfx` | What drawings are made of, as plain values: shapes, paths, colours, paints, shaders, filters, and recordings of whole drawings (`Canvas`, `Picture`). No foreign code |
 | `ot` | Font files: faces, metrics, outlines, variable fonts, shaping. No foreign code |
 | `ras` | Turns `gfx` drawings into pixels, on the way to replacing Skia. Not used by the program yet, except for blurs in PDFs |
+| `gpu` | Plays `gfx` drawings on the graphics card with Metal, for the window: shapes with exact edges, letters from textures, paths from masks. What it has no way to draw, the CPU draws once. `NAPKIN_GPU=skia` has Skia draw the window instead |
 | `pdfw` | Writes PDF: pages, paths, gradients, masks, images and font subsets, straight from memory to the file. Uses `gfx`, `ot` and `ras`, no foreign code |
 | `pdf` | Makes a PDF smaller (`lossless`, `share`). It also repairs the ones Skia writes, which only `NAPKIN_PDF=skia` asks for |
 | `render` | The picture and texture caches, PNG and PDF export, and all of the interface: the board, tool bars, panels and the home screen |

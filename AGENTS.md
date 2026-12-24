@@ -55,6 +55,7 @@ downloads Skia and HarfBuzz and compiles the wrapper.
 | `mcp` | The stdio MCP bridge: tool names, schemas, descriptions, the `initialize` instructions | `tools.blood`, `server.blood` |
 | `app` | The macOS window: event loop, input, edit mode, home screen, saving | `shell.blood`, `app.blood`, `input.blood`, `home.blood` |
 | `napkin` | The `napkin` binary and its subcommands | `main.blood` |
+| `gfx`, `gpu` | Drawings as plain values, and playing them on the graphics card for the window. `render/gpu_tests.blood` compares the result with Skia's | `gfx/canvas.blood`, `gpu/play.blood` |
 | `sk`, `mac` | The C interfaces to Skia and HarfBuzz, and to AppKit and Metal | `sk/sk.blood`, `mac/window.blood` |
 
 Also: `examples/` (two sets that the README, the tests and CI all use), `skills/napkin-canvas/`
@@ -119,7 +120,7 @@ The commands are `state`, `redraw`, `move`, `click`, `double_click`, `drag`, `wh
 `open_folder`. The `state` answer includes `window_id`, so a picture of the window is
 `screencapture -x -o -l <window_id> out.png`.
 
-The interface is drawn with Skia in `render`, not with web technology, so a change to it is
+The interface is drawn in `render`, not with web technology, so a change to it is
 verified by looking at that picture, in the dark theme and the light one. Clicks sent through the
 socket are not a real mouse: say so when you report what you tested.
 

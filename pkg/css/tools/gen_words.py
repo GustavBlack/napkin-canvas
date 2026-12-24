@@ -8,7 +8,7 @@ HERE = pathlib.Path(__file__).resolve().parent.parent
 WORDS = """
 initial inherit unset revert revert-layer
 auto none normal hidden visible both left right top bottom center start end stretch baseline first last safe unsafe
-block inline inline-block flow flow-root flex inline-flex grid inline-grid table inline-table contents list-item run-in ruby block-ruby ruby-text spaces math
+block inline inline-block flow flow-root flex inline-flex grid inline-grid table inline-table contents list-item flow-root-list-item inline-list-item inline-block-list-item run-in ruby block-ruby ruby-text spaces math
 table-row-group table-header-group table-footer-group table-row table-cell table-column table-column-group table-caption
 -webkit-box -webkit-inline-box -webkit-flex -webkit-inline-flex
 static relative absolute fixed sticky -webkit-sticky

@@ -1291,13 +1291,16 @@ __attribute__((constructor)) static void few_heaps() {
     if (!getenv("MALLOC_ARENA_MAX") && !(asked && strstr(asked, "arena_max"))) mallopt(M_ARENA_MAX, 16);
 }
 #endif
-NK void nk_purge_pixels() {
-    SkGraphics::PurgeResourceCache();
-    SkGraphics::SetResourceCacheTotalByteLimit(UNPACKED);
-    // Large blocks that were freed stay with the process until it is asked for them.
+// Large blocks that were freed stay with the process until it is asked for them.
+NK void nk_give_back() {
 #if defined(__APPLE__)
     malloc_zone_pressure_relief(nullptr, 0);
 #elif defined(__GLIBC__)
     malloc_trim(0);
 #endif
+}
+NK void nk_purge_pixels() {
+    SkGraphics::PurgeResourceCache();
+    SkGraphics::SetResourceCacheTotalByteLimit(UNPACKED);
+    nk_give_back();
 }

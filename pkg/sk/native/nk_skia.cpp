@@ -1292,10 +1292,8 @@ NK int64_t nk_shape(Face* f, float size, const char* text, size_t n, uint32_t st
 
 NK void nk_take_glyphs(NkGlyph* out, size_t n) { nk_take_bytes(reinterpret_cast<uint8_t*>(out), n * sizeof(NkGlyph)); }
 
-// Per UTF-8 byte of `t`: SkUnicode::CodeUnitFlags in `flags`, bidi level in `levels`,
-// ISO 15924 script tag in `scripts` (Common and Inherited resolved to the run before them).
-NK int32_t nk_text_analyze(const char* t, size_t n, int32_t rtl, uint32_t* flags, size_t, uint8_t* levels, size_t,
-                           uint32_t* scripts, size_t) {
+// Per UTF-8 byte of `t`: SkUnicode::CodeUnitFlags in `flags`, bidi level in `levels`.
+NK int32_t nk_text_analyze(const char* t, size_t n, int32_t rtl, uint32_t* flags, size_t, uint8_t* levels, size_t) {
     if (n == 0) return 1;
     skia_private::TArray<SkUnicode::CodeUnitFlags, true> fl;
     std::string copy(t, n);
@@ -1307,28 +1305,6 @@ NK int32_t nk_text_analyze(const char* t, size_t n, int32_t rtl, uint32_t* flags
                                   rtl ? SkUnicode::TextDirection::kRTL : SkUnicode::TextDirection::kLTR, &regions))
         for (auto& r : regions)
             for (size_t i = r.start; i < r.end && i < n; i++) levels[i] = r.level;
-    hb_unicode_funcs_t* uf = hb_unicode_funcs_get_default();
-    hb_script_t last = HB_SCRIPT_COMMON;
-    size_t pending = 0, i = 0;
-    while (i < n) {
-        size_t j = i;
-        SkUnichar cp = 0;
-        const char* p = t + i;
-        unsigned char c0 = static_cast<unsigned char>(*p);
-        int len = c0 < 0x80 ? 1 : c0 < 0xe0 ? 2 : c0 < 0xf0 ? 3 : 4;
-        cp = len == 1 ? c0 : c0 & (0x7f >> len);
-        for (int k = 1; k < len && i + k < n; k++) cp = (cp << 6) | (static_cast<unsigned char>(p[k]) & 0x3f);
-        i = std::min(n, i + len);
-        hb_script_t s = hb_unicode_script(uf, cp);
-        if (s == HB_SCRIPT_COMMON || s == HB_SCRIPT_INHERITED || s == HB_SCRIPT_UNKNOWN) {
-            if (last == HB_SCRIPT_COMMON) continue;
-        } else {
-            last = s;
-        }
-        for (size_t k = last == s ? std::min(pending, j) : j; k < i; k++) scripts[k] = hb_script_to_iso15924_tag(last);
-        pending = i;
-    }
-    for (size_t k = pending; k < n; k++) scripts[k] = hb_script_to_iso15924_tag(last);
     return 1;
 }
 // Next word (kind 0), grapheme (1), line (2) or sentence (3) boundary after each position: offsets as u32.

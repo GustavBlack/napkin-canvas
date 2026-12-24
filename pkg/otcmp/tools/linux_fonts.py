@@ -4,7 +4,7 @@
     CHROME=/usr/bin/google-chrome python3 -I pkg/otcmp/tools/linux_fonts.py target/release/otcmp
 
 First families by name at two weights, upright and slanted; then the fonts for characters that a family lacks, in several languages."""
-import json, os, shutil, subprocess, sys, tempfile, unicodedata
+import json, os, shutil, subprocess, sys, tempfile, time, unicodedata
 from collections import Counter
 
 OURS = sys.argv[1]
@@ -64,7 +64,8 @@ def chrome(html, ids):
     try:
         target = call("Target.createTarget", url="file://" + page)["targetId"]
         s = call("Target.attachToTarget", targetId=target, flatten=True)["sessionId"]
-        call("Runtime.evaluate", s, expression="new Promise(r=>document.readyState=='complete'?r():addEventListener('load',r))", awaitPromise=True)
+        while not call("Runtime.evaluate", s, expression="location.protocol=='file:'&&document.readyState=='complete'")["result"].get("value"):
+            time.sleep(0.05)
         call("DOM.enable", s); call("CSS.enable", s)
         root = call("DOM.getDocument", s)["root"]["nodeId"]
         out = {}
@@ -93,7 +94,7 @@ def main():
             asked.append((k, f, w, slant))
     per_script = Counter()
     chars = []
-    for c in list(range(0xA1, 0x3400)) + [0x4E00, 0x6F22, 0x9AA8, 0xAC00, 0xD55C, 0xA000, 0xA4D0, 0xA500, 0xA840, 0xAA80, 0xFB01, 0xFE4F, 0xFF21, 0x10330, 0x12000, 0x1D400, 0x1F600, 0x1F1E6, 0x20000]:
+    for c in list(range(0xA1, 0x3400)) + [0x4E00, 0x6F22, 0x9AA8, 0xA000, 0xA4D0, 0xA500, 0xA840, 0xAA80, 0xAC00, 0xD55C, 0xFB01, 0xFE4F, 0xFF21, 0x10330, 0x12000, 0x1D400, 0x1F600, 0x1F1E6, 0x20000]:
         name = unicodedata.name(chr(c), "")
         if not name or unicodedata.category(chr(c))[0] in "MZC":
             continue
@@ -112,8 +113,9 @@ def main():
     same = wrong = 0
     for k, f, w, slant in (a for a in asked if a[0][0] == "f"):
         t = theirs[k]
-        t = "none" if t.startswith("Unifont") and f != SENTINEL else t
-        o = ours("ourpicks", f, w, 5, slant, "", letters).split("\t")[2].split()[0] if known.get(f) else "none"
+        # The letter comes from the next family when the one named is not there or has only pictures.
+        t = "none" if t.startswith("Unifont") else t
+        o = ours("ourpicks", f, w, 5, slant, "", letters).split("\t")[2].split()[0] if known.get(f) and "moji" not in f else "none"
         if o == t:
             same += 1
         else:

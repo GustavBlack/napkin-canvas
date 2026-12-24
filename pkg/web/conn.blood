@@ -1,7 +1,7 @@
 /// One non-blocking connection: waiting with a timeout, buffered reads, complete writes.
 namespace web
 
-/// Longest single wait, so a stop or a cancellation is noticed soon.
+/// Longest single wait of a connection that nothing wakes at a stop, so that it is noticed soon.
 priv const SLICE_MS: u64 = 50
 
 struct Conn {
@@ -15,6 +15,9 @@ struct Conn {
     /// Its place among the connections served, which the acceptor may take away.
     priv seat: Option<Seat>,
     pub stage: Stage,
+    /// Its bell at the stop, 0 for none: [[web.Conn.attend]].
+    priv bell: u64,
+    priv waker: Option<std.sys.Waker>,
 }
 
 /// Takes `fd` over. `.None` (and `fd` closed) when the system has no descriptor left to watch it
@@ -22,7 +25,7 @@ struct Conn {
 fn Conn.open(move fd: std.os.Fd, move seat: Option<Seat>) -> Option<Conn> needs { std.sys.Net, std.sys.Poll } {
     match move (try std.sys.Poll.open()) {
         .Ok(poller) => {
-            let c: Conn = Conn { fd, poller, wants_write: false, inbox: std.bytes.Bytes.new(), closed: false, seat, stage: .Busy }
+            let c: Conn = Conn { fd, poller, wants_write: false, inbox: std.bytes.Bytes.new(), closed: false, seat, stage: .Busy, bell: 0, waker: .None }
             let ready: Result<(), std.sys.IoError> = try {
                 std.sys.Net.set_nonblocking(c.fd, true)?
                 std.sys.Poll.register_fd(mut c.poller, c.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
@@ -40,12 +43,36 @@ fn Conn.open(move fd: std.os.Fd, move seat: Option<Seat>) -> Option<Conn> needs 
 
 /// Closes the socket.
 fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll } {
-    let Conn { fd, poller, wants_write: _, inbox: _, closed: _, seat, stage: _ } = move c
+    let Conn { fd, poller, wants_write: _, inbox: _, closed: _, seat, stage: _, bell: _, waker } = move c
+    if move waker is .Some(w) { std.sys.Waker.release(move w) }
     if move seat is .Some(place) { place.release() }
     let p = poller
     std.sys.Poll.close(mut p) ?? ()
     std.sys.Net.close_quiet(move fd)
 }
+
+/// Has waits end at `stop`, and when the place is given to another, so that they need no slices. Ends in
+/// [[web.Conn.unattend]]. Without a descriptor for it, waits go on in slices.
+fn Conn.attend(mut c: Conn, stop: Stop) {
+    if move (try c.poller.waker(std.sys.Token { raw: 2 })) is .Ok(waker) {
+        if c.seat is .Some(place) { place.hang(waker.share()) }
+        c.bell = stop.hang(waker.share())
+        let old = std.mem.replace(mut c.waker, .Some(move waker))
+        if move old is .Some(w) { std.sys.Waker.release(move w) }
+    }
+}
+
+fn Conn.unattend(mut c: Conn, stop: Stop) {
+    if c.bell == 0 { return }
+    stop.unhang(c.bell)
+    c.bell = 0
+    if c.seat is .Some(place) { place.unhang() }
+}
+
+fn Conn.waker(c: Conn) -> Option<std.sys.Waker> { if c.waker is .Some(w) { .Some(w.share()) } else { .None } }
+
+/// How much of `ms` to wait at a time.
+fn Conn.slice(c: Conn, ms: u64) -> u64 { if c.bell == 0 { std.num.min(ms, SLICE_MS) } else { ms } }
 
 /// Says what the connection waits for from now on. Marked closed, and false, when its place was
 /// given to another.
@@ -118,7 +145,7 @@ fn Conn.read_step(mut c: Conn, deadline_ns: u64) -> ReadStep needs { std.sys.Net
     let now: u64 = std.sys.Clock.now()
     if now >= deadline_ns { return .Over }
     let left: u64 = (deadline_ns - now) / 1000000 + 1
-    let _ = c.wait(false, std.num.min(left, SLICE_MS))
+    let _ = c.wait(false, c.slice(left))
     .Waiting
 }
 
@@ -165,11 +192,12 @@ fn Conn.write(mut c: Conn, data: std.bytes.Bytes, timeout_ms: u64) -> bool needs
                 }
             },
         }
-        if std.sys.Clock.now() >= deadline || std.tasks.scope_cancelled() {
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline || std.tasks.scope_cancelled() {
             c.closed = true
             return false
         }
-        let _ = c.wait(true, SLICE_MS)
+        let _ = c.wait(true, c.slice((deadline - now) / 1000000 + 1))
     }
     true
 }

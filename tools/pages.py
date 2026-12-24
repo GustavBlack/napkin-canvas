@@ -53,7 +53,7 @@ async def ask_chrome(pages, out):
     import websockets
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="chrome-pages-"))
     chrome = subprocess.Popen(
-        [CHROME, "--headless=new", "--use-mock-keychain", "--disable-gpu", "--no-first-run", "--hide-scrollbars", "--allow-file-access-from-files",
+        [CHROME, "--headless=new", "--use-mock-keychain", "--disable-gpu", "--no-first-run", "--hide-scrollbars", "--host-resolver-rules=MAP * ~NOTFOUND", "--allow-file-access-from-files",
          "--force-color-profile=srgb", "--remote-debugging-port=0", f"--user-data-dir={tmp}/profile", "about:blank"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:

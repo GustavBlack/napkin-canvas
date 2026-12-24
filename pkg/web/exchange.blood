@@ -8,29 +8,88 @@ priv const INBOX_PEEK_LIMIT: u64 = 65536
 /// Asks a [[web.Server]] to shut down, from any thread. Every handle ends in
 /// [[web.Stop.release]].
 pub struct Stop {
-    priv flag: std.sync.Shared<std.sync.Atomic<u32>>,
+    priv flag: std.sync.Shared<std.sync.WaitFlag>,
+    priv bells: std.sync.Shared<std.sync.Mutex<Bells>>,
+}
+
+/// Wakes a poller that waits for something else and has to notice the stop.
+priv struct Bell {
+    id: u64,
+    waker: std.sys.Waker,
+}
+
+priv struct Bells {
+    last: u64,
+    hung: Vec<Bell>,
 }
 
 pub fn Stop.new() -> Stop {
-    Stop { flag: std.sync.Shared.new_atomic<u32>(0) }
+    Stop { flag: std.sync.Shared.new(std.sync.WaitFlag.new()), bells: std.sync.Shared.new_mutex(Bells { last: 0, hung: Vec.new_linear<Bell>() }) }
 }
 
 /// Another handle on the same flag.
 pub fn Stop.share(s: Stop) -> Stop {
-    Stop { flag: s.flag.share() }
+    Stop { flag: s.flag.share(), bells: s.bells.share() }
 }
 
 pub fn Stop.stop(s: Stop) {
-    std.sync.Shared.with(s.flag, { a => a.store(1, std.sync.Ordering.SeqCst) })
+    std.sync.Shared.with(s.flag, { f => f.notify_all() })
+    // Rung outside the lock.
+    let due = std.sync.Shared.with_mutex(s.bells) { mut b => shared_wakers(b.hung) }
+    Vec.drain_with(move due, { move w => { w.wake(); std.sys.Waker.release(move w) } })
+}
+
+priv fn shared_wakers(hung: Vec<Bell>) -> Vec<std.sys.Waker> {
+    let out = Vec.new_linear<std.sys.Waker>()
+    for i in 0..hung.len() { out.push_linear(hung[i].waker.share()) }
+    out
 }
 
 pub fn Stop.is_stopped(s: Stop) -> bool {
-    std.sync.Shared.with(s.flag, { a => a.load(std.sync.Ordering.SeqCst) }) != 0
+    std.sync.Shared.with(s.flag, { f => f.is_set() })
+}
+
+/// Waits up to `ns` for the stop; true once it has come.
+pub fn Stop.wait(s: Stop, ns: u64) -> bool { std.sync.Shared.with(s.flag, { f => f.wait_timeout(ns) }) }
+
+/// Rings `waker` at the stop, or now if that has been, until [[web.Stop.unhang]] with the number answered.
+pub fn Stop.hang(s: Stop, move waker: std.sys.Waker) -> u64 {
+    let id = std.sync.Shared.with_mutex(s.bells) { mut b => hang_bell(mut b, waker.share()) }
+    if s.is_stopped() { waker.wake() }
+    std.sys.Waker.release(move waker)
+    id
+}
+
+priv fn hang_bell(mut b: Bells, move waker: std.sys.Waker) -> u64 {
+    b.last += 1
+    b.hung.push_linear(Bell { id: b.last, waker: move waker })
+    b.last
+}
+
+pub fn Stop.unhang(s: Stop, id: u64) {
+    let gone = std.sync.Shared.with_mutex(s.bells) { mut b => take_bell(mut b, id) }
+    if move gone is .Some(bell) { drop_bell(move bell) }
+}
+
+priv fn take_bell(mut b: Bells, id: u64) -> Option<Bell> {
+    let .Some(at) = b.hung.find_index({ h => h.id == id }) else { return .None }
+    b.hung.try_remove(at)
+}
+
+priv fn drop_bell(move bell: Bell) {
+    let Bell { id: _, waker } = move bell
+    std.sys.Waker.release(move waker)
+}
+
+priv fn drop_bells(move b: Bells) {
+    let Bells { last: _, hung } = move b
+    Vec.drain_with(move hung, { move h => drop_bell(move h) })
 }
 
 pub fn Stop.release(move s: Stop) {
-    let Stop { flag } = move s
-    std.sync.Shared.release_atomic(move flag)
+    let Stop { flag, bells } = move s
+    std.sync.Shared.release_with(move flag) { move f => std.sync.WaitFlag.close(move f) }
+    std.sync.Shared.release_mutex_with(move bells) { move b => drop_bells(move b) }
 }
 
 pub struct Exchange {
@@ -99,6 +158,19 @@ pub fn Exchange.pause(mut ex: Exchange, ms: u64) -> bool needs { std.sys.Net, st
         } else {
             std.tasks.sleep(std.time.millis(slice.to_i64())) ?? ()
         }
+    }
+}
+
+/// What ends [[web.Exchange.rest]] from another thread; the caller releases it.
+pub fn Exchange.waker(ex: Exchange) -> Option<std.sys.Waker> { ex.conn.waker() }
+
+/// Waits up to `ms`, less when the client sends something or leaves, the server stops, or [[web.Exchange.waker]] is woken.
+/// It may end for no reason: look again at whatever is waited for.
+pub fn Exchange.rest(mut ex: Exchange, ms: u64) needs { std.sys.Poll, std.sys.Clock } {
+    if ex.conn.inbox.len() < INBOX_PEEK_LIMIT {
+        let _ = ex.conn.wait(false, ex.conn.slice(ms))
+    } else {
+        std.time.sleep(std.time.millis(std.num.min(ms, 50).to_i64()))
     }
 }
 

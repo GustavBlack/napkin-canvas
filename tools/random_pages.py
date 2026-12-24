@@ -369,11 +369,16 @@ def sheet(at, pages):
     for i in range(len(pages)):
         x, y = i % ACROSS * W, i // ACROSS * H
         p, q = mine[i], theirs[i]
-        off = max([max(abs(u - v) for u, v in zip(m[2], t[2])) for m, t in zip(p, q)] or [0]) if [m[0] for m in p] == [t[0] for t in q] else 9999
+        off = max([max(abs(u - v) for u, v in zip(m[2], t[2])) for m, t in zip(p, q) if shows(m, t)] or [0]) if [m[0] for m in p] == [t[0] for t in q] else 9999
         dots = int((np.abs(a[y:y + H, x:x + W] - b[y:y + H, x:x + W]).max(axis=2) > o.levels).sum())
         out.append({"off": round(off, 2), "dots": dots, "boxes": [(t[0], *(round(v, 2) for v in (t[2][0] - x, t[2][1] - y, t[2][2], t[2][3]))) for t in q], "ours": [(t[0], *(round(v, 2) for v in (t[2][0] - x, t[2][1] - y, t[2][2], t[2][3]))) for t in p],
                     "picture": (d, x, y)})
     return out
+
+
+def shows(ours, chrome):
+    """Where an empty inline box or a line break would be is nothing a page can show."""
+    return ours[0] not in ("br", "wbr") and not (ours[0] in ("span", "i", "b", "em", "a") and ours[2][2] == chrome[2][2] == 0)
 
 
 def picture(results, name):

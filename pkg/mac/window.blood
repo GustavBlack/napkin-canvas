@@ -32,40 +32,24 @@ pub struct WindowConfig {
     pub accessory: bool = false,
 }
 
-/// Starts the app (menu, Dock, delegate) and opens its window.
-pub fn open(config: WindowConfig) needs { Sys } fails { Error } {
-    let flags: u32 = 0
-    if config.activate { flags |= 1 }
-    if config.accessory { flags |= 2 }
-    if config.resizable { flags |= 8 }
-    let x: f64 = 0.0
-    let y: f64 = 0.0
-    if config.position is .Some(at) {
-        flags |= 4
-        x = at.0
-        y = at.1
-    }
-    let status = Sys.open(
-        config.app_name,
-        config.title,
-        config.width,
-        config.height,
-        config.min_width,
-        config.min_height,
-        x,
-        y,
-        flags,
-    )
-    match status {
-        0 => (),
-        2 => fail .NotMainThread,
-        3 => fail .NoMetal,
-        4 => fail .AlreadyOpen,
-        _ => fail .Unsupported,
-    }
+/// The size of the drawable area in pixels, and pixels per point.
+@repr(C) @derive(Copy)
+pub struct Metrics {
+    pub width: u32,
+    pub height: u32,
+    pub scale: f64,
 }
 
-pub fn close() needs { Sys } { Sys.close() }
+// Where there is no AppKit, opening reports that there is no window system, and everything else does
+// nothing. Each function asks for itself which it is: that is what lets the linker leave out all that
+// is behind it.
+
+/// Starts the app (menu, Dock, delegate) and opens its window.
+pub fn open(config: WindowConfig) needs { Sys } fails { Error } {
+    if std.os.target() is .MacOs { open_window(config)? } else { fail .Unsupported }
+}
+
+pub fn close() needs { Sys } { if std.os.target() is .MacOs { close_window() } }
 
 /// The next thing that happened, waiting up to `timeout_ns` for it (0 only looks). This is where
 /// the app's run loop runs, so it must be called for the window to work at all.
@@ -73,67 +57,263 @@ pub fn close() needs { Sys } { Sys.close() }
 /// A program that draws from a live handler must not be holding its state when it calls this:
 /// the handler takes it.
 pub fn next_event(timeout_ns: u64) -> Option<Event> needs { Sys } {
-    loop {
-        let raw = blank_event()
-        let kind = Sys.poll(timeout_ns, mut raw)
-        if kind == 0 {
-            break .None
+    if std.os.target() is .MacOs { poll(timeout_ns) } else { .None }
+}
+
+/// `handler` is called while AppKit holds the thread in a loop of its own (dragging the window's
+/// edge, an open menu), when there is something to draw. It takes its state from `ctx`, drains
+/// `next_event(0)` (only sizes, redraws and wake-ups arrive there) and draws. It must be a
+/// `@c_fn`, so it may only need `extern service`s.
+pub fn set_live_handler(handler: std.ffi.CFn<fn(u64) -> ()>, ctx: u64) needs { Sys } {
+    if std.os.target() is .MacOs { with_shell({ s => s.live = .Some((handler, ctx)) }) }
+}
+
+pub fn surface_size() -> Metrics needs { Sys } {
+    if std.os.target() is .MacOs { metrics() } else { Metrics { width: 0, height: 0, scale: 1.0 } }
+}
+
+pub fn scale_factor() -> f64 needs { Sys } { surface_size().scale }
+
+/// The number the window server knows the window by (`screencapture -l`).
+pub fn window_id() -> u64 needs { Sys } {
+    if std.os.target() is .MacOs {
+        if the_window() is .Some(w) { return Kit.i64_of(w, sel(c"windowNumber")).to_u64() }
+    }
+    0
+}
+
+pub fn set_title(title: str) needs { Sys } {
+    if std.os.target() is .MacOs {
+        let Some(window) = the_window() else { return }
+        let pool = Kit.pool_push()
+        Kit.send_obj(window, sel(c"setTitle:"), ns(title))
+        Kit.pool_pop(pool)
+    }
+}
+
+/// Brings the app and its window to the front.
+pub fn focus_window() needs { Sys } { if std.os.target() is .MacOs { focus() } }
+
+pub fn set_fullscreen(on: bool) needs { Sys } {
+    if std.os.target() is .MacOs {
+        let Some(window) = the_window() else { return }
+        if on != is_fullscreen() { Kit.send_opt(window, sel(c"toggleFullScreen:"), .None) }
+    }
+}
+
+pub fn is_fullscreen() -> bool needs { Sys } {
+    if std.os.target() is .MacOs {
+        let fullscreen: u64 = 1 << 14
+        if the_window() is .Some(w) { return (Kit.u64_of(w, sel(c"styleMask")) & fullscreen) != 0 }
+    }
+    false
+}
+
+pub fn system_theme() -> Theme needs { Sys } { if std.os.target() is .MacOs { theme_now() } else { .Light } }
+
+fn theme_now() -> Theme needs { Sys } {
+    let (window, started) = with_shell({ s => (s.window, s.started) })
+    let whose = match window {
+        .Some(w) => w
+        .None => if started { the_app() } else { return .Light }
+    }
+    let dark = constant(Kit.dark_aqua())
+    let names = Kit.get_obj(
+        Kit.get_obj(Kit.ns_array(), sel(c"arrayWithObject:"), constant(Kit.aqua())), sel(c"arrayByAddingObject:"), dark,
+    )
+    match Kit.find_obj(Kit.get(whose, sel(c"effectiveAppearance")), sel(c"bestMatchFromAppearancesWithNames:"), names) {
+        .Some(name) => if Kit.ask_obj(name, sel(c"isEqualToString:"), dark) { .Dark } else { .Light }
+        .None => .Light
+    }
+}
+
+/// Off (the default), keys arrive only as `KeyboardInput`. On, input methods compose through
+/// `Ime` events and the Character Viewer can insert.
+pub fn set_ime_allowed(allowed: bool) needs { Sys } {
+    if std.os.target() is .MacOs {
+        let (view, was, marked) = with_shell({ s => (s.view, s.ime_allowed, s.marked) })
+        let Some(v) = view else { return }
+        if allowed == was { return }
+        let pool = Kit.pool_push()
+        if !allowed && marked > 0 {
+            if Kit.find(v, sel(c"inputContext")) is .Some(context) { Kit.send(context, sel(c"discardMarkedText")) }
         }
-        if decode(kind, raw) is .Some(event) {
-            break .Some(move event)
+        with_shell { s =>
+            s.ime_allowed = allowed
+            s.ime = .Disabled
+            s.marked = 0
+            s.pending_commit = false
         }
+        Kit.pool_pop(pool)
     }
 }
 
-priv fn blank_event() -> EventAbi {
-    EventAbi {
-        kind: 0, mods: 0, code: 0, flags: 0, width: 0, height: 0,
-        x: 0.0, y: 0.0, dx: 0.0, dy: 0.0, scale: 0.0,
-        cursor_lo: 0, cursor_hi: 0, token: 0,
+/// Where the text being typed is, so the candidate window can sit under it. In points.
+pub fn set_ime_cursor_area(x: f64, y: f64, width: f64, height: f64) needs { Sys } {
+    if std.os.target() is .MacOs {
+        let Some(view) = with_shell({ s =>
+            if s.view is .Some(_) { s.ime_rect = Rect { origin: Point { x, y }, size: Size { width, height } } }
+            s.view
+        }) else { return }
+        let pool = Kit.pool_push()
+        if Kit.find(view, sel(c"inputContext")) is .Some(context) {
+            Kit.send(context, sel(c"invalidateCharacterCoordinates"))
+        }
+        Kit.pool_pop(pool)
     }
 }
 
-priv fn event_bytes(slot: u32) -> std.bytes.Bytes needs { Sys } {
-    let buffer = std.bytes.Bytes.zeroed(64)
-    let len = Sys.event_text(slot, mut buffer.slice_mut(0, 64))
-    if len > 64 {
-        buffer = std.bytes.Bytes.zeroed(len)
-        let _ = Sys.event_text(slot, mut buffer.slice_mut(0, len))
-    } else {
-        buffer.truncate(len)
-    }
-    buffer
+// -- Metal --
+
+/// `id<MTLDevice>`, `id<MTLCommandQueue>` and `CAMetalLayer *`, valid until `close()`.
+pub fn metal_device() -> u64 needs { Sys } {
+    if std.os.target() is .MacOs { handle_of(with_shell({ s => s.device })) } else { 0 }
 }
 
-priv fn event_text(slot: u32) -> str needs { Sys } {
-    std.bytes.Bytes.into_str_lossy(event_bytes(slot))
+pub fn metal_queue() -> u64 needs { Sys } {
+    if std.os.target() is .MacOs { handle_of(with_shell({ s => s.commands })) } else { 0 }
 }
 
-priv fn phase_of(code: u32) -> TouchPhase {
-    match code {
-        0 => .Started,
-        1 => .Moved,
-        2 => .Ended,
-        _ => .Cancelled,
+pub fn metal_layer() -> u64 needs { Sys } {
+    if std.os.target() is .MacOs { handle_of(with_shell({ s => s.layer })) } else { 0 }
+}
+
+priv fn handle_of(o: Option<Obj>) -> u64 {
+    match o {
+        .Some(object) => object.raw
+        .None => 0
     }
 }
 
-priv fn button_of(code: u32) -> MouseButton {
-    match code {
-        0 => .Left,
-        1 => .Right,
-        2 => .Middle,
-        3 => .Back,
-        4 => .Forward,
-        _ => .Other(code),
+/// The `id<MTLTexture>` of the next frame and its size in pixels.
+@derive(Copy)
+pub struct Drawable {
+    pub texture: u64,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// `None` when the layer has no frame to give right now: ask for a redraw and try then. Each
+/// one must be followed by `present()` or `discard_drawable()`.
+pub fn next_drawable() -> Option<Drawable> needs { Sys } {
+    if std.os.target() is .MacOs { take_drawable() } else { .None }
+}
+
+priv fn take_drawable() -> Option<Drawable> needs { Sys } {
+    if !on_main_thread() { return .None }
+    let Some(layer) = with_shell({ s => s.layer }) else { return .None }
+    let pool = Kit.pool_push()
+    defer Kit.pool_pop(pool)
+    let next: Option<Obj> = match Kit.find(layer, sel(c"nextDrawable")) {
+        .Some(d) => .Some(keep(move Kit.retain(d)))
+        .None => .None
+    }
+    let_go(with_shell({ s => std.mem.replace(mut s.drawable, next) }))
+    let Some(drawable) = next else { return .None }
+    let texture = Kit.get(drawable, sel(c"texture"))
+    .Some(Drawable {
+        texture: texture.raw,
+        width: Kit.u64_of(texture, sel(c"width")).to_u32(),
+        height: Kit.u64_of(texture, sel(c"height")).to_u32(),
+    })
+}
+
+/// Shows the frame after the work already on the queue.
+pub fn present() needs { Sys } {
+    if std.os.target() is .MacOs {
+        let (taken, commands) = with_shell({ s => (s.drawable.take(), s.commands) })
+        let Some(drawable) = taken else { return }
+        let pool = Kit.pool_push()
+        if commands is .Some(queue) {
+            if Kit.find(queue, sel(c"commandBuffer")) is .Some(buffer) {
+                Kit.send_obj(buffer, sel(c"presentDrawable:"), drawable)
+                Kit.send(buffer, sel(c"commit"))
+            }
+        }
+        let_go(taken)
+        Kit.pool_pop(pool)
     }
 }
 
-priv fn theme_of(code: u32) -> Theme {
-    if code == 1 { .Dark } else { .Light }
+pub fn discard_drawable() needs { Sys } {
+    if std.os.target() is .MacOs { let_go(with_shell({ s => s.drawable.take() })) }
 }
 
-/// A NUL after each path, the form `OpenFiles` arrives in.
+/// Fills the current drawable with one sRGB colour. False when there is none.
+pub fn clear_drawable(r: f64, g: f64, b: f64) -> bool needs { Sys } {
+    if std.os.target() is .MacOs { fill_drawable(ClearColor { r, g, b, a: 1.0 }) } else { false }
+}
+
+priv fn fill_drawable(color: ClearColor) -> bool needs { Sys } {
+    let (current, commands) = with_shell({ s => (s.drawable, s.commands) })
+    let Some(drawable) = current else { return false }
+    let Some(queue) = commands else { return false }
+    let pool = Kit.pool_push()
+    defer Kit.pool_pop(pool)
+    let pass = Kit.get(Kit.mtl_pass(), sel(c"renderPassDescriptor"))
+    let target = Kit.get_u64(Kit.get(pass, sel(c"colorAttachments")), sel(c"objectAtIndexedSubscript:"), 0)
+    let (clear, store): (u64, u64) = (2, 1)
+    Kit.send_obj(target, sel(c"setTexture:"), Kit.get(drawable, sel(c"texture")))
+    Kit.send_u64(target, sel(c"setLoadAction:"), clear)
+    Kit.send_u64(target, sel(c"setStoreAction:"), store)
+    Kit.send_color(target, sel(c"setClearColor:"), color)
+    if Kit.find(queue, sel(c"commandBuffer")) is .Some(buffer) {
+        if Kit.find_obj(buffer, sel(c"renderCommandEncoderWithDescriptor:"), pass) is .Some(encoder) {
+            Kit.send(encoder, sel(c"endEncoding"))
+        }
+        Kit.send(buffer, sel(c"commit"))
+    }
+    true
+}
+
+// -- clipboard --
+
+priv fn clipboard() -> Obj needs { Sys } {
+    match with_shell({ s => s.pasteboard.clone() }) {
+        .Some(name) => Kit.get_obj(Kit.ns_pasteboard(), sel(c"pasteboardWithName:"), ns(name))
+        .None => Kit.get(Kit.ns_pasteboard(), sel(c"generalPasteboard"))
+    }
+}
+
+pub fn set_clipboard(text: str) -> bool needs { Sys } {
+    if std.os.target() is .MacOs {
+        let pool = Kit.pool_push()
+        let board = clipboard()
+        let _ = Kit.i64_of(board, sel(c"clearContents"))
+        let done = Kit.ask_obj(
+            board, sel(c"writeObjects:"), Kit.get_obj(Kit.ns_array(), sel(c"arrayWithObject:"), ns(text)),
+        )
+        Kit.pool_pop(pool)
+        return done
+    }
+    false
+}
+
+pub fn clipboard_text() -> Option<str> needs { Sys } {
+    if std.os.target() is .MacOs {
+        let pool = Kit.pool_push()
+        let found = Kit.find_obj(clipboard(), sel(c"stringForType:"), constant(Kit.type_string()))
+        let text: Option<str> = if found is .Some(_) { .Some(text_of(found)) } else { .None }
+        Kit.pool_pop(pool)
+        return text
+    }
+    .None
+}
+
+// -- panels --
+
+/// A sheet on the window for choosing a folder. The answer arrives as `DialogClosed` with the
+/// returned token. `None` when a panel is already up.
+pub fn pick_folder(title: str, start_dir: str) -> Option<u64> needs { Sys } {
+    if std.os.target() is .MacOs { ask_folder(title, start_dir) } else { .None }
+}
+
+/// Like `pick_folder`, for the name of a file to write.
+pub fn save_file(title: str, start_dir: str, name: str) -> Option<u64> needs { Sys } {
+    if std.os.target() is .MacOs { ask_file(title, start_dir, name) } else { .None }
+}
+
+/// Paths with a NUL after each.
 pub fn split_paths(bytes: [u8]) -> Vec<str> {
     let out: Vec<str> = []
     let start: u64 = 0
@@ -150,236 +330,4 @@ pub fn split_paths(bytes: [u8]) -> Vec<str> {
         }
     }
     out
-}
-
-priv fn decode(kind: u32, raw: EventAbi) -> Option<Event> needs { Sys } {
-    let pressed = (raw.flags & 1) != 0
-    let event: Event = match kind {
-        1 => .Woken,
-        2 => .RedrawRequested,
-        3 => .CloseRequested,
-        4 => .QuitRequested,
-        5 => .SurfaceResized { width: raw.width, height: raw.height, scale_factor: raw.scale },
-        6 => .ScaleFactorChanged { width: raw.width, height: raw.height, scale_factor: raw.scale },
-        7 => .Focused(pressed),
-        8 => .Occluded(pressed),
-        9 => .ThemeChanged(theme_of(raw.flags)),
-        10 => .PointerMoved { x: raw.x, y: raw.y },
-        11 => .PointerEntered { x: raw.x, y: raw.y },
-        12 => .PointerLeft { x: raw.x, y: raw.y },
-        13 => .PointerButton {
-            state: if pressed { .Pressed } else { .Released },
-            button: button_of(raw.code),
-            x: raw.x,
-            y: raw.y,
-            clicks: raw.width,
-            activation: (raw.flags & 2) != 0,
-        },
-        14 => .MouseWheel {
-            delta: if (raw.flags & 1) != 0 {
-                .PointDelta(raw.dx, raw.dy)
-            } else {
-                .LineDelta(raw.dx, raw.dy)
-            },
-            phase: phase_of(raw.code),
-            source: match raw.width {
-                1 => .Finger,
-                2 => .Momentum,
-                _ => .Wheel,
-            },
-            x: raw.x,
-            y: raw.y,
-        },
-        15 => .PinchGesture { delta: raw.dx, phase: phase_of(raw.code), x: raw.x, y: raw.y },
-        16 => .KeyboardInput(key_event(RawKey {
-            scancode: raw.code,
-            characters: event_text(0),
-            ignoring: event_text(1),
-            unmodified: event_text(2),
-            modifiers: ModifiersState.from_bits(raw.mods),
-            pressed: pressed,
-            repeat: (raw.flags & 2) != 0,
-        })),
-        17 => .ModifiersChanged(ModifiersState.from_bits(raw.mods)),
-        18 => {
-            let cursor: Option<(u64, u64)> = if pressed {
-                .Some((raw.cursor_lo, raw.cursor_hi))
-            } else {
-                .None
-            }
-            .Ime(.Preedit(event_text(0), cursor))
-        },
-        19 => .Ime(.Commit(event_text(0))),
-        20 => {
-            let bytes = event_bytes(0)
-            .OpenFiles(split_paths(bytes.view_of()))
-        },
-        21 => .Reopen { has_visible_windows: pressed },
-        22 => {
-            let path: Option<str> = if pressed { .Some(event_text(0)) } else { .None }
-            .DialogClosed { token: raw.token, path: move path }
-        },
-        _ => return .None,
-    }
-    .Some(move event)
-}
-
-/// Asks for one `RedrawRequested`, at the pace of the display.
-pub fn request_redraw() needs { Sys } { Sys.request_redraw() }
-
-/// Makes a waiting `next_event` return `Woken`. Callable from any thread; several calls before it
-/// is read make one event.
-pub fn wake() needs { Waker } { Waker.wake() }
-
-/// Nanoseconds on a clock that never goes back and does not run while the machine sleeps.
-pub fn now_ns() -> u64 needs { Waker } { Waker.now_ns() }
-
-/// `handler` is called while AppKit holds the thread in a loop of its own (dragging the window's
-/// edge, an open menu), when there is something to draw. It takes its state from `ctx`, drains
-/// `next_event(0)` (only sizes, redraws and wake-ups arrive there) and draws. It must be a
-/// `@c_fn`, so it may only need `extern service`s.
-pub fn set_live_handler(handler: std.ffi.CFn<fn(u64) -> ()>, ctx: u64) needs { Sys } {
-    Sys.set_live_handler(handler, ctx)
-}
-
-pub fn surface_size() -> Metrics needs { Sys } {
-    let metrics = Metrics { width: 0, height: 0, scale: 1.0 }
-    Sys.metrics(mut metrics)
-    metrics
-}
-
-pub fn scale_factor() -> f64 needs { Sys } { surface_size().scale }
-
-/// The number the window server knows the window by (`screencapture -l`).
-pub fn window_id() -> u64 needs { Sys } { Sys.window_id() }
-
-pub fn set_title(title: str) needs { Sys } { Sys.set_title(title) }
-
-/// Brings the app and its window to the front.
-pub fn focus_window() needs { Sys } { Sys.focus() }
-
-pub fn set_fullscreen(on: bool) needs { Sys } { Sys.set_fullscreen(if on { 1 } else { 0 }) }
-
-pub fn is_fullscreen() -> bool needs { Sys } { Sys.is_fullscreen() != 0 }
-
-pub fn system_theme() -> Theme needs { Sys } { theme_of(Sys.theme()) }
-
-/// Frames per second of the screen the window is on.
-pub fn refresh_rate() -> f64 needs { Sys } { Sys.refresh_rate() }
-
-@derive(Copy, Eq, Show)
-pub enum CursorIcon {
-    Default,
-    Pointer,
-    Grab,
-    Grabbing,
-    Crosshair,
-    Text,
-    Move,
-    NwseResize,
-    NeswResize,
-    NsResize,
-    EwResize,
-}
-
-pub fn set_cursor(icon: CursorIcon) needs { Sys } {
-    Sys.set_cursor(match icon {
-        .Default => 0,
-        .Pointer => 1,
-        .Grab => 2,
-        .Grabbing => 3,
-        .Crosshair => 4,
-        .Text => 5,
-        .Move => 6,
-        .NwseResize => 7,
-        .NeswResize => 8,
-        .NsResize => 9,
-        .EwResize => 10,
-    })
-}
-
-/// Off (the default), keys arrive only as `KeyboardInput`. On, input methods compose through
-/// `Ime` events and the Character Viewer can insert.
-pub fn set_ime_allowed(allowed: bool) needs { Sys } {
-    Sys.set_ime_allowed(if allowed { 1 } else { 0 })
-}
-
-/// Where the text being typed is, so the candidate window can sit under it. In points.
-pub fn set_ime_cursor_area(x: f64, y: f64, width: f64, height: f64) needs { Sys } {
-    Sys.set_ime_cursor_area(x, y, width, height)
-}
-
-// -- Metal --
-
-/// `id<MTLDevice>`, `id<MTLCommandQueue>` and `CAMetalLayer *`, valid until `close()`.
-pub fn metal_device() -> u64 needs { Sys } { Sys.device() }
-
-pub fn metal_queue() -> u64 needs { Sys } { Sys.queue() }
-
-pub fn metal_layer() -> u64 needs { Sys } { Sys.layer() }
-
-/// The `id<MTLTexture>` of the next frame and its size in pixels.
-@derive(Copy)
-pub struct Drawable {
-    pub texture: u64,
-    pub width: u32,
-    pub height: u32,
-}
-
-/// `None` when the layer has no frame to give right now: ask for a redraw and try then. Each
-/// one must be followed by `present()` or `discard_drawable()`.
-pub fn next_drawable() -> Option<Drawable> needs { Sys } {
-    let width: u32 = 0
-    let height: u32 = 0
-    let texture = Sys.next_drawable(mut width, mut height)
-    if texture == 0 {
-        .None
-    } else {
-        .Some(Drawable { texture, width, height })
-    }
-}
-
-/// Shows the frame after the work already on the queue.
-pub fn present() needs { Sys } { Sys.present() }
-
-pub fn discard_drawable() needs { Sys } { Sys.discard_drawable() }
-
-/// Fills the current drawable with one sRGB colour. False when there is none.
-pub fn clear_drawable(r: f64, g: f64, b: f64) -> bool needs { Sys } {
-    Sys.clear_drawable(r, g, b) != 0
-}
-
-// -- clipboard --
-
-pub fn set_clipboard(text: str) -> bool needs { Sys } { Sys.clipboard_set(text) != 0 }
-
-pub fn clipboard_text() -> Option<str> needs { Sys } {
-    let buffer = std.bytes.Bytes.zeroed(256)
-    let len = Sys.clipboard_get(mut buffer.slice_mut(0, 256))
-    if len < 0 {
-        return .None
-    }
-    let size = len.to_u64()
-    if size > 256 {
-        buffer = std.bytes.Bytes.zeroed(size)
-        let _ = Sys.clipboard_get(mut buffer.slice_mut(0, size))
-    } else {
-        buffer.truncate(size)
-    }
-    .Some(std.bytes.Bytes.into_str_lossy(move buffer))
-}
-
-// -- panels --
-
-/// A sheet on the window for choosing a folder. The answer arrives as `DialogClosed` with the
-/// returned token. `None` when a panel is already up.
-pub fn pick_folder(title: str, start_dir: str) -> Option<u64> needs { Sys } {
-    let token = Sys.pick_folder(title, start_dir)
-    if token == 0 { .None } else { .Some(token) }
-}
-
-/// Like `pick_folder`, for the name of a file to write.
-pub fn save_file(title: str, start_dir: str, name: str) -> Option<u64> needs { Sys } {
-    let token = Sys.save_file(title, start_dir, name)
-    if token == 0 { .None } else { .Some(token) }
 }

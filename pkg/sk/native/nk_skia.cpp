@@ -703,7 +703,7 @@ public:
         std::call_once(once, [] { SkGraphics::SetResourceCacheTotalByteLimit(UNPACKED); });
         auto codec = SkCodec::MakeFromData(d);
         if (!codec) return nullptr;
-        // Colours are taken as sRGB whatever profile the file has.
+        // Colours are turned into sRGB from what the profile in the file says.
         SkImageInfo info = codec->getInfo().makeColorType(kN32_SkColorType).makeColorSpace(SkColorSpace::MakeSRGB());
         if (info.alphaType() == kUnpremul_SkAlphaType) info = info.makeAlphaType(kPremul_SkAlphaType);
         if (SkEncodedOriginSwapsWidthHeight(way)) info = SkPixmapUtils::SwapWidthHeight(info);
@@ -721,7 +721,7 @@ private:
     sk_sp<const SkData> onRefEncodedData() override { return way == kTopLeft_SkEncodedOrigin ? data : nullptr; }
     bool onGetPixels(const SkImageInfo& want, void* px, size_t row, const Options&) override {
         note_unpacking(last);
-        SkPixmap out(want.makeColorSpace(nullptr), px, row);
+        SkPixmap out(want.makeColorSpace(SkColorSpace::MakeSRGB()), px, row);
         auto unpack = [&](const SkPixmap& to) {
             auto r = codec->getPixels(to);
             return r == SkCodec::kSuccess || r == SkCodec::kIncompleteInput || r == SkCodec::kErrorInInput;

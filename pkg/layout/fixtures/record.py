@@ -54,7 +54,7 @@ def main():
         host = tmp / "host.html"
         host.write_text(HOST % json.dumps(pages), encoding="utf-8")
         r = subprocess.run(
-            [CHROME, "--headless=new", "--disable-gpu", "--no-first-run", "--hide-scrollbars",
+            [CHROME, "--headless=new", "--use-mock-keychain", "--disable-gpu", "--no-first-run", "--hide-scrollbars",
              "--allow-file-access-from-files", "--force-device-scale-factor=1", f"--user-data-dir={tmp}/profile",
              "--window-size=1920,1080", f"--virtual-time-budget={4000 + 400 * len(pages)}", "--dump-dom", host.as_uri()],
             capture_output=True, text=True, timeout=300)  # its exit code is about shutting down, not the page

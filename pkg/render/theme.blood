@@ -177,7 +177,7 @@ pub fn ink_skia_color(color: model.InkColor, dark: bool) -> gfx.Color {
 
 /// UI families in preference order. `SF Pro*` only exist when the person installed them; the
 /// system UI face itself is registered as `System Font` / `.AppleSystemUIFont`.
-priv const UI_FAMILIES: [str; 7] = [
+priv const UI_FAMILIES: [str; 10] = [
     "SF Pro Text",
     "SF Pro",
     "System Font",
@@ -185,9 +185,12 @@ priv const UI_FAMILIES: [str; 7] = [
     "Helvetica Neue",
     "Arial",
     "Helvetica",
+    "Noto Sans",
+    "DejaVu Sans",
+    "Liberation Sans",
 ]
-priv const MONO_FAMILIES: [str; 5] = ["SF Mono", ".SF NS Mono", "Menlo", "Monaco", "Courier New"]
-priv const SERIF_FAMILIES: [str; 4] = ["Georgia", "New York", "Times New Roman", "Times"]
+priv const MONO_FAMILIES: [str; 8] = ["SF Mono", ".SF NS Mono", "Menlo", "Monaco", "Courier New", "Noto Sans Mono", "DejaVu Sans Mono", "Liberation Mono"]
+priv const SERIF_FAMILIES: [str; 7] = ["Georgia", "New York", "Times New Roman", "Times", "Noto Serif", "DejaVu Serif", "Liberation Serif"]
 
 /// Characters every chrome font must map to real glyphs (Latin, Cyrillic, digits, punctuation).
 priv const COVERAGE_PROBE: str = "AaZzЖжЯяЁёЩщ09@·—"
@@ -199,12 +202,9 @@ priv const NORMAL_WIDTH: i32 = 5
 /// The size advances are kept at: big enough that every smaller size follows from it exactly.
 priv const MASTER_SIZE: f64 = 2048.0
 
-/// Advances and metrics of one chrome face at `MASTER_SIZE`. System UI faces scale linearly, so
-/// a width at any size is a sum over this table and needs no call into Skia.
+/// Advances and metrics of one chrome face at `MASTER_SIZE`: a width at any size is a sum over this table.
 priv struct FaceTable {
     face: sk.Face
-    /// Whether the sums were seen to equal Skia's own measurements.
-    exact: bool
     ascent: f64
     descent: f64
     ascii: Vec<f64>
@@ -242,15 +242,17 @@ priv struct CssFace {
     first_choice: bool
 }
 
-pub fn Ui.new() -> Ui needs { sk.Lib } {
-    let regular: sk.Face = resolve_typeface(UI_FAMILIES, 400)
-    let bold: sk.Face = resolve_typeface(UI_FAMILIES, 700)
-    let mono: sk.Face = resolve_typeface(MONO_FAMILIES, 400)
+pub fn Ui.new() -> Ui needs { sk.Lib, std.sys.Fs } {
+    doc.use_system_fonts()
+    let shaper: Shaper = Shaper.new()
+    let regular: sk.Face = resolve_typeface(mut shaper.fonts, UI_FAMILIES, 400)
+    let bold: sk.Face = resolve_typeface(mut shaper.fonts, UI_FAMILIES, 700)
+    let mono: sk.Face = resolve_typeface(mut shaper.fonts, MONO_FAMILIES, 400)
     if bold.is_none() { bold = regular }
     if mono.is_none() { mono = regular }
     let tables: Vec<FaceTable> = []
     for face in [regular, bold, mono] {
-        if !face.is_none() { tables.push(face_table(face)) }
+        if !face.is_none() { tables.push(face_table(shaper.fonts, face)) }
     }
     Ui {
         regular,
@@ -259,7 +261,7 @@ pub fn Ui.new() -> Ui needs { sk.Lib } {
         tables,
         css_faces: Map.new(),
         weighted: Map.new(),
-        shaper: Shaper.new(),
+        shaper: move shaper,
         shadows: Map.new(),
         dots: [],
         images: sk.Handles.new(),
@@ -275,65 +277,50 @@ pub fn Ui.free(move ui: Ui) needs { sk.Lib } {
     Vec.drain_with(move live, { move p => p.recording.free() })
 }
 
-priv fn face_table(face: sk.Face) -> FaceTable needs { sk.Lib } {
-    let master: sk.Font = chrome_font(face, MASTER_SIZE.to_f32())
-    let m: sk.Metrics = master.metrics()
+priv fn face_table(f: txt.Fonts, face: sk.Face) -> FaceTable needs { sk.Lib } {
+    let m: (f32, f32) = f.reach(face, MASTER_SIZE.to_f32())
     let ascii: Vec<f64> = []
-    for c in 0..128u32 { ascii.push(master.measure(std.text.from_scalar(c)).to_f64()) }
-    let table: FaceTable = FaceTable {
-        face,
-        exact: true,
-        ascent: 0.0 - m.ascent.to_f64(),
-        descent: m.descent.to_f64(),
-        ascii,
-        rest: Map.new(),
-    }
-    let probe: str = "The Quick 0123456789 (Fox), Жёлтый — jumps·"
-    for size in [8.5f32, 11.5, 14.0, 17.3, 43.7] {
-        let font: sk.Font = chrome_font(face, size)
-        let fm: sk.Metrics = font.metrics()
-        let same: bool = table_width(mut table, size, probe) == font.measure(probe)
-            && scaled(table.ascent, size) == 0.0 - fm.ascent
-            && scaled(table.descent, size) == fm.descent
-        if !same { table.exact = false }
-    }
-    table
+    for c in 0..128u32 { ascii.push(f.advance(face, MASTER_SIZE.to_f32(), f.glyph(face, c)).to_f64()) }
+    FaceTable { face, ascent: m.0.to_f64(), descent: m.1.to_f64(), ascii, rest: Map.new() }
 }
 
 @inline
 priv fn scaled(master: f64, size: f32) -> f32 { (master * size.to_f64() / MASTER_SIZE).to_f32() }
 
 /// Not a number for a character that has to be shaped, or that the face lacks.
-priv fn table_advance(mut t: FaceTable, c: u32) -> f64 needs { sk.Lib } {
+priv fn table_advance(f: txt.Fonts, mut t: FaceTable, c: u32) -> f64 needs { sk.Lib } {
     if c < 128 { return t.ascii[c.to_u64()] }
     if t.rest.lookup(c) is .Some(known) { return known }
     let wide: f64 = std.f64.NAN
-    if is_simple(c) && t.face.glyph(c) != 0 { wide = chrome_font(t.face, MASTER_SIZE.to_f32()).measure(std.text.from_scalar(c)).to_f64() }
+    if is_simple(c) {
+        let g: u32 = f.glyph(t.face, c)
+        if g != 0 { wide = f.advance(t.face, MASTER_SIZE.to_f32(), g).to_f64() }
+    }
     t.rest.insert(c, wide)
     wide
 }
 
 /// Sums as Skia does: every advance rounded to an f32 first.
-priv fn table_width(mut t: FaceTable, size: f32, s: view str) -> f32 needs { sk.Lib } {
+priv fn table_width(f: txt.Fonts, mut t: FaceTable, size: f32, s: view str) -> f32 needs { sk.Lib } {
     let w: f32 = 0.0
-    for c in s.chars() { w += scaled(table_advance(mut t, c), size) }
+    for c in s.chars() { w += scaled(table_advance(f, mut t, c), size) }
     w
 }
 
 priv fn table_of(ui: Ui, font: sk.Font) -> Option<u64> {
-    for i in 0..ui.tables.len() {
-        if ui.tables[i].face == font.face { return if ui.tables[i].exact { .Some(i) } else { .None } }
-    }
+    for i in 0..ui.tables.len() { if ui.tables[i].face == font.face { return .Some(i) } }
     .None
 }
 
 priv fn text_width(mut ui: Ui, font: sk.Font, s: view str) -> f32 needs { sk.Lib } {
     if s.is_empty() { return 0.0 }
     if table_of(ui, font) is .Some(i) {
-        let w: f32 = table_width(mut ui.tables[i], font.size, s)
+        let w: f32 = table_width(ui.shaper.fonts, mut ui.tables[i], font.size, s)
         if !w.is_nan() { return w }
     } else if is_plain(mut ui, font, s) {
-        return font.measure(s)
+        let w: f32 = 0.0
+        for c in s.chars() { w += ui.shaper.fonts.advance(font.face, font.size, ui.shaper.fonts.glyph(font.face, c)) }
+        return w
     }
     let key: u64 = block_of(mut ui, s, BlockStyle { font })
     block_at(ui, key).width
@@ -350,61 +337,31 @@ priv fn line_box(ui: Ui, font: sk.Font) -> LineBox needs { sk.Lib } {
     if table_of(ui, font) is .Some(i) {
         return LineBox { ascent: scaled(ui.tables[i].ascent, font.size), descent: scaled(ui.tables[i].descent, font.size) }
     }
-    let m: sk.Metrics = font.metrics()
-    LineBox { ascent: 0.0 - m.ascent, descent: m.descent }
+    let m: (f32, f32) = ui.shaper.fonts.reach(font.face, font.size)
+    LineBox { ascent: m.0, descent: m.1 }
 }
 
 /// Whether `typeface` maps every character of `text` to a real (non-`.notdef`) glyph.
-pub fn typeface_covers(typeface: sk.Face, text: view str) -> bool needs { sk.Lib } {
-    if typeface.is_none() { return text.is_empty() }
-    for c in text.chars() {
-        if typeface.glyph(c) == 0 { return false }
-    }
-    true
-}
-
-priv fn normalize_family(name: str) -> str {
-    let out: str = ""
-    for i in 0..name.len() {
-        let b: u8 = name.byte(i)
-        if b < 128 && std.text.is_ascii_alnum(b) { out.push_byte(std.text.ascii_lower(b)) }
-    }
-    out
-}
-
-/// CoreText answers any family request with some face, so a match only counts when the family it
-/// returned is the one asked for. System aliases like `.AppleSystemUIFont` resolve to
-/// `System Font` / `.SF NS`, so those are accepted when the face is an SF one.
-priv fn family_matches(requested: view str, typeface: sk.Face) -> bool needs { sk.Lib } {
-    let actual: str = normalize_family(typeface.family())
-    let wanted: str = normalize_family(requested)
-    if actual.is_empty() || wanted.is_empty() { return false }
-    if actual.starts_with(wanted) || wanted.starts_with(actual) { return true }
-    let system_alias: bool = requested.starts_with(".") || requested == "System Font"
-    system_alias && (actual.starts_with("sf") || actual.contains("system"))
-}
+pub fn typeface_covers(ui: Ui, typeface: sk.Face, text: view str) -> bool needs { sk.Lib } { ui.shaper.fonts.covers(typeface, text) }
 
 /// The first of `families` the system has with full coverage, or `NO_FACE`.
-priv fn resolve_typeface_exact(families: [str], weight: i32, slant: i32) -> sk.Face needs { sk.Lib } {
+priv fn resolve_typeface_exact(mut f: txt.Fonts, families: [str], weight: i32, slant: i32) -> sk.Face needs { sk.Lib } {
     for family in families {
-        let face: sk.Face = named_face(family, weight, slant)
+        let face: sk.Face = named_face(mut f, family, weight, slant)
         if !face.is_none() { return face }
     }
     sk.NO_FACE
 }
 
-priv fn named_face(family: str, weight: i32, slant: i32) -> sk.Face needs { sk.Lib } {
-    let face: sk.Face = sk.Face.find(family, weight, NORMAL_WIDTH, slant)
-    if face.is_none() || !family_matches(family, face) || !typeface_covers(face, COVERAGE_PROBE) { return sk.NO_FACE }
+priv fn named_face(mut f: txt.Fonts, family: str, weight: i32, slant: i32) -> sk.Face needs { sk.Lib } {
+    let face: sk.Face = f.system_face(family, weight, slant == ITALIC)
+    if face.is_none() || !f.covers(face, COVERAGE_PROBE) { return sk.NO_FACE }
     face
 }
 
-priv fn resolve_typeface(families: [str], weight: i32) -> sk.Face needs { sk.Lib } {
-    let face: sk.Face = resolve_typeface_exact(families, weight, UPRIGHT)
-    if !face.is_none() { return face }
-    // Whatever the system picks for Cyrillic in this style.
-    let other: sk.Face = sk.Face.for_char("", weight, NORMAL_WIDTH, UPRIGHT, "ru", 0x416)
-    if other.is_none() { sk.Face.system(weight, NORMAL_WIDTH, UPRIGHT) } else { other }
+priv fn resolve_typeface(mut f: txt.Fonts, families: [str], weight: i32) -> sk.Face needs { sk.Lib } {
+    let face: sk.Face = resolve_typeface_exact(mut f, families, weight, UPRIGHT)
+    if face.is_none() { f.plain_face(weight) } else { face }
 }
 
 /// The UI typeface (SF Pro / system font, falling back to Helvetica Neue / Arial).
@@ -473,7 +430,7 @@ pub fn make_element_font(
     if ui.css_faces.lookup(key) is .Some(hit) {
         found = hit
     } else {
-        found = resolve_css_face(ui, list, w, if italic { ITALIC } else { UPRIGHT })
+        found = resolve_css_face(mut ui, list, w, if italic { ITALIC } else { UPRIGHT })
         if ui.css_faces.len() >= 128 { ui.css_faces = Map.new() }
         ui.css_faces.insert(key, found)
     }
@@ -481,7 +438,7 @@ pub fn make_element_font(
     chrome_font(found.face, size)
 }
 
-priv fn resolve_css_face(ui: Ui, list: str, weight: i32, slant: i32) -> CssFace needs { sk.Lib } {
+priv fn resolve_css_face(mut ui: Ui, list: str, weight: i32, slant: i32) -> CssFace needs { sk.Lib } {
     let tried: u64 = 0
     for entry in list.split(",") {
         let name: str = unquoted(entry)
@@ -489,17 +446,17 @@ priv fn resolve_css_face(ui: Ui, list: str, weight: i32, slant: i32) -> CssFace 
         tried += 1
         let lower: str = lowered(name)
         let face: sk.Face = if is_sans_alias(lower) {
-            resolve_typeface_exact(UI_FAMILIES, weight, slant)
+            resolve_typeface_exact(mut ui.shaper.fonts, UI_FAMILIES, weight, slant)
         } else if lower == "ui-monospace" || lower == "monospace" {
-            resolve_typeface_exact(MONO_FAMILIES, weight, slant)
+            resolve_typeface_exact(mut ui.shaper.fonts, MONO_FAMILIES, weight, slant)
         } else if lower == "ui-serif" || lower == "serif" {
-            resolve_typeface_exact(SERIF_FAMILIES, weight, slant)
+            resolve_typeface_exact(mut ui.shaper.fonts, SERIF_FAMILIES, weight, slant)
         } else {
-            named_face(name, weight, slant)
+            named_face(mut ui.shaper.fonts, name, weight, slant)
         }
         if !face.is_none() { return CssFace { face, first_choice: tried == 1 } }
     }
-    let face: sk.Face = resolve_typeface_exact(UI_FAMILIES, weight, slant)
+    let face: sk.Face = resolve_typeface_exact(mut ui.shaper.fonts, UI_FAMILIES, weight, slant)
     if face.is_none() { face = ui_typeface(ui, weight >= 600) }
     CssFace { face, first_choice: list.is_empty() }
 }
@@ -521,17 +478,12 @@ priv fn unquoted(entry: str) -> str {
     trimmed_view(inner).to_owned()
 }
 
-/// `face` at CSS weight `weight` when it is a variable font.
+/// `face`, which a document opened, at CSS weight `weight` when it is a variable font.
 priv fn at_weight(mut ui: Ui, face: sk.Face, weight: i32) -> sk.Face needs { sk.Lib } {
     let key: (u64, i32) = (face.key(), weight)
     if ui.weighted.lookup(key) is .Some(hit) { return hit }
-    let tag: u32 = sk.tag("wght")
-    let out: sk.Face = face
-    for axis in face.axes() {
-        if axis.tag != tag { continue }
-        let set: sk.Face = face.with_axes([tag], [std.f32.clamp(weight.to_f32(), axis.min, axis.max)])
-        if !set.is_none() { out = set }
-    }
+    ui.shaper.fonts.take_face(face)
+    let out: sk.Face = ui.shaper.fonts.at_weight(face, weight.to_f32())
     ui.weighted.insert(key, out)
     out
 }

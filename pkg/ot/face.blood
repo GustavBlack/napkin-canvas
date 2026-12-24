@@ -53,7 +53,8 @@ priv const T_SVG: u64 = 39
 struct Advances { at: u64, len: u64, long: u64, bearings: u64, default: u32 }
 
 /// A font file mapped into memory, for `Face.from_file`. It stays mapped as long as the program
-/// runs; every face of the file can share it.
+/// runs; every face of the file can share it, in any number of threads. One at a time reads from it, for
+/// microseconds, and the others wait for their turn: whoever has it must not ask for it again.
 @derive(Copy)
 pub struct File { priv raw: u64 }
 pub fn File.of(move map: std.ReadMap) -> Option<File> {
@@ -61,6 +62,19 @@ pub fn File.of(move map: std.ReadMap) -> Option<File> {
         .Ok(raw) => .Some(File { raw }),
         .Err(map) => { let _ = try std.ReadMap.close(move map); .None },
     }
+}
+
+/// The font in `bytes`, unpacked if it is WOFF, WOFF2 or a Mac suitcase, kept like a mapped file. `.None`
+/// when it is no font.
+pub fn File.of_bytes(move bytes: Vec<u8>) -> Option<File> {
+    match unpacked(move bytes, 0) { .Some(v) => File.of(std.ReadMap.from_vec(v.0)), .None => .None }
+}
+/// The `std.hot` box with the `std.ReadMap` of the file, to read it as `File.chars` does. The bytes stay
+/// where they are as long as the program runs.
+pub fn File.map(f: File) -> u64 { f.raw }
+/// The characters font `face` of the file has.
+pub fn File.chars(f: File, face: u32) -> Cover {
+    loop { if std.hot.try_with_box<std.ReadMap, Cover>(f.raw, |m: std.ReadMap| -> Cover { cover(m.view_of(), face) }) is .Some(v) { return v } }
 }
 
 /// A font. It never changes, so one can serve any number of `Shaper`s.
@@ -109,24 +123,7 @@ priv const BULK: u64 = 0xfd87c000c0
 
 /// Opens font `face` of a TrueType, OpenType, collection, WOFF, WOFF2 or Mac suitcase (`.dfont`) file.
 pub fn Face.from_bytes(move bytes: Vec<u8>, face: u32) -> Option<Face> {
-    let data = bytes
-    let index = face
-    let magic = r32(data.view_of(), 0)
-    if magic == 0x774f4646 {
-        match unwrap_woff(data.view_of()) { .Some(v) => { data = v }, .None => return .None }
-        magic = r32(data.view_of(), 0)
-    }
-    if magic == WOFF2 {
-        match unwrap_woff2(data.view_of(), index) { .Some(v) => { data = v }, .None => return .None }
-        magic = r32(data.view_of(), 0)
-        index = 0
-    }
-    if magic == 0x100 {
-        let (from, n) = resource_font(data.view_of(), index)
-        if n == 0 { return .None }
-        data = data[from..from + n].to_vec()
-        index = 0
-    }
+    let (data, index) = match unpacked(move bytes, face) { .Some(v) => v, .None => return .None }
     let dir = match font_at(data.view_of(), index) { .Some(v) => v, .None => return .None }
     let l = find_tables(data.view_of(), dir)
     if l.n == 0 { return .None }
@@ -134,10 +131,25 @@ pub fn Face.from_bytes(move bytes: Vec<u8>, face: u32) -> Option<Face> {
     let c = open_cff(cff, font_glyphs(data.view_of(), l), false)
     .Some(finish(move data, 0, dir, dir, l, move c))
 }
+/// The bytes of a file that is not packed, and which font of it number `face` is.
+priv fn unpacked(move bytes: Vec<u8>, face: u32) -> Option<(Vec<u8>, u32)> {
+    let data = bytes
+    let magic = r32(data.view_of(), 0)
+    if magic == 0x774f4646 {
+        match unwrap_woff(data.view_of()) { .Some(v) => { data = v }, .None => return .None }
+        magic = r32(data.view_of(), 0)
+    }
+    if magic == WOFF2 { return match unwrap_woff2(data.view_of(), face) { .Some(v) => .Some((v, 0)), .None => .None } }
+    if magic == 0x100 {
+        let (from, n) = resource_font(data.view_of(), face)
+        return if n == 0 { .None } else { .Some((data[from..from + n].to_vec(), 0)) }
+    }
+    .Some((data, face))
+}
 /// Opens font `face` of a mapped file. Only the tables shaping needs are copied; outlines and
 /// pictures are read from the file as they are asked for.
 pub fn Face.from_file(file: File, face: u32) -> Option<Face> {
-    std.hot.with_box<std.ReadMap, Option<Face>>(file.raw, |m: std.ReadMap| -> Option<Face> { from_map(m.view_of(), file.raw, face) })
+    loop { if std.hot.try_with_box<std.ReadMap, Option<Face>>(file.raw, |m: std.ReadMap| -> Option<Face> { from_map(m.view_of(), file.raw, face) }) is .Some(v) { return v } }
 }
 priv fn from_map(d: [u8], file: u64, face: u32) -> Option<Face> {
     let magic = r32(d, 0)
@@ -299,7 +311,12 @@ fn Face.has(f: Face, i: u64) -> bool { f.at[i * 2 + 1] != 0 }
 /// A copy of a table wherever it is, empty when the font has none.
 pub fn Face.table_copy(f: Face, tag: u32) -> Vec<u8> {
     if f.file == 0 { return f.table(tag).to_vec() }
-    std.hot.with_box<std.ReadMap, Vec<u8>>(f.file, |m: std.ReadMap| -> Vec<u8> { table_in(m.view_of(), f.home, f.ntables, tag).to_vec() })
+    loop { if std.hot.try_with_box<std.ReadMap, Vec<u8>>(f.file, |m: std.ReadMap| -> Vec<u8> { table_in(m.view_of(), f.home, f.ntables, tag).to_vec() }) is .Some(v) { return v } }
+}
+/// Whether the font has a table with something in it.
+pub fn Face.has_table(f: Face, tag: u32) -> bool {
+    for i in 0..40u64 { if TAGS[i] == tag { return f.has(i) } }
+    f.tables().contains(tag)
 }
 /// The bytes of a table, empty when the font has none. In a face from a mapped file the large ones
 /// (outlines, pictures) are not here; `table_copy` has them.

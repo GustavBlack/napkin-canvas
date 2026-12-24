@@ -531,6 +531,11 @@ NK int32_t nk_surface_read(SkSurface* s, int32_t x, int32_t y, int32_t w, int32_
     auto info = SkImageInfo::Make(w, h, kRGBA_8888_SkColorType, kUnpremul_SkAlphaType);
     return s->readPixels(info, out, w * 4, x, y);
 }
+// As the GPU has them: blue, green, red, alpha, premultiplied.
+NK int32_t nk_surface_bgra(SkSurface* s, int32_t x, int32_t y, int32_t w, int32_t h, uint8_t* out, size_t n) {
+    if (n < static_cast<size_t>(w) * h * 4) return 0;
+    return s->readPixels(SkImageInfo::Make(w, h, kBGRA_8888_SkColorType, kPremul_SkAlphaType), out, w * 4, x, y);
+}
 
 NK int32_t nk_save(SkCanvas* c) { return c->save(); }
 NK void nk_restore(SkCanvas* c) { c->restore(); }
@@ -700,6 +705,10 @@ NK int32_t nk_image_read(SkImage* i, int32_t x, int32_t y, int32_t w, int32_t h,
     if (n < static_cast<size_t>(w) * h * 4) return 0;
     auto info = SkImageInfo::Make(w, h, kRGBA_8888_SkColorType, kUnpremul_SkAlphaType);
     return i->readPixels(nullptr, info, out, w * 4, x, y);
+}
+NK int32_t nk_image_bgra(SkImage* i, int32_t x, int32_t y, int32_t w, int32_t h, uint8_t* out, size_t n) {
+    if (n < static_cast<size_t>(w) * h * 4) return 0;
+    return i->readPixels(nullptr, SkImageInfo::Make(w, h, kBGRA_8888_SkColorType, kPremul_SkAlphaType), out, w * 4, x, y);
 }
 NK SkImage* nk_image_mipmapped(SkImage* i) { return i->withDefaultMipmaps().release(); }
 NK SkImage* nk_image_scaled(SkImage* i, int32_t w, int32_t h, int32_t s) {
@@ -1080,9 +1089,9 @@ NK Face* nk_face_later(const char* path, size_t np, int32_t index, const char* n
     return at;
 }
 // A number the whole process shares; 0 until somebody sets it.
-static std::atomic<uint64_t> shared_numbers[4];
+static std::atomic<uint64_t> shared_numbers[8];
 NK uint64_t nk_shared(int32_t slot, uint64_t value) {
-    auto& kept = shared_numbers[slot & 3];
+    auto& kept = shared_numbers[slot & 7];
     uint64_t none = 0;
     if (value && kept.compare_exchange_strong(none, value)) {
         kept.notify_all();
@@ -1092,7 +1101,7 @@ NK uint64_t nk_shared(int32_t slot, uint64_t value) {
 }
 // The same, once somebody has set it.
 NK uint64_t nk_shared_wait(int32_t slot) {
-    auto& kept = shared_numbers[slot & 3];
+    auto& kept = shared_numbers[slot & 7];
     kept.wait(0);
     return kept.load();
 }

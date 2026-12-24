@@ -22,8 +22,9 @@ priv struct ShadowPatch {
 /// whole device px of corner radius, which only changes while zooming.
 priv const MAX_SHADOW_PATCHES: u64 = 64
 
-priv fn clear_shadows(mut ui: Ui) needs { sk.Lib } {
-    for patch in ui.shadows.values_view() { patch.mask.free() }
+/// Leaves the masks to the next frame to free: this one may show them.
+priv fn clear_shadows(mut ui: Ui) {
+    for patch in ui.shadows.values_view() { ui.old_masks.push(patch.mask) }
     ui.shadows.clear()
 }
 
@@ -48,18 +49,18 @@ priv fn build_shadow_patch(sigma: f32, radius: f32) -> ShadowPatch needs { sk.Li
 ///
 /// A shape smaller on screen than two corner blocks gets its corners squeezed, which softens the
 /// shadow slightly. That only happens to cards a few dozen pixels wide.
-priv fn draw_shadow(c: sk.Canvas, mut ui: Ui, m: [f32; 6], r: SkRect, radius: f32, sigma: f32, color: sk.Color) needs { sk.Lib } {
-    if draw_shadow_patch(c, mut ui, m, r, radius, sigma, color) { return }
-    let scale: f32 = (m[0] * m[3] - m[1] * m[2]).abs().sqrt()
+priv fn draw_shadow(mut c: gfx.Canvas, mut ui: Ui, m: gfx.Matrix, r: SkRect, radius: f32, sigma: f32, color: gfx.Color) needs { sk.Lib } {
+    if draw_shadow_patch(mut c, mut ui, m, r, radius, sigma, color) { return }
+    let scale: f32 = (m.sx * m.sy - m.ky * m.kx).abs().sqrt()
     if !(scale > 0.0) { return }
-    put_rrect(c, r, radius, sk.Paint { blur: sigma / scale, ..sk.Paint.fill(color) })
+    put_rrect(mut c, r, radius, gfx.Paint { blur: sigma / scale, ..gfx.Paint.fill(color) })
 }
 
 /// `false`, and nothing drawn, when the canvas is rotated or skewed or there is no mask.
-priv fn draw_shadow_patch(c: sk.Canvas, mut ui: Ui, m: [f32; 6], r: SkRect, radius: f32, sigma: f32, color: sk.Color) -> bool needs { sk.Lib } {
-    let sx: f32 = m[0]
-    let sy: f32 = m[3]
-    let skewed: bool = m[1].abs() > 0.000001 || m[2].abs() > 0.000001
+priv fn draw_shadow_patch(mut c: gfx.Canvas, mut ui: Ui, m: gfx.Matrix, r: SkRect, radius: f32, sigma: f32, color: gfx.Color) -> bool needs { sk.Lib } {
+    let sx: f32 = m.sx
+    let sy: f32 = m.sy
+    let skewed: bool = m.ky.abs() > 0.000001 || m.kx.abs() > 0.000001
     let usable: bool = sx.is_finite() && sy.is_finite() && sx > 0.0 && sy > 0.0 && sigma.is_finite() && sigma > 0.0
     if skewed || !usable { return false }
     let device_radius: f32 = std.f32.max((radius * sx).round(), 0.0)
@@ -71,22 +72,22 @@ priv fn draw_shadow_patch(c: sk.Canvas, mut ui: Ui, m: [f32; 6], r: SkRect, radi
     }
     let .Some(patch) = ui.shadows.get_view(key) else { return false }
     if patch.mask.is_none() { return false }
-    let device: SkRect = SkRect { l: r.l * sx + m[4], t: r.t * sy + m[5], r: r.r * sx + m[4], b: r.b * sy + m[5] }
+    let device: SkRect = SkRect { l: r.l * sx + m.tx, t: r.t * sy + m.ty, r: r.r * sx + m.tx, b: r.b * sy + m.ty }
     let dst: SkRect = device.outset(patch.pad, patch.pad)
     let far: i32 = patch.side - patch.corner
     c.save()
-    c.set_matrix(sk.IDENTITY)
-    c.draw_image_nine(patch.mask, patch.corner, patch.corner, far, far, dst.sk(), sk.Paint.fill(color))
+    c.set_matrix(gfx.IDENTITY)
+    c.draw_image_nine(ui.images.image(patch.mask), patch.corner, patch.corner, far, far, dst.gfx(), gfx.Paint.fill(color))
     c.restore()
     true
 }
 
 /// A paint that fills a shape with `image` stretched over `dst`.
-priv fn image_paint(image: sk.Image, dst: SkRect, tile: i32, sampling: i32) -> sk.Paint needs { sk.Lib } {
-    let w: f32 = std.num.max(image.width(), 1).to_f32()
-    let h: f32 = std.num.max(image.height(), 1).to_f32()
-    let to_dst: [f32; 6] = [dst.width() / w, 0.0, 0.0, dst.height() / h, dst.l, dst.t]
-    sk.Paint { shader: sk.Shader.image(image, tile, tile, sampling, to_dst), ..sk.Paint.fill(sk.BLACK) }
+priv fn image_paint(image: gfx.Image, dst: SkRect, tile: i32, sampling: i32) -> gfx.Paint {
+    let w: f32 = std.num.max(image.w, 1).to_f32()
+    let h: f32 = std.num.max(image.h, 1).to_f32()
+    let to_dst: gfx.Matrix = gfx.Matrix.css([dst.width() / w, 0.0, 0.0, dst.height() / h, dst.l, dst.t])
+    gfx.Paint { shader: gfx.Shader.image(image, tile, tile, sampling, to_dst), ..gfx.Paint.fill(gfx.BLACK) }
 }
 
 /// Draws an artboard's two kinds of blit once, with `texture` (a GPU image with mipmaps), so the
@@ -97,9 +98,11 @@ priv fn image_paint(image: sk.Image, dst: SkRect, tile: i32, sampling: i32) -> s
 /// sharp texture, in the middle of the first zoom. Call it on the window's own canvas and flush
 /// before the scene clears over it.
 pub fn warm_up_artboard_blits(c: sk.Canvas, texture: sk.Image) needs { sk.Lib } {
-    let mark: u64 = sk.pool_begin()
-    defer sk.pool_end(mark)
+    let known: sk.Handles = sk.Handles.new()
+    let image: gfx.Image = known.image(texture)
+    let p: gfx.Canvas = gfx.Canvas.new(gfx.Rect.xywh(0.0, 0.0, 24.0, 24.0))
     let r: SkRect = SkRect.xywh(0.0, 0.0, 24.0, 24.0)
-    put_rrect(c, r, 2.0, image_paint(texture, r, sk.TILE_CLAMP, sk.MIPMAP))
-    put_rrect(c, r, 2.0, image_paint(texture, r.inset(6.0, 6.0), sk.TILE_DECAL, sk.LINEAR))
+    put_rrect(mut p, r, 2.0, image_paint(image, r, gfx.TILE_CLAMP, gfx.MIPMAP))
+    put_rrect(mut p, r, 2.0, image_paint(image, r.inset(6.0, 6.0), gfx.TILE_DECAL, gfx.LINEAR))
+    c.play(p.finish(), known)
 }

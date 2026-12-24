@@ -43,10 +43,13 @@ def chrome(page, src):
         m = re.search(r"<head[^>]*>", src, re.I) or re.search(r"<!doctype[^>]*>", src, re.I)
         at = m.end() if m else 0
         (tmp / "p.html").write_text(src[:at] + head + src[at:] + JS % (json.dumps(PROPS), live(src)))
-        r = subprocess.run([CHROME, "--headless=new", "--disable-gpu", "--no-first-run", "--hide-scrollbars", "--allow-file-access-from-files",
+        for _ in range(4):
+          r = subprocess.run([CHROME, "--headless=new", "--disable-gpu", "--no-first-run", "--hide-scrollbars", "--allow-file-access-from-files",
                             "--force-device-scale-factor=1", f"--user-data-dir={tmp}/profile", "--window-size=1280,800", "--virtual-time-budget=3000",
                             f"--blink-settings=preferredColorScheme={0 if '<!-- dark -->' in src else 1}", "--dump-dom", (tmp / "p.html").as_uri()],
                            capture_output=True, text=True, timeout=90)
+          if '__out">' in r.stdout:
+              break
         return json.loads(re.search(r'<script type="application/json" id="__out">(.*?)</script>', r.stdout, re.S)[1])
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

@@ -1,9 +1,13 @@
-/// `text-wrap: balance` and `pretty`: picks breaks by a score for all lines together, as Chrome
-/// does, where the ordinary breaker fills one line after the other.
+/// `text-wrap: balance` and `pretty`: picks breaks by a score for all lines of a part together, as Chrome
+/// does, where the ordinary breaker fills one line after the other. A part ends with a forced break.
+/// Text that cannot have a score is balanced by looking for the least width that takes no more lines.
 namespace txt
 
 priv const MOST_BALANCED: u64 = 6
 priv const MOST_PRETTY: u64 = 4
+/// The price for a last line of one word.
+priv const LONE_WORD: f32 = 10000.0
+priv const TOO_LONG: f32 = 1.0e12
 
 /// A piece of text that cannot break: its width, and with the spaces after it.
 @derive(Copy)
@@ -11,8 +15,9 @@ priv struct Word {
     to: Pos
     w: f32
     all: f32
-    /// Of `w`, what goes when no line ends here.
-    hyphen: f32
+    hyphen: bool
+    /// Of `w`, what the score of a line that ends here leaves out.
+    free: f32
 }
 
 /// A chosen line: where it ends, and a width that breaks it there.
@@ -23,22 +28,34 @@ priv struct Planned {
     /// The greedy breaker found the same line.
     known: bool = false
 }
-
-/// The lines to use instead of the greedy ones from `Plan.first` on; none to change nothing.
-priv struct Plan {
-    first: u64 = 0
-    lines: Vec<Planned> = []
+/// How a line came about when each takes what fits.
+@derive(Copy)
+priv struct Filled {
+    cut: Cut
+    /// It is too long, or was broken inside a word.
+    forced: bool
 }
 
-priv fn plan_lines(p: Prepared, wrap: css.Wrap, width: f32, indent: f32, bands: Vec<Band>) -> Plan {
-    let out = Plan {}
+/// The lines to use instead of the greedy ones, from the first on; none to change nothing.
+priv fn plan_lines(p: Prepared, wrap: css.Wrap, width: f32, indent: f32, bands: Vec<Band>, justified: bool) -> Vec<Planned> {
+    let out: Vec<Planned> = []
     let balance = wrap is .Balance
     if !balance && !(wrap is .Pretty) { return out }
     let begun = false
+    let whole = bands.is_empty()
+    let scored = p.first.is_empty() && p.columns.is_empty()
     for it in p.items {
-        if it.kind is .Newline | .Tab || it.kind is .Float && begun { return out }
+        match it.kind {
+            .Newline => whole = false
+            .Tab => scored = false
+            .Text => { let l = p.looks[it.look.to_u64()]; if l.wrap && l.collapse is .BreakSpaces { scored = false } }
+            .Float => { if begun { return out }; whole = false }
+            _ => {}
+        }
         if !(it.kind is .Float) { begun = true }
     }
+    for b in p.boxes { if b.cloned || b.left < 0.0 || b.right < 0.0 { scored = false } }
+    if !scored && !(balance && whole) { return out }
     // Beside floats before the text, lines are taken to be as high as the block asks.
     let rooms: Vec<f32> = []
     if !bands.is_empty() {
@@ -48,115 +65,212 @@ priv fn plan_lines(p: Prepared, wrap: css.Wrap, width: f32, indent: f32, bands: 
             rooms.push(width - gone.0 - gone.1)
         }
     }
-    let greedy = fill(p, width, rooms, indent, if balance { MOST_BALANCED } else { u64.MAX })
-    let n = greedy.len()
-    if n < 2 { return out }
-    if p.first.len() > 0 {
-        // Then Chrome looks for the least width that takes no more lines.
-        if !balance || !rooms.is_empty() { return out }
-        let least: f32 = 0.0
-        let most = width
-        while most - least > 1.0 {
-            let w = (least + most) / 2.0
-            let some = fill(p, w, rooms, indent, n)
-            if some.is_empty() { least = w } else {
-                most = w
-                greedy = some
+    // Only the first part is balanced.
+    let greedy = fill(p, width, rooms, indent, if balance { MOST_BALANCED } else { u64.MAX }, balance)
+    let from: u64 = 0
+    while scored && from < greedy.len() {
+        let to = from
+        let bad = false
+        while to < greedy.len() {
+            to += 1
+            bad = bad || greedy[to - 1].forced
+            if greedy[to - 1].cut.forced { break }
+        }
+        if !bad && to - from > 1 && (balance || is_worth_it(p, greedy, from, to, width)) {
+            let start = if !balance && to - from > MOST_PRETTY { to - MOST_PRETTY } else { from }
+            let lines = best_lines(p, greedy, start, to, rooms, width, if start == 0 { indent } else { 0.0 }, balance, justified)
+            if lines.len() > 0 {
+                while out.len() < greedy.len() { out.push(Planned { to: greedy[out.len()].cut.to, avail: 0.0, known: true }) }
+                for i in 0..lines.len() {
+                    let same = greedy[start + i].cut.to == lines[i].to && (i == 0 || greedy[start + i - 1].cut.to == lines[i - 1].to)
+                    out[start + i] = Planned { known: same, ..lines[i] }
+                }
             }
         }
-        for i in 0..n { out.lines.push(Planned { to: greedy[i].to, avail: most - if i == 0 { indent } else { 0.0 } }) }
-        return out
+        from = to
     }
-    if !balance {
-        // Only a last line that is one short word is worth it.
-        let last = greedy[n - 1]
-        if last.w >= width / 3.0 || !at_end(p, next_line(p, last.from, 0.0, 0.0, .Word).to) { return out }
-        if n > MOST_PRETTY { out.first = n - MOST_PRETTY }
-    }
-    let words: Vec<Word> = []
-    let at = greedy[out.first].from
-    while !at_end(p, at) {
-        let c = next_line(p, at, 0.0, 0.0, .Word)
-        let h = if c.hyphen { hyphen_width(p, look_before(p, c.to)) } else { 0.0 }
-        words.push(Word { to: c.to, w: c.w, all: c.w - h + c.hang, hyphen: h })
-        at = c.to
-    }
-    if words.len() > 400 { return out }
-    out.lines = best_lines(p, words, rooms, width, if out.first == 0 { indent } else { 0.0 }, balance)
-    let start = greedy[out.first].from
-    for i in 0..out.lines.len() {
-        for g in greedy { if g.from == start && g.to == out.lines[i].to { out.lines[i].known = true } }
-        start = out.lines[i].to
-    }
+    if balance && whole && out.is_empty() { out = halved(p, greedy, width, indent) }
     out
 }
-/// The lines when each takes what fits, or none if they are more than `limit` or something sticks out.
-priv fn fill(p: Prepared, width: f32, rooms: Vec<f32>, indent: f32, limit: u64) -> Vec<Cut> {
-    let out: Vec<Cut> = []
+/// `pretty` is for a last line that is one short word, or two hyphens before the last line.
+priv fn is_worth_it(p: Prepared, lines: Vec<Filled>, from: u64, to: u64, width: f32) -> bool {
+    let last = lines[to - 1].cut
+    if last.w < width / 3.0 && next_line(p, last.from, 0.0, 0.0, .Word).to == last.to { return true }
+    to - from > 2 && lines[to - 2].cut.hyphen && lines[to - 3].cut.hyphen
+}
+/// The lines when each takes what fits, or none if they are more than `limit`.
+priv fn fill(p: Prepared, width: f32, rooms: Vec<f32>, indent: f32, limit: u64, one_part: bool) -> Vec<Filled> {
+    let out: Vec<Filled> = []
     let at = first_pos(p)
     while !at_end(p, at) {
         let first = out.is_empty()
+        if out.len() == limit { return [] }
         let more = if first { indent } else { 0.0 }
-        let room = room_at(rooms, out.len(), width) - more
-        let c = if first && p.first.len() > 0 { next_line(p.first[0], first_pos(p.first[0]), room, more, .Show) } else { next_line(p, at, room, more, .Show) }
-        if c.w > room || out.len() == limit { return [] }
-        if first && p.first.len() > 0 { c.to = Pos { note: c.to.note, ..same_pos(p.first[0], p, c.to) } }
-        out.push(c)
+        let room = room64(room_at(rooms, out.len(), width) - more)
+        let q = if first && p.first.len() > 0 { p.first[0] } else { p }
+        let c = next_line(q, if first { first_pos(q) } else { at }, room, more, .Show)
+        let bad = c.w - c.over > room || c.unphrased || breaks_word(q, c)
+        if first && p.first.len() > 0 { c.to = Pos { note: c.to.note, ..same_pos(q, p, c.to) } }
+        out.push(Filled { cut: c, forced: bad })
         at = c.to
+        if c.forced && one_part { break }
     }
     out
 }
+priv fn breaks_word(p: Prepared, c: Cut) -> bool {
+    if c.forced || c.hyphen || at_end(p, c.to) || c.to.byte == 0 || c.to.note != NONE { return false }
+    p.marks.flags[c.to.byte.to_u64()] & (B_SOFT | B_DASH) == 0 && !is_space_at(p, c.to.byte - 1)
+}
 priv fn room_at(rooms: Vec<f32>, line: u64, width: f32) -> f32 { if line < rooms.len() { rooms[line] } else { width } }
-priv fn look_before(p: Prepared, at: Pos) -> u32 {
-    let k = at.item.to_u64()
-    if k < p.items.len() && at.byte > p.items[k].start { return p.items[k].look }
-    if k > 0 { p.items[k - 1].look } else { 0 }
+
+/// Lines of the least width that still takes no more of them, found by halving.
+priv fn halved(p: Prepared, greedy: Vec<Filled>, width: f32, indent: f32) -> Vec<Planned> {
+    let n = greedy.len()
+    if n < 2 || width <= 0.0 { return [] }
+    let ends: Vec<Pos> = []
+    // Much more text than the lines may have is not looked at.
+    let l = p.looks[0]
+    let space = l.space - l.letter - l.word
+    if space > 0.0 {
+        let letters = std.f32.floor(floor64(width) / space).to_u64()
+        let b: [u8] = p.text
+        let units: u64 = 0
+        for c in b { units += if c & 0xc0 == 0x80 { 0 } else if c >= 0xf0 { 2 } else { 1 } }
+        if letters == 0 || (units + letters - 1) / letters > MOST_BALANCED * 2 { return [] }
+    }
+    let sum = indent
+    for g in greedy {
+        if g.forced { return [] }
+        sum += g.cut.w
+        ends.push(g.cut.to)
+    }
+    let most = floor64(width)
+    let least = round64(floor64(sum / n.to_f32()) * 0.8)
+    while least + 1.0 < most {
+        let half = floor64((most + least) / 2.0)
+        let lines = fill(p, half, [], indent, n, false)
+        let fits = !lines.is_empty()
+        for x in lines { fits = fits && !x.forced }
+        if fits {
+            most = half
+            ends = []
+            for x in lines { ends.push(x.cut.to) }
+        } else { least = half }
+    }
+    let out: Vec<Planned> = []
+    for i in 0..ends.len() { out.push(Planned { to: ends[i], avail: room64(most - if i == 0 { indent } else { 0.0 }) }) }
+    out
 }
 
-/// Least squares over the room left on each line, and a price for every line.
-priv fn best_lines(p: Prepared, words: Vec<Word>, rooms: Vec<f32>, width: f32, indent: f32, balance: bool) -> Vec<Planned> {
+/// The lines of the least score, instead of those from `from` to `to`: for each the square of the room left on it and a price. None when
+/// the best are more or fewer lines.
+priv fn best_lines(p: Prepared, greedy: Vec<Filled>, from: u64, to: u64, rooms: Vec<f32>, width: f32, indent: f32, balance: bool, justified: bool) -> Vec<Planned> {
+    let words: Vec<Word> = []
+    let at = greedy[from].cut.from
+    while !at_end(p, at) && at != greedy[to - 1].cut.to {
+        let c = next_line(p, at, 0.0, 0.0, .Word)
+        let h = if c.hyphen { hyphen_width(p, look_before(p, c.to)) } else { 0.0 }
+        words.push(Word { to: c.to, w: c.w, all: c.w - h + c.hang, hyphen: c.hyphen, free: closing(p, at, c.to) })
+        at = c.to
+    }
     let n = words.len()
-    let hyphen = 0.5 * p.looks[0].size * width
-    let line = hyphen * 2.0
-    let score = Vec.filled(n + 1, 0.0f32)
-    let from = Vec.filled(n + 1, 0u32)
-    // Lines before a word, in the best way to get there.
-    let count = Vec.filled(n + 1, 0u64)
+    if n < 4 || n > 400 { return [] }
+    let size = std.f32.max(width, 0.0) * p.looks[0].size
+    let hyphen = if justified { size / 2.0 } else { size * 2.0 }
+    let line = if justified { 0.0 } else { hyphen * 2.0 }
+    // Where each word ends with its spaces, and where the line ends when it breaks there.
+    let ends: Vec<f32> = [0.0]
+    let breaks: Vec<f32> = [0.0]
+    let price: Vec<f32> = [0.0]
+    for i in 0..n {
+        breaks.push(ends[i] + words[i].w - words[i].free)
+        ends.push(ends[i] + words[i].all)
+        price.push(if words[i].hyphen { hyphen } else { 0.0 })
+    }
+    for i in 1..n {
+        price[n - i] += LONE_WORD
+        if !words[n - i - 1].hyphen { break }
+    }
+    let score: Vec<f32> = [0.0]
+    let before: Vec<u32> = [0]
+    // Lines before a break, in the best way to get there.
+    let count: Vec<u64> = [0]
+    let active: u64 = 0
     for end in 1..n + 1 {
-        score[end] = std.f32.INFINITY
-        let w: f32 = 0.0
-        let i = end
-        while i > 0 {
-            i -= 1
-            w += if i == end - 1 { words[i].w } else { words[i].all }
-            let room = room_at(rooms, count[i], width) - w - if i == 0 { indent } else { 0.0 }
-            if room < 0.0 {
-                if rooms.is_empty() || w > width { break }
-                continue
+        let last = end == n
+        let best = std.f32.INFINITY
+        let prev: u64 = 0
+        let k = count[active]
+        let start = breaks[end] - line_room(rooms, from, k, width, indent)
+        // What later starts cost at least.
+        let hope: f32 = 0.0
+        for i in active..end {
+            if count[i] != k {
+                k = count[i]
+                let now = breaks[end] - line_room(rooms, from, k, width, indent)
+                if now != start {
+                    start = now
+                    hope = 0.0
+                }
             }
-            let cost = room * room
-            // The last line may be short, but not a single word.
-            if end == n && !balance && i + 1 < n { cost = 0.0 }
-            if words[end - 1].hyphen > 0.0 { cost += hyphen }
-            let total = score[i] + cost + line
-            if total < score[end] {
-                score[end] = total
-                from[end] = i.to_u32()
-                count[end] = count[i] + 1
+            if score[i] + hope >= best { continue }
+            let left = ends[i] - start
+            let out = left < words[end - 1].free
+            let cost: f32 = 0.0
+            let more: f32 = 0.0
+            if out && (last || !justified) { cost = TOO_LONG } else if last && !balance { more = 4.0 * price[i] } else if out { cost = TOO_LONG } else { cost = left * left }
+            if out { active = i + 1 } else { hope = cost }
+            let total = score[i] + cost + more
+            if total <= best {
+                best = total
+                prev = i
             }
         }
+        score.push(best + price[end] + line)
+        before.push(prev.to_u32())
+        count.push(count[prev] + 1)
     }
-    if !(score[n] < std.f32.INFINITY) { return [] }
+    if count[n] != to - from { return [] }
     let out: Vec<Planned> = []
     let end = n
     while end > 0 {
-        let i = from[end].to_u64()
-        let w: f32 = words[end - 1].w
-        for k in i..end - 1 { w += words[k].all }
+        let i = before[end].to_u64()
         // Rounding word by word differs a little from rounding the line.
-        out.push(Planned { to: words[end - 1].to, avail: w + 0.1 })
+        let own = breaks[end] + words[end - 1].free - ends[i] + 0.1
+        if !p.fresh.is_empty() {
+            // The words were measured with the letters that the paragraph has there.
+            let start = if i == 0 { greedy[from].cut.from } else { words[i - 1].to }
+            own += shift_at(p, fresh_from(p, start.byte), std.num.min(words[end - 1].to.byte, p.items[start.item.to_u64()].end)).to_f32()
+        }
+        out.push(Planned { to: words[end - 1].to, avail: own })
         end = i
     }
     out.reverse()
     out
+}
+/// The edges of the boxes that close after the last text of a word.
+priv fn closing(p: Prepared, from: Pos, to: Pos) -> f32 {
+    let out: f32 = 0.0
+    for k in from.item..std.num.min(to.item + 1, p.items.len().to_u32()) {
+        let it = p.items[k.to_u64()]
+        match it.kind {
+            .Close => if k < to.item { out += end_edge(p.boxes[it.parent.to_u64()]) }
+            .Text => {
+                let a = if k == from.item { from.byte } else { it.start }
+                let b = if k == to.item { to.byte } else { it.end }
+                for i in a..b { if !is_space_at(p, i) { out = 0.0 } }
+            }
+            .Atom => { out = 0.0 }
+            _ => {}
+        }
+    }
+    out
+}
+priv fn line_room(rooms: Vec<f32>, from: u64, line: u64, width: f32, indent: f32) -> f32 {
+    std.f32.max(floor64(room_at(rooms, from + line, width) - if line == 0 { indent } else { 0.0 }), 0.0) + 0.015625
+}
+priv fn look_before(p: Prepared, at: Pos) -> u32 {
+    let k = at.item.to_u64()
+    if k < p.items.len() && at.byte > p.items[k].start { return p.items[k].look }
+    if k > 0 { p.items[k - 1].look } else { 0 }
 }

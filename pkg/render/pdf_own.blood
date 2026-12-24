@@ -6,9 +6,20 @@ namespace render
 /// and readers smear it or move it by one.
 priv const PDF_FLAT: FlatHow = FlatHow { scale: 1.0, text: true, inset: 0.01 }
 
-/// Gives the file to `take` in parts, as they are done. `quality` is for opaque images as JPEGs, above
-/// 100 for none. False when `wanted` turned false before a page or `take` wants no more.
-priv fn write_pdf_own(pages: [PdfPage], title: str, quality: i32, wanted: () -> bool, take: |[u8]| -> bool) -> bool needs { sk.Lib } {
+/// What becomes of images that are no JPEG files.
+@derive(Copy)
+priv struct PdfImages {
+    /// The quality of photos as JPEGs; 0 keeps every pixel of every image.
+    jpeg: u32
+    /// Opaque ones stay in the plain form that `share` can shrink afterwards.
+    plain: bool = false
+}
+priv const ORIGINAL_IMAGES: PdfImages = PdfImages { jpeg: 90 }
+priv const EXACT_IMAGES: PdfImages = PdfImages { jpeg: 0 }
+priv const IMAGES_TO_SHARE: PdfImages = PdfImages { jpeg: 0, plain: true }
+
+/// Gives the file to `take` in parts, as they are done. False when `wanted` turned false before a page or `take` wants no more.
+priv fn write_pdf_own(pages: [PdfPage], title: str, how: PdfImages, wanted: () -> bool, take: |[u8]| -> bool) -> bool needs { sk.Lib } {
     let c = pdfw.Canvas.new(title, PDF_CREATOR, PDF_RASTER_DPI)
     // By what tells font files apart.
     let files: Map<u64, pdfw.FontFile> = Map.new()
@@ -17,7 +28,7 @@ priv fn write_pdf_own(pages: [PdfPage], title: str, quality: i32, wanted: () -> 
         let (width, height) = (p.viewport[0].to_f32(), p.viewport[1].to_f32())
         c.page(width * PDF_POINTS_PER_CSS_PX, height * PDF_POINTS_PER_CSS_PX)
         c.scale(PDF_POINTS_PER_CSS_PX, PDF_POINTS_PER_CSS_PX)
-        put_recorded(mut c, mut files, p.picture, width, height, quality)
+        put_recorded(mut c, mut files, p.picture, width, height, how)
         c.end_page()
         if !take(c.drain()) { return false }
     }
@@ -25,29 +36,29 @@ priv fn write_pdf_own(pages: [PdfPage], title: str, quality: i32, wanted: () -> 
     take(c.finish())
 }
 
-priv fn put_recorded(mut c: pdfw.Canvas, mut files: Map<u64, pdfw.FontFile>, r: sk.Recorded, width: f32, height: f32, quality: i32) needs { sk.Lib } {
-    r.with({ p, handles => put_page(mut c, mut files, p, handles, width, height, quality) })
+priv fn put_recorded(mut c: pdfw.Canvas, mut files: Map<u64, pdfw.FontFile>, r: sk.Recorded, width: f32, height: f32, how: PdfImages) needs { sk.Lib } {
+    r.with({ p, handles => put_page(mut c, mut files, p, handles, width, height, how) })
 }
-priv fn put_page(mut c: pdfw.Canvas, mut files: Map<u64, pdfw.FontFile>, p: gfx.Picture, h: sk.Handles, width: f32, height: f32, quality: i32) needs { sk.Lib } {
+priv fn put_page(mut c: pdfw.Canvas, mut files: Map<u64, pdfw.FontFile>, p: gfx.Picture, h: sk.Handles, width: f32, height: f32, how: PdfImages) needs { sk.Lib } {
     if !needs_pixels(p, h) {
-        supply(mut c, mut files, p, h, quality)
+        supply(mut c, mut files, p, h, how)
         c.play(p)
         return
     }
     let r = flattened(p, h, width, height, PDF_FLAT)
-    supply(mut c, mut files, r.picture, r.handles, quality)
+    supply(mut c, mut files, r.picture, r.handles, how)
     c.play(r.picture)
     r.free()
 }
 
 /// Hands over the images, faces and glyphs a picture needs.
-priv fn supply(mut c: pdfw.Canvas, mut files: Map<u64, pdfw.FontFile>, p: gfx.Picture, h: sk.Handles, quality: i32) needs { sk.Lib } {
+priv fn supply(mut c: pdfw.Canvas, mut files: Map<u64, pdfw.FontFile>, p: gfx.Picture, h: sk.Handles, how: PdfImages) needs { sk.Lib } {
     while true {
         let list = c.wanted(p)
         if list.is_empty() { return }
         for w in list {
             match w {
-                .Image { image, gray } => give_image(mut c, image, gray, h.image_of(image), quality)
+                .Image { image, gray } => give_image(mut c, image, gray, h.image_of(image), how)
                 .Face(face) => {
                     let .Some(s) = txt.face_source(face) else {
                         c.give_face(face, "", pdfw.NO_FONT_FILE, [], false)
@@ -63,25 +74,44 @@ priv fn supply(mut c: pdfw.Canvas, mut files: Map<u64, pdfw.FontFile>, p: gfx.Pi
         }
     }
 }
-/// JPEGs stay the files they are. Photos in other files become JPEGs if the export asks for them; drawings,
-/// screenshots and small images never do, as it would spoil their edges and colours. A JPEG in
+/// JPEGs stay the files they are, turned ones too. Photos in other files become JPEGs if the export asks for them;
+/// drawings, screenshots and small images never do, as it would spoil their edges and colours. A JPEG in
 /// four inks does not stay, as every reader shows it in colours of its own, nor does a gray one when the
 /// file is to be made smaller afterwards, as that knows only colour.
-priv fn give_image(mut c: pdfw.Canvas, at: gfx.Image, gray: bool, i: sk.Image, quality: i32) needs { sk.Lib } {
+priv fn give_image(mut c: pdfw.Canvas, at: gfx.Image, gray: bool, i: sk.Image, how: PdfImages) needs { sk.Lib } {
     if !gray {
-        if i.jpeg() is .Some(file) {
+        let stored: Option<(Vec<u8>, u32)> = if i.photo().is_none() { if i.jpeg() is .Some(file) { .Some((file, 1)) } else { .None } } else { i.photo().stored() }
+        if stored is .Some((file, way)) && pix.is_jpeg(file) {
             let parts = if pdfw.jpeg_info(file) is .Some(j) { j.parts } else { 0 }
-            if (parts == 3 || (parts == 1 && quality <= 100)) && pix.profile_to_keep(file) is .Some(profile) && c.give_jpeg_with(at, file, profile) { return }
+            if (parts == 3 || (parts == 1 && !how.plain)) && pix.profile_to_keep(file) is .Some(profile) && c.give_jpeg_with(at, file, profile, way) { return }
         }
     }
     // A photo not through Skia, which multiplies colours by their alpha and back
     let px = if i.photo().is_none() { i.pixels(0, 0, at.w, at.h) } else if i.photo().pixels(8) is .Some(p) { move p.rgba } else { [] }
     if px.len() < at.w.to_u64() * at.h.to_u64() * 4 { return }
     let opaque = is_opaque(px)
-    if !gray && quality <= 100 && opaque && pdf.is_photo(px, at.w.to_u32(), at.h.to_u32()) {
-        if pix.jpeg_of_rgba(at.w.to_u32(), at.h.to_u32(), px, quality.to_u32(), .Full) is .Some(file) { if c.give_jpeg(at, file) { return } }
+    if !gray && how.jpeg > 0 && opaque && photo_as_jpeg(px, at.w.to_u32(), at.h.to_u32(), how.jpeg) is .Some(file) { if c.give_jpeg(at, file) { return } }
+    c.give_pixels(at, gray, px, !how.plain || !opaque)
+}
+/// The most a JPEG may move a colour of an image that could be a drawing: photos stay well below it, and next to letters
+/// and lines it is twice as much.
+priv const UNSEEN: i32 = 16
+/// None when it is not a photo, or smaller without loss.
+priv fn photo_as_jpeg(px: [u8], w: u32, h: u32, quality: u32) -> Option<Vec<u8>> {
+    let gray: Vec<u8> = Vec.with_capacity(px.len() / 4)
+    let i: u64 = 0
+    while i < px.len() && px[i] == px[i + 1] && px[i] == px[i + 2] {
+        gray.push(px[i])
+        i += 4
     }
-    c.give_pixels(at, gray, px, quality <= 100 || !opaque)
+    let sure = pdf.is_photo(px, w, h)
+    if !sure && !pdf.may_be_photo(px, w, h, i >= px.len()) { return .None }
+    let .Some(file) = (if i >= px.len() { pix.jpeg_of_gray(w, h, gray, quality) } else { pix.jpeg_of_rgba(w, h, px, quality, .Full) }) else { return .None }
+    if sure { return .Some(file) }
+    let .Some(got) = pix.decode(file, pix.How {}) else { return .None }
+    if got.rgba.len() != px.len() { return .None }
+    for k in 0..px.len() { if (px[k].to_i32() - got.rgba[k].to_i32()).abs() > UNSEEN { return .None } }
+    if file.len() * 2 < std.compress.deflate.deflate_zlib_level(px, 1).len() { .Some(file) } else { .None }
 }
 /// The font file a face was made of. Its outlines stay in the mapped file, and only those the document uses
 /// are read.

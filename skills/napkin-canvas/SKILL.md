@@ -104,7 +104,7 @@ When working on a shared board with a person or other agents:
 - `connect` — draw arrows between cards.
 - `show` — add a numbered contact sheet of images/artboards to the board (with optional layout/sizes).
 - `draw` — add lightweight annotations or shapes on the board.
-- `export_pdf` — export one or more artboards as a multi-page vector PDF with selectable text, clickable `http(s)`/`mailto`/`tel` links, and optional `compression` (`original` default, `lossless`, or `share`). Returns `path`, `pages`, `bytes`, `compression`, and `renderMs`.
+- `export_pdf` — export one or more artboards as a multi-page vector PDF with selectable text, clickable `http(s)`/`mailto`/`tel` links, and optional `compression`: `original` (default: JPEG files as they are, other photos as JPEG at quality 90, everything else exact), `lossless` (every pixel exact, larger when photos come as PNG or WebP) or `share` (photos scaled down to 2880×1620 at most, JPEG at quality 86). Returns `path`, `pages`, `bytes`, `compression`, and `renderMs`.
 
 ---
 

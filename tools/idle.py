@@ -6,7 +6,8 @@
     python3 -I tools/idle.py --pid PID...                   processes that run already
 
 --seconds N (60), --settle N (15) before it counts. Uses a home, boards and ports of its own and ends what it started. On Linux a wake-up is a voluntary
-switch of any thread; on a Mac what the system counts for the battery (`proc_pid_rusage`, no root needed), and `threads` the threads' switches."""
+switch of any thread; on a Mac what the system counts for the battery (`proc_pid_rusage`, no root needed), and `threads` the threads' switches.
+There it also says the memory as Activity Monitor does (the physical footprint): at the end of the minute, and the most since the start."""
 import argparse, ctypes, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, time, urllib.request
 MAC = sys.platform == "darwin"
 ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -19,12 +20,12 @@ if MAC:
     class TB(ctypes.Structure): _fields_ = [("numer", ctypes.c_uint32), ("denom", ctypes.c_uint32)]
     tb = TB(); ctypes.CDLL(None).mach_timebase_info(ctypes.byref(tb))
     def look(pid):
-        # rusage_info_v0: uuid[16], user, system, pkg_idle_wkups, interrupt_wkups, ... ; proc_taskinfo: six u64, then i32s, csw the ninth
+        # rusage_info_v4 in u64: uuid 0-1, user, system, pkg_idle_wkups, interrupt_wkups, 9 phys_footprint, 30 lifetime_max_phys_footprint ; proc_taskinfo: six u64, then i32s, csw the ninth
         r = (ctypes.c_uint64 * 64)()
-        if lib.proc_pid_rusage(pid, 0, ctypes.byref(r)): raise OSError(f"no process {pid}")
+        if lib.proc_pid_rusage(pid, 4, ctypes.byref(r)): raise OSError(f"no process {pid}")
         t = (ctypes.c_uint8 * 96)(); n = lib.proc_pidinfo(pid, 4, ctypes.c_uint64(0), ctypes.byref(t), 96)
         csw = ctypes.cast(ctypes.byref(t, 48 + 8 * 4), ctypes.POINTER(ctypes.c_int32))[0] if n == 96 else 0
-        return (r[2] + r[3]) * tb.numer / tb.denom / 1e9, {"wake-ups": r[4] + r[5], "threads": csw & 0xffffffff}
+        return (r[2] + r[3]) * tb.numer / tb.denom / 1e9, {"wake-ups": r[4] + r[5], "threads": csw & 0xffffffff, "now": r[9] / 1048576, "most": r[30] / 1048576}
 else:
     def look(pid):
         v = {}
@@ -38,7 +39,7 @@ def minute(pids):
     A = [look(p) for p in pids]; t = time.monotonic(); time.sleep(a.seconds); B = [look(p) for p in pids]; t = time.monotonic() - t; out = []
     for (c0, v0), (c1, v1) in zip(A, B):
         d = {k: (n - v0.get(k, 0)) / t for k, n in v1.items()}
-        out.append(f"cpu {(c1 - c0) / t * 100:5.2f}%  " + (f"wake-ups/s {d['wake-ups']:6.1f}  threads' switches/s {d['threads']:6.1f}" if MAC else f"wake-ups/s {sum(d.values()):6.1f}"))
+        out.append(f"cpu {(c1 - c0) / t * 100:5.2f}%  " + (f"wake-ups/s {d['wake-ups']:6.1f}  threads' switches/s {d['threads']:6.1f}  footprint {v1['now']:4.0f} MB, at most {v1['most']:4.0f}" if MAC else f"wake-ups/s {sum(d.values()):6.1f}"))
     return out
 
 if a.pid:

@@ -120,6 +120,10 @@ The commands are `state`, `redraw`, `move`, `click`, `double_click`, `drag`, `wh
 `open_folder`. The `state` answer includes `window_id`, so a picture of the window is
 `screencapture -x -o -l <window_id> out.png`.
 
+Set `NAPKIN_QA_QUIET=1` beside it when someone is using the Mac: the window opens behind all others, takes neither the
+keyboard nor the mouse and has no Dock icon; the socket works as before. `python3 -I tools/quiet_window.py` says whether
+this Mac also draws a transparent window (`NAPKIN_QA_QUIET=clear`). Leave it out where the test is about focus, frame times or power.
+
 The interface is drawn in `render`, not with web technology, so a change to it is
 verified by looking at that picture, in the dark theme and the light one. Clicks sent through the
 socket are not a real mouse: say so when you report what you tested.

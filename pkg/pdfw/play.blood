@@ -51,7 +51,8 @@ priv fn list_wants(mut c: Canvas, p: gfx.Picture, base: gfx.Matrix, page: gfx.Re
             .Image { image, .. } => want_image(c, p.images[image.to_u64()].image, gray, mut out, mut had)
             .Glyphs { run, paint } => {
                 inked = .Some(paint)
-                want_glyphs(mut c, p, p.runs[run.to_u64()], m, mut out, mut had)
+                let q = p.paints[paint.to_u64()]
+                want_glyphs(mut c, p, p.runs[run.to_u64()], if q.color.a > 0.0 || !q.shader.is_none() { .Some(m) } else { .None }, mut out, mut had)
             }
             .Picture(k) => list_wants(mut c, p.pictures[k.to_u64()], m, page, gray, mut out, mut had)
             .Paint(paint) => inked = .Some(paint)
@@ -80,7 +81,8 @@ priv fn want_image(c: Canvas, i: gfx.Image, gray: bool, mut out: Vec<Want>, mut 
     had.insert(key, true)
     out.push(.Image { image: i, gray })
 }
-priv fn want_glyphs(mut c: Canvas, p: gfx.Picture, r: gfx.RunOp, m: gfx.Matrix, mut out: Vec<Want>, mut had: Map<(u32, u32, u32), bool>) {
+/// `m` is `.None` for text that is not seen.
+priv fn want_glyphs(mut c: Canvas, p: gfx.Picture, r: gfx.RunOp, m: Option<gfx.Matrix>, mut out: Vec<Want>, mut had: Map<(u32, u32, u32), bool>) {
     let f = r.font.face
     if f.is_none() { return }
     if !c.fonts.known.contains(f.id) {
@@ -90,7 +92,7 @@ priv fn want_glyphs(mut c: Canvas, p: gfx.Picture, r: gfx.RunOp, m: gfx.Matrix, 
         out.push(.Face(f))
         return
     }
-    let px = picture_size(c, f, r.font.size, m)
+    let px = if m is .Some(m) { picture_size(c, f, r.font.size, m) } else { 0 }
     let at = face_at(mut c, f, px)
     if at == 0 || c.fonts.faces[at - 1].kind == F_OWN { return }
     for id in p.run_ids(r) {
@@ -151,9 +153,11 @@ pub fn Canvas.play(mut c: Canvas, p: gfx.Picture) {
                 c.draw_glyphs(p.run_ids(r), flat(p.run_at(r)), r.x, r.y, r.font, p.paints[paint.to_u64()])
             }
             .Picture(k) => {
-                let n = c.save()
-                c.play(p.pictures[k.to_u64()])
-                c.restore_to(n)
+                if !is_drawing(p.pictures[k.to_u64()]) || !place_drawing(mut c, p.pictures[k.to_u64()]) {
+                    let n = c.save()
+                    c.play(p.pictures[k.to_u64()])
+                    c.restore_to(n)
+                }
             }
             .Link(k) => {
                 let l = p.links[k.to_u64()]
@@ -163,6 +167,62 @@ pub fn Canvas.play(mut c: Canvas, p: gfx.Picture) {
         i = p.next(i + 1, seen)
     }
     c.restore_to(depth)
+}
+/// Whether it is worth a form of its own, for the next time it is drawn: only shapes, which are many
+/// numbers, and nothing that changes what is under it.
+priv fn is_drawing(p: gfx.Picture) -> bool {
+    if p.runs.len() + p.images.len() + p.pictures.len() + p.links.len() + p.matrices.len() > 0 { return false }
+    let size: u64 = 0
+    for q in p.paths { size += q.pts.len() }
+    if size < 24 { return false }
+    for q in p.paints { if q.blend != gfx.SRC_OVER || q.blur > 0.0 { return false } }
+    true
+}
+/// Draws `p` as a form in its own units, which is the same one wherever it goes. False when it cannot.
+priv fn place_drawing(mut c: Canvas, p: gfx.Picture) -> bool {
+    settle(mut c)
+    let (m, box) = (c.m, c.box)
+    let to = m.concat(c.to_unit)
+    let head = unit_to_page(c)
+    let .Some(back) = head.invert() else { return false }
+    let place = here(c).concat(back)
+    if !place.is_finite() || p.bounds.is_empty() { return false }
+    let l = new_layer(c.clips.len(), faded(1.0))
+    std.mem.swap(mut l, mut c.top)
+    c.below.push(l)
+    c.m = c.unit
+    c.box = c.unit.map_rect(p.bounds)
+    c.play(p)
+    let l = std.Vec.pop(mut c.below) catch { _ => return false }
+    std.mem.swap(mut l, mut c.top)
+    leave_levels(mut l, 0)
+    c.m = m
+    c.box = box
+    if l.body.is_empty() { return true }
+    let ink = to.map_rect(l.drawn.box)
+    let .Some(seen) = grown(to.map_rect(l.drawn.seen), 0.0).intersect(box) else { return true }
+    let body: Vec<u8> = []
+    put_matrix(mut body, head)
+    body.push_str("cm\n")
+    body.append_copy(l.body)
+    let o: Vec<u8> = []
+    o.push_str("/Type /XObject\n/Subtype /Form\n/BBox [")
+    let b = gfx.Matrix { sy: -1.0, ty: c.h }.map_rect(l.drawn.seen).outset(1.0, 1.0)
+    for v in [b.l, b.t, b.r, b.b] { put_places(mut o, v.to_f64(), 2); o.push(' ') }
+    o.push_str("]\n")
+    put_resources(mut o, l.res)
+    let form = c.f.shared_stream(o, body, false)
+    sync_clips(mut c, grown(ink, 0.0))
+    leave_text(mut c.top)
+    set_state(mut c.top, mut c.f, 1.0, gfx.SRC_OVER)
+    c.top.body.push_str("q ")
+    put_matrix(mut c.top.body, place)
+    c.top.body.push_str("cm ")
+    put_name(mut c.top, R_FORM, form)
+    c.top.body.push_str("Do Q\n")
+    if l.mixes { c.top.mixes = true }
+    note_ink(mut c, ink, seen)
+    true
 }
 priv fn round_path(q: gfx.RRect) -> gfx.Path {
     let p = gfx.Path.new()

@@ -2,6 +2,8 @@
 /// rules are not written down anywhere, so these were measured: each constant is what makes the numbers
 /// come out as CoreGraphics' own.
 ///
+/// FreeType draws letters on other systems. Its rules are open: see `Shape.grid`.
+///
 /// Curves become lines, and a pixel is covered by exactly the area that lies in it. Smoothed text is
 /// bolder: every edge moves outwards. At small whole sizes the heights of `o` and `X` are made whole.
 namespace ras
@@ -38,6 +40,29 @@ priv struct Shape {
     to_cap: f64 = 0.0
     /// So much above the baseline and below the top of capitals keeps its shape.
     stiff: f64 = 0.0
+    /// FreeType's way: points lie on 64ths of a pixel. `sx, sy` lead there from font units, in 65536ths;
+    /// `a b c d` do what is left.
+    grid: bool = false
+    cff: bool = false
+    sx: f64 = 0.0
+    sy: f64 = 0.0
+    /// The face whose letters are set onto rows of pixels, 0 for none.
+    hint: u32 = 0
+}
+/// A point as `k` has it, y upwards, in pixels; `ready` when it is in 64ths already.
+priv fn placed(k: Shape, ready: bool, x: f64, y: f64) -> (f64, f64) {
+    if ready { return (x / 64.0, y / 64.0) }
+    if !k.grid { return (x * k.a + y * k.c, fitted(k, x * k.b + y * k.d)) }
+    // Only points of `cff` fonts come here. They are whole numbers first
+    let u = std.f64.round(std.f64.floor(x) * k.sx / 65536.0)
+    let v = std.f64.round(std.f64.floor(y) * k.sy / 65536.0)
+    let (p, q) = swung(k, u, v)
+    (p / 64.0, q / 64.0)
+}
+/// FT_Outline_Transform
+priv fn swung(k: Shape, u: f64, v: f64) -> (f64, f64) {
+    if k.a == 1.0 && k.b == 0.0 && k.c == 0.0 && k.d == 1.0 { return (u, v) }
+    (std.f64.round(u * k.a) + std.f64.round(v * k.c), std.f64.round(u * k.b) + std.f64.round(v * k.d))
 }
 /// Turns outlines into coverage.
 priv struct Tracer {
@@ -47,8 +72,34 @@ priv struct Tracer {
     /// Where each contour begins.
     from: Vec<u64>
     area: Vec<f64>
+    /// Whether the points of `out` are where they belong, in 64ths of a pixel.
+    ready: bool
+    hinter: Hinter
+    cells: Vec<i32>
 }
-priv fn new_tracer() -> Tracer { Tracer { out: ot.Outline.new(), x: [], y: [], from: [], area: [] } }
+priv fn new_tracer() -> Tracer { Tracer { out: ot.Outline.new(), x: [], y: [], from: [], area: [], ready: false, hinter: new_hinter(), cells: [] } }
+/// Reads the outline of `g`, for its coverage or as a path. FreeType scales and moves the points before it draws curves through them.
+priv fn read_outline(mut t: Tracer, f: ot.Face, at: ot.Instance, g: u32, k: Shape, covers: bool) -> bool {
+    t.ready = k.grid && (!k.cff || k.hint != 0)
+    if !t.ready { return f.outline(at, g, mut t.out) }
+    if k.cff {
+        if !press_outline(mut t.out, f, at, g, k.sx.to_i32(), k.sy.to_i32()) { return false }
+        for i in 0..t.out.points.len() / 2 {
+            let (x, y) = swung(k, t.out.points[2 * i].to_f64(), t.out.points[2 * i + 1].to_f64())
+            t.out.points[2 * i] = x.to_f32()
+            t.out.points[2 * i + 1] = y.to_f32()
+        }
+        return true
+    }
+    if k.hint != 0 { if !hinted_outline(mut t.hinter, mut t.out, f, at, k.hint, g, k.sx.to_i32(), k.sy.to_i32()) { return false } } else if !f.knots_at(at, g, k.sx, k.sy, mut t.out) { return false }
+    for i in 0..t.out.knot_count() {
+        let p = t.out.knot(i)
+        let (x, y) = swung(k, p.x.to_f64(), p.y.to_f64())
+        t.out.set_knot(i, x.to_f32(), y.to_f32())
+    }
+    t.out.draw_knots(covers)
+    true
+}
 
 priv fn dabs(x: f64) -> f64 { std.f64.abs(x) }
 priv fn dmax(a: f64, b: f64) -> f64 { if a < b { b } else { a } }
@@ -73,7 +124,7 @@ priv fn Fit.between(f: Fit, gap: f64) -> f64 { (gap - f.stiff) / (f.x - f.s - f.
 /// squeezed below three quarters, nor stretched much more than what lies below.
 priv fn Fit.even(f: Fit, to_s: f64, to_x: f64) -> bool {
     let k = f.between(to_x - to_s)
-    k >= 0.75 && k <= f.below(to_s) + 0.3
+    k >= 0.75 && k <= f.below(to_s) + 0.301
 }
 priv fn whole_below(v: f64) -> f64 { if dabs(v - std.f64.round(v)) < 0.008 { std.f64.round(v) } else { std.f64.floor(v) } }
 priv fn whole_above(v: f64) -> f64 { if dabs(v - std.f64.round(v)) < 0.008 { std.f64.round(v) } else { std.f64.ceil(v) } }
@@ -95,7 +146,7 @@ priv fn whole_heights(f: Fit, size: f64, known: bool) -> (f64, f64) {
         let wide = f.even(s0, x1)
         if !up && f.x - x0 <= 0.5 && f.even(s0, x0) {
             let k = f.between(x0 - s0)
-            if known || !both || (f.between(x0 - s0 - lean / 2.0) >= 0.75 && k <= f.below(s0) + 0.28 - lean / gap) { return (s0, x0) }
+            if known || !both || (f.between(x0 - s0 - lean / 2.0) >= 0.7 && k <= f.below(s0) + 0.28 - lean / gap) { return (s0, x0) }
         }
         if both && wide {
             let far = 0.5 * size / gap * (2.0 * (x1 - s0 - gap) - 1.0) + 2.0 * (part + lean) - 1.0
@@ -103,6 +154,7 @@ priv fn whole_heights(f: Fit, size: f64, known: bool) -> (f64, f64) {
         }
         if both { return (s1, x1) }
         if wide && (known || !up) { return (s0, x1) }
+        if !wide && !known && f.between(x1 - s1) >= 0.7 { return (s1, f.x) }
     }
     let to = (if up { s1 } else { s0 }, if cap_up { x1 } else { x0 })
     if f.even(to.0, to.1) { return to }
@@ -154,9 +206,9 @@ priv fn trace_to(mut t: Tracer, x: f64, y: f64) {
 /// Halves a curve until it bends by little enough. The number that decides is the same for both kinds of
 /// curve: the middle of a quadratic then lies within a fifth of a pixel of the line's.
 priv fn trace_cubic(mut t: Tracer, p: [f64; 8], depth: i32) {
-    let a = dmax(dabs(p[0] - 2.0 * p[2] + p[4]), dabs(p[1] - 2.0 * p[3] + p[5]))
-    let b = dmax(dabs(p[2] - 2.0 * p[4] + p[6]), dabs(p[3] - 2.0 * p[5] + p[7]))
-    if dmax(a, b) <= 0.8 / 3.0 || depth > 7 { return trace_to(mut t, p[6], p[7]) }
+    let u = dmax(dabs(p[0] - 2.0 * p[2] + p[4]), dabs(p[1] - 2.0 * p[3] + p[5]))
+    let v = dmax(dabs(p[2] - 2.0 * p[4] + p[6]), dabs(p[3] - 2.0 * p[5] + p[7]))
+    if dmax(u, v) <= 0.8 / 3.0 || depth > 7 { return trace_to(mut t, p[6], p[7]) }
     let l: [f64; 8] = p
     let r: [f64; 8] = p
     for i in 0..2u64 {
@@ -181,7 +233,7 @@ priv fn trace_glyph(mut t: Tracer, f: ot.Face, at: ot.Instance, g: u32, k: Shape
     t.x.clear()
     t.y.clear()
     t.from.clear()
-    if !f.outline(at, g, mut t.out) { return false }
+    if !read_outline(mut t, f, at, g, k, true) { return false }
     let i: u64 = 0
     let x: f64 = 0.0
     let y: f64 = 0.0
@@ -194,13 +246,18 @@ priv fn trace_glyph(mut t: Tracer, f: ot.Face, at: ot.Instance, g: u32, k: Shape
             let px = t.out.points[i].to_f64()
             let py = t.out.points[i + 1].to_f64()
             i += 2
-            q[2 * j] = px * k.a + py * k.c
-            q[2 * j + 1] = fitted(k, px * k.b + py * k.d)
+            let (u, v) = placed(k, t.ready, px, py)
+            q[2 * j] = u
+            q[2 * j + 1] = v
         }
         if verb == ot.MOVE {
             t.from.push(t.x.len())
             trace_to(mut t, q[0], q[1])
-        } else if t.from.len() == 0 { return false } else if verb == ot.LINE { trace_to(mut t, q[0], q[1]) } else if verb == ot.QUAD {
+        } else if t.from.len() == 0 { return false } else if verb == ot.LINE { trace_to(mut t, q[0], q[1]) } else if k.grid {
+            if verb == ot.QUAD { grid_quad(mut t, to_256ths(x), to_256ths(y), to_256ths(q[0]), to_256ths(q[1]), to_256ths(q[2]), to_256ths(q[3])) } else {
+                grid_cubic(mut t, [to_256ths(x), to_256ths(y), to_256ths(q[0]), to_256ths(q[1]), to_256ths(q[2]), to_256ths(q[3]), to_256ths(q[4]), to_256ths(q[5])], 0)
+            }
+        } else if verb == ot.QUAD {
             let e = dmax(dabs(x - 2.0 * q[0] + q[2]), dabs(y - 2.0 * q[1] + q[3])) / 4.0
             let parts: u32 = 1
             while e > 0.2 && parts < 256 {
@@ -342,6 +399,167 @@ priv fn cover_line(mut to: Vec<f64>, w: i32, h: i32, ax: f64, ay: f64, bx: f64, 
         }
     }
 }
+
+// FreeType's lines and coverage: ftgrays.c of 2.13.2, Copyright (C) 2000-2023 by David Turner, Robert Wilhelm and Werner Lemberg. All of
+// it is in whole 256ths of a pixel, so that every rounding is the same.
+
+priv fn to_256ths(v: f64) -> i64 { std.f64.round(v * 256.0).to_i64() }
+priv fn trace_256ths(mut t: Tracer, x: i64, y: i64) { trace_to(mut t, x.to_f64() / 256.0, y.to_f64() / 256.0) }
+priv fn labs(v: i64) -> i64 { if v < 0 { -v } else { v } }
+/// gray_render_conic
+@overflow(wrap)
+priv fn grid_quad(mut t: Tracer, x0: i64, y0: i64, x1: i64, y1: i64, x2: i64, y2: i64) {
+    let (bx, by) = (x1 - x0, y1 - y0)
+    let (ax, ay) = (x2 - x1 - bx, y2 - y1 - by)
+    let d = std.num.max(labs(ax), labs(ay))
+    if d <= 64 || d > 1 << 24 { return trace_256ths(mut t, x2, y2) }
+    let k: i64 = 0
+    while d > 64 {
+        d = d >> 2
+        k += 1
+    }
+    let (rx, ry) = (ax << (33 - 2 * k), ay << (33 - 2 * k))
+    let (qx, qy) = ((bx << (33 - k)) + (ax << (32 - 2 * k)), (by << (33 - k)) + (ay << (32 - 2 * k)))
+    let (px, py) = (x0 << 32, y0 << 32)
+    for _ in 0..(1i64 << k) {
+        px += qx
+        py += qy
+        qx += rx
+        qy += ry
+        trace_256ths(mut t, px >> 32, py >> 32)
+    }
+}
+/// gray_render_cubic
+@overflow(wrap)
+priv fn grid_cubic(mut t: Tracer, p: [i64; 8], depth: i32) {
+    let far: i64 = 0
+    for i in 0..2u64 { far = std.num.max(far, std.num.max(labs(2 * p[6 + i] - 3 * p[4 + i] + p[i]), labs(p[6 + i] - 3 * p[2 + i] + 2 * p[i]))) }
+    if far <= 128 || depth > 15 { return trace_256ths(mut t, p[6], p[7]) }
+    let l: [i64; 8] = p
+    let r: [i64; 8] = p
+    for i in 0..2u64 {
+        let a = p[i] + p[2 + i]
+        let b = p[2 + i] + p[4 + i]
+        let c = p[4 + i] + p[6 + i]
+        let mid = (a + b + b + c) >> 3
+        l[2 + i] = a >> 1
+        l[4 + i] = (a + b) >> 2
+        l[6 + i] = mid
+        r[i] = mid
+        r[2 + i] = (b + c) >> 2
+        r[4 + i] = c >> 1
+    }
+    grid_cubic(mut t, l, depth + 1)
+    grid_cubic(mut t, r, depth + 1)
+}
+/// Two numbers a pixel, how much a line climbs in it and twice what that covers to the line's left; rows from the bottom.
+priv struct Cells { w: i64, h: i64, all: Vec<i32> }
+@inline
+@overflow(wrap)
+priv fn Cells.add(mut c: Cells, x: i64, y: i64, climb: i64, twice: i64) {
+    if x < 0 || x >= c.w || y < 0 || y >= c.h { return }
+    let i = (2 * (y * c.w + x)).to_u64()
+    c.all[i] += climb.to_i32()
+    c.all[i + 1] += (climb * twice).to_i32()
+}
+/// gray_render_line
+@overflow(wrap)
+priv fn Cells.line(mut c: Cells, ax: i64, ay: i64, bx: i64, by: i64) {
+    let (x, y) = (ax >> 8, ay >> 8)
+    let (ex, ey) = (bx >> 8, by >> 8)
+    let (fx, fy) = (ax & 255, ay & 255)
+    let dx = bx - ax
+    let dy = by - ay
+    if dy == 0 { return }
+    if dx == 0 {
+        while y != ey {
+            if dy > 0 {
+                c.add(x, y, 256 - fy, 2 * fx)
+                fy = 0
+                y += 1
+            } else {
+                c.add(x, y, -fy, 2 * fx)
+                fy = 256
+                y -= 1
+            }
+        }
+    } else if x != ex || y != ey {
+        let prod = dx * fy - dy * fx
+        // One over each, in 32nds of a bit
+        let per_x = if x != ex { 0xffff_ffffi64 / dx } else { 0 }
+        let per_y = if y != ey { 0xffff_ffffi64 / dy } else { 0 }
+        while x != ex || y != ey {
+            if prod - dx * 256 > 0 && prod <= 0 {
+                let to = (-prod * -per_x) >> 32
+                prod -= dy * 256
+                c.add(x, y, to - fy, fx)
+                fx = 256
+                fy = to
+                x -= 1
+            } else if prod - dx * 256 + dy * 256 > 0 && prod - dx * 256 <= 0 {
+                prod -= dx * 256
+                let to = (-prod * per_y) >> 32
+                c.add(x, y, 256 - fy, fx + to)
+                fx = to
+                fy = 0
+                y += 1
+            } else if prod + dy * 256 >= 0 && prod - dx * 256 + dy * 256 <= 0 {
+                prod += dy * 256
+                let to = (prod * per_x) >> 32
+                c.add(x, y, to - fy, fx + 256)
+                fx = 0
+                fy = to
+                x += 1
+            } else {
+                let to = (prod * -per_y) >> 32
+                prod += dx * 256
+                c.add(x, y, -fy, fx + to)
+                fx = to
+                fy = 256
+                y -= 1
+            }
+        }
+    }
+    c.add(x, y, (by & 255) - fy, fx + (bx & 255))
+}
+/// `cover_traced` for lines in 256ths.
+@overflow(wrap)
+priv fn cover_grid(mut t: Tracer, box: gfx.IRect, x: f64, y: f64, table: [u8; 256], mut px: Vec<u8>) {
+    let w = box.width().to_u64()
+    let h = box.height().to_u64()
+    let c = Cells { w: w.to_i64(), h: h.to_i64(), all: [] }
+    std.mem.swap(mut c.all, mut t.cells)
+    c.all.clear()
+    c.all.reserve(2 * w * h)
+    for _ in 0..(2 * w * h) { c.all.push(0) }
+    let ox = to_256ths(x) - box.l.to_i64() * 256
+    let oy = box.b.to_i64() * 256 - to_256ths(y)
+    for k in 0..t.from.len() {
+        let (a, b) = t.contour(k)
+        if b < a + 2 { continue }
+        let px0 = to_256ths(t.x[b - 1]) + ox
+        let py0 = to_256ths(t.y[b - 1]) + oy
+        for i in a..b {
+            let (nx, ny) = (to_256ths(t.x[i]) + ox, to_256ths(t.y[i]) + oy)
+            c.line(px0, py0, nx, ny)
+            px0 = nx
+            py0 = ny
+        }
+    }
+    px.reserve(w * h)
+    for j in 0..h {
+        let row = c.all.view_of()[(2 * w * (h - 1 - j))..(2 * w * (h - j))]
+        let sum: i32 = 0
+        for i in 0..w {
+            sum += row[2 * i] * 512
+            let v = (sum - row[2 * i + 1]) >> 9
+            if v < 0 { v = -v - 1 }
+            px.push(table[imin(v, 255).to_u64()])
+        }
+    }
+    std.mem.swap(mut c.all, mut t.cells)
+}
+
 /// Adds the coverage of what was traced to the end of `px`, each number through `table`.
 priv fn cover_traced(mut t: Tracer, box: gfx.IRect, x: f64, y: f64, bold: f64, table: [u8; 256], mut px: Vec<u8>) {
     let w = box.r - box.l
@@ -399,7 +617,7 @@ priv fn cover_traced(mut t: Tracer, box: gfx.IRect, x: f64, y: f64, bold: f64, t
 /// The outline as a path in pixels, y downwards.
 priv fn glyph_path(mut t: Tracer, f: ot.Face, at: ot.Instance, g: u32, k: Shape, mut o: gfx.Path) -> bool {
     o.clear()
-    if !f.outline(at, g, mut t.out) { return false }
+    if !read_outline(mut t, f, at, g, k, false) { return false }
     let i: u64 = 0
     let last = ORIGIN
     let first = ORIGIN
@@ -417,7 +635,8 @@ priv fn glyph_path(mut t: Tracer, f: ot.Face, at: ot.Instance, g: u32, k: Shape,
             let x = t.out.points[i].to_f64()
             let y = t.out.points[i + 1].to_f64()
             i += 2
-            q[j] = pt((x * k.a + y * k.c).to_f32(), (-(x * k.b + y * k.d)).to_f32())
+            let (u, v) = if k.grid { placed(k, t.ready, x, y) } else { (x * k.a + y * k.c, x * k.b + y * k.d) }
+            q[j] = pt(u.to_f32(), (-v).to_f32())
             if q[j] != last { moves = true }
         }
         if v == ot.MOVE { first = q[0] } else if moves {

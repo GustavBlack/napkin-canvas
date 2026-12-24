@@ -6,6 +6,7 @@ namespace ras
 /// A font file, which several faces may be made of.
 @derive(Copy, Eq, Show)
 pub struct FontFile { priv at: u32 }
+pub const NO_FONT_FILE: FontFile = FontFile { at: 0 }
 
 priv struct FaceRec {
     font: u64
@@ -17,6 +18,9 @@ priv struct FaceRec {
     even: bool
     /// The font's own box around all its glyphs, in ems, y downwards.
     box: gfx.Rect
+    /// Its outlines are of the `CFF` kind.
+    cff: bool
+    pictures: Pictures
 }
 /// Takes a font file.
 pub fn Store.add_font(mut s: Store, move font: ot.Face) -> FontFile {
@@ -39,7 +43,7 @@ pub fn Store.give_face(mut s: Store, f: gfx.Face, file: FontFile, settings: [(u3
     let tables = s.fonts[font].tables()
     let even = tables.contains(ot.tag("glyf")) && !tables.contains(ot.tag("fvar")) && stroke_of(s.fonts[font].table_copy(ot.tag("meta"))) > 0.0
     let _ = s.by.insert(f.id, s.faces.len().to_u32())
-    s.faces.push(FaceRec { font, at: move at, units, heights, even, box })
+    s.faces.push(FaceRec { font, at: move at, units, heights, even, box, cff: !tables.contains(ot.tag("glyf")), pictures: pictures_of(s.fonts[font]) })
 }
 priv fn short_at(b: [u8], i: u64) -> f32 {
     let v = b[i].to_i32() << 8 | b[i + 1].to_i32()
@@ -216,12 +220,24 @@ priv struct StrikeKey {
     blur: f32
     /// The table, and the canvas's contrast and gamma where they count.
     table: u32
+    /// See `Canvas.set_letters`.
+    apple: bool
 }
 @derive(Copy)
-priv struct Mark { box: gfx.IRect, from: u64 }
+priv struct Mark {
+    box: gfx.IRect
+    /// Where its coverage begins.
+    from: u64
+    /// A picture of the strike's instead of coverage.
+    image: gfx.Image = gfx.NO_IMAGE
+}
 priv struct Strike {
     key: StrikeKey
     shape: Shape
+    /// The size asked for and what is left to do to its glyphs.
+    size: f32
+    size_x: f32
+    turn: gfx.Matrix
     smooth: bool
     /// What coverage becomes.
     table: [u8; 256]
@@ -229,6 +245,9 @@ priv struct Strike {
     at: Map<u32, u32>
     marks: Vec<Mark>
     px: Vec<u8>
+    pictures: Store
+    /// Bytes in `px` and `pictures`.
+    bytes: u64
     used: u64
 }
 priv struct Glyphs {
@@ -251,7 +270,13 @@ priv fn text_matrix(f: gfx.Font, size: f32) -> gfx.Matrix {
 priv fn relax(v: f32) -> f32 { round_f(v * 1024.0) / 1024.0 }
 /// The size to ask the font for and what is left to do to its glyphs, y downwards:
 /// SkScalerContextRec::computeMatrices.
-priv fn split_matrix(a: gfx.Matrix) -> Option<(f32, gfx.Matrix)> {
+priv fn split_matrix(a: gfx.Matrix) -> Option<(f32, gfx.Matrix)> { match split_sizes(a) { .Some((_, y, t)) => .Some((y, t)), .None => .None } }
+/// The width and height to ask FreeType for, and what is left besides.
+priv fn split_both(a: gfx.Matrix) -> Option<(f32, f32, gfx.Matrix)> {
+    let .Some((x, y, _)) = split_sizes(a) else { return .None }
+    .Some((x, y, if a.kx != 0.0 || a.ky != 0.0 || a.sx < 0.0 || a.sy < 0.0 { a.pre_scale(1.0 / x, 1.0 / y) } else { gfx.IDENTITY }))
+}
+priv fn split_sizes(a: gfx.Matrix) -> Option<(f32, f32, gfx.Matrix)> {
     let g = a
     let turned = a.kx != 0.0 || a.ky != 0.0 || a.sx < 0.0 || a.sy < 0.0
     if turned {
@@ -275,8 +300,8 @@ priv fn split_matrix(a: gfx.Matrix) -> Option<(f32, gfx.Matrix)> {
     }
     if !(fabs(g.sx) > NEARLY_ZERO && fabs(g.sy) > NEARLY_ZERO && g.is_finite()) { return .None }
     let size = fabs(g.sy)
-    if !turned { return .Some((size, gfx.Matrix.scale(if a.sx == a.sy { 1.0 } else { a.sx / size }, 1.0))) }
-    .Some((size, a.pre_scale(1.0 / size, 1.0 / size)))
+    if !turned { return .Some((fabs(g.sx), size, gfx.Matrix.scale(if a.sx == a.sy { 1.0 } else { a.sx / size }, 1.0))) }
+    .Some((fabs(g.sx), size, a.pre_scale(1.0 / size, 1.0 / size)))
 }
 priv fn shape_of(r: FaceRec, size: f32, t: gfx.Matrix, smooth: bool) -> Shape {
     let k = size.to_f64() / r.units
@@ -289,6 +314,16 @@ priv fn shape_of(r: FaceRec, size: f32, t: gfx.Matrix, smooth: bool) -> Shape {
     if t.is_identity() { fit_heights(mut o, r.heights, size.to_f64()) }
     o
 }
+/// FreeType's: FT_Set_Char_Size, then FT_Outline_Transform.
+priv fn grid_shape(r: FaceRec, a: gfx.Matrix) -> Shape {
+    let .Some((x, y, t)) = split_both(a) else { return no_shape() }
+    // Smaller than a pixel is made of a pixel's
+    let (u, v) = (fmin(x, 1.0), fmin(y, 1.0))
+    Shape { a: in_16ths(t.sx * u), b: -in_16ths(t.ky * u), c: -in_16ths(t.kx * v), d: in_16ths(t.sy * v), grid: true, cff: r.cff, sx: per_unit(x, r.units), sy: per_unit(y, r.units) }
+}
+priv fn in_16ths(v: f32) -> f64 { std.f64.trunc(v.to_f64() * 65536.0) / 65536.0 }
+/// 64ths of a pixel in a font unit, times 65536, for a size that FreeType takes in 64ths.
+priv fn per_unit(size: f32, units: f64) -> f64 { std.f64.round(std.f64.max(std.f64.trunc(size.to_f64() * 64.0), 64.0) * 65536.0 / units) }
 priv fn no_shape() -> Shape { Shape { a: 0.0, b: 0.0, c: 0.0, d: 0.0 } }
 /// How much thicker a font without a bold face is drawn, in pixels of its size: useStrokeForFakeBold.
 priv fn fake_bold(size: f32) -> f32 {
@@ -296,8 +331,8 @@ priv fn fake_bold(size: f32) -> f32 {
     size * k
 }
 
-priv fn strike_key(mut b: Blitter, f: gfx.Font, p: gfx.Paint, m: gfx.Matrix, contrast: f32, gamma: f32) -> StrikeKey {
-    let o = StrikeKey { font: f, m: [relax(m.sx), relax(m.kx), relax(m.ky), relax(m.sy)], width: -1.0, miter: 0.0, cap: 0, join: 0, inside: false, blur: fmax(p.blur, 0.0), table: NO_TABLE }
+priv fn strike_key(mut b: Blitter, f: gfx.Font, p: gfx.Paint, m: gfx.Matrix, contrast: f32, gamma: f32, apple: bool) -> StrikeKey {
+    let o = StrikeKey { font: f, m: [relax(m.sx), relax(m.kx), relax(m.ky), relax(m.sy)], width: -1.0, miter: 0.0, cap: 0, join: 0, inside: false, blur: fmax(p.blur, 0.0), table: NO_TABLE, apple }
     if p.style != gfx.FILL && p.width >= 0.0 {
         o.width = p.width
         o.miter = p.miter
@@ -313,7 +348,7 @@ priv fn strike_key(mut b: Blitter, f: gfx.Font, p: gfx.Paint, m: gfx.Matrix, con
         }
         o.width += fake_bold(f.size)
     }
-    let smooth = is_smooth(f)
+    let smooth = apple && is_smooth(f)
     let c = if smooth { 0u32 } else { (fpin(contrast, 0.0, 1.0) * 255.0 + 0.5).to_u32() }
     let g = (fpin(gamma, 0.0, 3.99) * 64.0).to_u32()
     if f.no_curve == 0 && !(p.blur > 0.0) && !(c == 0 && g == 64) { o.table = c << 16 | g << 8 | table_no(text_color(mut b.pipe, p), smooth) }
@@ -331,19 +366,35 @@ priv fn find_strike(mut g: Glyphs, k: StrikeKey, r: FaceRec, fresh: bool) -> u64
             g.strikes[i].used = g.clock
             return i
         }
-        bytes += g.strikes[i].px.len()
+        bytes += g.strikes[i].bytes
     }
     while g.strikes.len() > 0 && (bytes > GLYPH_BYTES || g.strikes.len() >= 512) {
         let old: u64 = 0
         for i in 1..g.strikes.len() { if g.strikes[i].used < g.strikes[old].used { old = i } }
-        bytes -= g.strikes[old].px.len()
+        bytes -= g.strikes[old].bytes
         let _ = try g.strikes.swap_remove(old)
     }
     let a = text_matrix(k.font, k.font.size)
     a = (gfx.Matrix { sx: k.m[0], kx: k.m[1], ky: k.m[2], sy: k.m[3], ..gfx.IDENTITY }).concat(a)
-    let smooth = is_smooth(k.font)
+    let smooth = k.apple && is_smooth(k.font)
     let shape = no_shape()
-    if split_matrix(a) is .Some((size, t)) { shape = shape_of(r, size, t, smooth && k.width < 0.0) }
+    let size: f32 = 0.0
+    let size_x: f32 = 0.0
+    let turn = gfx.IDENTITY
+    if r.pictures is .Strikes {
+        if split_both(a) is .Some((x, y, t)) {
+            size_x = x
+            size = y
+            turn = t
+        }
+    } else if split_matrix(a) is .Some((s, t)) {
+        shape = if k.apple { shape_of(r, s, t, smooth && k.width < 0.0) } else { grid_shape(r, a) }
+        // Turned and slanted letters stay as they are
+        let level = (k.m[1] == 0.0 && k.m[2] == 0.0) || (k.m[0] == 0.0 && k.m[3] == 0.0)
+        if !k.apple && k.font.hinting == gfx.HINT_SLIGHT && k.font.skew_x == 0.0 && level { shape.hint = k.font.face.id }
+        size = s
+        turn = t
+    }
     let table: [u8; 256] = [0; 256]
     let dark = k.width < 0.0 && smooth
     let gamma = gamma_table(0, 0.0, 1.0)
@@ -356,7 +407,7 @@ priv fn find_strike(mut g: Glyphs, k: StrikeKey, r: FaceRec, fresh: bool) -> u64
         table[i.to_u64()] = if curved { gamma[v.to_u64()] } else { v.to_u8() }
         if k.font.edging == gfx.EDGE_ALIAS { table[i.to_u64()] = if i < 128 { 0 } else { 255 } }
     }
-    g.strikes.push(Strike { key: k, shape, smooth, table, at: Map.new(), marks: [], px: [], used: g.clock })
+    g.strikes.push(Strike { key: k, shape, size, size_x, turn, smooth, table, at: Map.new(), marks: [], px: [], pictures: Store.new(), bytes: 0, used: g.clock })
     g.strikes.len() - 1
 }
 
@@ -371,17 +422,17 @@ priv fn mark_of(mut g: Glyphs, n: u64, mut s: Scan, mut u: Blurs, mut pen: gfx.S
     let shape = g.strikes[n].shape
     // Letters whose baseline lies between two rows of pixels keep their heights
     if y != 0.0 { shape.small = 0.0 }
-    if shape.a != 0.0 || shape.b != 0.0 || shape.c != 0.0 || shape.d != 0.0 {
+    if !(r.pictures is .Outlines) { m = picture_mark(mut g, n, st, r, id >> 4, x, y) } else if shape.a != 0.0 || shape.b != 0.0 || shape.c != 0.0 || shape.d != 0.0 {
         if k.width >= 0.0 || p.has_dash() { m = stroked_mark(mut g, n, mut s, mut u, mut pen, mut dashed, st, r, p, id >> 4, x, y) } else if trace_glyph(mut g.tracer, st.fonts[r.font], r.at, id >> 4, shape) {
             let box = traced_box(g.tracer, x, y)
             if box.width().to_i64() * box.height().to_i64() <= MARK_PIXELS && !box.is_empty() {
                 m.box = box
                 let table = g.strikes[n].table
-                cover_traced(mut g.tracer, box, x, y, shape.bold, table, mut g.strikes[n].px)
+                if shape.grid { cover_grid(mut g.tracer, box, x, y, table, mut g.strikes[n].px) } else { cover_traced(mut g.tracer, box, x, y, shape.bold, table, mut g.strikes[n].px) }
             }
         }
     }
-    if k.blur > 0.0 && !m.box.is_empty() {
+    if k.blur > 0.0 && !m.box.is_empty() && m.image.is_none() {
         let sigma = pixel_sigma(k.blur, gfx.Matrix { sx: k.m[0], kx: k.m[1], ky: k.m[2], sy: k.m[3], ..gfx.IDENTITY })
         if !too_sharp(sigma.to_f64()) {
             let px = g.strikes[n].px.view_of()[m.from..].to_vec()
@@ -391,10 +442,44 @@ priv fn mark_of(mut g: Glyphs, n: u64, mut s: Scan, mut u: Blurs, mut pen: gfx.S
             m.box = soft.box
         }
     }
+    g.strikes[n].bytes += g.strikes[n].px.len() - m.from + 4 * m.image.w.to_u64() * m.image.h.to_u64()
     g.strikes[n].marks.push(m)
     let at = g.strikes[n].marks.len() - 1
     let _ = g.strikes[n].at.insert(id, at.to_u32())
     at
+}
+/// A glyph that is a picture. Pens do not change it; when it is blurred only its alpha counts.
+priv fn picture_mark(mut g: Glyphs, n: u64, st: Store, r: FaceRec, id: u32, x: f64, y: f64) -> Mark {
+    let from = g.strikes[n].px.len()
+    let k = g.strikes[n].key
+    let a = if r.pictures is .Strikes { strike_picture(st.fonts[r.font], id, g.strikes[n].size_x, g.strikes[n].size, g.strikes[n].turn, x.to_f32(), y.to_f32()) } else {
+        picture_of(st.fonts[r.font], r.at, r.pictures, id, g.strikes[n].size.to_f64(), g.strikes[n].turn, x, y, mut g.tracer.out)
+    }
+    let m = Mark { box: a.box, from }
+    if a.box.is_empty() {
+        if r.pictures is .Strikes { return m }
+        // Digits and such are outlines, which hang as low but do not grow
+        let (_, hang) = emoji_size(r.pictures, g.strikes[n].size.to_f64())
+        let t = g.strikes[n].turn
+        let e = g.strikes[n].shape
+        e.bold = 0.0
+        e.small = 0.0
+        if !trace_glyph(mut g.tracer, st.fonts[r.font], r.at, id, e) { return m }
+        let (dx, dy) = (x + hang * t.kx.to_f64(), y + hang * t.sy.to_f64())
+        let box = traced_box(g.tracer, dx, dy)
+        if box.is_empty() || box.width().to_i64() * box.height().to_i64() > MARK_PIXELS { return m }
+        m.box = box
+        let flat: [u8; 256] = [0; 256]
+        for i in 0..256u32 { flat[i.to_u64()] = i.to_u8() }
+        cover_traced(mut g.tracer, box, dx, dy, 0.0, flat, mut g.strikes[n].px)
+        return m
+    }
+    if k.blur > 0.0 && !too_sharp(pixel_sigma(k.blur, gfx.Matrix { sx: k.m[0], kx: k.m[1], ky: k.m[2], sy: k.m[3], ..gfx.IDENTITY }).to_f64()) {
+        for v in a.px { g.strikes[n].px.push((v >> 24).to_u8()) }
+        return m
+    }
+    m.image = g.strikes[n].pictures.image_of(a.box.width(), a.box.height(), PREMULTIPLIED, move a.px)
+    m
 }
 /// A glyph drawn with a pen: the outline goes back to the units it is stroked in, and forth again.
 priv fn stroked_mark(mut g: Glyphs, n: u64, mut s: Scan, mut u: Blurs, mut pen: gfx.Stroker, mut dashed: gfx.Path, st: Store, r: FaceRec, p: gfx.Paint, id: u32, x: f64, y: f64) -> Mark {
@@ -411,8 +496,8 @@ priv fn stroked_mark(mut g: Glyphs, n: u64, mut s: Scan, mut u: Blurs, mut pen: 
     let .Some(area) = gfx.bounds_of(g.path.pts) else { return none }
     if area.l < -32000.0 || area.t < -32000.0 || area.r > 32000.0 || area.b > 32000.0 { return none }
     let box = area.round_out()
-    // Large text for pixels of three parts: four samples a pixel across, then a filter
-    let wide = k.font.edging == gfx.EDGE_LCD && (k.m[0] * k.m[3] - k.m[2] * k.m[1]) * (k.font.size * k.font.size) > 2304.0
+    // Text for pixels of three parts: four samples a pixel across, then a filter. On the Mac only large text was seen to go this way
+    let wide = k.font.edging == gfx.EDGE_LCD && (!k.apple || (k.m[0] * k.m[3] - k.m[2] * k.m[1]) * (k.font.size * k.font.size) > 2304.0)
     if box.is_empty() || box.width().to_i64() * box.height().to_i64() > MARK_PIXELS / 4 { return none }
     g.path.convexity = gfx.CX_UNKNOWN
     if wide {
@@ -467,6 +552,8 @@ priv fn draw_run(mut c: Canvas, ids: [u16], at: [gfx.Point], x: f32, y: f32, f: 
     if n == 0 || c.blit.rc.box.is_empty() || idle(p) { return }
     let .Some(face) = st.by.lookup(f.face.id) else { return }
     let r = st.faces[face.to_u64()]
+    // FreeType is asked for no pictures where there are outlines
+    if !c.apple && !(r.pictures is .Strikes) { r.pictures = .Outlines }
     if !(finite(f.size) && finite(f.scale_x) && finite(f.skew_x) && f.size > 0.0) { return }
     if !p.filter.is_none() {
         let (k, how) = under_filter(mut c, run_box(r, at, x, y, f), p, st)
@@ -477,10 +564,13 @@ priv fn draw_run(mut c: Canvas, ids: [u16], at: [gfx.Point], x: f32, y: f32, f: 
     let m = c.m.pre_translate(x, y)
     if !m.is_finite() { return }
     let all = m.concat(text_matrix(f, f.size))
-    if (p.style == gfx.STROKE && p.width == 0.0) || all.sx * all.sx + all.ky * all.ky > 65536.0 || all.kx * all.kx + all.sy * all.sy > 65536.0 { return draw_large(mut c, ids[0..n], at, x, y, f, p, st) }
-    let key = strike_key(mut c.blit, f, p, m, c.contrast, c.gamma)
+    if r.pictures is .Outlines && (m.is_deep() || (p.style == gfx.STROKE && p.width == 0.0) || all.sx * all.sx + all.ky * all.ky > 65536.0 || all.kx * all.kx + all.sy * all.sy > 65536.0) { return draw_large(mut c, ids[0..n], at, x, y, f, p, st) }
+    if m.is_deep() { return draw_deep_pictures(mut c, ids[0..n], at, x, y, f, p, st, face) }
+    let key = strike_key(mut c.blit, f, p, m, c.contrast, c.gamma, c.apple)
     set_ink(mut c.blit, st, p, c.m, gfx.NO_RECT, c.look)
-    if c.blit.kind == B_NONE { return }
+    // A pattern that is nothing hides outlines, but pictures take no pattern
+    let hidden = c.blit.kind == B_NONE
+    if hidden && r.pictures is .Outlines { return }
     let k = find_strike(mut c.glyphs, key, r, p.has_dash())
     // Quarters of a pixel along the line, whole pixels across it
     let along = f.baseline_snap != 0 && key.m[2] == 0.0
@@ -500,12 +590,77 @@ priv fn draw_run(mut c: Canvas, ids: [u16], at: [gfx.Point], x: f32, y: f32, f: 
         let mark = c.glyphs.strikes[k].marks[j]
         if mark.box.is_empty() { continue }
         let box = mark.box.offset(gx.to_i32(), gy.to_i32())
+        if !mark.image.is_none() {
+            draw_picture(mut c, k, mark.image, box, p)
+            continue
+        }
+        if hidden { continue }
         let px = c.glyphs.strikes[k].px.view_of()[mark.from..]
         let rects = c.blit.rc.rects.len()
         if rects == 0 { if c.blit.rc.box.intersect(box) is .Some(s) { mid_mask(mut c.blit, mut c.dev, st, px, box, box.width(), s) } }
         for t in 0..rects { if c.blit.rc.rects[t].intersect(box) is .Some(s) { mid_mask(mut c.blit, mut c.dev, st, px, box, box.width(), s) } }
     }
     if p.has_dash() { let _ = try c.glyphs.strikes.swap_remove(k) }
+}
+/// Pictures with perspective: drawn as large as they get at most, then as images.
+priv fn draw_deep_pictures(mut c: Canvas, ids: [u16], at: [gfx.Point], x: f32, y: f32, f: gfx.Font, p: gfx.Paint, st: Store, face: u32) {
+    let most: f32 = 0.0
+    let k: u64 = 0
+    let drawn: Vec<u16> = []
+    let where_to: Vec<gfx.Point> = []
+    for turn in 0..2u32 {
+        if turn == 1 {
+            if drawn.len() > 0 { draw_large(mut c, drawn, where_to, x, y, f, p, st) }
+            if !(most > 0.0) { return }
+            if most * f.size > 256.0 { most = 256.0 / f.size }
+        }
+        let r = st.faces[face.to_u64()]
+        let key = strike_key(mut c.blit, f, p, if turn == 0 { gfx.IDENTITY } else { gfx.Matrix.scale(most, most) }, c.contrast, c.gamma, c.apple)
+        k = find_strike(mut c.glyphs, key, r, p.has_dash())
+        for i in 0..ids.len() {
+            if !finite(at[i].x) || !finite(at[i].y) { continue }
+            let j = mark_of(mut c.glyphs, k, mut c.scan, mut c.blurs, mut c.pen, mut c.dashed, st, r, p, ids[i].to_u32() << 4)
+            let mark = c.glyphs.strikes[k].marks[j]
+            if mark.box.is_empty() { continue }
+            let b = mark.box.to_rect()
+            if mark.image.is_none() {
+                if turn == 0 {
+                    drawn.push(ids[i])
+                    where_to.push(at[i])
+                }
+                continue
+            }
+            if turn == 0 {
+                // Skia forgets to move it to where the glyph is, and so does this
+                let q = gfx.quad_of(b)
+                c.m.map_all(mut q)
+                for e in 0..4u64 { most = fmax(most, plen(psub(q[(e + 1) & 3], q[e])) / (if e & 1 == 0 { b.width() } else { b.height() })) }
+                continue
+            }
+            let s = 1.0 / most
+            let to = gfx.Matrix.translate(x + at[i].x + b.l * s, y + at[i].y + b.t * s).pre_scale(s, s)
+            let part = gfx.IRect { l: 0, t: 0, r: mark.image.w, b: mark.image.h }
+            let own = Store.new()
+            std.mem.swap(mut own, mut c.glyphs.strikes[k].pictures)
+            draw_level(mut c, Look { image: mark.image, part, sampling: gfx.LINEAR, local: to }, to.map_rect(part.to_rect()), as_ground(p), own)
+            std.mem.swap(mut own, mut c.glyphs.strikes[k].pictures)
+        }
+    }
+}
+/// What a picture is drawn with in place of the text's paint.
+priv fn as_ground(p: gfx.Paint) -> gfx.Paint {
+    gfx.Paint { style: gfx.FILL, dash_on: 0.0, dash_off: 0.0, dash: gfx.NO_DASH, shader: gfx.NO_SHADER, blur: 0.0, ..p.clone() }
+}
+/// Draw::paintMasks for masks that have colours
+priv fn draw_picture(mut c: Canvas, k: u64, i: gfx.Image, box: gfx.IRect, paint: gfx.Paint) {
+    let p = as_ground(paint)
+    let st = Store.new()
+    std.mem.swap(mut st, mut c.glyphs.strikes[k].pictures)
+    let m = c.m
+    c.m = gfx.IDENTITY
+    draw_level(mut c, Look { image: i, part: gfx.IRect { l: 0, t: 0, r: i.w, b: i.h }, sampling: gfx.NEAREST, local: gfx.Matrix.translate(box.l.to_f32(), box.t.to_f32()) }, box.to_rect(), p, st)
+    c.m = m
+    std.mem.swap(mut st, mut c.glyphs.strikes[k].pictures)
 }
 /// The font's box around each glyph: glyphrun_source_bounds.
 priv fn run_box(r: FaceRec, at: [gfx.Point], x: f32, y: f32, f: gfx.Font) -> Option<gfx.Rect> {
@@ -518,7 +673,7 @@ priv fn draw_large(mut c: Canvas, ids: [u16], at: [gfx.Point], x: f32, y: f32, f
     let .Some(face) = st.by.lookup(f.face.id) else { return }
     let r = st.faces[face.to_u64()]
     let .Some((size, t)) = split_matrix(text_matrix(f, 64.0)) else { return }
-    let k = shape_of(r, size, t, false)
+    let k = if c.apple { shape_of(r, size, t, false) } else { grid_shape(r, text_matrix(f, 64.0)) }
     k.small = 0.0
     let s = f.size / 64.0
     let q = gfx.Paint { aa: if f.edging == gfx.EDGE_ALIAS { 0 } else { 1 }, ..p.clone() }

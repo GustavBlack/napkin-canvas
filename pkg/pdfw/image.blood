@@ -7,7 +7,14 @@ priv struct Image { at: u32 }
 priv const NO_IMAGE: Image = Image { at: 0 }
 
 @derive(Copy)
-priv struct Picture { id: u32, w: u32, h: u32 }
+priv struct Picture {
+    id: u32
+    /// As it is shown.
+    w: u32
+    h: u32
+    /// How the file is to be turned for that, 1 to 8 as EXIF counts.
+    way: u32
+}
 /// An image, written when it is first drawn: many are on a page but outside what shows.
 priv struct Waiting {
     pic: Picture
@@ -56,8 +63,8 @@ priv fn written(mut c: Canvas, i: Image, smooth: bool) -> Option<Picture> {
     c.images[k].pic = p
     .Some(p)
 }
-priv fn add_picture(mut c: Canvas, w: u32, h: u32, move dict: Vec<u8>, move data: Vec<u8>, raw: bool, move mask: Vec<u8>) -> Image {
-    c.images.push(Waiting { pic: Picture { id: 0, w, h }, dict, data, raw, mask, smooth: false })
+priv fn add_picture(mut c: Canvas, pic: Picture, move dict: Vec<u8>, move data: Vec<u8>, raw: bool, move mask: Vec<u8>) -> Image {
+    c.images.push(Waiting { pic, dict, data, raw, mask, smooth: false })
     Image { at: c.images.len().to_u32() }
 }
 
@@ -130,9 +137,10 @@ priv fn tiff_word(d: [u8], at: u64, big: bool) -> u32 {
 }
 
 /// The image as the JPEG file it is; false when PDF cannot hold it as it is.
-pub fn Canvas.give_jpeg(mut c: Canvas, i: gfx.Image, bytes: [u8]) -> bool { c.give_jpeg_with(i, bytes, []) }
-/// The same with the ICC profile its red, green and blue are in; an empty one is sRGB.
-pub fn Canvas.give_jpeg_with(mut c: Canvas, i: gfx.Image, bytes: [u8], profile: [u8]) -> bool {
+pub fn Canvas.give_jpeg(mut c: Canvas, i: gfx.Image, bytes: [u8]) -> bool { c.give_jpeg_with(i, bytes, [], 1) }
+/// The same with the ICC profile its red, green and blue are in, an empty one is sRGB, and how it is to be turned, 1 to 8
+/// as EXIF counts: readers do not look for that in the file.
+pub fn Canvas.give_jpeg_with(mut c: Canvas, i: gfx.Image, bytes: [u8], profile: [u8], way: u32) -> bool {
     let .Some(j) = jpeg_info(bytes) else { return false }
     let d: Vec<u8> = []
     put_image_head(mut d, j.w, j.h)
@@ -143,7 +151,8 @@ pub fn Canvas.give_jpeg_with(mut c: Canvas, i: gfx.Image, bytes: [u8], profile: 
     } else { d.push_str(if j.parts == 1 { "/ColorSpace /DeviceGray\n" } else if j.parts == 3 { "/ColorSpace /DeviceRGB\n" } else { "/ColorSpace /DeviceCMYK\n" }) }
     if j.parts == 4 && j.adobe { d.push_str("/Decode [1 0 1 0 1 0 1 0]\n") }
     d.push_str("/BitsPerComponent 8\n/Filter /DCTDecode\n")
-    let made = add_picture(mut c, j.w, j.h, d, bytes.to_vec(), true, [])
+    let (w, h) = if way > 4 { (j.h, j.w) } else { (j.w, j.h) }
+    let made = add_picture(mut c, Picture { id: 0, w, h, way }, d, bytes.to_vec(), true, [])
     c.given.insert((i.id, false), made)
     true
 }
@@ -155,15 +164,15 @@ priv fn put_image_head(mut d: Vec<u8>, w: u32, h: u32) {
     d.push('\n')
 }
 /// The image as red, green, blue, alpha, not premultiplied; none of them when there is nothing to show.
-/// `gray` is for luminance masks: it makes them as gray as they are bright. `predict` packs drawings far
-/// better, but leaves a photo that `pdf`'s `share` is to shrink out of its reach.
-pub fn Canvas.give_pixels(mut c: Canvas, i: gfx.Image, gray: bool, px: [u8], predict: bool) {
+/// `gray` is for luminance masks: it makes them as gray as they are bright. `pack` makes them as
+/// small as they go, but leaves a photo that `pdf`'s `share` is to shrink out of its reach.
+pub fn Canvas.give_pixels(mut c: Canvas, i: gfx.Image, gray: bool, px: [u8], pack: bool) {
     let (w, h) = (std.num.max(i.w, 0).to_u32(), std.num.max(i.h, 0).to_u32())
     let made = if gray {
         let own = px.to_vec()
         to_luminance(mut own)
-        pixels(mut c, w, h, own, predict)
-    } else { pixels(mut c, w, h, px, predict) }
+        pixels(mut c, w, h, own, pack)
+    } else { pixels(mut c, w, h, px, pack) }
     c.given.insert((i.id, gray), made)
 }
 priv fn to_luminance(mut px: Vec<u8>) {
@@ -176,7 +185,7 @@ priv fn to_luminance(mut px: Vec<u8>) {
         i += 4
     }
 }
-priv fn pixels(mut c: Canvas, w: u32, h: u32, px: [u8], predict: bool) -> Image {
+priv fn pixels(mut c: Canvas, w: u32, h: u32, px: [u8], pack: bool) -> Image {
     let n = w.to_u64() * h.to_u64()
     if n == 0 || px.len() < n * 4 { return NO_IMAGE }
     let rgb = Vec.zeroed_u8(n * 3)
@@ -195,47 +204,19 @@ priv fn pixels(mut c: Canvas, w: u32, h: u32, px: [u8], predict: bool) -> Image 
     }
     let d: Vec<u8> = []
     put_image_head(mut d, w, h)
-    d.push_str("/ColorSpace /DeviceRGB\n/BitsPerComponent 8\n")
-    if predict {
-        put_parms(mut d, w, 3)
-        rgb = predicted(rgb, w.to_u64() * 3, 3)
-    }
-    add_picture(mut c, w, h, d, rgb, false, mask)
-}
-/// Gives pixels no one sees the colour of the ones beside them: readers mix neighbours before they
-/// look at the mask, and black would show as a dark edge.
-priv fn bleed(mut rgb: Vec<u8>, px: [u8], w: u64, h: u64) {
-    for y in 0..h {
-        for x in 0..w {
-            let i = y * w + x
-            if px[i * 4 + 3] != 0 { continue }
-            let sum: [u32; 4] = [0, 0, 0, 0]
-            for v in (if y > 0 { y - 1 } else { y })..std.num.min(y + 2, h) {
-                for u in (if x > 0 { x - 1 } else { x })..std.num.min(x + 2, w) {
-                    let k = (v * w + u) * 4
-                    if px[k + 3] == 0 { continue }
-                    for n in 0..3u64 { sum[n] += px[k + n].to_u32() }
-                    sum[3] += 1
-                }
-            }
-            if sum[3] == 0 { continue }
-            for n in 0..3u64 { rgb[i * 3 + n] = (sum[n] / sum[3]).to_u8() }
-        }
-    }
-}
-priv fn put_parms(mut d: Vec<u8>, w: u32, parts: u32) {
-    d.push_str("/DecodeParms <</Predictor 15 /Colors ")
-    d.push_u64(parts.to_u64())
-    d.push_str(" /BitsPerComponent 8 /Columns ")
-    d.push_u64(w.to_u64())
-    d.push_str(">>\n")
+    if pack {
+        let p = packed_colors(mut c.f, w, h, rgb)
+        d.push_bytes(p.dict)
+        rgb = p.data
+    } else { d.push_str("/ColorSpace /DeviceRGB\n/BitsPerComponent 8\n") }
+    add_picture(mut c, Picture { id: 0, w, h, way: 1 }, d, rgb, false, mask)
 }
 priv fn gray_image(mut f: File, w: u32, h: u32, a: [u8]) -> u32 {
     let d: Vec<u8> = []
     put_image_head(mut d, w, h)
-    d.push_str("/ColorSpace /DeviceGray\n/BitsPerComponent 8\n")
-    put_parms(mut d, w, 1)
-    f.shared_stream(d, predicted(a, w.to_u64(), 1), false)
+    let p = packed_gray(mut f, w, h, a)
+    d.push_bytes(p.dict)
+    f.shared_stream(d, p.data, false)
 }
 /// One colour seen through a mask of `w` by `h` values.
 fn Canvas.tinted(mut c: Canvas, w: u32, h: u32, a: [u8], color: gfx.Color) -> u32 {
@@ -249,42 +230,6 @@ fn Canvas.tinted(mut c: Canvas, w: u32, h: u32, a: [u8], color: gfx.Color) -> u3
     d.push('\n')
     c.f.shared_stream(d, Vec.zeroed_u8((w.to_u64() + 7) / 8 * h.to_u64()), false)
 }
-/// PNG's row filters: for every row the one that leaves the smallest numbers.
-@overflow(wrap)
-priv fn predicted(d: [u8], row: u64, step: u64) -> Vec<u8> {
-    let rows = d.len() / row
-    let o = Vec.zeroed_u8(rows * (row + 1))
-    for y in 0..rows {
-        let r = d[(y * row)..(y * row + row)]
-        let up = if y == 0 { r } else { d[((y - 1) * row)..(y * row)] }
-        let first = y == 0
-        let sums: [u64; 3] = [0, 0, 0]
-        for x in 0..row {
-            let v = r[x]
-            let left: u8 = if x < step { 0 } else { r[x - step] }
-            let above: u8 = if first { 0 } else { up[x] }
-            sums[0] += size_of_step(v)
-            sums[1] += size_of_step(v - left)
-            sums[2] += size_of_step(v - above)
-        }
-        let best: u8 = 0
-        if sums[1] < sums[0] { best = 1 }
-        if sums[2] <= std.num.min(sums[0], sums[1]) { best = 2 }
-        let at = y * (row + 1)
-        o[at] = best
-        for x in 0..row {
-            let v = r[x]
-            if best == 1 && x >= step { v -= r[x - step] }
-            if best == 2 && !first { v -= up[x] }
-            o[at + 1 + x] = v
-        }
-    }
-    o
-}
-@inline
-@overflow(wrap)
-priv fn size_of_step(v: u8) -> u64 { if v < 128 { v.to_u64() } else { 256 - v.to_u64() } }
-
 /// Part of an image into a rect; `src` may be all of it.
 pub fn Canvas.draw_image(mut c: Canvas, i: gfx.Image, src: gfx.Rect, dst: gfx.Rect, sampling: i32, p: gfx.Paint) {
     let (image, ink) = (image_of(c, i), taken(mut c, p))
@@ -303,6 +248,19 @@ priv fn nine_places(s: [f32; 4], from: f32, to: f32) -> [f32; 4] {
     let (a, b) = (s[1] - s[0], s[3] - s[2])
     let k = if a + b > to - from && a + b > 0.0 { (to - from) / (a + b) } else { 1.0 }
     [from, from + a * k, to - b * k, to]
+}
+/// From the unit square a file is drawn in to the one it is shown in.
+priv fn turn(way: u32) -> gfx.Matrix {
+    match way {
+        2 => gfx.Matrix { sx: -1.0, tx: 1.0 }
+        3 => gfx.Matrix { sx: -1.0, tx: 1.0, sy: -1.0, ty: 1.0 }
+        4 => gfx.Matrix { sy: -1.0, ty: 1.0 }
+        5 => gfx.Matrix { sx: 0.0, kx: -1.0, tx: 1.0, ky: -1.0, sy: 0.0, ty: 1.0 }
+        6 => gfx.Matrix { sx: 0.0, kx: 1.0, ky: -1.0, sy: 0.0, ty: 1.0 }
+        7 => gfx.Matrix { sx: 0.0, kx: 1.0, ky: 1.0, sy: 0.0 }
+        8 => gfx.Matrix { sx: 0.0, kx: -1.0, tx: 1.0, ky: 1.0, sy: 0.0 }
+        _ => gfx.IDENTITY
+    }
 }
 /// The place of an image, smaller by a hundredth of a px at each edge: poppler makes one that ends right between two
 /// pixels larger by one, and all in it moves.
@@ -335,7 +293,7 @@ priv fn put_image(mut c: Canvas, i: Image, src: gfx.Rect, dst: gfx.Rect, samplin
     leave_text(mut c.top)
     set_state(mut c.top, mut c.f, p.color.a, p.blend)
     c.top.body.push_str("q ")
-    put_matrix(mut c.top.body, here(c).concat(m).concat(within_place(c.m.concat(m), copy_place(0.0, 0.0, w, h, 0, 0))))
+    put_matrix(mut c.top.body, here(c).concat(m).concat(within_place(c.m.concat(m), copy_place(0.0, 0.0, w, h, 0, 0)).concat(turn(pic.way))))
     c.top.body.push_str("cm ")
     put_name(mut c.top, R_FORM, pic.id)
     c.top.body.push_str("Do Q\n")

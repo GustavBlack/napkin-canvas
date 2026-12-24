@@ -417,39 +417,37 @@ fails { std.sys.IoError } {
     expect_quiet(events, "nothing else pending")
 }
 
-test "the workspace watcher reports changes and suppresses self-writes, also when it must not keep a place to run" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.os.Libc, std.tasks.PoolTasks } {
-        for one_place in [false, true] {
-            std.r#test.with_temp_dir("watch-live-$one_place", { dir: str =>
-                let base: str = temp_root(dir)?
-                let root: str = join_path(base, "deck")
-                write(join_path(root, "tokens.css"), "html, body { width: 1920px; height: 1080px; }\n")?
-                write(join_path(root, "01-cover.html"), slide("Cover", "one"))?
-                write(join_path(root, "02-overview.html"), slide("Overview", "two"))?
-                write(join_path(root, "03-plain.html"), "<title>Plain</title><p>no stylesheet</p>")?
+test "the workspace watcher reports changes and suppresses self-writes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Poll.Live, std.os.Libc, FsEvents, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("watch-live", { dir: str =>
+            let base: str = temp_root(dir)?
+            let root: str = join_path(base, "deck")
+            write(join_path(root, "tokens.css"), "html, body { width: 1920px; height: 1080px; }\n")?
+            write(join_path(root, "01-cover.html"), slide("Cover", "one"))?
+            write(join_path(root, "02-overview.html"), slide("Overview", "two"))?
+            write(join_path(root, "03-plain.html"), "<title>Plain</title><p>no stylesheet</p>")?
 
-                let w: WorkspaceWatcher = WorkspaceWatcher.start(root)?
-                defer w.close()
-                let events = w.subscribe()
-                defer std.sync.Channel.release(move events)
-                assert titles(w.artboards()) == ["Cover", "Overview", "Plain"]
-                scope {
-                    let loop_task = fork { watch_until_stopped(w, one_place) }
-                    // The loop is stopped and joined whether or not the scenario succeeds.
-                    let driven: str = try {
-                        drive_live(w, events, base)?
-                        ""
-                    } catch {
-                        e => "${e}",
-                    }
-                    w.stop()
-                    assert std.tasks.Task.join_ok(move loop_task) == .None
-                    assert driven == ""
+            let w: WorkspaceWatcher = WorkspaceWatcher.start(root)?
+            defer w.close()
+            let events = w.subscribe()
+            defer std.sync.Channel.release(move events)
+            assert titles(w.artboards()) == ["Cover", "Overview", "Plain"]
+            scope {
+                let loop_task = fork { watch_until_stopped(w) }
+                // The loop is stopped and joined whether or not the scenario succeeds.
+                let driven: str = try {
+                    drive_live(w, events, base)?
+                    ""
+                } catch {
+                    e => "${e}",
                 }
-                // A stopped watcher closes its subscriptions.
-                assert events.recv_timeout(0) is .Err(_)
-            })?
-        }
+                w.stop()
+                assert std.tasks.Task.join_ok(move loop_task) == .None
+                assert driven == ""
+            }
+            // A stopped watcher closes its subscriptions.
+            assert events.recv_timeout(0) is .Err(_)
+        })?
     }
 }
 
@@ -533,7 +531,7 @@ priv fn upper(s: str) -> str {
 }
 
 test "a framed page is part of the artboard around it" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Poll.Live, std.os.Libc, FsEvents, std.tasks.PoolTasks } {
         std.r#test.with_temp_dir("watch-frames", { dir: str =>
             let root: str = temp_root(dir)?
             write(join_path(root, "a.html"), "<title>A</title><iframe src=\"kid/k.html?x#y\"></iframe><iframe srcdoc=\"<img src='doc.png'><object data='o.svg'></object>\"></iframe>")?
@@ -554,6 +552,50 @@ test "a framed page is part of the artboard around it" {
                 assert told
             }
             let _ = k
+        })?
+    }
+}
+
+test "a bell rings for a saved file, for a call, and not by itself" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Poll.Live, std.os.Libc, FsEvents } {
+        std.r#test.with_temp_dir("watch-bell", { dir: str =>
+            let root: str = temp_root(dir)?
+            write(join_path(root, "a.html"), slide("A", "one"))?
+            let bell: Bell = Bell.open(root)?
+            defer Bell.close(move bell)
+            let .Some(waker) = bell.waker() else { assert "no waker" == ""; return }
+            defer std.sys.Waker.release(move waker)
+            let dirs: Set<str> = Set.new()
+            let _ = dirs.insert(root.clone())
+            let _ = bell.follow(dirs)
+            assert !bell.is_deaf()
+            // FSEvents may still tell of the file made before.
+            while bell.wait(200) {}
+            write(join_path(root, "a.html"), slide("A", "two"))?
+            assert bell.wait(10000)
+            while bell.wait(200) {}
+            let before: u64 = std.sys.Clock.now()
+            waker.wake()
+            assert !bell.wait(10000)
+            assert std.sys.Clock.now() - before < 5000000000
+        })?
+    }
+}
+
+test "the watcher stops at once" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Poll.Live, std.os.Libc, FsEvents, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("watch-stop", { dir: str =>
+            let w: WorkspaceWatcher = WorkspaceWatcher.start(temp_root(dir)?)?
+            defer w.close()
+            scope {
+                let loop_task = fork { watch_until_stopped(w) }
+                std.time.sleep(std.time.millis(300))
+                let before: u64 = std.sys.Clock.now()
+                w.stop()
+                assert std.tasks.Task.join_ok(move loop_task) == .None
+                // It looks over the folder every two seconds, and would see it then at the latest.
+                assert std.sys.Clock.now() - before < 1000000000
+            }
         })?
     }
 }

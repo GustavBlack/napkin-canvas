@@ -19,7 +19,7 @@ both readers is ours; what is far off in one is most likely that reader's.
 
 A page says its size in a comment `<!-- size W H [SCALE] -->`; or a picture NAME.png beside it has the size.
 Pictures of pages that differ go to --keep. Every program started here is held to --mb of memory and --seconds."""
-import argparse, collections, concurrent.futures, difflib, fnmatch, json, os, pathlib, re, signal, subprocess, sys, tempfile, time, unicodedata
+import argparse, collections, concurrent.futures, ctypes, difflib, fnmatch, json, os, pathlib, re, signal, subprocess, sys, tempfile, time, unicodedata
 
 HERE = pathlib.Path(__file__).resolve().parent
 NEAR, TILE = 40, 32
@@ -29,18 +29,27 @@ PX = 2  # CSS px for one point of the PDF (PDF_POINTS_PER_CSS_PX).
 MADE_AT = 150 / 72 / PX  # Pixels for one CSS px in pictures the export makes (PDF_RASTER_DPI).
 
 
+def footprint(pid):
+    """The most memory a process ever had by macOS's own count, in MB: without shared pages of the system, which resident
+    memory has. Also of one that has ended, until it is waited for. None where there is no such count."""
+    if sys.platform != "darwin":
+        return None
+    record = (ctypes.c_uint64 * 64)()  # rusage_info_v4; 30 is ri_lifetime_max_phys_footprint
+    failed = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pid_rusage(pid, 4, ctypes.byref(record))
+    return None if failed else record[30] / (1 << 20)
+
+
 def held(args, seconds, mb, env=None):
     """Runs a program in a group of its own and ends the group when it takes too long or too much.
-    (exit code or why it was ended, output, MB at most, seconds)"""
+    (exit code or why it was ended, output, MB resident at most, seconds, MB of `footprint`)"""
     with tempfile.TemporaryFile() as out:
         t = time.monotonic()
         # The limit of processor time holds even when this script is killed.
         p = subprocess.Popen(["sh", "-c", f'ulimit -t {int(seconds) * 4}; exec "$@"', "sh", *map(str, args)], stdin=subprocess.DEVNULL, stdout=out, stderr=out, env=env, start_new_session=True)
         why, look = None, t + 0.25
         while True:
-            pid, status, used = os.wait4(p.pid, os.WNOHANG)
             now = time.monotonic()
-            if pid:
+            if os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
                 break
             if now - t > seconds:
                 why = f"took over {seconds} s"
@@ -51,13 +60,15 @@ def held(args, seconds, mb, env=None):
                     why = f"took over {mb} MB"
             if why:
                 os.killpg(p.pid, signal.SIGKILL)
-                _, status, used = os.wait4(p.pid, 0)
+                os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOWAIT)
                 break
             time.sleep(0.005)
+        own = footprint(p.pid)
+        _, status, used = os.wait4(p.pid, 0)
         p.returncode = os.waitstatus_to_exitcode(status)
         out.seek(0)
         peak = used.ru_maxrss / (1 << 20 if sys.platform == "darwin" else 1 << 10)
-        return why or p.returncode, out.read().decode(errors="replace"), peak, time.monotonic() - t
+        return why or p.returncode, out.read().decode(errors="replace"), peak, time.monotonic() - t, own
 
 
 def size_of(page):
@@ -345,22 +356,22 @@ def one(page, a, tmp):
     pdf, png, ppm = (tmp / f"{page.stem}.{x}" for x in ("pdf", "png", "drawn"))
     home = tmp / "home"
     env = dict(os.environ, HOME=str(home), NAPKIN_HOME=str(home / ".napkin"))
-    code, said, _, _ = held([a.napkin, "shot", page, "-o", png, "--scale", k, *at], a.seconds, a.mb, env)
+    code, said, *_ = held([a.napkin, "shot", page, "-o", png, "--scale", k, *at], a.seconds, a.mb, env)
     if code or not png.exists():
         return r | {"wrong": f"shot: {code} {said[-200:]}"}
-    code, said, r["mb"], _ = held([a.napkin, "pdf", page, "-o", pdf, "--json", "--compression", a.compression, *at], a.seconds, a.mb, env)
+    code, said, r["mb"], _, r["own_mb"] = held([a.napkin, "pdf", page, "-o", pdf, "--json", "--compression", a.compression, *at], a.seconds, a.mb, env)
     if code or not pdf.exists():
         return r | {"wrong": f"pdf: {code} {said[-200:]}"}
     m = re.search(r'"renderMs":\s*([\d.]+)', said)
     r["ms"], r["bytes"] = float(m[1]) if m else None, pdf.stat().st_size
     w, h = (int.from_bytes(png.read_bytes()[i:i + 4], "big") for i in (16, 20))
-    code, said, _, _ = held(["pdftoppm", "-singlefile", "-scale-to-x", w, "-scale-to-y", h, pdf, ppm], a.seconds, a.mb)
+    code, said, *_ = held(["pdftoppm", "-singlefile", "-scale-to-x", w, "-scale-to-y", h, pdf, ppm], a.seconds, a.mb)
     r["poppler_says"] = said.strip()[:300]
     if code or not (tmp / f"{ppm.name}.ppm").exists():
         return r | {"wrong": f"poppler: {code} {said[-200:]}"}
     words = page.parent / ".text" / f"{page.stem}.json"
     keep = a.keep and a.keep / f"{page.stem}.png"
-    code, said, _, _ = held([sys.executable, os.path.abspath(__file__), "--read", pdf, png, tmp / f"{ppm.name}.ppm", words if words.exists() else "", keep or "", k], a.seconds, a.mb)
+    code, said, *_ = held([sys.executable, os.path.abspath(__file__), "--read", pdf, png, tmp / f"{ppm.name}.ppm", words if words.exists() else "", keep or "", k], a.seconds, a.mb)
     if code:
         return r | {"wrong": f"read: {code} {said[-300:]}"}
     r |= json.loads(said.strip().split("\n")[-1])
@@ -387,7 +398,7 @@ def line(r):
         return f"{v:8}{r['page']:26} {r.get('wrong') or [r[n].get('wrong') for n in ('mupdf', 'poppler')]}"
     m, p, b = r["mupdf"], r["poppler"], r["both"]
     s = f"{v:8}{r['page']:26} mean {m['mean']:.2f}/{p['mean']:.2f}  far {m['far']:.2f}/{p['far']:.2f}/{b['far']:.2f}  letters {m['letters']:.2f}/{p['letters']:.2f}  worst {b['worst'][0]:.2f} at {b['worst'][1]},{b['worst'][2]}"
-    s += f"  flat {r['flat']:.0f}% in {r['made']}  fonts {r['fonts']}{' NOT EMBEDDED ' + ','.join(r['loose']) if r['loose'] else ''}  {r['bytes'] // 1024} kB  {r['ms']:.0f} ms  {r['mb']:.0f} MB"
+    s += f"  flat {r['flat']:.0f}% in {r['made']}  fonts {r['fonts']}{' NOT EMBEDDED ' + ','.join(r['loose']) if r['loose'] else ''}  {r['bytes'] // 1024} kB  {r['ms']:.0f} ms  {r['mb']:.0f} MB" + (f" ({r['own_mb']:.0f} its own)" if r['own_mb'] else "")
     if "text" in r:
         t = min(r["text"].values(), key=lambda t: (t["lost"] + t["added"], -t["order"]))
         s += f"  words {t['words']}-{t['lost']}+{t['added']} signs -{t['signs_lost']}+{t['signs_added']} order {t['order']:.2f}"

@@ -35,6 +35,21 @@ priv struct Step {
     /// `Lines`: the inline box whose part of the text this is, or `NONE` for what is left after all
     /// such parts. `GroupIn`, `MoveIn`: the index of its end.
     more: u32 = layout.NONE
+    /// `Lines`: 0 for all of them, or which of `Plan.parts` counted from 1.
+    part: u32 = 0
+}
+
+/// Lines are painted in parts where text lies on a box that stands before it in them.
+@derive(Copy)
+priv struct LinePart {
+    id: u32
+    more: u32
+    /// Runs.
+    from: u32 = 0
+    to: u32 = layout.NONE
+    /// Inline boxes: those after the first of these boxes and before the second.
+    after: u32 = 0
+    until: u32 = layout.NONE
 }
 
 priv struct Plan {
@@ -60,6 +75,9 @@ priv struct Plan {
     /// The copy of a header or footer is being put.
     copying: bool = false
     copied: u32 = 0
+    parts: Vec<LinePart> = []
+    /// The part of the lines that follows a box in them.
+    next: Map<u32, u32> = Map.new()
     /// A marker is being put under the text beside it.
     under: bool = false
 }
@@ -507,7 +525,13 @@ priv fn walk(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32, phase: Phase
             continue
         }
         if is_atomic(l, b) {
-            if phase == .Front { atom(s, l, mut p, k) }
+            if phase == .Front {
+                atom(s, l, mut p, k)
+                if p.next.lookup(k) is .Some(n) {
+                    let q = p.parts[n.to_u64() - 1]
+                    emit(mut p, Step { op: .Lines, id: q.id, more: q.more, part: n })
+                }
+            }
             continue
         }
         walk_in(s, l, mut p, k, phase)
@@ -541,7 +565,7 @@ priv fn front(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32) {
     if b.kind == .Inline {
         if p.apart[id.to_u64()] {
             let host = lines_of(l, id)
-            if host != layout.NONE { emit(mut p, Step { op: .Lines, id: host, more: id }) }
+            if host != layout.NONE { lines(s, l, mut p, host, id) }
         }
         return
     }
@@ -553,9 +577,67 @@ priv fn front(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32) {
         front(s, l, mut p, id + 1)
         p.under = false
     }
-    if b.text != layout.NONE { emit(mut p, Step { op: .Lines, id }) }
+    if b.text != layout.NONE { lines(s, l, mut p, id, layout.NONE) }
     if b.kind == .Replaced || (b.kind == .Marker && b.text == layout.NONE) { emit(mut p, Step { op: .Inside, id }) }
 }
+
+priv fn lines(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32, more: u32) {
+    let cuts = covered(s, l, p, id, more)
+    if cuts.is_empty() {
+        emit(mut p, Step { op: .Lines, id, more })
+        return
+    }
+    p.parts.push(LinePart { id, more, to: cuts[0].1, until: cuts[0].0 })
+    emit(mut p, Step { op: .Lines, id, more, part: p.parts.len().to_u32() })
+    for i in 0..cuts.len() {
+        let q = LinePart { id, more, from: cuts[i].1, after: cuts[i].0 }
+        if i + 1 < cuts.len() {
+            q.to = cuts[i + 1].1
+            q.until = cuts[i + 1].0
+        }
+        p.parts.push(q)
+        p.next.insert(cuts[i].0, p.parts.len().to_u32())
+    }
+}
+/// The boxes in lines on which something lies that comes after them, each with the number of runs before it.
+priv fn covered(s: css.Styles, l: layout.Layout, p: Plan, id: u32, more: u32) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    let b = l.boxes[id.to_u64()]
+    let para = l.text[b.text.to_u64()]
+    if para.atoms.is_empty() || !p.host.is_empty() || b.kind == .Marker { return out }
+    let (ox, oy) = text_origin(b)
+    let last: u32 = 0
+    for a in para.atoms {
+        if a.id == layout.NONE || a.gone || a.runs < last { continue }
+        let k = l.boxes[a.id.to_u64()]
+        if k.cut || k.gone || !is_atomic(l, k) || is_item(s, l, a.id) || apart_of(l, p, k.parent) != more { continue }
+        let on = false
+        for i in a.runs.to_u64()..para.runs.len() {
+            let r = para.runs[i]
+            if b.turn == 0 && oy + para.lines[r.line.to_u64()].y - r.ascent > k.border.y + k.border.h { break }
+            if r.count == 0 || !lies_on(run_rect(r, b.turn, ox, oy), k.border) { continue }
+            if !para.fragments.is_empty() && apart_of(l, p, owner_of(para, r)) != more || para.fragments.is_empty() && more != layout.NONE { continue }
+            on = true
+            break
+        }
+        if !on {
+            for f in para.fragments {
+                if f.id < a.id || f.line < a.line || !lies_on(off_turned(layout.Rect { x: ox + f.x, y: oy + f.y, w: f.w, h: f.h }, b.turn), k.border) || apart_of(l, p, f.id) != more { continue }
+                on = true
+                break
+            }
+        }
+        if !on { continue }
+        out.push((a.id, a.runs))
+        last = a.runs
+    }
+    out
+}
+priv fn lies_on(a: layout.Rect, b: layout.Rect) -> bool {
+    std.f32.min(a.x + a.w, b.x + b.w) - std.f32.max(a.x, b.x) > 0.05 && std.f32.min(a.y + a.h, b.y + b.h) - std.f32.max(a.y, b.y) > 0.05
+}
+/// The runs and inline boxes of a step with lines.
+priv fn part_of(p: Plan, step: Step) -> LinePart { if step.part == 0 { LinePart { id: step.id, more: step.more } } else { p.parts[step.part.to_u64() - 1] } }
 
 /// The box that holds the lines an inline box is on.
 priv fn lines_of(l: layout.Layout, id: u32) -> u32 {

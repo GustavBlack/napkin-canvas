@@ -208,7 +208,7 @@ One binary covers everything. `napkin <command> --help` lists every flag.
 
 Every way to export a PDF uses the same exporter: `napkin pdf --compression MODE`, `POST /api/export.pdf` with `compression`, `GET /export/{project}/{file}.pdf?compression=MODE[&cardIds=...]`, the MCP tool `export_pdf`, the **PDF** dialog of the Web UI, and the **PDF** popover or `Cmd+E` in the app. The PDF is written by our own package, [`pdfw`](pkg/pdfw).
 
-- **Vectors stay vectors.** Text, shapes, borders, gradients, SVG, clips, masks, opacity and blend modes are drawn, not photographed, and print sharply at any size. Only what PDF has no words for becomes pixels, at 150 dpi of the page: blurred shadows, `filter`, `backdrop-filter`, SVG noise and colour emoji. Text under a filter can still be selected.
+- **Vectors stay vectors.** Text, shapes, borders, gradients, SVG, clips, masks, opacity and blend modes are drawn, not photographed, and print sharply at any size. Only what PDF has no words for becomes pixels, at about 150 dpi of the page: blurred shadows, `filter`, `backdrop-filter`, SVG noise and colour emoji. Text under a filter can still be selected.
 - **Text copies as it was written.** The exporter knows the characters behind every glyph, so ligatures, contextual punctuation (`10-20` in Inter), Arabic, Chinese and emoji come out of the PDF as they went in.
 - **Fonts are embedded as subsets.** Only the glyphs the deck uses go into the file.
 - **Links work:** `http(s)`, `mailto` and `tel`.

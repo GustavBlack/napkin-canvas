@@ -3,10 +3,11 @@
 
     tools/random_pages.py --napkin BIN KIND... [--seed 1] [--count 100] [--reduce] [--out DIR]
 
-KIND is one of the generators below (`grid`, `flex`, `table`, `columns`, ...) or `all`. The same kind,
+KIND is one of the generators below (`grid`, `flex`, `nested`, `table`, ...) or `all`. The same kind,
 seed and number always give the same page. With --reduce each page that differs is made as small as it
 can be while it still does: elements and declarations are taken away one at a time. What is left is
-written to DIR/reduced.txt with Chrome's boxes, pages with the same declarations only once.
+written to DIR/reduced.txt with Chrome's boxes, pages with the same declarations only once, and side by side to
+DIR/reduced.png in the same order.
 $CHROME is the Chrome to compare with."""
 import argparse, copy, json, os, pathlib, random, re, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
@@ -178,7 +179,7 @@ def mask(m):
     def item(deep=0):
         kids = m.many(1, 3, lambda: item(deep + 1)) if deep < 1 and m.r.random() < .4 else [m.text(1, 8)]
         return ["div", [m.color(), *m.some(.4, "width:" + m.one("120px", "70%")), "height:" + m.px(40, 110), *m.some(.75, "mask:" + ",".join(m.many(1, 4, layer))), *m.some(.4, "mask-composite:intersect", "mask-composite:exclude", "mask-composite:subtract", "mask-composite:add"),
-                        *m.some(.15, "mask-mode:luminance", "mask-clip:no-clip", "mask-clip:content-box", "mask-origin:content-box"), *m.some(.4, "border:6px solid #555", "padding:10px", "border-radius:20px"), *m.some(.3, "margin:8px", "transform:rotate(8deg)", "opacity:.6", "filter:blur(2px)", "box-shadow:0 4px 8px #0008")], kids]
+                        *m.some(.15, "mask-mode:luminance", "mask-clip:content-box", "mask-origin:content-box"), *m.some(.4, "border:6px solid #555", "padding:10px", "border-radius:20px"), *m.some(.3, "margin:8px", "transform:rotate(8deg)", "opacity:.6", "filter:blur(2px)", "box-shadow:0 4px 8px #0008")], kids]
     return ["div", [GRAY, "padding:14px"], m.many(1, 4, item)]
 
 
@@ -192,7 +193,147 @@ def decor(m):
     return ["div", [GRAY, "padding:8px"], m.many(2, 5, item)]
 
 
-KINDS = {f.__name__: f for f in (grid, flex, table, columns, floats, positioned, sticky, container, transform, clip, mask, decor)}
+def nested(m, deep=0, around=""):
+    """Grids, flex boxes and blocks in each other, with the rarer ways to size and place things."""
+    def track():
+        return m.one("auto", "1fr", "50px", "25%", "minmax(0,1fr)", "minmax(min-content,60px)", "minmax(30px,max-content)", "fit-content(50%)", "calc(20% + 10px)")
+
+    def tracks():
+        return m.one(" ".join(m.many(1, 5, track)), " ".join(m.many(1, 5, track)), "repeat(auto-fill,minmax(60px,1fr))", "repeat(auto-fit,minmax(70px,1fr))", "repeat(auto-fill,45px)", "repeat(2,1fr 30px)", "[a] 1fr [b] 60px [a] auto [b]", "subgrid" if "grid" in around else "auto 1fr")
+    kind = m.one("grid", "grid", "flex", "flex", "block", "inline-flex", "inline-grid")
+    own = [f"display:{kind}" if kind != "block" else "display:flow-root", m.color()]
+    if "grid" in kind:
+        own += ["grid-template-columns:" + tracks(), *m.some(.4, "grid-template-rows:" + tracks(), "grid-auto-rows:minmax(20px,auto)", "grid-auto-columns:40px"), *m.some(.2, "grid-auto-flow:column", "grid-auto-flow:dense"),
+                *m.some(.3, "justify-content:space-around", "justify-content:end", "align-content:space-evenly", "place-content:center"), *m.some(.3, "place-items:center", "align-items:baseline", "justify-items:self-end", "align-items:last baseline")]
+    elif "flex" in kind:
+        own += [*m.some(.7, "flex-flow:row wrap", "flex-direction:column", "flex-flow:wrap-reverse", "flex-direction:column-reverse"), *m.some(.4, "justify-content:space-around", "justify-content:flex-end", "justify-content:center"),
+                *m.some(.5, "align-items:center", "align-items:baseline", "align-items:flex-end", "align-items:safe center", "align-content:space-around")]
+    own += [*m.some(.4, "gap:5px", "gap:2% 6px"), *m.some(.35, "padding:6px", "padding:5%", "border:3px solid #555"), *m.some(.12, "direction:rtl"), *m.some(.04, "writing-mode:vertical-rl", "writing-mode:vertical-lr")]
+    if deep:
+        own += [*m.some(.3, "flex:1", "flex:1 1 0", "flex:0 1 auto", "flex:3 0 20%", "flex-basis:content", "order:1"), *m.some(.3, "grid-column:2/span 2", "grid-column:-2/-1", "grid-row:2", "grid-area:a", "grid-column:span 3", "grid-row:1/3"),
+                *m.some(.2, "align-self:start", "align-self:baseline", "justify-self:center", "place-self:end stretch"), *m.some(.2, "margin:-4px", "margin:0 auto", "margin:5%", "margin-top:auto"), *m.some(.08, "position:absolute;right:0;bottom:4px", "position:absolute", "position:relative;top:4px", "float:right")]
+    own += [*m.some(.35, "width:50%", "width:110px", "width:min-content", "width:fit-content", "max-width:90px", "min-width:60%"), *m.some(.35, "height:70px", "height:100%", "min-height:50px", "max-height:40px", "height:min-content"), *m.some(.1, "aspect-ratio:2/1", "aspect-ratio:1"), *m.some(.1, "overflow:hidden", "overflow:auto;scrollbar-width:none"),
+            *m.some(.1, "font-size:19px", "line-height:1", "white-space:nowrap", "text-align:center")]
+    if deep >= 3 or deep and m.r.random() < .45: return ["div", own, [m.text(1, 6)]]
+    return ["div", own, m.many(1, 5, lambda: nested(m, deep + 1, kind)) + ([m.text(1, 4)] if m.r.random() < .15 else [])]
+
+
+def select(m):
+    """Rules of every kind over a small tree: selectors, layers, scopes, nesting, `!important`, variables."""
+    def simple():
+        return m.one("b", "i", "u", ".a", ".b", ".c", ".a", ".b", "[x]", "[x=one]", "[x~=two]", "[x^=O i]", "[x$=e]", "[x|=one]", "[x*=n]", ":first-child", ":last-child", ":only-child", ":empty", ":nth-child(2n+1)", ":nth-child(-n+2)",
+                     ":nth-last-child(2)", ":nth-of-type(odd)", ":last-of-type", ":only-of-type", ":nth-child(2 of .a)", ":nth-last-child(1 of b)", ":lang(de)", ":dir(rtl)", ":not(.a)", ":not(b,.c)", ":not(.a .b)", ":is(.a,i)", ":is(.a > .b,u)",
+                     ":where(.a,.b)", ":has(.a)", ":has(> b)", ":has(+ .b)", ":has(~ i)", ":not(:has(*))", ":is(:has(.c),.a)")
+
+    def compound():
+        parts = m.many(1, 3, simple)
+        return "".join(sorted(set(parts), key=lambda s: not s[0].isalpha())[:1] + [s for s in sorted(set(parts)) if not s[0].isalpha()][:1 if m.r.random() < .5 else 0])
+
+    def chain():
+        out = compound()
+        for _ in range(m.r.randrange(0, 3)): out += m.one(" ", " ", " > ", " + ", " ~ ") + compound()
+        return out
+
+    def says():
+        strong = m.one("", "", "", "", "!important")
+        return ";".join(d + strong for d in [m.one(m.color(), m.color(), m.color(), "background:var(--c,#444)", "background:inherit", "background:revert-layer"), *m.some(.4, "--c:" + m.one(*COLORS), "padding:5px", "border-left:4px solid #555", "margin-top:7px", "min-width:30px", "--c:initial", "padding:unset")])
+
+    def rule():
+        k, s, d = m.r.random(), ", ".join(m.many(1, 3, chain)), says()
+        if k < .4: return f".r§ :is({s}){{{d}}}" if "," in s else f".r§ {s}{{{d}}}"
+        if k < .55: return f".r§{{{m.one('', '& ', '> ')}{s}{{{d}}}}}" if "," not in s else f".r§{{{s}{{{d}}}}}"
+        if k < .65: return f".r§ {compound()}{{{says()};{m.one('&' + '.b', '& + &', '.a &', ':is(&,.c)', '> *', '&:not(:first-child)')}{{{d}}}}}"
+        if k < .8: return f"@scope (.r§{m.one('', ' .a', ' b')}){m.one('', ' to (.c)', ' to (:scope > i)')}{{{m.one(s, ':scope > ' + chain(), '& ' + chain(), ':scope')}{{{d}}}}}"
+        if k < .92: return f"@layer {m.one('one', 'two', 'one.in')}§{{.r§ {chain()}{{{d}}}}}"
+        return f"{m.one('@media (width > 1px)', '@media not print', '@media (width < 1px), screen', '@supports selector(:has(a))', '@supports not (colour:red)', '@media print')}{{.r§ {chain()}{{{d}}}}}"
+
+    def item(deep=0):
+        tag = m.one("b", "b", "i", "i", "u") + m.one("", " class=a", " class=b", " class='a b'", " class=c", " class='c a'") + m.one("", "", "", " x=one", " x='one two'", " x=one-more", " x=Ore") + m.one("", "", "", "", "", " lang=de", " dir=rtl", " lang=de-AT")
+        return [tag, [], m.many(1, 4, lambda: item(deep + 1)) if deep < 3 and m.r.random() < .75 else []]
+    base = ":where(.r§ *){display:inline-block;vertical-align:top;min-width:15px;min-height:15px;padding:2px;margin:1px;outline:1px solid #999;outline-offset:-1px}style{display:none!important}"
+    return ["div class=r§", [GRAY], [["style", [], [base]]] + [["style", [], [rule()]] for _ in range(m.r.randrange(4, 11))] + m.many(3, 6, item)]
+
+
+def values(m):
+    """Lengths and colours that have to be worked out."""
+    def number(deep=0):
+        if deep > 1 or m.r.random() < .5: return m.one("2", "1.5", ".5", "3", "0.25", "pi", "e")
+        a, b = number(deep + 1), number(deep + 1)
+        return m.one(f"sqrt({a})", f"pow({a},2)", f"sin({a}*30deg)", f"cos({a})", f"max({a},{b})", f"({a} + {b})", f"abs({a} - {b})", f"exp({a}/2)", f"log({a} + 1,2)", f"sign({a})", f"tan(atan({a}))", f"mod({a}*7,3)", f"hypot({a},{b})", f"round(down,{a}*3)", f"sibling-index()")
+
+    def length(deep=0):
+        if deep > 2 or m.r.random() < .3: return m.one(m.px(5, 90), m.px(5, 90), "3em", "2rem", "20%", "35%", "6vw", "5vh", "4vmin", "3vmax", "1in", "2cm", "20mm", "30pt", "4pc", "50Q", "3lh", "2rlh", "10svw", "10cqw", "calc(sibling-index()*9px)")
+        a, b, c = length(deep + 1), length(deep + 1), length(deep + 1)
+        return m.one(f"calc({a} + {b})", f"calc({a} - {b}/2)", f"calc({a}*{number()})", f"calc({a}/max(1,{number()}))", f"min({a},{b})", f"max({a},{b}/2)", f"clamp({a},{b},{c})", f"clamp(none,{a},{b})", f"round({a},{m.px(3, 20)})", f"round(up,{a},{m.px(3, 20)})", f"round(to-zero,{a},{m.px(3, 20)})",
+                     f"mod({a},{m.px(9, 40)})", f"rem({a},{m.px(9, 40)})", f"abs({a} - {b})", f"hypot({m.px(5, 60)},{m.px(5, 60)})", f"calc(sign({m.px(1, 9)} - 5px)*4px + {a})", f"var(--no,{a})", f"calc-size(auto,size + {m.px(5, 40)})" if not deep else a, f"calc({a}*({b}/{m.px(9, 90)})/2)" if "%" not in a + b else a)
+
+    def color(deep=0):
+        if deep > 1 or m.r.random() < .45:
+            h, a, b = m.r.randrange(0, 720), m.r.randrange(0, 101), m.r.randrange(20, 90)
+            return m.one(f"hsl({h} {a}% {b}%)", f"hwb({h} {a // 2}% {b // 2}%)", f"oklch({b}% {a / 400:.3f} {h})", f"oklab({b / 100} {(a - 50) / 200:.3f} {(b - 50) / 200:.3f})", f"lch({b}% {a} {h}deg)", f"lab({b} {a - 50} {b - 60})", f"rgb({a}% {b}% 40%/{b}%)", f"color(display-p3 .{b} .{a:02d} .5)",
+                         f"color(srgb-linear .{b} .2 .{a:02d})", f"color(xyz-d50 .3 .{b} .2)", f"color(rec2020 .{b} .4 .2)", f"color(a98-rgb .{b} .5 .1)", f"color(prophoto-rgb .{b} .3 .3)", "rebeccapurple", "tomato", "#3b82f680", f"hsl(none {a}% 50%)", f"oklch(.{b} .1 none)", "light-dark(teal,orange)")
+        a, b = color(deep + 1), color(deep + 1)
+        space = m.one("oklab", "oklch", "srgb", "hsl", "hwb", "lab", "lch", "srgb-linear", "xyz", "display-p3", "oklch longer hue", "hsl decreasing hue", "lch increasing hue")
+        return m.one(f"color-mix(in {space},{a},{b})", f"color-mix(in {space},{a} 30%,{b})", f"color-mix(in {space},{a} 20%,{b} 40%)", f"rgb(from {a} r g calc(b*.5))", f"rgb(from {a} b g r/80%)", f"hsl(from {a} calc(h + 90) s l)", f"hsl(from {a} h s calc(l*.8))",
+                     f"oklch(from {a} calc(l*.7) c h)", f"oklch(from {a} l calc(c + .05) calc(h - 60))", f"lab(from {a} l b a)", f"hwb(from {a} h w b)", f"color(from {a} srgb g r b)", f"color(from {a} display-p3 r g b/.7)", f"contrast-color({a})", f"alpha(from {a}/.5)")
+
+    def fill():
+        ways = m.one("", " in oklab", " in oklch", " in hsl longer hue", " in lch", " in srgb-linear", " in lab", " in hwb")
+        k = m.r.random()
+        if k < .5: return "background:" + color()
+        if k < .75: return f"background:linear-gradient({m.one('90deg', 'to right', '45deg')}{ways},{color()},{m.one('', '30%,', 'red 40%,')}{color()})"
+        return m.one(f"background:radial-gradient(circle{ways},{color()},{color()})", f"background:conic-gradient(from 40deg{ways},{color()},{color()})", f"background:repeating-linear-gradient(90deg{ways},{color()} 0 10px,{color()} 30px)")
+
+    def item():
+        return ["div", ["width:" + length(), "height:" + m.one(m.px(12, 40), length()), "max-height:50px", fill(), *m.some(.3, "margin-left:" + length(1), "border-left:" + m.px(1, 9) + " solid " + color(), "padding-top:min(20px," + length(1) + ")", "font-size:" + m.one("20px", "1.3em", "120%", "larger", "small"), "border-radius:" + length(1), "line-height:" + number(1))], []]
+    return ["div", [*m.some(.5, "font-size:17px", "line-height:1.2", "width:240px", "color-scheme:dark", "container-type:inline-size")], m.many(3, 7, item)]
+
+
+def pseudo(m):
+    """Boxes made by the style sheet: `::before`, `::after`, first letters and lines, lists, counters, quotes."""
+    def text():
+        return m.one("'ab'", "''", "'x' counter(n)", "counters(n,'.') ' '", "attr(x)", "open-quote", "close-quote", "counter(n,upper-roman)", "'one\\a two'", "linear-gradient(red,blue)", "attr(y,'none')", "'a' / 'alt'", "counter(n,decimal-leading-zero) ')'", "none", "normal")
+
+    def looks():
+        return ";".join([m.color(), *m.some(.4, "display:block", "display:inline-block", "display:flex", "display:table", "display:list-item", "display:contents"), *m.some(.35, "position:absolute;right:0;top:2px", "float:right", "float:left", "position:relative;top:4px", "vertical-align:middle", "vertical-align:super"),
+                         *m.some(.45, "width:30px;height:12px", "padding:3px 8px", "margin:0 6px", "border:2px solid #555", "font-size:20px", "counter-increment:n 2", "white-space:pre")])
+
+    def rule():
+        k, who = m.r.random(), m.one("p", "li", ".a", "p:nth-of-type(2n)", "li:first-child", "div", "q")
+        if k < .45: return f".r§ {who}::{m.one('before', 'after')}{{content:{text()};{looks()}}}"
+        if k < .6: return f".r§ {m.one('p', 'li', '.a', 'div')}::first-letter{{{m.color()};{m.one('float:left;padding:4px;font-size:30px', 'font-size:26px', 'padding:0 5px', 'margin-right:9px', 'border:2px solid #555', 'font-weight:700;vertical-align:top', 'line-height:1;font-size:40px;float:left', 'initial-letter:2')}}}"
+        if k < .7: return f".r§ {m.one('p', 'li', 'div')}::first-line{{{m.color()};{m.one('font-size:18px', 'letter-spacing:2px', 'font-weight:700', 'line-height:30px', 'word-spacing:6px', 'text-transform:uppercase')}}}"
+        if k < .8: return f".r§ {m.one('li', 'li:nth-child(2)')}::marker{{{m.one('font-size:20px', 'content:counter(list-item) &quot;: &quot;'.replace('&quot;', chr(39)), 'content:none', 'font-weight:700', 'content:' + chr(39) + 'mark' + chr(39))}}}"
+        return f".r§ {m.one('p', 'li', 'div', 'ol')}{{{m.one('counter-increment:n', 'counter-reset:n', 'counter-reset:n 4', 'counter-set:n 9', 'quotes:' + repr('<<') + ' ' + repr('>>'), 'list-style-position:inside', 'list-style-type:upper-alpha', 'list-style:none', 'display:list-item', 'text-indent:12px', 'list-style-type:' + repr('- '))}}}"
+
+    def item(deep=0):
+        k = m.r.random()
+        if k < .4: return [m.one("p", "p class=a", "p x=hey", "div class=a"), [m.color(), *m.some(.4, "position:relative", "padding:4px", "text-align:center", "width:130px", "margin:5px 0")], [m.text(1, 12), *([["q", [m.color()], [m.text(1, 3)]]] if m.r.random() < .3 else []), *([["b", [m.color()], [m.text(1, 3)]]] if m.r.random() < .2 else [])]]
+        if k < .75: return [m.one("ol", "ul", "ol start=5", "ol reversed", "menu"), [m.color(), *m.some(.4, "padding-left:30px", "margin:4px", "padding:0", "columns:2", "display:flex")],
+                            [["li" + m.one("", "", "", " value=7", " class=a", " x=yo"), [m.color(), *m.some(.15, "margin:3px 0", "display:block", "display:flex", "overflow:hidden")], [m.text(1, 7), *([item(deep + 1)] if deep < 1 and m.r.random() < .25 else [])]] for _ in range(m.r.randrange(1, 5))]]
+        return ["div", [m.color(), *m.some(.3, "display:flex", "display:grid", "display:inline-block")], m.many(1, 3, lambda: item(deep + 1)) if deep < 2 else [m.text(1, 5)]]
+    return ["div class=r§", [GRAY], [["style", [], [rule()]] for _ in range(m.r.randrange(3, 8))] + m.many(2, 5, item)]
+
+
+def inline(m):
+    """Lines: what stands in them and how it is placed."""
+    def piece(deep=0):
+        k = m.r.random()
+        if k < .4: return m.text(1, 5) + " "
+        kids = m.many(1, 4, lambda: piece(deep + 1)) if deep < 2 else [m.text(1, 3)]
+        if k < .75: return ["span", [m.color(), *m.some(.5, "padding:2px 6px", "border:2px solid #555", "margin:0 5px", "padding:3px;box-decoration-break:clone", "border-radius:6px", "margin:0 -4px"), *m.some(.35, "vertical-align:super", "vertical-align:sub", "vertical-align:middle", "vertical-align:top", "vertical-align:bottom", "vertical-align:5px", "vertical-align:text-top", "vertical-align:text-bottom", "vertical-align:-20%"),
+                                                *m.some(.35, "font-size:20px", "font-size:9px", "line-height:1", "line-height:30px", "line-height:2", "font-family:Times New Roman", "font-weight:700"), *m.some(.2, "position:relative;top:5px", "white-space:nowrap", "letter-spacing:2px", "display:inline-flex", "display:contents", "direction:rtl", "white-space:pre")], kids]
+        if k < .93: return ["i", [m.one("display:inline-block", "display:inline-block", "display:inline-flex", "display:inline-table", "float:left", "display:inline-grid"), m.color(), *m.some(.6, "width:30px;height:20px", "width:60px", "padding:4px", "margin:3px", "height:35px", "overflow:hidden", "max-width:50%"),
+                                     *m.some(.4, "vertical-align:middle", "vertical-align:top", "vertical-align:bottom", "vertical-align:-6px", "vertical-align:text-bottom"), *m.some(.2, "font-size:18px", "line-height:26px")], kids if m.r.random() < .7 else []]
+        return m.one("<br>", "<wbr>", "&shy;", "&nbsp;")
+
+    def block():
+        return ["p", [m.color(), *m.some(.6, "text-align:center", "text-align:right", "text-align:justify", "text-indent:20px", "text-indent:-10px", "text-align-last:end"), *m.some(.4, "line-height:1", "line-height:26px", "line-height:1.8", "line-height:normal"), *m.some(.35, "white-space:pre-wrap", "white-space:nowrap", "word-break:break-all", "overflow-wrap:anywhere;width:70px", "text-wrap:balance", "hyphens:manual", "line-break:anywhere"),
+                       *m.some(.25, "font-size:16px", "padding:5px", "margin:6px 0", "width:60%", "direction:rtl", "text-overflow:ellipsis;overflow:hidden;white-space:nowrap", "letter-spacing:1px", "word-spacing:5px", "tab-size:3")], m.many(2, 7, piece)]
+    return ["div", [GRAY], m.many(1, 4, block)]
+
+
+KINDS = {f.__name__: f for f in (grid, flex, nested, table, columns, floats, positioned, sticky, container, transform, clip, mask, decor, select, values, pseudo, inline)}
 
 
 def markup(node):
@@ -235,6 +376,16 @@ def sheet(at, pages):
     return out
 
 
+def picture(results, name):
+    """Ours beside Chrome's, three pages in a row."""
+    out = Image.new("RGB", (2 * W * 3 + 20, max(1, (len(results) + 2) // 3) * (H + 6)), "#888")
+    for j, r in enumerate(results):
+        at, x, y = r["picture"]
+        for side, file in enumerate(("ours.png", "chrome.png")):
+            with Image.open(at / file) as im: out.paste(im.convert("RGB").crop((x, y, x + W, y + H)), (j % 3 * (2 * W + 10) + side * W, j // 3 * (H + 6)))
+    out.save(OUT / name)
+
+
 def split(boxes):
     """The boxes in each tile."""
     out = []
@@ -272,7 +423,8 @@ def smaller(page):
         return p
     for at, node in paths(page):
         for i, k in enumerate(node[2]):
-            yield edit(at, lambda n: n[2].pop(i))
+            # An element whose text is taken away is another page altogether: a text only gets shorter.
+            if not isinstance(k, str) or len(node[2]) > 1 or node[0] == "style": yield edit(at, lambda n: n[2].pop(i))
             if isinstance(k, str) and " " in k and node[0] != "style":
                 words = k.split()
                 yield edit(at, lambda n: n[2].__setitem__(i, " ".join(words[:len(words) // 2])))
@@ -332,22 +484,18 @@ for k in kinds:
     off = [(n, p, differs(r), r) for n, p, r in own if differs(r) and o.only in (None, differs(r))]
     print(f"{k}: {len(own) - len(off)} of {len(own)} alike; boxes differ in {sum(d == 'boxes' for _, _, d, _ in off)}, only pixels in {sum(d == 'pixels' for _, _, d, _ in off)}")
     bad += off
-# What was seen stays, the sheets are used again.
-picture = Image.new("RGB", (2 * W * 3 + 20, max(1, (len(bad[:60]) + 2) // 3) * (H + 6)), "#888")
-for j, (n, p, d, r) in enumerate(bad[:60]):
-    at, x, y = r["picture"]
-    for side, name in enumerate(("ours.png", "chrome.png")):
-        with Image.open(at / name) as im: picture.paste(im.convert("RGB").crop((x, y, x + W, y + H)), (j % 3 * (2 * W + 10) + side * W, j // 3 * (H + 6)))
-picture.save(OUT / "different.png")
+picture([r for *_, r in bad[:60]], "different.png")
 for n, p, d, r in bad[:40]: print(f"  {n[0]} {n[1]}: {d}, {r['off']} px, {r['dots']} pixels")
 if o.reduce and bad:
     small = reduce([(p, d, r) for _, p, d, r in bad])
-    seen, text = {}, []
+    seen, text, least = {}, [], []
     for (n, *_), (p, d, r) in zip(bad, small):
         seen.setdefault((d, cause(p)), []).append((len(markup(p)), n, p, r))
     for (d, _), same in sorted(seen.items(), key=lambda s: -len(s[1])):
         _, n, p, r = min(same, key=lambda t: t[0])
         text.append(f"== {len(same)} pages, first {n[0]} {n[1]} (seed {o.seed}): {d}, {r['off']} px, {r['dots']} pixels\n{markup(p)}\n" + "".join(
             f"   {t[0]:6} Chrome {t[1:]}" + ("" if u == t else f"   ours {u[1:]}") + "\n" for t, u in zip(r["boxes"], r["ours"])))
+        least.append(p)
     (OUT / "reduced.txt").write_text("\n".join(text))
+    picture(compare(least[:60]), "reduced.png")
     print(f"{len(seen)} causes at most, in {OUT / 'reduced.txt'}")

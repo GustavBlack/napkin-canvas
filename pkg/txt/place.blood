@@ -16,6 +16,8 @@ priv struct Leaf {
     level: u8
     /// Undoes kerning with what was before the line.
     lead: f32 = 0.0
+    /// Index into `Prepared.fresh` of the letters its line starts with, or NONE.
+    fresh: u32 = 0xffffffff
     /// How far rounding the text before it in its piece moved it: glyphs stand where they would not
     /// rounded.
     slip: f32 = 0.0
@@ -281,11 +283,11 @@ priv fn place_line(p: Prepared, s: css.Styles, mut d: Desk, mut out: Paragraph, 
                     if e > a {
                         hold_text(mut d, p, at, it.look)
                         let g = std.num.max(it.group, cut.from.byte)
-                        let lead = if g == cut.from.byte { start_fix(p, g) } else { 0.0 }
+                        let lead = if g == cut.from.byte { lead_of(p, g) } else { NO_LEAD }
                         let lw = if e == cut.to.byte || ((cut.planned || it.exact && b > e) && e == trim) { end_width(p, g, a, e, lead) } else { span_width(p, g, a, e, lead) }
                         if e == cut.to.byte { lw += cut.trim }
                         if !p.columns.is_empty() { w -= overlap_next(p, mut d, whole_piece(p, k, beside_text(p, k, a, e, lw, true))) }
-                        d.leaves.push(Leaf { kind: .Text, item: k, a, b: e, w: lw, node: at, level: it.level, lead: if a == g { lead } else { 0.0 }, slip: slip_of(p, g, if it.level & 1 == 1 { e } else { a }, lead) })
+                        d.leaves.push(Leaf { kind: .Text, item: k, a, b: e, w: lw, node: at, level: it.level, lead: if a == g { lead.dx } else { 0.0 }, fresh: lead.fresh, slip: slip_of(p, g, if it.level & 1 == 1 { e } else { a }, lead) })
                         d.nodes[at.to_u64()].leaves += 1
                         if d.track { reach_text(mut d, p, at, it) }
                         w += lw
@@ -295,7 +297,7 @@ priv fn place_line(p: Prepared, s: css.Styles, mut d: Desk, mut out: Paragraph, 
                     let shown = if vanishes(l) && !stays { e } else { b }
                     if e < shown {
                         hold_text(mut d, p, at, it.look)
-                        d.leaves.push(Leaf { kind: .Text, item: k, a: e, b: shown, w: span_width(p, e, e, shown, 0.0), node: at, level: base, hang: true })
+                        d.leaves.push(Leaf { kind: .Text, item: k, a: e, b: shown, w: span_width(p, e, e, shown, NO_LEAD), node: at, level: base, hang: true })
                         d.nodes[at.to_u64()].leaves += 1
                         solid = true
                     }
@@ -592,17 +594,17 @@ priv fn has_place(l: Leaf) -> bool { !l.hang && l.kind is .Text | .Tab | .Atom |
 /// The part of a text no wider than `keep`, and its width: its first letters, or the last ones if it
 /// runs against the line. When it is `alone` one letter stays.
 priv fn part_seen(p: Prepared, l: Leaf, keep: f32, alone: bool, ahead: bool) -> (u32, u32, f32) {
-    let g = p.items[l.item.to_u64()].group
+    let g = if l.fresh == NONE { p.items[l.item.to_u64()].group } else { p.fresh[l.fresh.to_u64()].from }
     let best = (NONE, 0u32, 0.0f32)
     let x = l.a + 1
     while x < l.b {
         if p.marks.flags[x.to_u64()] & B_CLUSTER != 0 {
             if ahead {
-                let v = span_width(p, g, l.a, x, l.lead)
+                let v = span_width(p, g, l.a, x, Lead { dx: l.lead, fresh: l.fresh })
                 if v > keep + 0.005 && (best.0 != NONE || !alone) { break }
                 best = (l.a, x, v)
             } else {
-                let v = span_width(p, g, x, l.b, 0.0)
+                let v = span_width(p, g, x, l.b, Lead { fresh: l.fresh })
                 if v <= keep + 0.005 || alone && next_cluster(p, x) >= l.b { return (x, l.b, v) }
             }
         }
@@ -634,9 +636,9 @@ priv fn next_cluster(p: Prepared, x_: u32) -> u32 {
     x
 }
 
-priv fn slip_of(p: Prepared, group: u32, a: u32, lead: f32) -> f32 {
+priv fn slip_of(p: Prepared, group: u32, a: u32, lead: Lead) -> f32 {
     if a == group { return 0.0 }
-    let at = p.x[a.to_u64()] - p.x[group.to_u64()] + lead.to_f64()
+    let at = place_of(p, group, a, lead)
     (ceil64(at).to_f64() - at).to_f32()
 }
 
@@ -1244,17 +1246,28 @@ priv fn emit_text(p: Prepared, mut out: Paragraph, leaf: Leaf, line: u32, pen: f
     out.text.push(p.text[leaf.a.to_u64()..leaf.b.to_u64()])
     let g0 = p.glyph_at[leaf.a.to_u64()].to_u64()
     let g1 = p.glyph_at[leaf.b.to_u64()].to_u64()
+    // Those the line starts with come first.
+    let (f0, f1) = (0u64, 0u64)
+    if leaf.fresh != NONE && leaf.a < p.fresh[leaf.fresh.to_u64()].to {
+        let (a, to) = (p.fresh[leaf.fresh.to_u64()].from, std.num.min(leaf.b, p.fresh[leaf.fresh.to_u64()].to))
+        f0 = p.fresh[leaf.fresh.to_u64()].glyph_at[leaf.a - a].to_u64()
+        f1 = p.fresh[leaf.fresh.to_u64()].glyph_at[to - a].to_u64()
+        g0 = p.glyph_at[to.to_u64()].to_u64()
+    }
+    let head = if f0 < f1 { f0 } else { g0 }
     let first = out.ids.len().to_u32()
     let stops = out.stops.len().to_u32()
+    let moved = shift_at(p, leaf.fresh, leaf.a)
     // A ligature may reach over the edge of the item: its glyph belongs to where it starts.
     let x: f64 = if rtl {
-        if p.marks.scripts.is_empty() { 0.0 } else { p.x[leaf.b.to_u64()] - p.x[(if g1 < p.glyphs.len() { p.glyphs[g1].byte.to_u64() } else { p.x.len() - 1 })] }
-    } else if g0 < g1 {
-        p.x[p.glyphs[g0].byte.to_u64()] - p.x[leaf.a.to_u64()]
+        if p.marks.scripts.is_empty() { 0.0 } else { p.x[leaf.b.to_u64()] - p.x[(if g1 < p.glyph_at[p.glyph_at.len() - 1].to_u64() { p.glyphs[g1].byte.to_u64() } else { p.x.len() - 1 })] }
+    } else if g0 < g1 || f0 < f1 {
+        let b = p.glyphs[head].byte
+        p.x[b.to_u64()] - p.x[leaf.a.to_u64()] + shift_at(p, leaf.fresh, b) - moved
     } else {
         0.0
     }
-    let wide = p.x[leaf.b.to_u64()] - p.x[leaf.a.to_u64()]
+    let wide = p.x[leaf.b.to_u64()] - p.x[leaf.a.to_u64()] + shift_at(p, leaf.fresh, leaf.b) - moved
     let stretch = (spread > 0.0 || leaf.spread > 0.0) && !leaf.hang
     // Source positions run along with the string; `span` is the stretch the current byte is in.
     let span: u64 = 0
@@ -1264,7 +1277,7 @@ priv fn emit_text(p: Prepared, mut out: Paragraph, leaf: Leaf, line: u32, pen: f
         if p.spans[mid].out <= leaf.a { span = mid + 1 } else { hi = mid }
     }
     if span > 0 { span -= 1 }
-    let from = p.x[leaf.a.to_u64()]
+    let from = p.x[leaf.a.to_u64()] + moved
     let lead = leaf.lead.to_f64()
     let more: f64 = 0.0
     let last = leaf.a
@@ -1274,7 +1287,7 @@ priv fn emit_text(p: Prepared, mut out: Paragraph, leaf: Leaf, line: u32, pen: f
             span += 1
             // White space that was dropped here has its own place, after the space that stayed.
             let after = s.src + (p.spans[span].out - s.out)
-            if b > leaf.a && after < p.spans[span].src && blank_in(p, it.piece, after) { out.stops.push(Stop { byte: after, x: (p.x[b.to_u64()] - from + more + lead).to_f32() }) }
+            if b > leaf.a && after < p.spans[span].src && blank_in(p, it.piece, after) { out.stops.push(Stop { byte: after, x: (p.x[b.to_u64()] + shift_at(p, leaf.fresh, b) - from + more + lead).to_f32() }) }
         }
         if p.marks.flags[b.to_u64()] & B_CLUSTER == 0 { continue }
         if stretch && b > leaf.a { more += room_at_gap(d, leaf, last, spread, GAP_AFTER) }
@@ -1283,7 +1296,7 @@ priv fn emit_text(p: Prepared, mut out: Paragraph, leaf: Leaf, line: u32, pen: f
         let src = p.spans[span].src + (b - p.spans[span].out)
         // Letters that one letter became have one place.
         if out.stops.len() > stops.to_u64() && out.stops[out.stops.len() - 1].byte == src { continue }
-        out.stops.push(Stop { byte: src, x: (p.x[b.to_u64()] - from + more + if b == leaf.a { 0.0 } else { lead }).to_f32() })
+        out.stops.push(Stop { byte: src, x: (p.x[b.to_u64()] + shift_at(p, leaf.fresh, b) - from + more + if b == leaf.a { 0.0 } else { lead }).to_f32() })
     }
     if stretch { more += room_at_gap(d, leaf, last, spread, GAP_AFTER) }
     let total = wide + more + lead
@@ -1305,17 +1318,17 @@ priv fn emit_text(p: Prepared, mut out: Paragraph, leaf: Leaf, line: u32, pen: f
             if stretch && (g == g0 || p.glyphs[g - 1].byte != gl.byte) { x += room_at_gap(d, leaf, gl.byte, spread, GAP_BEFORE) }
         }
     } else {
-        for g in g0..g1 {
+        for part in [(f0, f1), (g0, g1)] { for g in part.0..part.1 {
             let gl = p.glyphs[g]
-            if g == g0 {
+            if g == head {
                 gl.dx += leaf.lead
                 gl.ax += leaf.lead
             }
-            if stretch && (g == g0 || p.glyphs[g - 1].byte != gl.byte) { x += room_at_gap(d, leaf, gl.byte, spread, GAP_BEFORE) }
+            if stretch && (g == part.0 || p.glyphs[g - 1].byte != gl.byte) { x += room_at_gap(d, leaf, gl.byte, spread, GAP_BEFORE) }
             put_glyph(p, mut out, gl, x, leaf.a)
             x += gl.ax.to_f64()
-            if stretch && ends_cluster(p, g, g1) { x += room_at_gap(d, leaf, cluster_of(p, leaf.a, gl.byte), spread, GAP_AFTER) }
-        }
+            if stretch && ends_cluster(p, g, part.1) { x += room_at_gap(d, leaf, cluster_of(p, leaf.a, gl.byte), spread, GAP_AFTER) }
+        } }
     }
     let l = p.looks[it.look.to_u64()]
     let w = if stretch { floor64((leaf.w.to_f64() + more).to_f32()) } else { leaf.w }

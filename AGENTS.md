@@ -53,9 +53,10 @@ downloads Skia and compiles the wrapper.
 | `watcher` | The debounced file watcher, and telling the app's own writes from outside edits | `lib.blood` |
 | `web`, `server` | HTTP and SSE, and every operation agents call | `routes.blood`, `collab.blood` |
 | `mcp` | The stdio MCP bridge: tool names, schemas, descriptions, the `initialize` instructions | `tools.blood`, `server.blood` |
-| `app` | The macOS window: event loop, input, edit mode, home screen, saving | `shell.blood`, `app.blood`, `input.blood`, `home.blood` |
+| `app` | The macOS window: event loop, input, edit mode, home screen, saving | `shell.blood`, `board.blood`, `input.blood`, `home.blood` |
 | `napkin` | The `napkin` binary and its subcommands | `main.blood` |
 | `gfx`, `gpu` | Drawings as plain values, and playing them on the graphics card for the window. `render/gpu_tests.blood` compares the result with Skia's | `gfx/canvas.blood`, `gpu/play.blood` |
+| `ras`, `ot`, `pix` | Pixels on the CPU, font files and shaping, picture files | `ras/canvas.blood`, `ot/face.blood`, `pix/photo.blood` |
 | `sk`, `mac` | The C interfaces to Skia, and to AppKit and Metal | `sk/sk.blood`, `mac/window.blood` |
 
 Also: `examples/` (two sets that the README, the tests and CI all use), `skills/napkin-canvas/`
@@ -82,7 +83,7 @@ Also: `examples/` (two sets that the README, the tests and CI all use), `skills/
 
 An operation such as `artboard.shot` appears in five places. Change them together.
 
-1. `pkg/server/routes.blood`: the name in the list of operations, the arm in the
+1. `pkg/server/op.blood`: the name in the list of operations, the arm in the
    dispatch `match`, the handler, and the presence status it sets (editing, rendering, waiting).
 2. `pkg/mcp/tools.blood`: the tool-to-operation pair and its entry in `describe()`.
    Every field needs a description, and the tool needs the right hints (`read_only`, `destructive`,

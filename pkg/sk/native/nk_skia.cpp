@@ -234,7 +234,6 @@ struct Face {
     std::once_flag made;
     sk_sp<SkTypeface> own;
     const sk_sp<SkTypeface>& tf();
-    int upem() { return tf()->getUnitsPerEm(); }
     std::once_flag plain_once;
     sk_sp<SkTypeface> plain;  // tf without the curve
 };
@@ -308,24 +307,31 @@ const sk_sp<SkTypeface>& Face::tf() {
     return own;
 }
 
-Face* intern(sk_sp<SkTypeface> tf) {
-    if (!tf) return nullptr;
+// The number of a face Skia found itself; it counts them from 1. Those `txt` made have the highest bit.
+uint32_t intern(sk_sp<SkTypeface> tf) {
+    if (!tf) return 0;
     std::lock_guard<std::mutex> lock(face_mutex);
     auto known = made_later().find(tf->uniqueID());
-    if (known != made_later().end()) return known->second;
+    if (known != made_later().end()) return known->second->id;
     auto& slot = faces()[tf->uniqueID()];
     if (!slot) {
         slot = std::make_unique<Face>();
         slot->id = tf->uniqueID();
         slot->own = std::move(tf);
     }
-    return slot.get();
+    return slot->id;
 }
 
 Face* face_numbered(uint32_t id) {
     std::lock_guard<std::mutex> lock(face_mutex);
     auto at = faces().find(id);
     return at == faces().end() ? nullptr : at->second.get();
+}
+
+const sk_sp<SkTypeface>& typeface(uint32_t id) {
+    static auto* none = new sk_sp<SkTypeface>(SkTypeface::MakeEmpty());
+    auto* f = face_numbered(id);
+    return f ? f->tf() : *none;
 }
 
 const sk_sp<SkTypeface>& plain_of(Face* f) {
@@ -382,7 +388,7 @@ struct NkPaint {
 };
 
 struct NkFont {
-    uint64_t face;
+    uint32_t face;
     float size, scale_x, skew_x;
     int32_t edging;   // 0 alias, 1 gray, 2 subpixel
     int32_t hinting;  // 0 none, 1 slight, 2 normal, 3 full
@@ -418,7 +424,7 @@ static SkPaint to_paint(const NkPaint* p) {
 }
 
 static SkFont to_font(const NkFont* f) {
-    auto* face = reinterpret_cast<Face*>(f->face);
+    auto* face = face_numbered(f->face);
     SkFont o(!face ? nullptr : f->no_curve ? plain_of(face) : face->tf(), f->size, f->scale_x, f->skew_x);
     o.setEdging(static_cast<SkFont::Edging>(f->edging));
     o.setHinting(static_cast<SkFontHinting>(f->hinting));
@@ -1002,14 +1008,14 @@ static bool has_family(const std::string& name) {
 #endif
 }
 
-NK Face* nk_face_match(const char* family, size_t n, int32_t weight, int32_t width, int32_t slant) {
-    if (!has_family(std::string(family, n))) return nullptr;
+NK uint32_t nk_face_match(const char* family, size_t n, int32_t weight, int32_t width, int32_t slant) {
+    if (!has_family(std::string(family, n))) return 0;
     return intern(mgr()->matchFamilyStyle(std::string(family, n).c_str(), SkFontStyle(weight, width, static_cast<SkFontStyle::Slant>(slant))));
 }
-NK Face* nk_face_default(int32_t weight, int32_t width, int32_t slant) {
+NK uint32_t nk_face_default(int32_t weight, int32_t width, int32_t slant) {
     return intern(mgr()->legacyMakeTypeface(nullptr, SkFontStyle(weight, width, static_cast<SkFontStyle::Slant>(slant))));
 }
-NK Face* nk_face_for_char(const char* family, size_t nf, int32_t weight, int32_t width, int32_t slant,
+NK uint32_t nk_face_for_char(const char* family, size_t nf, int32_t weight, int32_t width, int32_t slant,
                           const char* lang, size_t nl, int32_t cp) {
     std::string fam(family, nf), lg(lang, nl);
     const char* langs[1] = {lg.c_str()};
@@ -1018,61 +1024,26 @@ NK Face* nk_face_for_char(const char* family, size_t nf, int32_t weight, int32_t
                                                    SkFontStyle(weight, width, static_cast<SkFontStyle::Slant>(slant)),
                                                    langs, nl ? 1 : 0, cp));
 }
-NK Face* nk_face_from_data(const uint8_t* p, size_t n, int32_t index) {
+NK uint32_t nk_face_from_data(const uint8_t* p, size_t n, int32_t index) {
     return intern(mgr()->makeFromData(take(p, n), index));
 }
-// A face of a font file, made when something is first asked of Skia about it: `txt` reads fonts itself, and
-// most faces it looks at are never drawn. The same file, name and place give the same face. `bytes` is the
-// file where it is no system font; whoever hands it over keeps it for good.
-NK Face* nk_face_later(const char* path, size_t np, int32_t index, const char* name, size_t nn, const uint8_t* bytes, size_t nb,
-                       const uint32_t* tags, size_t nt, const float* values, size_t) {
-    Later l;
-    l.path.assign(path, np);
-    l.index = index;
-    l.name.assign(name, nn);
-    l.bytes = nb > 0 ? bytes : nullptr;
-    l.size = nb;
-    for (size_t i = 0; i < nt; i++) l.place.push_back({tags[i], values[i]});
-    std::string key = l.path + '\0' + l.name + '\0';
-    auto add = [&key](const void* p, size_t n) { key.append(static_cast<const char*>(p), n); };
-    if (nb > 0) add(&bytes, sizeof bytes);
-    add(&index, sizeof index);
-    add(tags, nt * 4);
-    add(values, nt * 4);
-    static auto* made = new std::unordered_map<std::string, Face*>();
-    static uint32_t next = 0x80000000;  // Skia counts its own from 1
+// What the number `id` that `txt` gave a font stands for; opened when Skia is first asked about it. Told again, it
+// stays as it is. `bytes` is the file where it is no system font; whoever hands it over keeps it for good.
+NK void nk_face_later(uint32_t id, const char* path, size_t np, int32_t index, const char* name, size_t nn, const uint8_t* bytes, size_t nb,
+                      const uint32_t* tags, size_t nt, const float* values, size_t) {
     std::lock_guard<std::mutex> lock(face_mutex);
-    auto& at = (*made)[key];
-    if (!at) {
-        auto& slot = faces()[++next];
-        slot = std::make_unique<Face>();
-        slot->id = next;
-        slot->later = std::make_unique<Later>(std::move(l));
-        at = slot.get();
-    }
-    return at;
-}
-// A number the whole process shares; 0 until somebody sets it.
-static std::atomic<uint64_t> shared_numbers[8];
-NK uint64_t nk_shared(int32_t slot, uint64_t value) {
-    auto& kept = shared_numbers[slot & 7];
-    uint64_t none = 0;
-    if (value && kept.compare_exchange_strong(none, value)) {
-        kept.notify_all();
-        return value;
-    }
-    return kept.load();
-}
-// The same, once somebody has set it.
-NK uint64_t nk_shared_wait(int32_t slot) {
-    auto& kept = shared_numbers[slot & 7];
-    kept.wait(0);
-    return kept.load();
-}
-// 1 for the first who asks, 0 for all others.
-NK int32_t nk_claim(int32_t slot) {
-    static std::atomic<bool> taken[4];
-    return taken[slot & 3].exchange(true) ? 0 : 1;
+    auto& slot = faces()[id];
+    if (slot) return;
+    auto l = std::make_unique<Later>();
+    l->path.assign(path, np);
+    l->index = index;
+    l->name.assign(name, nn);
+    l->bytes = nb > 0 ? bytes : nullptr;
+    l->size = nb;
+    for (size_t i = 0; i < nt; i++) l->place.push_back({tags[i], values[i]});
+    slot = std::make_unique<Face>();
+    slot->id = id;
+    slot->later = std::move(l);
 }
 // Has the system's font drawing started on a thread of its own, 10 to 30 ms on macOS that the first text would
 // wait for. Once for the process.
@@ -1092,19 +1063,19 @@ NK int32_t nk_warm() {
 #endif
     return 0;
 }
-NK Face* nk_face_with_axes(Face* f, const uint32_t* tags, size_t n, const float* values, size_t) {
+NK uint32_t nk_face_with_axes(uint32_t f, const uint32_t* tags, size_t n, const float* values, size_t) {
     std::vector<SkFontArguments::VariationPosition::Coordinate> c;
     for (size_t i = 0; i < n; i++) c.push_back({tags[i], values[i]});
     SkFontArguments args;
     args.setVariationDesignPosition({c.data(), static_cast<int>(c.size())});
-    return intern(f->tf()->makeClone(args));
+    return intern(typeface(f)->makeClone(args));
 }
 // tag, min, default, max, hidden for each axis (tag as a u32 stored in f32 bits).
-NK int64_t nk_face_axes(Face* f) {
-    int n = f->tf()->getVariationDesignParameters({});
+NK int64_t nk_face_axes(uint32_t f) {
+    int n = typeface(f)->getVariationDesignParameters({});
     if (n <= 0) return give("", 0);
     std::vector<SkFontParameters::Variation::Axis> a(n);
-    n = f->tf()->getVariationDesignParameters({a.data(), a.size()});
+    n = typeface(f)->getVariationDesignParameters({a.data(), a.size()});
     std::vector<uint32_t> v;
     auto bits = [](float x) { uint32_t u; memcpy(&u, &x, 4); return u; };
     for (int i = 0; i < n; i++) {
@@ -1113,32 +1084,27 @@ NK int64_t nk_face_axes(Face* f) {
     }
     return give(v.data(), v.size() * 4);
 }
-NK int64_t nk_face_position(Face* f) {
-    int n = f->tf()->getVariationDesignPosition({});
+NK int64_t nk_face_position(uint32_t f) {
+    int n = typeface(f)->getVariationDesignPosition({});
     if (n <= 0) return give("", 0);
     std::vector<SkFontArguments::VariationPosition::Coordinate> c(n);
-    n = f->tf()->getVariationDesignPosition({c.data(), c.size()});
+    n = typeface(f)->getVariationDesignPosition({c.data(), c.size()});
     std::vector<uint32_t> v;
     for (int i = 0; i < n; i++) { uint32_t u; memcpy(&u, &c[i].value, 4); v.push_back(c[i].axis); v.push_back(u); }
     return give(v.data(), v.size() * 4);
 }
-NK Face* nk_face_numbered(uint32_t id) { return face_numbered(id); }
-// A tenth of a millisecond for others.
-NK void nk_nap() { std::this_thread::sleep_for(std::chrono::microseconds(100)); }
-NK uint32_t nk_face_id(Face* f) { return f->id; }
-NK int32_t nk_face_upem(Face* f) { return f->upem(); }
-NK int32_t nk_face_glyph(Face* f, int32_t cp) { return f->tf()->unicharToGlyph(cp); }
-NK int64_t nk_face_family(Face* f) {
+NK int32_t nk_face_glyph(uint32_t f, int32_t cp) { return typeface(f)->unicharToGlyph(cp); }
+NK int64_t nk_face_family(uint32_t f) {
     SkString s;
-    f->tf()->getFamilyName(&s);
+    typeface(f)->getFamilyName(&s);
     return give(s.c_str(), s.size());
 }
 // weight, width, slant, fixed pitch
-NK void nk_face_style(Face* f, int32_t* o, size_t) {
-    SkFontStyle s = f->tf()->fontStyle();
-    o[0] = s.weight(); o[1] = s.width(); o[2] = s.slant(); o[3] = f->tf()->isFixedPitch();
+NK void nk_face_style(uint32_t f, int32_t* o, size_t) {
+    SkFontStyle s = typeface(f)->fontStyle();
+    o[0] = s.weight(); o[1] = s.width(); o[2] = s.slant(); o[3] = typeface(f)->isFixedPitch();
 }
-NK int64_t nk_face_table(Face* f, uint32_t tag) { return give(f->tf()->copyTableData(tag).get()); }
+NK int64_t nk_face_table(uint32_t f, uint32_t tag) { return give(typeface(f)->copyTableData(tag).get()); }
 
 NK int32_t nk_family_count() { return mgr()->countFamilies(); }
 NK int64_t nk_family_name(int32_t i) {
@@ -1254,12 +1220,12 @@ NK void nk_note_text(SkCanvas* c, const uint8_t* t, size_t n, const uint32_t* at
     auto d = SkData::MakeWithCopy(s.data(), s.size());
     c->drawAnnotation(SkRect::MakeEmpty(), "nk.text", d.get());
 }
-NK int64_t nk_face_name(Face* f) {
+NK int64_t nk_face_name(uint32_t f) {
     SkString s;
-    f->tf()->getPostScriptName(&s);
+    typeface(f)->getPostScriptName(&s);
     return give(s.c_str(), s.size());
 }
-NK size_t nk_face_table_size(Face* f, uint32_t tag) { return f->tf()->getTableSize(tag); }
+NK size_t nk_face_table_size(uint32_t f, uint32_t tag) { return typeface(f)->getTableSize(tag); }
 
 // ---- GPU (Metal)
 
@@ -1312,16 +1278,5 @@ NK void nk_purge_pixels() {
     malloc_zone_pressure_relief(nullptr, 0);
 #elif defined(__GLIBC__)
     malloc_trim(0);
-#endif
-}
-// Bytes of memory in this computer; 0 when it does not say.
-NK uint64_t nk_memory_size() {
-#ifdef __APPLE__
-    uint64_t n = 0;
-    size_t len = sizeof n;
-    return sysctlbyname("hw.memsize", &n, &len, nullptr, 0) == 0 ? n : 0;
-#else
-    long pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGESIZE);
-    return pages > 0 && size > 0 ? static_cast<uint64_t>(pages) * static_cast<uint64_t>(size) : 0;
 #endif
 }

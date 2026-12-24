@@ -15,7 +15,7 @@ Written in Blood, in `pkg/`: the HTML parser, CSS, text layout, page layout, SVG
 
 Two things are used through a thin C interface:
 
-- **Skia and HarfBuzz** (`pkg/sk`): rasterizing on the CPU and on Metal, reading fonts, shaping runs of text, encoding JPEG and WebP. Off macOS `ras` does the rasterizing of screenshots, previews and what the server sends; there Skia still opens the font files it found, holds the images, makes the pictures of page filters and of glyphs without outlines in PDFs. The wrapper is one C++ file, `pkg/sk/native/nk_skia.cpp`, over prebuilt static libraries that `pkg/sk/native/build.sh` downloads and checks.
+- **Skia** (`pkg/sk`): rasterizing on the CPU and on Metal, drawing glyphs, holding images. Off macOS `ras` does the rasterizing; there Skia still opens the font files and holds the images. The wrapper is one C++ file, `pkg/sk/native/nk_skia.cpp`, over prebuilt static libraries that `pkg/sk/native/build.sh` downloads and checks.
 - **AppKit and Metal** (`pkg/mac`): the window, input events, input methods, menus, dialogs and the clipboard, in Blood through the Objective-C runtime.
 
 HTTPS requests that the program itself makes (Google Fonts, a remote server) go through the system's `curl`.

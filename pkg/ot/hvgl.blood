@@ -1,0 +1,243 @@
+/// Apple's hierarchical outlines, `hvgl`, which PingFang has: a glyph is a tree of parts. The leaves are shapes
+/// with axes of their own; what is above them moves those axes, and shifts and turns the parts.
+/// https://developer.apple.com/fonts/TrueType-Reference-Manual/RM06/Chap6hvgl.html, and where that is silent, what
+/// CoreText was seen to do: axis values beyond the ends count on, a point between two others stays between
+/// them, and a column that both turns and shifts a part turns it about a point.
+namespace ot
+
+/// A turn and a shift: x' = a x + c y + e, y' = b x + d y + f.
+@derive(Copy)
+struct Turn { a: f64, b: f64, c: f64, d: f64, e: f64, f: f64 }
+priv const STILL: Turn = Turn { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }
+/// Room for reading one glyph: the axis values and the places of all parts of the tree, and the points of a shape.
+struct Tree { axes: Vec<f64>, places: Vec<Turn>, points: Vec<f64>, budget: i64 }
+fn Tree.new() -> Tree { Tree { axes: [], places: [], points: [], budget: 0 } }
+
+priv const TREE_BUDGET: i64 = 4000000
+priv const TREE_DEPTH: u32 = 64
+
+// The table is little-endian, unlike all others.
+@inline
+@overflow(wrap)
+priv fn l16(d: [u8], at: u64) -> u64 { if at + 2 > d.len() { 0 } else { d[at].to_u64() | d[at + 1].to_u64() << 8 } }
+@inline
+@overflow(wrap)
+priv fn l32(d: [u8], at: u64) -> u32 { l16(d, at).to_u32() | l16(d, at + 2).to_u32() << 16 }
+/// What is no number counts as none.
+@inline
+priv fn lf32(d: [u8], at: u64) -> f64 { let v = std.f32.from_bits(l32(d, at)).to_f64(); if v.abs() < 1.0e9 { v } else { 0.0 } }
+@inline
+@overflow(wrap)
+priv fn lf64(d: [u8], at: u64) -> f64 { let v = std.f64.from_bits(l32(d, at).to_u64() | l32(d, at + 4).to_u64() << 32); if v.abs() < 1.0e9 { v } else { 0.0 } }
+
+/// `p` after `q`.
+@inline
+priv fn Turn.of(p: Turn, q: Turn) -> Turn {
+    Turn { a: p.a * q.a + p.c * q.b, b: p.b * q.a + p.d * q.b, c: p.a * q.c + p.c * q.d, d: p.b * q.c + p.d * q.d, e: p.a * q.e + p.c * q.f + p.e, f: p.b * q.e + p.d * q.f + p.f }
+}
+@inline
+priv fn shifted(x: f64, y: f64) -> Turn { Turn { e: x, f: y, ..STILL } }
+priv fn turned(by: f64) -> Turn { let (s, c) = (by.sin(), by.cos()); Turn { a: c, b: s, c: -s, d: c, e: 0.0, f: 0.0 } }
+/// `w` of the way of a shift and a turn: along the arc that has both at its end.
+priv fn on_arc(x: f64, y: f64, by: f64, w: f64) -> Turn {
+    if by == 0.0 { return shifted(x * w, y * w) }
+    let half = (by * 0.5).tan()
+    if x == 0.0 && y == 0.0 || half == 0.0 { return Turn.of(shifted(x * w, y * w), turned(by * w)) }
+    let (cx, cy) = ((x - y / half) * 0.5, (y + x / half) * 0.5)
+    Turn.of(Turn.of(shifted(cx, cy), turned(by * w)), shifted(-cx, -cy))
+}
+
+/// How much of a column of deltas counts: each axis has one for values below 0 and one for those above.
+@inline
+@overflow(wrap)
+priv fn share_of(t: Tree, axes: u64, column: u64) -> f64 {
+    let v = t.axes[axes + column / 2]
+    if (column & 1) != 0 { if v > 0.0 { v } else { 0.0 } } else if v < 0.0 { -v } else { 0.0 }
+}
+
+/// How many glyphs the table has.
+fn hvgl_count(d: [u8]) -> u32 { if l16(d, 0) == 3 { l32(d, 16) } else { 0 } }
+/// The bytes of a part. `map` is the `hvpm` table, which puts other parts in the place of some.
+@overflow(wrap)
+priv fn part_bytes(d: [u8], map: [u8], part: u32) -> [u8] {
+    let p = part
+    if l16(map, 0) == 1 {
+        let m = l32(map, 4).to_u64()
+        let lo: u64 = 0
+        let hi = std.num.min(l32(map, m).to_u64(), map.len() / 12)
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let e = m + 4 + mid * 12
+            if p < l32(map, e) { hi = mid } else if p > l32(map, e + 4) { lo = mid + 1 } else { p = p - l32(map, e) + l32(map, e + 8); break }
+        }
+    }
+    if p >= l32(d, 8) { return d[0..0] }
+    let index = l32(d, 12).to_u64()
+    let e = index + p.to_u64() * 4
+    let a = index + l32(d, e).to_u64()
+    let b = index + l32(d, e + 4).to_u64()
+    if a > b || b > d.len() { return d[0..0] }
+    d[a..b]
+}
+
+/// Draws glyph `g` with the axes of the font at `coords`.
+@overflow(wrap)
+priv fn draw_hvgl(d: [u8], map: [u8], coords: [i32], g: u32, mut t: Tree, mut o: Outline) -> bool {
+    let p = part_bytes(d, map, g)
+    if p.len() < 8 { return false }
+    let whole_tree = (l16(p, 0) & 1) != 0
+    let n = if whole_tree { l16(p, 8) } else { l16(p, 2) }
+    t.axes.clear()
+    for i in 0..n { t.axes.push(if i < coords.len() && i < l16(p, 2) { coords[i].to_f64() / 16384.0 } else { 0.0 }) }
+    t.places.clear()
+    for i in 0..(if whole_tree { l16(p, 6) } else { 1 }) { t.places.push(STILL) }
+    t.budget = TREE_BUDGET
+    draw_part(d, map, g, 0, 0, STILL, 0, mut t, mut o)
+}
+
+/// Draws one part. Its axis values are at `axes`, those of the parts below it right after them, and likewise their
+/// places after `at`, its own.
+@overflow(wrap)
+priv fn draw_part(d: [u8], map: [u8], part: u32, axes: u64, at: u64, place: Turn, depth: u32, mut t: Tree, mut o: Outline) -> bool {
+    let p = part_bytes(d, map, part)
+    let own = l16(p, 2)
+    if p.len() < 8 || depth > TREE_DEPTH || axes + own > t.axes.len() { return false }
+    if (l16(p, 0) & 1) == 0 { return draw_shape(p, own, axes, place, mut t, mut o) }
+    t.budget -= 64 + (p.len() / 4).to_i64()
+    if p.len() < 36 || t.budget < 0 { return false }
+    let subs = l16(p, 4)
+    // Axis values of the parts below.
+    let still = l16(p, 12)
+    let moving = l16(p, 14)
+    let starts = l16(p, 26) * 4
+    let rows = starts + own * 4 + 2
+    let first = axes + own
+    let values = l16(p, 28) * 4
+    for i in 0..still {
+        let r = first + l16(p, rows + i * 2)
+        if r < t.axes.len() { t.axes[r] += lf32(p, values + i * 4) }
+    }
+    rows += still * 2
+    values = l16(p, 30) * 4
+    for c in 0..own * 2 {
+        let w = share_of(t, axes, c)
+        if w == 0.0 { continue }
+        for i in l16(p, starts + c * 2)..std.num.min(l16(p, starts + c * 2 + 2), moving) {
+            let r = first + l16(p, rows + i * 2)
+            if r < t.axes.len() { t.axes[r] += w * lf32(p, values + i * 4) }
+        }
+    }
+    // Their places. The first columns are applied last, so the lists, which go by row and column, are read from their ends.
+    let shifts = l16(p, 16)
+    let turns = l16(p, 18)
+    let shifting = l16(p, 20)
+    let turning = l16(p, 22)
+    let s = l16(p, 32) * 4
+    let r = l16(p, 34) * 4
+    let sx = s + shifts * 8
+    let rx = r + turns * 4
+    let si = sx + shifting * 8
+    let ri = rx + turning * 4
+    let i = shifting
+    let j = turning
+    while i > 0 || j > 0 {
+        let ki = if i > 0 { l16(p, si + i * 4 - 4) << 16 | l16(p, si + i * 4 - 2) } else { 0 }
+        let kj = if j > 0 { l16(p, ri + j * 4 - 4) << 16 | l16(p, ri + j * 4 - 2) } else { 0 }
+        let k = std.num.max(ki, kj)
+        let x: f64 = 0.0
+        let y: f64 = 0.0
+        let by: f64 = 0.0
+        if i > 0 && ki == k { i -= 1; x = lf32(p, sx + i * 8); y = lf32(p, sx + i * 8 + 4) }
+        if j > 0 && kj == k { j -= 1; by = lf32(p, rx + j * 4) }
+        let row = at + 1 + (k >> 16)
+        let c = k & 0xffff
+        if row >= t.places.len() || c >= own * 2 { continue }
+        let w = share_of(t, axes, c)
+        if w != 0.0 { t.places[row] = Turn.of(on_arc(x, y, by, w), t.places[row]) }
+    }
+    for k in 0..turns {
+        let row = at + 1 + l16(p, ri + turning * 4 + k * 2)
+        if row < t.places.len() { t.places[row] = Turn.of(turned(lf32(p, r + k * 4)), t.places[row]) }
+    }
+    for k in 0..shifts {
+        let row = at + 1 + l16(p, si + shifting * 4 + k * 2)
+        if row < t.places.len() { t.places[row] = Turn.of(shifted(lf32(p, s + k * 8), lf32(p, s + k * 8 + 4)), t.places[row]) }
+    }
+    let list = l16(p, 24) * 4
+    for k in 0..subs {
+        let e = list + k * 8
+        let row = at + 1 + l16(p, e + 4)
+        if row >= t.places.len() { return false }
+        if !draw_part(d, map, l32(p, e), first + l16(p, e + 6), row, Turn.of(place, t.places[row]), depth + 1, mut t, mut o) { return false }
+    }
+    true
+}
+
+/// Draws a shape: closed paths of quadratic curves.
+@overflow(wrap)
+priv fn draw_shape(p: [u8], own: u64, axes: u64, place: Turn, mut t: Tree, mut o: Outline) -> bool {
+    let paths = l16(p, 4)
+    let n = l16(p, 6)
+    let kinds = 8 + paths * 2
+    let points = (kinds + n + 7) & ~7
+    t.budget -= (n * 4 * (1 + own * 2)).to_i64() + 16
+    if t.budget < 0 || points + n * 32 * (1 + own * 2) > p.len() { return false }
+    t.points.clear()
+    for i in 0..n * 4 { t.points.push(lf64(p, points + i * 8)) }
+    for c in 0..own * 2 {
+        let w = share_of(t, axes, c)
+        if w == 0.0 { continue }
+        let from = points + (c + 1) * n * 32
+        for i in 0..n * 4 { t.points[i] += w * lf64(p, from + i * 8) }
+    }
+    let first: u64 = 0
+    for k in 0..paths {
+        let size = l16(p, 8 + k * 2)
+        if first + size > n { return false }
+        if size >= 3 {
+            for i in 0..size { settle(p, kinds, first, size, i, mut t.points) }
+            for i in 0..size * 2 {
+                let q = (first * 2 + i) * 2
+                let (x, y) = (t.points[q], t.points[q + 1])
+                t.points[q] = place.a * x + place.c * y + place.e
+                t.points[q + 1] = place.b * x + place.d * y + place.f
+            }
+            o.begin(t.points[first * 4], t.points[first * 4 + 1])
+            for i in 0..size {
+                let a = (first + i) * 4
+                let b = (first + (if i + 1 < size { i + 1 } else { 0 })) * 4
+                // A corner has the point beside it on itself: that side is straight.
+                let straight = near(t.points, a, a + 2) || near(t.points, a + 2, b)
+                let (x, y) = (t.points[b].to_f32(), t.points[b + 1].to_f32())
+                if straight { o.line(x, y) } else { o.quad(t.points[a + 2].to_f32(), t.points[a + 3].to_f32(), x, y) }
+            }
+            o.close()
+        }
+        first += size
+    }
+    true
+}
+@inline
+priv fn near(p: Vec<f64>, a: u64, b: u64) -> bool { (p[a] - p[b]).abs() < 0.001 && (p[a + 1] - p[b + 1]).abs() < 0.001 }
+
+/// Finds where the point of the curve at segment `i` of a path is, from the points beside it.
+@overflow(wrap)
+priv fn settle(p: [u8], kinds: u64, first: u64, size: u64, i: u64, mut points: Vec<f64>) {
+    let kind = r8(p, kinds + first + i)
+    if kind == 1 || kind > 4 { return }
+    // Of two tangents in a row both are on the line past them.
+    let back: u64 = if kind == 4 { 2 } else { 1 }
+    let on: u64 = if kind == 3 { 1 } else { 0 }
+    let a = (first + (i + size - back) % size) * 4 + 2
+    let b = (first + (i + on) % size) * 4 + 2
+    let q = (first + i) * 4
+    let (dx, dy) = (points[b] - points[a], points[b + 1] - points[a + 1])
+    let far = points[q]
+    if kind != 0 {
+        let len = dx * dx + dy * dy
+        far = if len > 0.0 { ((points[q] - points[a]) * dx + (points[q + 1] - points[a + 1]) * dy) / len } else { 0.0 }
+    }
+    far = std.num.max(0.0, std.num.min(1.0, far))
+    points[q] = points[a] + far * dx
+    points[q + 1] = points[a + 1] + far * dy
+}

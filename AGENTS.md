@@ -11,7 +11,7 @@ Two kinds of agent land in this repository. Pick your case first.
 
 A native canvas for HTML artboards. Plain `.html` files in a folder are the design; the app lays
 them out on one board and repaints a file when it is saved. It is written in
-[Blood](https://blood-lang.org), with its own HTML and CSS engine, and draws with Skia. One workspace
+[Blood](https://blood-lang.org), with its own HTML and CSS engine and its own drawing. One workspace
 builds one binary, `napkin`: the macOS app, a headless server, an MCP bridge and the file commands
 (`shot`, `pdf`, `inspect`, `patch`). There is no browser engine and no JavaScript runtime anywhere
 in it. [ARCHITECTURE.md](ARCHITECTURE.md) has the long version.

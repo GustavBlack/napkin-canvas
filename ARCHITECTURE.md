@@ -39,7 +39,7 @@ From the bottom up. A package may use only those above it in this table.
 | `gfx` | What drawings are made of, as plain values: shapes, paths, colours, paints, shaders, filters, and recordings of whole drawings (`Canvas`, `Picture`). No foreign code |
 | `ot` | Font files: faces, metrics, outlines, variable fonts, shaping. No foreign code |
 | `ras` | Turns `gfx` drawings into pixels on the CPU. Draws screenshots and previews everywhere but on macOS, where Skia still does; `NAPKIN_RASTER=skia` or `blood` chooses |
-| `gpu` | Plays `gfx` drawings on the graphics card with Metal, for the window: shapes with exact edges, letters from textures, paths from masks. What it has no way to draw, the CPU draws once. `NAPKIN_GPU=skia` has Skia draw the window instead |
+| `gpu` | Plays `gfx` drawings on the graphics card with Metal, for the window: shapes with exact edges, letters from textures, paths from masks. What it has no way to draw, the CPU draws once. When it fails three times in a row, or cannot be used on a device, the CPU draws the whole window with `ras` until the program ends. `NAPKIN_GPU` chooses: `skia`, `cpu`, or `refuse`, which has `gpu` fail every time to try that out |
 | `pdfw` | Writes PDF: pages, paths, gradients, masks, images and font subsets, straight from memory to the file. Uses `gfx`, `ot` and `ras`, no foreign code |
 | `pdf` | Makes a PDF smaller (`lossless`, `share`). It also repairs the ones Skia writes, which only `NAPKIN_PDF=skia` asks for |
 | `render` | The picture and texture caches, PNG and PDF export, and all of the interface: the board, tool bars, panels and the home screen |

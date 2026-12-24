@@ -59,6 +59,8 @@ from pathlib import Path
 from typing import Any, Iterable
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "tools"))
+import chrome_guard  # noqa: E402
 DEFAULT_DECK = REPO_ROOT / "examples" / "demo-deck"
 DEFAULT_CANVAS_BIN = REPO_ROOT / "target" / "release" / "napkin"
 DEFAULT_PLAYWRIGHT_DIR = REPO_ROOT / "node_modules"
@@ -171,6 +173,8 @@ def run(cmd: list[str], *, timeout: float, cwd: Path | None = None,
         start_new_session=True, text=True, errors="replace",
     )
     _LIVE.add(proc)
+    # Looks seldom, to leave the times alone.
+    watcher = chrome_guard.watch(proc.pid, every=2.0)
     timed_out = False
     try:
         out, err = proc.communicate(timeout=timeout)
@@ -179,8 +183,10 @@ def run(cmd: list[str], *, timeout: float, cwd: Path | None = None,
         _kill_group(proc)
         out, err = proc.communicate()
     finally:
+        wall_ms = (time.perf_counter() - t0) * 1000.0
         _LIVE.discard(proc)
-    wall_ms = (time.perf_counter() - t0) * 1000.0
+        watcher.kill()
+        watcher.communicate()
     return Run([str(c) for c in cmd], proc.returncode, out or "", err or "", wall_ms, timed_out)
 
 

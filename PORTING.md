@@ -93,6 +93,16 @@ report and do the closest thing that works.
 - Never name a source file `*_test.blood`, `*_tests.blood`, `*_spec.blood` or `tests.blood` unless it
   holds tests: `blood check` reads it, `blood build` leaves it out.
 
+## Formulas
+
+MathML is a layout of its own, `Disp.Math`. `css/math.blood` turns elements and attributes into styles (`math-depth` and
+`math-style` give the sizes), `layout/math_build.blood` makes the boxes and finds out what each operator is
+(`operators.blood` is the dictionary, made by `tools/gen_operators.py`), `layout/math.blood` measures and places them. What fonts
+have to say is read by `ot/math.blood` and asked for through `txt/math.blood`, which also makes up the measures of a font without a
+`MATH` table as Chrome does. Lines of fractions and roots are `GapLine`s. Where MathML Core leaves room, or Chrome does something
+else, Chrome decides; the comments say where. The pages `math-*.html` of the layout tests are set in fonts of rectangles
+(`tools/gen_math_pages.py`), so they hold on every system.
+
 ## Writing modes in `layout`
 
 Every algorithm in `pkg/layout` works along lines: `x`, `w`, `fw`, `min_w` run along the lines of the box

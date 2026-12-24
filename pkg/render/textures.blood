@@ -431,15 +431,39 @@ pub struct RasterJob {
     /// Pixel size of the image `source` is painted into.
     pub size: (i32, i32)
     pub kind: RasterKind
+    /// The Metal device the result goes to; 0 leaves it on the CPU.
+    pub device: u64
 }
 
-/// A finished `RasterJob`. `image` is a CPU raster that the receiver owns, or `None` when painting
-/// failed.
+/// What a worker painted, for whoever collects it to own.
+@derive(Copy)
+pub enum Painted {
+    /// Pixels in memory.
+    Raster(sk.Image)
+    /// Already a texture, for `gpu.Gpu.take`.
+    Texture(gpu.Made)
+}
+/// Moves a painted image to `device`. It stays where it is when that is 0 or has no room.
+pub fn Painted.of(i: sk.Image, device: u64, mipmapped: bool) -> Painted needs { mac.Metal, sk.Lib } {
+    if device == 0 { return .Raster(i) }
+    let .Some(px) = pixels_of(i, mac.Metal.max_size(device).to_i32()) else { return .Raster(i) }
+    let .Some(m) = gpu.make_image(device, name_of(i), px, mipmapped) else { return .Raster(i) }
+    i.free()
+    .Texture(m)
+}
+pub fn Painted.free(p: Painted) needs { mac.Metal, sk.Lib } {
+    match p {
+        .Raster(i) => i.free()
+        .Texture(m) => m.free()
+    }
+}
+
+/// A finished `RasterJob`. `image` is `None` when painting failed.
 pub struct RasterDone {
     pub id: str
     pub picture_id: u64
     pub kind: RasterKind
-    pub image: Option<sk.Image>
+    pub image: Option<Painted>
 }
 
 /// Paints `source` of a CSS px `picture` into a `size` px image on `ARTBOARD_BACKDROP`. The caller
@@ -474,10 +498,11 @@ pub fn raster_threads(cores: u64) -> u64 { std.num.max(1, std.num.min(cores / 2,
 
 /// Paints jobs until the pool closes. `notify` is called after each result, to wake the thread that
 /// collects them.
-pub fn RasterPool.work(p: RasterPool, notify: || -> ()) needs { sk.Lib } {
+pub fn RasterPool.work(p: RasterPool, notify: || -> ()) needs { mac.Metal, sk.Lib } {
     loop {
         let job = p.jobs.recv() catch { _ => return }
-        let done = RasterDone { picture_id: job.picture.id(), image: rasterize_region(job.picture, job.source, job.size), id: job.id, kind: job.kind }
+        let image: Option<Painted> = if rasterize_region(job.picture, job.source, job.size) is .Some(i) { .Some(Painted.of(i, job.device, job.kind is .Texture(_))) } else { .None }
+        let done = RasterDone { picture_id: job.picture.id(), image, id: job.id, kind: job.kind }
         job.picture.free()
         if p.done.send(move done) is .Err(_) { return }
         notify()
@@ -485,9 +510,9 @@ pub fn RasterPool.work(p: RasterPool, notify: || -> ()) needs { sk.Lib } {
 }
 
 /// Queues a job. Its result arrives through `try_recv`.
-pub fn RasterPool.submit(p: RasterPool, id: str, picture: sk.Recorded, source: sk.Rect, size: (i32, i32), kind: RasterKind) needs { sk.Lib } {
+pub fn RasterPool.submit(p: RasterPool, id: str, picture: sk.Recorded, source: sk.Rect, size: (i32, i32), kind: RasterKind, device: u64) needs { sk.Lib } {
     picture.retain()
-    if p.jobs.send(RasterJob { id: id.clone(), picture, source, size, kind }) is .Err(_) { picture.free() }
+    if p.jobs.send(RasterJob { id: id.clone(), picture, source, size, kind, device }) is .Err(_) { picture.free() }
 }
 
 /// The next finished job, if any.
@@ -505,19 +530,10 @@ pub fn RasterPool.has_results(p: RasterPool) -> bool { p.done.len() > 0 }
 pub fn RasterPool.close(p: RasterPool) { p.jobs.close() }
 
 /// Frees the pool with what nobody collected, once its workers have returned.
-pub fn RasterPool.release(move p: RasterPool) needs { sk.Lib } {
+pub fn RasterPool.release(move p: RasterPool) needs { mac.Metal, sk.Lib } {
     let RasterPool { jobs, done } = move p
     std.sync.Channel.close_drain(move jobs) { move job => job.picture.free() }
     std.sync.Channel.close_drain(move done) { move left => if left.image is .Some(i) { i.free() } }
-}
-
-/// Puts a painted image on the GPU, so that drawing it is one quad. Consumes it.
-pub fn upload_to(mut g: gpu.Gpu, painted: sk.Image, mipmapped: bool) -> Blit needs { gpu.Metal, sk.Lib } {
-    let name = name_of(painted)
-    let there = if pixels_of(painted, g.most()) is .Some(px) { g.bring(name, px, mipmapped) } else { false }
-    if !there { return Blit.of(painted) }
-    painted.free()
-    Blit { image: name }
 }
 
 /// Copies a painted image into a GPU texture, so drawing it is one quad with no upload. It is not

@@ -10,12 +10,16 @@ A page says its size in a comment, `<!-- size 1920 1080 -->` or `<!-- size 390 8
 the part of its name before the first `-` is its kind. Chrome's answers are kept in FOLDER/.chrome until the
 page changes; pictures beside each other are written to FOLDER/.out. A page is right when no box is off by
 more than half a pixel, every line of text shows the same place and width, and the pictures are alike."""
-import argparse, asyncio, base64, collections, fnmatch, io, json, os, pathlib, re, shutil, subprocess, sys, tempfile, time
+import argparse, asyncio, base64, collections, fnmatch, io, json, math, os, pathlib, re, shutil, subprocess, sys, tempfile, time
 import numpy as np
 from PIL import Image
 
 HERE = pathlib.Path(__file__).resolve().parent
-CHROME = os.environ.get("CHROME", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+sys.path.insert(0, str(HERE))
+import chrome_guard  # noqa: E402
+
+# For one page.
+SECONDS = 90
 OFF = 0.51
 # Differing pixels of a right page: this share of all, and of the worst 32x32 tile.
 SHARE, TILE = 0.001, 0.12
@@ -38,7 +42,7 @@ if(c.display!=='none'&&c.display!=='contents')out.push(['B',p,f(r.x),f(r.y),f(r.
 if(e.localName==='svg')return;
 let k=0,i=0;for(const n of e.childNodes){
 if(n.nodeType===1)walk(n,p+'/'+i++);
-else if(n.nodeType===3&&n.data.replace(/[ \t\n\f\r]/g,'')){const q=k++;if(c.display==='none')continue;const g=document.createRange();g.selectNodeContents(n);
+else if(n.nodeType===3&&!(e.localName==='details'&&!e.open)&&n.data.replace(/[ \t\n\f\r]/g,'')){const q=k++;if(c.display==='none')continue;const g=document.createRange();g.selectNodeContents(n);
 const v=getComputedStyle(e).writingMode!=='horizontal-tb';if(v)continue;
 for(const b of g.getClientRects())if(b.width>0)out.push(['T',p,q,f(b.x),f(b.y),f(b.width),f(b.height),n.data.replace(/\s+/g,' ').slice(0,60)].join('\t'))}}};
 walk(document.documentElement,'0');return out.join('\n')})()"""
@@ -49,83 +53,118 @@ def size_of(page):
     return (int(m[1]), int(m[2]), float(m[3] or 1)) if m else (1920, 1080, 1.0)
 
 
-async def ask_chrome(pages, out):
+def tile_of(page):
+    """The size of Chrome's tiles for a page: in one piece, because Chrome cuts curves where its tiles of 256 px meet,
+    which moves their edges a little. No larger than needed: each layer of a page takes at least one."""
+    w, h, k = size_of(page)
+    return tuple(max(1, math.ceil(x * k / 512)) * 512 for x in (w, h))
+
+
+async def ask(held, pages, out, done):
     import websockets
-    tmp = pathlib.Path(tempfile.mkdtemp(prefix="chrome-pages-"))
-    chrome = subprocess.Popen(
-        [CHROME, "--headless=new", "--use-mock-keychain", "--disable-gpu", "--no-first-run", "--hide-scrollbars", "--host-resolver-rules=MAP * ~NOTFOUND", "--font-render-hinting=none", "--disable-lcd-text", "--allow-file-access-from-files",
-         # In one piece: Chrome cuts curves where its tiles of 256 px meet, which moves their edges a little.
-         *(f"--{a}-{b}=8192" for a in ("default-tile", "max-untiled-layer") for b in ("width", "height")),
-         "--force-color-profile=srgb", "--remote-debugging-port=0", f"--user-data-dir={tmp}/profile", "about:blank"],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    try:
-        port = tmp / "profile/DevToolsActivePort"
-        for _ in range(300):
-            if port.exists() and len(port.read_text().split("\n")) >= 2:
-                break
-            time.sleep(0.1)
-        number, path = port.read_text().split("\n")[:2]
-        async with websockets.connect(f"ws://127.0.0.1:{number}{path}", max_size=None, ping_interval=None) as ws:
-            state = {"id": 0, "session": None}
+    port = held.dir / "profile/DevToolsActivePort"
+    for _ in range(300):
+        if port.exists() and len(port.read_text().split("\n")) >= 2:
+            break
+        await asyncio.sleep(0.1)
+    else:
+        raise SystemExit("Chrome does not start")
+    number, path = port.read_text().split("\n")[:2]
+    async with websockets.connect(f"ws://127.0.0.1:{number}{path}", max_size=None, ping_interval=None) as ws:
+        state = {"id": 0, "session": None}
 
-            async def call(method, **params):
-                state["id"] += 1
-                me = state["id"]
-                msg = {"id": me, "method": method, "params": params}
-                if state["session"]:
-                    msg["sessionId"] = state["session"]
-                await ws.send(json.dumps(msg))
-                while True:
-                    got = json.loads(await asyncio.wait_for(ws.recv(), 90))
-                    if got.get("id") == me:
-                        if "error" in got:
-                            raise RuntimeError(f"{method}: {got['error']}")
-                        return got["result"]
+        async def call(method, wait=SECONDS, **params):
+            state["id"] += 1
+            me = state["id"]
+            msg = {"id": me, "method": method, "params": params}
+            if state["session"]:
+                msg["sessionId"] = state["session"]
+            await ws.send(json.dumps(msg))
+            while True:
+                got = json.loads(await asyncio.wait_for(ws.recv(), wait))
+                if got.get("id") == me:
+                    if "error" in got:
+                        raise RuntimeError(f"{method}: {got['error']}")
+                    return got["result"]
 
-            async def go(url):
-                await call("Page.navigate", url=url)
-                for _ in range(400):
-                    if await js("document.readyState") == "complete" and await js("location.href") == url:
+        async def go(url):
+            await call("Page.navigate", url=url)
+            for _ in range(400):
+                try:
+                    if await js("document.readyState", 3) == "complete" and await js("location.href", 3) == url:
                         break
-                    await asyncio.sleep(0.05)
+                except asyncio.TimeoutError:
+                    pass  # Chrome 159 forgets what it is asked while one page gives way to the next.
+                await asyncio.sleep(0.05)
 
-            async def js(text):
-                r = await call("Runtime.evaluate", expression=text, awaitPromise=True, returnByValue=True)
-                if "exceptionDetails" in r:
-                    raise RuntimeError(json.dumps(r["exceptionDetails"])[:500])
-                return r["result"].get("value")
+        async def js(text, wait=SECONDS):
+            r = await call("Runtime.evaluate", wait, expression=text, awaitPromise=True, returnByValue=True)
+            if "exceptionDetails" in r:
+                raise RuntimeError(json.dumps(r["exceptionDetails"])[:500])
+            return r["result"].get("value")
 
-            target = (await call("Target.createTarget", url="about:blank"))["targetId"]
-            state["session"] = (await call("Target.attachToTarget", targetId=target, flatten=True))["sessionId"]
-            await call("Page.enable")
-            await call("Emulation.setEmulatedMedia", features=[dict(name="prefers-color-scheme", value="light")])
-            for page in pages:
-                w, h, k = size_of(page)
+        target = (await call("Target.createTarget", url="about:blank"))["targetId"]
+        state["session"] = (await call("Target.attachToTarget", targetId=target, flatten=True))["sessionId"]
+        await call("Page.enable")
+        # Nothing from the net, and at once: a request that hangs keeps a page from ever being complete. Not by
+        # `urls`, whose patterns are looked for anywhere: a drawing in a `data:` address names http://www.w3.org.
+        await call("Network.enable")
+        await call("Network.setBlockedURLs", urlPatterns=[dict(urlPattern=u, block=True) for u in ("http://*:*/*", "https://*:*/*")])
+        await call("Emulation.setEmulatedMedia", features=[dict(name="prefers-color-scheme", value="light")])
+
+        async def one(page):
+            w, h, k = size_of(page)
+            await call("Emulation.setDeviceMetricsOverride", width=w, height=h, deviceScaleFactor=1, mobile=False)
+            await go(page.as_uri())
+            await js(READY)
+            if k != 1:
+                # The scale enlarges the picture and not the layout, as here: Chrome on a dense screen lays
+                # out in its smaller pixels, and rounds the heights of lines to them.
+                host = held.dir / "host.html"
+                host.write_text(f"""<!doctype html><body style="margin:0;overflow:hidden"><iframe id="f" src="{page.as_uri()}"
+                    style="border:0;display:block;width:{w}px;height:{h}px;transform-origin:0 0;transform:scale({k})"></iframe>""")
+                await call("Emulation.setDeviceMetricsOverride", width=round(w * k), height=round(h * k), deviceScaleFactor=1, mobile=False)
+                await go(host.as_uri())
+                await js(f"f.contentWindow.eval({json.dumps(READY)})")
+            png = base64.b64decode((await call("Page.captureScreenshot", format="png"))["data"])
+            (out / f"{page.stem}.png").write_bytes(png)
+            if k != 1:
                 await call("Emulation.setDeviceMetricsOverride", width=w, height=h, deviceScaleFactor=1, mobile=False)
                 await go(page.as_uri())
                 await js(READY)
-                if k != 1:
-                    # The scale enlarges the picture and not the layout, as here: Chrome on a dense screen lays
-                    # out in its smaller pixels, and rounds the heights of lines to them.
-                    host = tmp / "host.html"
-                    host.write_text(f"""<!doctype html><body style="margin:0;overflow:hidden"><iframe id="f" src="{page.as_uri()}"
-                        style="border:0;display:block;width:{w}px;height:{h}px;transform-origin:0 0;transform:scale({k})"></iframe>""")
-                    await call("Emulation.setDeviceMetricsOverride", width=round(w * k), height=round(h * k), deviceScaleFactor=1, mobile=False)
-                    await go(host.as_uri())
-                    await js(f"f.contentWindow.eval({json.dumps(READY)})")
-                png = base64.b64decode((await call("Page.captureScreenshot", format="png"))["data"])
-                (out / f"{page.stem}.png").write_bytes(png)
-                if k != 1:
-                    await call("Emulation.setDeviceMetricsOverride", width=w, height=h, deviceScaleFactor=1, mobile=False)
-                    await go(page.as_uri())
-                    await js(READY)
-                (out / f"{page.stem}.txt").write_text(await js(MEASURE), encoding="utf-8")
-            state["session"] = None
-            await call("Browser.close")
-    finally:
-        chrome.terminate()
-        chrome.wait()
-        shutil.rmtree(tmp, ignore_errors=True)
+            (out / f"{page.stem}.txt").write_text(await js(MEASURE), encoding="utf-8")
+
+        for page in pages:
+            await asyncio.wait_for(one(page), SECONDS)
+            done.add(page)
+
+
+def record(pages, out):
+    """Asks Chrome for the picture and the places of each page. A page it cannot draw is skipped, and `NAME.why` says why."""
+    groups = collections.defaultdict(list)
+    for p in pages:
+        groups[tile_of(p)].append(p)
+        for end in ("txt", "why"):
+            (out / f"{p.stem}.{end}").unlink(missing_ok=True)
+    for (w, h), left in groups.items():
+        tries = 0
+        while left:
+            done, why = set(), None
+            with chrome_guard.Chrome("pages", ["--headless=new", "--use-mock-keychain", "--disable-gpu", "--no-first-run", "--hide-scrollbars",
+                    "--host-resolver-rules=MAP * ~NOTFOUND", "--font-render-hinting=none", "--disable-lcd-text", "--allow-file-access-from-files",
+                    *(f"--{a}-{b}={v}" for a in ("default-tile", "max-untiled-layer") for b, v in (("width", w), ("height", h))),
+                    "--force-color-profile=srgb", "--remote-debugging-port=0", "about:blank"]) as held:
+                try:
+                    asyncio.run(ask(held, left, out, done))
+                except Exception as e:  # noqa: BLE001 - whatever it was, the next page may do
+                    why = repr(e)
+            left = [p for p in left if p not in done]
+            tries = 1 if done else tries + 1
+            if left and why and (held.too_much() or tries == 2 or "TimeoutError" in why):
+                why = f"too much memory: {held.too_much()} MB" if held.too_much() else why
+                print(f"Chrome cannot draw {left[0].name}: {why}", file=sys.stderr)
+                (out / f"{left[0].stem}.why").write_text(why)
+                left, tries = left[1:], 0
 
 
 def newest(page, folder):
@@ -184,6 +223,9 @@ def compare(name, ours, chrome, out):
     """(boxes off, lines off, share of pixels, worst tile, [what is off])"""
     if not (ours / f"{name}.txt").exists() or not (ours / f"{name}.png").exists():
         return 9999, 9999, 1.0, 1.0, ["nothing was drawn"], []
+    if not (chrome / f"{name}.txt").exists():
+        why = chrome / f"{name}.why"
+        return 9999, 9999, 1.0, 1.0, ["Chrome cannot draw it: " + (why.read_text() if why.exists() else "no answer")], []
     a, at, notes, cut = read(ours / f"{name}.txt")
     b, bt, _, _ = read(chrome / f"{name}.txt")
     said, boxes, lines = [], 0, 0
@@ -270,9 +312,11 @@ def main():
     chrome, out, ours = folder / ".chrome", folder / ".out", folder / ".ours"
     for d in (chrome, out, ours):
         d.mkdir(exist_ok=True)
-    stale = [p for p in pages if not (chrome / f"{p.stem}.txt").exists() or (chrome / f"{p.stem}.txt").stat().st_mtime < newest(p, folder)]
+    def answer(p):
+        return max((f.stat().st_mtime for f in (chrome / f"{p.stem}.txt", chrome / f"{p.stem}.why") if f.exists()), default=0)
+    stale = [p for p in pages if answer(p) < newest(p, folder)]
     if stale:
-        asyncio.run(ask_chrome(stale, chrome))
+        record(stale, chrome)
     for p in pages:
         for end in ("png", "txt"):
             (ours / f"{p.stem}.{end}").unlink(missing_ok=True)

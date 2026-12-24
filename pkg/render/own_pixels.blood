@@ -1,4 +1,5 @@
-/// Pictures become pixels with `ras`. The font files still come from Skia, and the pixels of images that are not photos.
+/// Pictures become pixels with `ras`, or with Skia when `NAPKIN_RASTER` says so. The font files still come from Skia,
+/// and the pixels of images that are not photos.
 namespace render
 
 // Which of the two draws, for the whole process
@@ -8,9 +9,16 @@ priv const RASTERS: i32 = 6
 /// Rasters kept for the next picture. More than so many threads at once make their own.
 priv const MOST_RASTERS: u64 = 4
 
-/// Reads `NAPKIN_RASTER`: with `blood` pages become pixels without Skia. Call it once, before threads.
-pub fn note_raster() needs { sk.Lib, std.sys.Env } { if (std.sys.Env.var("NAPKIN_RASTER") ?? "") == "blood" { let _ = sk.shared(RASTER_WAY, 1) } }
-pub fn own_raster() -> bool needs { sk.Lib } { sk.shared(RASTER_WAY, 0) != 0 }
+/// Reads `NAPKIN_RASTER`: `blood` draws pages with `ras`, `skia` with Skia. Call it once, before threads.
+pub fn note_raster() needs { sk.Lib, std.sys.Env } {
+    let way = std.sys.Env.var("NAPKIN_RASTER") ?? ""
+    if way == "blood" || way == "skia" { let _ = sk.shared(RASTER_WAY, if way == "blood" { 1 } else { 2 }) }
+}
+/// Whether `ras` draws. Without a word from outside it does everywhere but on macOS, where that is not measured yet.
+pub fn own_raster() -> bool needs { sk.Lib } {
+    let way = sk.shared(RASTER_WAY, 0)
+    if way == 0 { !(std.os.target() is .MacOs) } else { way == 1 }
+}
 
 priv struct Rasters {
     free: Vec<Option<OwnRaster>> = []
@@ -36,6 +44,8 @@ priv fn give_raster(move o: OwnRaster) needs { sk.Lib } {
         for o in mut r.free { if o is .None { std.mem.swap(mut back, mut o) } }
     })
 }
+/// Pixels take four bytes, and 2 GB are the most Skia gives as well.
+priv fn fits_raster(w: i32, h: i32) -> bool { w > 0 && h > 0 && w.to_i64() * h.to_i64() <= 536870911 }
 /// Lets go of the pixels of photos nobody drew for some seconds. Call it now and then.
 pub fn rest_photos() needs { sk.Lib } { if sk.shared(RASTERS, 0) != 0 { with_rasters({ mut r => r.album.tidy(std.perf.now_ns()) }) } }
 /// Lets go of all kept rasters but one.
@@ -57,6 +67,7 @@ priv fn own_page(r: sk.Recorded, m: gfx.Matrix, clip: Option<gfx.Rect>, w: i32, 
 }
 /// The same as an image of Skia's, none when it is too large. The caller frees it.
 priv fn own_image(r: sk.Recorded, m: gfx.Matrix, w: i32, h: i32, back: sk.Color) -> sk.Image needs { sk.Lib } {
+    if !fits_raster(w, h) { return sk.NO_IMAGE }
     image_from(own_page(r, m, .None, w, h, back), w, h)
 }
 priv fn image_from(c: ras.Canvas, w: i32, h: i32) -> sk.Image needs { sk.Lib } {
@@ -69,7 +80,7 @@ priv fn image_from(c: ras.Canvas, w: i32, h: i32) -> sk.Image needs { sk.Lib } {
 /// its numbers are. The caller frees it.
 pub fn image_of_picture(p: gfx.Picture, known: sk.Handles, w: i32, h: i32) -> sk.Image needs { sk.Lib } { if own_raster() { small_by_ras(p, known, w, h) } else { small_by_skia(p, known, w, h) } }
 priv fn small_by_ras(p: gfx.Picture, known: sk.Handles, w: i32, h: i32) -> sk.Image needs { sk.Lib } {
-    if w <= 0 || h <= 0 { return sk.NO_IMAGE }
+    if !fits_raster(w, h) { return sk.NO_IMAGE }
     let o = take_raster()
     let c = o.draw(p, known, gfx.IDENTITY, w, h, gfx.TRANSPARENT)
     give_raster(move o)
@@ -122,7 +133,7 @@ priv fn OwnRaster.draw_in(mut o: OwnRaster, p: gfx.Picture, handles: sk.Handles,
             }
             .Face(f) => {
                 let from = handles.face_of(f)
-                if txt.face_source(f) is .Some(s) { o.store.give_face(f, o.file_at(s), s.place) } else if !from.is_none() { o.store.give_face(f, o.file_of(from), from.position()) }
+                if txt.face_source(f) is .Some(s) { o.store.give_face(f, o.file_at(s), s.place) } else if !from.is_none() { o.store.give_face(f, o.file_of(from), []) }
             }
         }
     }
@@ -154,7 +165,7 @@ priv fn OwnRaster.file_at(mut o: OwnRaster, s: txt.FaceSource) -> ras.FontFile {
     let _ = o.files.insert(key, made)
     made
 }
-/// The file of a face Skia found, once for all weights of a variable font.
+/// The file of a face Skia found, only in tests and tools.
 priv fn OwnRaster.file_of(mut o: OwnRaster, f: sk.Face) -> ras.FontFile needs { sk.Lib } {
     // The head table has a checksum of the whole file
     let mark = f.table(sk.tag("head"))
@@ -168,3 +179,36 @@ priv fn OwnRaster.file_of(mut o: OwnRaster, f: sk.Face) -> ras.FontFile needs { 
 }
 /// What drawing glyphs takes.
 priv const RASTER_TABLES: [str; 20] = ["head", "name", "hhea", "maxp", "OS/2", "post", "cmap", "hmtx", "loca", "glyf", "CFF ", "CFF2", "fvar", "avar", "gvar", "HVAR", "meta", "sbix", "CBDT", "CBLC"]
+/// A font file with the tables of `names`. They come one at a time: together they can be many megabytes.
+@overflow(wrap)
+priv fn sfnt_of(f: sk.Face, names: [str]) -> Vec<u8> needs { sk.Lib } {
+    let tables: Vec<str> = []
+    let all: u64 = 0
+    for t in names {
+        if !f.has_table(t) { continue }
+        tables.push(t.clone())
+        all += f.table_size(t) + 3
+    }
+    let at = 12 + tables.len() * 16
+    let o: Vec<u8> = Vec.with_capacity(at + all)
+    word(mut o, 0x00010000)
+    word(mut o, tables.len().to_u32() << 16)
+    word(mut o, 0)
+    let entries = o.len()
+    for _ in 0..tables.len() * 4 { word(mut o, 0) }
+    for i in 0..tables.len() {
+        let body = f.table(sk.tag(tables[i]))
+        let entry: Vec<u8> = []
+        word(mut entry, sk.tag(tables[i]))
+        word(mut entry, 0)
+        word(mut entry, o.len().to_u32())
+        word(mut entry, body.len().to_u32())
+        for k in 0..16u64 { o[entries + i * 16 + k] = entry[k] }
+        o.append_copy(body)
+        while o.len() % 4 != 0 { o.push(0) }
+    }
+    o
+}
+
+@overflow(wrap)
+priv fn word(mut o: Vec<u8>, v: u32) { for i in 0..4u32 { o.push((v >> (24 - i * 8)).to_u8()) } }

@@ -139,7 +139,7 @@ unicode-bidi text-box-trim box-decoration-break initial-letter
 object-fit object-position
 border-image-source border-image-slice border-image-width border-image-outset border-image-repeat
 corner-top-left-shape corner-top-right-shape corner-bottom-right-shape corner-bottom-left-shape
-perspective perspective-origin backface-visibility transform-style clip object-view-box resize field-sizing scroll-marker-group overflow-clip-margin -webkit-box-reflect
+perspective perspective-origin backface-visibility transform-style clip object-view-box resize field-sizing scroll-marker-group overflow-clip-margin -webkit-box-reflect scroll-target-group
 offset-path offset-distance offset-rotate offset-anchor offset-position
 shape-outside shape-margin shape-image-threshold anchor-name anchor-scope position-anchor position-area margin-trim baseline-source position-try-fallbacks
 column-count column-width column-fill column-span
@@ -148,7 +148,7 @@ row-rule-width row-rule-style row-rule-color row-rule-break row-rule-inset-cap-s
 rule-overlap
 column-height column-wrap break-before break-after break-inside orphans! widows!
 content counter-reset counter-increment counter-set
--webkit-box-flex -webkit-box-orient -webkit-box-align -webkit-box-pack
+-webkit-box-flex -webkit-box-orient -webkit-box-align -webkit-box-pack -webkit-box-direction -webkit-box-ordinal-group
 animation-name animation-duration animation-delay animation-iteration-count animation-direction animation-fill-mode animation-play-state animation-timing-function animation-timeline
 fill! fill-opacity! fill-rule! clip-rule! stroke! stroke-width! stroke-opacity! stroke-linecap! stroke-linejoin! stroke-miterlimit! stroke-dasharray! stroke-dashoffset!
 text-anchor! paint-order! marker-start! marker-mid! marker-end! color-interpolation! shape-rendering! color-interpolation-filters!
@@ -348,7 +348,7 @@ text-box text-box-edge text-box-trim  text-decoration-skip text-emphasis text-em
 unicode-bidi user-select -webkit-user-select -webkit-user-drag -webkit-user-modify view-timeline view-transition-name -webkit-tap-highlight-color -webkit-locale
 animation-range-end animation-range-start animation-trigger caret-animation dynamic-range-limit frame-sizing interest-delay interest-delay-end interest-delay-start overlay overscroll-behavior-block overscroll-behavior-inline page-margin-safety page-orientation reading-flow reading-order scroll-axis-lock scroll-initial-target
 scroll-margin-block scroll-margin-block-end scroll-margin-block-start scroll-margin-inline scroll-margin-inline-end scroll-margin-inline-start scroll-padding-block scroll-padding-block-end scroll-padding-block-start scroll-padding-inline scroll-padding-inline-end scroll-padding-inline-start
-scroll-target-group scroll-timeline-axis scroll-timeline-name size timeline-scope timeline-trigger timeline-trigger-activation-range timeline-trigger-activation-range-end timeline-trigger-activation-range-start timeline-trigger-active-range timeline-trigger-active-range-end timeline-trigger-active-range-start timeline-trigger-name timeline-trigger-source trigger-scope
+scroll-timeline-axis scroll-timeline-name size timeline-scope timeline-trigger timeline-trigger-activation-range timeline-trigger-activation-range-end timeline-trigger-activation-range-start timeline-trigger-active-range timeline-trigger-active-range-end timeline-trigger-active-range-start timeline-trigger-name timeline-trigger-source trigger-scope
 view-timeline-axis view-timeline-inset view-timeline-name view-transition-class view-transition-group view-transition-scope window-drag -webkit-app-region -webkit-rtl-ordering -webkit-text-decorations-in-effect
 -webkit-transition -webkit-transition-delay -webkit-transition-duration -webkit-transition-property -webkit-transition-timing-function
 """.split()

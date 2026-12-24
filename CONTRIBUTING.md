@@ -14,7 +14,7 @@ sh install.sh --version 0.0.19
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood pkg fetch                 # the packages of the standard distribution
-pkg/sk/native/build.sh          # downloads Skia and HarfBuzz, and compiles the wrapper
+pkg/sk/native/build.sh          # downloads Skia and compiles the wrapper
 blood check && scripts/test.sh
 scripts/build.sh                # target/release/napkin
 ```

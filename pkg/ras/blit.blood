@@ -9,6 +9,8 @@ pub struct Bitmap {
     w: i32
     h: i32
     px: Vec<u32>
+    /// Where `0, 0` lies while one tile of it is drawn on.
+    base: i64 = 0
 }
 pub fn Bitmap.new(w: i32, h: i32) -> Bitmap {
     let w1 = imax(w, 0)
@@ -16,7 +18,7 @@ pub fn Bitmap.new(w: i32, h: i32) -> Bitmap {
     Bitmap { w: w1, h: h1, px: Vec.filled(w1.to_u64() * h1.to_u64(), 0) }
 }
 @inline(always)
-priv fn row_at(d: Bitmap, x: i32, y: i32) -> u64 { (y.to_i64() * d.w.to_i64() + x.to_i64()).to_u64() }
+priv fn row_at(d: Bitmap, x: i32, y: i32) -> u64 { (d.base + y.to_i64() * d.w.to_i64() + x.to_i64()).to_u64() }
 
 const B_NONE: u8 = 0
 /// One colour that lets the ground show; one that does not; black.
@@ -52,9 +54,17 @@ priv struct Blitter {
     soft: bool = false
     /// Counts it twice, as Skia does by mistake for dots and lone hairlines.
     twice: bool = false
+    /// Added to the rows of a clip that is made part by part.
+    down: i32 = 0
     /// The row of `rc` last looked at.
     row: u64 = 0
     maker: ClipMaker
+    /// What drawing has cost so far, about a nanosecond each, and how much it may cost: counted and not timed, so that the
+    /// same page always ends the same way. Past `most` nothing is drawn any more.
+    work: i64 = 0
+    most: i64 = 9223372036854775807
+    /// What a pixel costs through the pipeline.
+    each: i64 = 1
     /// Coverage of one row, multiplied by the clip's.
     line: Vec<u8>
     pipe: Pipe
@@ -64,6 +74,15 @@ priv struct Blitter {
 }
 priv fn new_blitter() -> Blitter { Blitter { rc: box_clip(gfx.NO_IRECT), maker: new_maker(), line: [], pipe: new_pipe() } }
 /// Cuts what follows to the clip, whose box is `c`.
+@inline(always)
+priv fn spent(b: Blitter) -> bool { b.work > b.most }
+/// `n` pixels or whatever there is a number of, at `k` each.
+@inline(always)
+@overflow(wrap)
+priv fn charge(mut b: Blitter, n: i64, k: i64) { b.work += n * k }
+@inline(always)
+@overflow(wrap)
+priv fn area_of(w: i32, h: i32) -> i64 { w.to_i64() * h.to_i64() }
 priv fn cut_to(mut b: Blitter, c: gfx.IRect) {
     b.clip = if is_region(b) { K_RGN } else { K_RECT }
     b.box = c
@@ -462,7 +481,8 @@ priv fn mid_cover(mut b: Blitter, mut d: Bitmap, st: Store, x: i32, y: i32, w: i
 }
 
 /// For the kinds that make a clip.
-priv fn gather(mut b: Blitter, x: i32, y: i32, w: i32, h: i32, a: u32) {
+priv fn gather(mut b: Blitter, x: i32, y0: i32, w: i32, h: i32, a: u32) {
+    let y = y0 + b.down
     if b.kind == B_BAND { return band_add(mut b.maker.bands, x, y, x + w, y + h) }
     if w == 1 { return make_column(mut b.maker, x, y, h, a) }
     make_run(mut b.maker, x, y, w, a)
@@ -474,6 +494,8 @@ priv fn gather(mut b: Blitter, x: i32, y: i32, w: i32, h: i32, a: u32) {
 @inline(always)
 priv fn gathers(b: Blitter) -> bool { b.kind == B_CLIP || b.kind == B_BAND }
 priv fn pipe_rect(mut b: Blitter, mut d: Bitmap, st: Store, x: i32, y: i32, w: i32, h: i32) {
+    charge(mut b, area_of(sat_add(w, 24), h), b.each)
+    if spent(b) { return }
     for i in 0..h {
         let at = row_at(d, x, y + i)
         let row = d.px.slice_mut(at, at + w.to_u64())
@@ -483,17 +505,20 @@ priv fn pipe_rect(mut b: Blitter, mut d: Bitmap, st: Store, x: i32, y: i32, w: i
 priv fn pipe_cover(mut b: Blitter, mut d: Bitmap, st: Store, x: i32, y: i32, w: i32, a: u32) {
     if a == 0 { return }
     if a == 255 { return pipe_rect(mut b, mut d, st, x, y, w, 1) }
+    charge(mut b, w.to_i64() + 24, b.each)
     let at = row_at(d, x, y)
     pipe_row(mut b.pipe, st, mut d.px.slice_mut(at, at + w.to_u64()), x, y, a.to_f32() * (1.0 / 255.0), [])
 }
 /// Coverage per pixel, also where it is full: that is another way through the pipeline.
 priv fn pipe_mask(mut b: Blitter, mut d: Bitmap, st: Store, x: i32, y: i32, cov: [u8]) {
+    charge(mut b, cov.len().to_i64() + 24, b.each)
     let at = row_at(d, x, y)
     pipe_row(mut b.pipe, st, mut d.px.slice_mut(at, at + cov.len()), x, y, 1.0, cov)
 }
 
 priv fn raw_h(mut b: Blitter, mut d: Bitmap, st: Store, x: i32, y: i32, w: i32) {
     if b.kind == B_NONE { return }
+    charge(mut b, w.to_i64() + 16, 1)
     if gathers(b) { return gather(mut b, x, y, w, 1, 255) }
     if b.kind == B_PIPE { return pipe_rect(mut b, mut d, st, x, y, w, 1) }
     let at = row_at(d, x, y)
@@ -502,6 +527,7 @@ priv fn raw_h(mut b: Blitter, mut d: Bitmap, st: Store, x: i32, y: i32, w: i32) 
 }
 priv fn raw_rect(mut b: Blitter, mut d: Bitmap, st: Store, x: i32, y: i32, w: i32, h: i32) {
     if b.kind == B_NONE { return }
+    charge(mut b, area_of(w, h) + 16, 1)
     if gathers(b) { return gather(mut b, x, y, w, h, 255) }
     if b.kind == B_PIPE { return pipe_rect(mut b, mut d, st, x, y, w, h) }
     if b.kind == B_SPRITE { return sprite_rect(b, mut d, st, x, y, w, h) }
@@ -516,9 +542,26 @@ priv fn raw_runs(mut b: Blitter, mut d: Bitmap, st: Store, x: i32, y: i32, aa: [
     let at = from
     let px = row_at(d, x, y)
     let c = b.pm
+    if b.kind == B_COLOR || b.kind == B_OPAQUE {
+        let many: i64 = 0
+        while true {
+            let n = runs[at].to_u64()
+            if n == 0 { break }
+            many += 4
+            let a = aa[at].to_u32()
+            if a != 0 {
+                let s = if a == 255 && b.kind == B_OPAQUE { c } else { scale_px(c, a + 1) }
+                if n == 1 { if s >> 24 != 0 { d.px[px] = s + scale_px(d.px[px], 256 - (s >> 24)) } } else { color_row(mut d.px.slice_mut(px, px + n), s) }
+            }
+            at += n
+            px += n
+        }
+        return charge(mut b, many + (at - from).to_i64(), 1)
+    }
     while true {
         let n = runs[at].to_u64()
         if n == 0 { return }
+        charge(mut b, n.to_i64() + 4, 1)
         let a = aa[at].to_u32()
         if gathers(b) { gather(mut b, x + (at - from).to_i32(), y, n.to_i32(), 1, a) } else if b.kind == B_PIPE { pipe_cover(mut b, mut d, st, x + (at - from).to_i32(), y, n.to_i32(), a) } else if a != 0 { cover_px(b.kind, c, mut d.px.slice_mut(px, px + n), a) }
         at += n
@@ -544,6 +587,7 @@ priv fn cover_px(kind: u8, c: u32, mut row: [u32], a: u32) {
     if row.len() == 1 { if s >> 24 != 0 { row[0] = s + scale_px(row[0], 256 - (s >> 24)) } } else { color_row(mut row, s) }
 }
 priv fn raw_cover(mut b: Blitter, mut d: Bitmap, st: Store, x: i32, y: i32, w: i32, a: u32) {
+    charge(mut b, w.to_i64() + 16, 1)
     if gathers(b) { return gather(mut b, x, y, w, 1, a) }
     if b.kind == B_NONE || a == 0 { return }
     if b.kind == B_PIPE { return pipe_cover(mut b, mut d, st, x, y, w, a) }
@@ -552,6 +596,7 @@ priv fn raw_cover(mut b: Blitter, mut d: Bitmap, st: Store, x: i32, y: i32, w: i
 }
 @overflow(wrap)
 priv fn raw_v(mut b: Blitter, mut d: Bitmap, st: Store, x: i32, y: i32, h: i32, a: u32) {
+    charge(mut b, h.to_i64() + 16, 1)
     if gathers(b) { return gather(mut b, x, y, 1, h, a) }
     if b.kind == B_PIPE {
         for i in 0..h { pipe_mask(mut b, mut d, st, x, y + i, [a.to_u8()]) }
@@ -613,6 +658,7 @@ priv fn two_px(b: Blitter, p: u32, a: u32) -> u32 {
 @overflow(wrap)
 priv fn raw_mask(mut b: Blitter, mut d: Bitmap, st: Store, m: [u8], mb: gfx.IRect, stride: i32, clip: gfx.IRect) {
     if b.kind == B_NONE || clip.is_empty() { return }
+    charge(mut b, area_of(clip.width(), clip.height()) + 16, 1)
     let w = (clip.r - clip.l).to_u64()
     let c = b.pm
     let ca = c >> 24

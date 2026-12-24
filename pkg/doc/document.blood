@@ -60,8 +60,23 @@ pub struct ArtboardDoc {
     priv id: u64
     /// The pixels `assets` name, one reference for each.
     priv images: Vec<sk.Image> = []
-    /// What the numbers of images in its recordings are.
-    handles: sk.Handles = sk.Handles.new()
+    priv handles: sk.Handles = sk.Handles.new()
+    /// The fragment of its URL, for `:target`.
+    priv target: str = ""
+    /// Elements that show a document of their own, and those documents.
+    priv framing: Vec<u32> = []
+    priv frames: Vec<PageFrame> = []
+    /// Elements whose document could not be had.
+    priv dead: Set<u32> = Set.new()
+    /// See `css.Styles.lost`.
+    priv lost: Set<u32> = Set.new()
+    priv lost_rounds: u32 = 0
+    /// It was said that there is no room for more frames.
+    priv full: bool = false
+    /// `prefers-color-scheme`: that of the element whose frame this is.
+    priv dark: bool = false
+    /// See `Room.folder`.
+    priv folder: str = ""
 }
 
 /// Loads an artboard from disk, with everything it links to.
@@ -107,13 +122,26 @@ needs { sk.Lib, std.sys.Fs } fails { HtmlError } {
 
 fn ArtboardDoc.build(mut e: Engine, move path: Option<str>, move html: str, move revision: str, move base: str, viewport: [u32; 2], scale: f32) -> ArtboardDoc
 needs { sk.Lib, std.sys.Fs } {
+    let d = ArtboardDoc.blank(mut e, dom.parse(html), base, viewport, scale)
+    d.folder = e.folder_for(path, base)
+    d.path = path
+    d.source_map = src.SourceMap.parse(html)
+    d.html = html
+    d.revision = revision
+    d.load(mut e)
+    d.refill(mut e)
+    d
+}
+
+/// A document with nothing loaded yet.
+fn ArtboardDoc.blank(mut e: Engine, move tree: dom.Tree, base: str, viewport: [u32; 2], scale: f32) -> ArtboardDoc {
     e.docs += 1
-    let d = ArtboardDoc {
-        path,
-        source_map: src.SourceMap.parse(html),
-        tree: dom.parse(html),
-        html,
-        revision,
+    ArtboardDoc {
+        path: .None,
+        source_map: src.SourceMap.parse(""),
+        tree,
+        html: "",
+        revision: "",
         viewport,
         scale,
         loaded_assets: [],
@@ -121,22 +149,38 @@ needs { sk.Lib, std.sys.Fs } {
         layout: layout.Layout { boxes: [], text: [], of_node: [], width: 0.0, height: 0.0 },
         assets: vg.Assets { base: base.clone() },
         net: FileNet {},
-        base,
+        base: base.clone(),
         sheets: [],
         imports: Map.new(),
         web: [],
         natural: [],
         id: e.docs,
     }
+}
+
+fn ArtboardDoc.load(mut d: ArtboardDoc, mut e: Engine) needs { sk.Lib, std.sys.Fs } {
     d.assets.index(d.tree)
     d.load_sheets()
     d.restyle(mut e)
     d.relayout(mut e)
-    d
 }
 
+/// Brings the frames of an artboard in step with its layout.
+fn ArtboardDoc.refill(mut d: ArtboardDoc, mut e: Engine) needs { sk.Lib, std.sys.Fs } {
+    if d.framing.is_empty() { return }
+    let room = Room { folder: d.folder.clone() }
+    d.count_frames(mut room)
+    let above: Vec<str> = [d.base_of_file()]
+    d.fill_frames(mut e, mut room, above)
+}
+fn ArtboardDoc.base_of_file(d: ArtboardDoc) -> str { if d.path is .Some(p) { url_of_path(p) } else { d.base.clone() } }
+
 /// Gives back the images it holds.
-pub fn ArtboardDoc.free(move d: ArtboardDoc) needs { sk.Lib } { free_images(d.images) }
+pub fn ArtboardDoc.free(move d: ArtboardDoc) needs { sk.Lib } { d.free_all() }
+fn ArtboardDoc.free_all(d: ArtboardDoc) needs { sk.Lib } {
+    free_images(d.images)
+    for f in d.frames { f.page.free_all() }
+}
 
 priv fn free_images(a: Vec<sk.Image>) needs { sk.Lib } { for i in a { i.free() } }
 
@@ -144,7 +188,7 @@ priv fn free_images(a: Vec<sk.Image>) needs { sk.Lib } { for i in a { i.free() }
 pub fn ArtboardDoc.reload_html(mut d: ArtboardDoc, mut e: Engine, move html: str) needs { sk.Lib, std.sys.Fs } {
     let revision = content_revision(html)
     let fresh = ArtboardDoc.build(mut e, d.path.clone(), move html, move revision, d.base.clone(), d.viewport, d.scale)
-    free_images(d.images)
+    d.free_all()
     d = move fresh
 }
 
@@ -191,6 +235,7 @@ pub fn ArtboardDoc.set_viewport(mut d: ArtboardDoc, mut e: Engine, viewport: [u3
     d.scale = k
     d.restyle(mut e)
     d.relayout(mut e)
+    d.refill(mut e)
 }
 
 /// Changes the text of one plain element without parsing the page again, then lays it out.
@@ -209,7 +254,7 @@ pub fn ArtboardDoc.update_text_in_place(
     move new_html: str,
     new_revision: Option<str>,
     sync_source_map: bool,
-) -> Result<(), str> needs { sk.Lib } {
+) -> Result<(), str> needs { sk.Lib, std.sys.Fs } {
     let .Some(node) = find_element_node_id(d, selector) else { return .Err(new_html) }
     match d.tree.nodes[node.to_u64()].tag {
         "script" | "style" | "textarea" | "title" | "option" | "noscript" | "template" => return .Err(new_html)
@@ -225,6 +270,7 @@ pub fn ArtboardDoc.update_text_in_place(
     let text = "${old[0..lead]}$new_text${old[lead + trimmed.len()..old.len()]}"
     d.tree.set_text(child, move text)
     d.relayout(mut e)
+    d.refill(mut e)
     d.revision = new_revision.clone() ?? content_revision(new_html)
     d.source_map_dirty = !sync_source_map
     if sync_source_map { d.source_map = src.SourceMap.parse(new_html) }
@@ -254,10 +300,18 @@ pub fn ArtboardDoc.text_face(d: ArtboardDoc, node_id: u64) -> sk.Face {
 pub fn ArtboardDoc.base_url(d: ArtboardDoc) -> Option<str> { if d.base == "" { .None } else { .Some(d.base.clone()) } }
 
 /// The local files the document asked for that could not be read, as whole paths.
-pub fn ArtboardDoc.missing_files(d: ArtboardDoc) -> Vec<str> { d.net.missing_files.clone() }
+pub fn ArtboardDoc.missing_files(d: ArtboardDoc) -> Vec<str> {
+    let out = d.net.missing_files.clone()
+    for f in d.frames { out.append_move(f.page.missing_files()) }
+    out
+}
 
 /// Sub-resource requests that failed (missing files, blocked network URLs, bad data URIs).
-pub fn ArtboardDoc.net_failures(d: ArtboardDoc) -> Vec<NetFailure> { d.net.failures.clone() }
+pub fn ArtboardDoc.net_failures(d: ArtboardDoc) -> Vec<NetFailure> {
+    let out = d.net.failures.clone()
+    for f in d.frames { out.append_move(f.page.net_failures()) }
+    out
+}
 
 /// The `<title>` with whitespace collapsed, if there is one.
 pub fn ArtboardDoc.title(d: ArtboardDoc) -> Option<str> {
@@ -281,18 +335,23 @@ pub fn ArtboardDoc.physical_size(d: ArtboardDoc) -> [u32; 2] {
 
 priv fn device_px(v: u32, scale: f32) -> u32 { std.f32.max(1.0, std.f32.round(v.to_f32() * scale)).to_u32() }
 
-/// Draws the page with its top left corner at the canvas origin, in CSS px.
-pub fn ArtboardDoc.draw(d: ArtboardDoc, mut e: Engine, c: sk.Canvas, scale: f32, pdf: bool) needs { sk.Lib } {
-    let b = c.clip_bounds()
-    c.play(d.record(mut e, gfx.Rect.xywh(b.x, b.y, b.w, b.h), scale, pdf), d.handles)
+/// Draws the page with its top left corner at the canvas origin, in CSS px. `handles` and `images` say
+/// what images the recording names.
+pub fn ArtboardDoc.draw(d: ArtboardDoc, mut e: Engine, mut c: gfx.Canvas, scale: f32, pdf: bool) needs { sk.Lib } {
+    // The page's own background goes over it.
+    if d.is_dark(d.tree.root()) { d.fill_canvas(mut c) }
+    d.record(mut e, mut c, scale, pdf)
 }
-/// The same as a picture, of which only what is in `area` matters. `handles` says what its numbers are.
-pub fn ArtboardDoc.record(d: ArtboardDoc, mut e: Engine, area: gfx.Rect, scale: f32, pdf: bool) -> gfx.Picture needs { sk.Lib } {
-    d.enter(mut e)
-    let o = paint.Options { scale, pdf, width: d.viewport[0].to_f32(), height: d.viewport[1].to_f32() }
-    let page = gfx.Canvas.new(area)
-    paint.draw(mut page, d.tree, d.styles, d.layout, mut e.fonts, d.assets, o)
-    page.finish()
+/// Those of the frames too.
+pub fn ArtboardDoc.handles(d: ArtboardDoc) -> sk.Handles {
+    let out = d.handles.clone()
+    for f in d.frames { out.add(f.page.handles()) }
+    out
+}
+pub fn ArtboardDoc.images(d: ArtboardDoc) -> Vec<sk.Image> {
+    let out = d.images.clone()
+    for f in d.frames { out.append_move(f.page.images()) }
+    out
 }
 
 /// SHA-256 hex digest of an artboard's source text (the `revision` stored on cards).

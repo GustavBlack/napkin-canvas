@@ -1,4 +1,4 @@
-/// Artboards as Skia pictures and rasters, cached by revision.
+/// Artboards as recorded pictures and rasters, cached by revision.
 namespace render
 
 /// Artboards are opaque pages, like a browser's canvas.
@@ -17,7 +17,6 @@ priv const SVG_RASTER_EDGE: f32 = 2048.0
 pub enum RenderError {
     EmptyViewport { width: u32, height: u32 }
     PendingResources
-    Record
     Surface { width: i32, height: i32 }
     InvalidCrop { x: f64, y: f64, w: f64, h: f64, viewport_w: u32, viewport_h: u32 }
     Encode(str)
@@ -33,7 +32,6 @@ impl std.Show for RenderError {
         match e {
             .EmptyViewport { width, height } => s.push("artboard has an empty viewport (${width}x$height)")
             .PendingResources => s.push("artboard is still waiting for render-blocking resources")
-            .Record => s.push("failed to record the artboard display list")
             .Surface { width, height } => s.push("failed to allocate a ${width}x$height raster surface")
             .InvalidCrop { x, y, w, h, viewport_w, viewport_h } => {
                 s.push("crop ${plain(x)},${plain(y)} ${plain(w)}x${plain(h)} does not overlap the ${viewport_w}x$viewport_h artboard")
@@ -65,38 +63,36 @@ pub fn raster_surface(width: i32, height: i32) -> sk.Surface needs { sk.Lib } fa
     s
 }
 
-/// Draws the page at the canvas origin in CSS px, clipped to its own edges: artboards are pages,
-/// so no shadow or transform bleeds out.
-pub fn paint_doc(mut e: doc.Engine, c: sk.Canvas, d: doc.ArtboardDoc, scale: f32, pdf: bool) needs { sk.Lib } fails { RenderError } {
+/// The page in CSS px, clipped to its own edges: artboards are pages, so no shadow or transform bleeds
+/// out.
+priv fn page_picture(mut e: doc.Engine, d: doc.ArtboardDoc, scale: f32, pdf: bool, links: bool) -> gfx.Picture needs { sk.Lib } fails { RenderError } {
     let (w, h) = (d.viewport[0], d.viewport[1])
     if w == 0 || h == 0 { fail RenderError.EmptyViewport { width: w, height: h } }
-    let mark = sk.pool_begin()
-    defer sk.pool_end(mark)
+    let c = gfx.Canvas.new(gfx.Rect.xywh(0.0, 0.0, w.to_f32(), h.to_f32()))
     let saved = c.save()
     c.clip_rect(0.0, 0.0, w.to_f32(), h.to_f32())
-    d.draw(mut e, c, scale, pdf)
+    d.draw(mut e, mut c, scale, pdf)
     c.restore_to(saved)
+    if links {
+        for (rect, href) in doc.extract_links(d) {
+            c.annotate_url(rect.x.to_f32(), rect.y.to_f32(), rect.w.to_f32(), rect.h.to_f32(), href)
+        }
+    }
+    c.finish()
+}
+/// Draws the page at the canvas origin in CSS px.
+pub fn paint_doc(mut e: doc.Engine, c: sk.Canvas, d: doc.ArtboardDoc, scale: f32, pdf: bool) needs { sk.Lib } fails { RenderError } {
+    c.play(page_picture(mut e, d, scale, pdf, false)?, d.handles())
 }
 
 /// Records the page in CSS px with its links. The caller frees the picture.
-pub fn record_doc_picture(mut e: doc.Engine, d: doc.ArtboardDoc, pdf: bool) -> sk.Picture needs { sk.Lib } fails { RenderError } {
-    let r = sk.Recorder.new()
-    let c = r.begin(0.0, 0.0, d.viewport[0].to_f32(), d.viewport[1].to_f32())
-    let painted = try { paint_doc(mut e, c, d, d.scale, pdf)? }
-    for (rect, href) in doc.extract_links(d) {
-        c.annotate_url(rect.x.to_f32(), rect.y.to_f32(), rect.w.to_f32(), rect.h.to_f32(), href)
-    }
-    let picture = r.finish()
-    if painted is .Err(why) {
-        if !picture.is_none() { picture.free() }
-        fail why
-    }
-    if picture.is_none() { fail RenderError.Record }
-    picture
+pub fn record_doc_picture(mut e: doc.Engine, d: doc.ArtboardDoc, pdf: bool) -> sk.Recorded needs { sk.Lib } fails { RenderError } {
+    let p = page_picture(mut e, d, d.scale, pdf, true)?
+    sk.Recorded.new(move p, d.viewport[0].to_f32(), d.viewport[1].to_f32(), d.images())
 }
 
 /// Draws a picture of `viewport` CSS px at `scale`. The caller frees the image.
-pub fn rasterize_picture(picture: sk.Picture, viewport: [u32; 2], scale: f32, backdrop: sk.Color) -> sk.Image needs { sk.Lib } fails { RenderError } {
+pub fn rasterize_picture(picture: sk.Recorded, viewport: [u32; 2], scale: f32, backdrop: sk.Color) -> sk.Image needs { sk.Lib } fails { RenderError } {
     let (css_w, css_h) = (viewport[0], viewport[1])
     if css_w == 0 || css_h == 0 { fail RenderError.EmptyViewport { width: css_w, height: css_h } }
     let width = std.f32.max(1.0, std.f32.round(css_w.to_f32() * scale))
@@ -106,7 +102,7 @@ pub fn rasterize_picture(picture: sk.Picture, viewport: [u32; 2], scale: f32, ba
     c.clear(backdrop)
     // Exact fit, so rounding never leaves a hairline of backdrop on the right or bottom edge.
     c.scale(width / css_w.to_f32(), height / css_h.to_f32())
-    c.draw_picture(picture)
+    c.draw_recorded(picture)
     let image = s.snapshot()
     s.free()
     image
@@ -141,7 +137,7 @@ priv struct Entry {
     revision: str
     viewport: [u32; 2]
     scale: f32
-    picture: sk.Picture
+    picture: sk.Recorded
     rasters: Vec<Raster>
     last_used: u64
 }
@@ -214,9 +210,9 @@ pub struct ArtboardCache {
 /// `NAPKIN_PDF=skia` has Skia write PDFs, as it did before `pdfw`.
 pub fn own_pdf() -> bool needs { std.sys.Env } { (std.sys.Env.var("NAPKIN_PDF") ?? "") != "skia" }
 
-pub fn ArtboardCache.new() -> ArtboardCache { ArtboardCache.with_limits(DEFAULT_MAX_PICTURES, DEFAULT_MAX_RASTER_BYTES) }
+pub fn ArtboardCache.new() -> ArtboardCache needs { sk.Lib, std.sys.Fs } { ArtboardCache.with_limits(DEFAULT_MAX_PICTURES, DEFAULT_MAX_RASTER_BYTES) }
 
-pub fn ArtboardCache.with_limits(max_pictures: u64, max_raster_bytes: u64) -> ArtboardCache {
+pub fn ArtboardCache.with_limits(max_pictures: u64, max_raster_bytes: u64) -> ArtboardCache needs { sk.Lib, std.sys.Fs } {
     ArtboardCache { engine: doc.Engine.new(), max_raster_bytes, max_pictures }
 }
 
@@ -227,13 +223,13 @@ pub fn ArtboardCache.free(move c: ArtboardCache) needs { sk.Lib } {
 }
 
 /// Records the page (in CSS px, over nothing). The caller frees the picture.
-pub fn ArtboardCache.paint_to_picture(mut c: ArtboardCache, d: doc.ArtboardDoc) -> sk.Picture needs { sk.Lib } fails { RenderError } {
+pub fn ArtboardCache.paint_to_picture(mut c: ArtboardCache, d: doc.ArtboardDoc) -> sk.Recorded needs { sk.Lib } fails { RenderError } {
     record_doc_picture(mut c.engine, d, false)?
 }
 
 /// The picture for `key`, recorded again only when the document's revision, viewport or scale
 /// changed.
-pub fn ArtboardCache.get_or_render(mut c: ArtboardCache, key: str, d: doc.ArtboardDoc) -> sk.Picture needs { sk.Lib } fails { RenderError } {
+pub fn ArtboardCache.get_or_render(mut c: ArtboardCache, key: str, d: doc.ArtboardDoc) -> sk.Recorded needs { sk.Lib } fails { RenderError } {
     let i = c.fresh_entry(key, d)?
     c.entries[i].picture
 }

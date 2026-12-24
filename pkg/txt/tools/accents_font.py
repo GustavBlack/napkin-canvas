@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Writes pkg/txt/testdata/accents.ttf: letters that are all half an em wide, with an `ê` and an acute accent but no `ế`,
-a hyphen-minus but none of the other hyphens, and an `x` that is wider after a space or another such `x`:
+a hyphen-minus but none of the other hyphens, an `x` that is wider after a space or another such `x`, and the letters of
+two Japanese texts:
 
     uv run --no-project --with fonttools python3 pkg/txt/tools/accents_font.py"""
 import pathlib
@@ -11,6 +12,7 @@ from fontTools.pens.ttGlyphPen import TTGlyphPen
 
 CHARS = {"space": " ", "hyphen": "-", "ecircumflex": "ê", "acutecomb": "\u0301", "el": "л"}
 CHARS |= {c: c for c in "abcdefghijklmnopqrstuvwxyz"} | {f"n{c}": c for c in "0123456789"}
+CHARS |= {f"uni{ord(c):04X}": c for c in "東京へ行きましょうプライバシーポリーと利用規約に同意する"}
 WIDTHS = {"space": 250, "hyphen": 300, "acutecomb": 0, "x.alt": 800}
 
 names = [".notdef", *CHARS, "x.alt"]

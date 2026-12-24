@@ -114,8 +114,8 @@ pub fn Gpu.new(device: u64, queue: u64) -> Gpu needs { Metal } fails { GpuError 
         device, queue, most: mac.Metal.max_size(device).to_i32(), pipes, blank, slots, pen: gfx.new_stroker(), dashed: gfx.Path.new(),
     }
 }
-/// The longest side a texture may have.
-pub fn Gpu.most(g: Gpu) -> i32 { g.most }
+/// Metal's, for `make_image`.
+pub fn Gpu.device(g: Gpu) -> u64 { g.device }
 /// Waits for the frames under way.
 pub fn Gpu.free(move g: Gpu) needs { Metal } {
     g.wait()
@@ -143,14 +143,42 @@ pub fn Gpu.last_ns(g: Gpu) -> u64 needs { Metal } {
     mac.Metal.time_ns(c)
 }
 
-/// Puts the pixels of an image on the GPU ahead of time, under its number, until `drop_image` or `keep_only`;
-/// `mipmapped` when it will be drawn smaller.
-/// Images nobody brings are fetched from `Cpu` when a picture has them.
-pub fn Gpu.bring(mut g: Gpu, i: gfx.Image, px: Pixels, mipmapped: bool) -> bool needs { Metal } {
-    g.drop_image(i)
-    g.keep_image(i, px, true, mipmapped) is .Some(_)
+/// An image on the graphics card that no `Gpu` has yet. Any thread may make one; it ends with `Gpu.take` or
+/// `free`.
+@derive(Copy)
+pub struct Made { priv image: gfx.Image, priv t: Texture, priv bytes: u64, priv unfinished: bool }
+/// `None` when it does not fit; `mipmapped` when it will be drawn smaller. With a `queue` this waits until the
+/// smaller sizes are there, otherwise the next frame makes them.
+pub fn make_image(device: u64, queue: u64, i: gfx.Image, px: Pixels, mipmapped: bool) -> Option<Made> needs { mac.Metal } {
+    let most = mac.Metal.max_size(device).to_i32()
+    if px.w <= 0 || px.h <= 0 || px.w > most || px.h > most || px.bytes.len() != px.w.to_u64() * px.h.to_u64() * 4 { return .None }
+    let raw = mac.Metal.new_texture(device, mac.PX_COLOR, px.w.to_u32(), px.h.to_u32(), if mipmapped { 1 } else { 0 }, 0)
+    if raw == 0 { return .None }
+    let _ = mac.Metal.write_texture(raw, 0, 0, px.w.to_u32(), px.h.to_u32(), px.bytes)
+    let t = Texture { raw, w: px.w, h: px.h, real_w: std.num.max(i.w, 1), real_h: std.num.max(i.h, 1) }
+    let left = mipmapped && (px.w > 1 || px.h > 1)
+    if left && queue != 0 {
+        let commands = mac.Metal.new_commands(queue)
+        if commands != 0 {
+            mac.Metal.make_mips(commands, raw)
+            mac.Metal.commit(commands)
+            mac.Metal.wait(commands)
+            left = mac.Metal.state(commands) != 1
+            mac.Metal.free(commands)
+        }
+    }
+    .Some(Made { image: i, t, bytes: if mipmapped { px.bytes.len() * 4 / 3 } else { px.bytes.len() }, unfinished: left })
 }
-/// Drops the images that were brought and are not among `ids`.
+pub fn Made.free(m: Made) needs { mac.Metal } { mac.Metal.free(m.t.raw) }
+
+/// Has the image under its number until `drop_image` or `keep_only`. Images nobody gives are fetched from
+/// `Cpu` when a picture has them.
+pub fn Gpu.take(mut g: Gpu, m: Made) -> gfx.Image needs { Metal } {
+    g.drop_image(m.image)
+    let _ = g.keep_image(m, true)
+    m.image
+}
+/// Drops the images that were given and are not among `ids`.
 pub fn Gpu.keep_only(mut g: Gpu, ids: Vec<u32>) needs { Metal } {
     let gone: Vec<u32> = []
     for id in g.images.keys_view() { if g.images.get_view(id) is .Some(h) && h.own && !ids.contains(id) { gone.push(id) } }
@@ -165,17 +193,11 @@ pub fn Gpu.drop_image(mut g: Gpu, i: gfx.Image) needs { Metal } {
         let _ = g.images.remove(i.id)
     }
 }
-priv fn Gpu.keep_image(mut g: Gpu, i: gfx.Image, px: Pixels, own: bool, mipmapped: bool) -> Option<Texture> needs { Metal } {
-    if px.w <= 0 || px.h <= 0 || px.w > g.most || px.h > g.most || px.bytes.len() != px.w.to_u64() * px.h.to_u64() * 4 { return .None }
-    let raw = mac.Metal.new_texture(g.device, mac.PX_COLOR, px.w.to_u32(), px.h.to_u32(), if mipmapped { 1 } else { 0 }, 0)
-    if raw == 0 { return .None }
-    let _ = mac.Metal.write_texture(raw, 0, 0, px.w.to_u32(), px.h.to_u32(), px.bytes)
-    if mipmapped && (px.w > 1 || px.h > 1) { g.fresh.push(raw) }
-    let t = Texture { raw, w: px.w, h: px.h, real_w: std.num.max(i.w, 1), real_h: std.num.max(i.h, 1) }
-    let bytes = if mipmapped { px.bytes.len() * 4 / 3 } else { px.bytes.len() }
-    g.image_bytes += bytes
-    g.images.insert(i.id, Held { t, used: g.tick, bytes, own })
-    .Some(t)
+priv fn Gpu.keep_image(mut g: Gpu, m: Made, own: bool) -> Texture {
+    if m.unfinished { g.fresh.push(m.t.raw) }
+    g.image_bytes += m.bytes
+    g.images.insert(m.image.id, Held { t: m.t, used: g.tick, bytes: m.bytes, own })
+    m.t
 }
 /// The texture of an image.
 fn Gpu.texture(mut g: Gpu, i: gfx.Image) -> Option<Texture> needs { Metal, Cpu } {
@@ -186,7 +208,8 @@ fn Gpu.texture(mut g: Gpu, i: gfx.Image) -> Option<Texture> needs { Metal, Cpu }
         return .Some(now.t)
     }
     let .Some(px) = Cpu.image(i, g.most) else { return .None }
-    g.keep_image(i, px, false, true)
+    let .Some(m) = make_image(g.device, 0, i, px, true) else { return .None }
+    .Some(g.keep_image(m, false))
 }
 /// A texture to draw into, of this size.
 fn Gpu.spare(mut g: Gpu, w: i32, h: i32) -> u64 needs { Metal } {

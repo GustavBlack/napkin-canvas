@@ -7,12 +7,89 @@ priv const TAU: f64 = 6.283185307179586
 
 /// Timings of a camera sweep over a board of artboards.
 pub struct PanZoomBench {
-    /// `skia-metal-gpu` or `skia-cpu-raster`.
+    /// `metal-gpu`, `skia-metal-gpu` or `skia-cpu-raster`.
     pub backend: str
     pub viewport: [u32; 2]
     pub frames: u64
     pub warmup_frames: u64
+    /// Whole frames, waiting for the GPU to finish each.
     pub samples_ms: Vec<f64>
+    /// What of it was before the wait.
+    pub cpu_ms: Vec<f64>
+    /// How long the GPU itself worked, where that is known.
+    pub gpu_ms: Vec<f64>
+    /// The very first frame, with everything made that drawing needs.
+    pub first_ms: f64
+    /// Bytes on the GPU at the end.
+    pub gpu_bytes: u64
+}
+
+/// What draws the frames.
+@derive(Copy, Eq)
+pub enum BenchBy { Metal, Skia, Cpu }
+
+/// Where the frames go.
+priv struct Stage {
+    w: i32
+    h: i32
+    device: u64 = 0
+    queue: u64 = 0
+    /// One when `gpu` draws.
+    own: Vec<gpu.Gpu> = []
+    target: u64 = 0
+    skia: sk.Gpu
+    surface: sk.Surface
+}
+/// On the CPU when there is no graphics card, or none that will do.
+priv fn Stage.new(w: i32, h: i32, by: BenchBy) -> Stage needs { gpu.Metal, sk.Lib } fails { RenderError } {
+    let none = sk.Gpu.new(0, 0)
+    if !(by is .Cpu) {
+        let device = mac.Metal.new_device()
+        let queue = if device == 0 { 0 } else { mac.Metal.new_queue(device) }
+        if queue != 0 {
+            if by is .Metal {
+                if move (try gpu.Gpu.new(device, queue)) is .Ok(g) {
+                    let target = mac.Metal.new_texture(device, mac.PX_COLOR, w.to_u32(), h.to_u32(), 0, 1)
+                    return Stage { w, h, device, queue, own: [move g], target, skia: none, surface: sk.Surface.raster(0, 0, 0.0, 0.0) }
+                }
+            }
+            let skia = sk.Gpu.new(device, queue)
+            if !skia.is_none() {
+                let surface = skia.surface(w, h, text_contrast(), text_gamma())
+                if !surface.is_none() { return Stage { w, h, device, queue, skia, surface } }
+                skia.free()
+            }
+            mac.Metal.free(queue)
+        }
+        mac.Metal.free(device)
+    }
+    Stage { w, h, skia: none, surface: raster_surface(w, h)? }
+}
+priv fn Stage.free(move s: Stage) needs { gpu.Metal, sk.Lib } {
+    let Stage { own, target, skia, surface, device, queue, .. } = move s
+    Vec.drain_with(move own, { move g => g.free() })
+    if target != 0 { mac.Metal.free(target) }
+    if !surface.is_none() { surface.free() }
+    if !skia.is_none() { skia.free() }
+    if queue != 0 { mac.Metal.free(queue) }
+    if device != 0 { mac.Metal.free(device) }
+}
+priv fn Stage.name(s: Stage) -> str { if !s.own.is_empty() { "metal-gpu" } else if !s.skia.is_none() { "skia-metal-gpu" } else { "skia-cpu-raster" } }
+priv fn Stage.is_gpu(s: Stage) -> bool { s.device != 0 }
+priv fn Stage.show(mut s: Stage, p: gfx.Picture, ui: Ui) needs { gpu.Metal, sk.Lib } {
+    if s.own.is_empty() {
+        s.surface.canvas().play(p, ui.images)
+        if !s.skia.is_none() { let _ = s.skia.flush(false) }
+    } else {
+        provide { SkiaPixels(ui.images) } { let _ = s.own[0].draw(s.target, s.w, s.h, p, gfx.IDENTITY) }
+    }
+}
+priv fn Stage.wait(mut s: Stage) needs { gpu.Metal, sk.Lib } { if !s.own.is_empty() { s.own[0].wait() } else if !s.skia.is_none() { let _ = s.skia.flush(true) } }
+priv fn Stage.upload(mut s: Stage, p: Painted) -> Blit needs { gpu.Metal, sk.Lib } {
+    match p {
+        .Raster(i) => Blit.of(if s.skia.is_none() { i } else { upload_texture(s.skia, i, true) })
+        .Texture(m) => Blit { image: s.own[0].take(m) }
+    }
 }
 
 /// Where the camera is at `step` of `total`: two turns around the board while zooming in and out.
@@ -75,7 +152,7 @@ priv fn texture_requests(b: BenchBoard, camera: model.Camera, viewport: (f32, f3
     out
 }
 
-priv fn draw_bench_frame(c: sk.Canvas, mut ui: Ui, b: BenchBoard, images: Map<str, Blit>, camera: model.Camera, viewport: (f32, f32), live: bool) needs { sk.Lib } {
+priv fn draw_bench_frame(mut s: Stage, mut ui: Ui, b: BenchBoard, images: Map<str, Blit>, camera: model.Camera, viewport: (f32, f32), live: bool) needs { gpu.Metal, sk.Lib } {
     let no_images: Map<str, CardImage> = Map.new()
     let no_details: Map<str, ArtboardDetail> = Map.new()
     let state = SceneState {
@@ -95,66 +172,56 @@ priv fn draw_bench_frame(c: sk.Canvas, mut ui: Ui, b: BenchBoard, images: Map<st
         fps: 120.0,
         fast_camera: true,
     }
-    let _ = draw_scene_on(c, state, mut ui)
+    let c = frame_canvas(viewport, 1.0)
+    let _ = draw_canvas_scene(mut c, state, mut ui)
+    s.show(c.finish(), ui)
 }
 
 /// Sweeps the camera over `docs` laid out on a board, with everything the app draws around them.
 ///
-/// With a `gpu` every frame is drawn there and waited for, so the timings are of drawn frames and
-/// not of queued commands; without one (`gpu.is_none()`) frames are drawn on the CPU. Sharp textures
-/// are painted between frames, where the app has worker threads for it; uploading them is timed.
-pub fn bench_pan_zoom_frames(mut cache: ArtboardCache, docs: [doc.ArtboardDoc], viewport: [u32; 2], frames: u64, gpu: sk.Gpu) -> PanZoomBench
-needs { sk.Lib } fails { RenderError } {
+/// On a GPU every frame is waited for, so the timings are of drawn frames and not of queued commands.
+/// Sharp textures are painted between frames there, where the app has worker threads for it; those make
+/// the textures for `gpu` too, while uploading them for Skia is timed.
+pub fn bench_pan_zoom_frames(mut cache: ArtboardCache, docs: [doc.ArtboardDoc], viewport: [u32; 2], frames: u64, by: BenchBy) -> PanZoomBench
+needs { gpu.Metal, sk.Lib } fails { RenderError } {
     if docs.is_empty() { fail RenderError.EmptyDeck }
     let b = bench_board(mut cache, docs)?
-    let (w, h) = (viewport[0].to_i32(), viewport[1].to_i32())
-    if !gpu.is_none() {
-        let s = gpu.surface(w, h, text_contrast(), text_gamma())
-        if !s.is_none() {
-            let ui = Ui.new()
-            let samples_ms = sweep_on_gpu(b, s, gpu, mut ui, viewport, frames)
-            ui.free()
-            s.free()
-            return PanZoomBench { backend: "skia-metal-gpu", viewport, frames, warmup_frames: WARMUP_FRAMES, samples_ms }
-        }
-    }
-    let s = raster_surface(w, h)?
+    let began = std.perf.now_ns()
+    let s = Stage.new(viewport[0].to_i32(), viewport[1].to_i32(), by)?
     let ui = Ui.new()
-    let samples_ms: Vec<f64> = []
-    let total = WARMUP_FRAMES + frames
-    for step in 0..total {
-        let camera = sweep_camera(step, total, viewport)
-        let started = std.perf.now_ns()
-        draw_bench_frame(s.canvas(), mut ui, b, b.thumbs, camera, (w.to_f32(), h.to_f32()), false)
-        if step >= WARMUP_FRAMES { samples_ms.push(ms_since(started)) }
-    }
+    let out = PanZoomBench { backend: s.name(), viewport, frames, warmup_frames: WARMUP_FRAMES, samples_ms: [], cpu_ms: [], gpu_ms: [], first_ms: 0.0, gpu_bytes: 0 }
+    sweep(b, mut s, mut ui, mut out, began)
+    if s.is_gpu() { out.gpu_bytes = mac.Metal.memory(s.device) }
     ui.free()
     s.free()
-    PanZoomBench { backend: "skia-cpu-raster", viewport, frames, warmup_frames: WARMUP_FRAMES, samples_ms }
+    out
 }
 
 priv fn ms_since(started: u64) -> f64 { (std.perf.now_ns() - started).to_f64() / 1_000_000.0 }
 
-priv fn sweep_on_gpu(b: BenchBoard, s: sk.Surface, gpu: sk.Gpu, mut ui: Ui, viewport: [u32; 2], frames: u64) -> Vec<f64> needs { sk.Lib } {
+priv fn sweep(b: BenchBoard, mut s: Stage, mut ui: Ui, mut out: PanZoomBench, began: u64) needs { gpu.Metal, sk.Lib } {
+    let viewport = out.viewport
     let size = (viewport[0].to_f32(), viewport[1].to_f32())
     let textures = ArtboardTextures.with_budget(DEFAULT_TEXTURE_BYTES)
     let painted: Vec<RasterDone> = []
-    let samples: Vec<f64> = []
-    let total = WARMUP_FRAMES + frames
+    let total = WARMUP_FRAMES + out.frames
     for step in 0..total {
         let camera = sweep_camera(step, total, viewport)
         let started = std.perf.now_ns()
-        let requests = texture_requests(b, camera, size)
+        let requests: Vec<TextureRequest> = if s.is_gpu() { texture_requests(b, camera, size) } else { [] }
         for _ in 0..MAX_UPLOADS_PER_FRAME {
             if painted.is_empty() { break }
             let done = painted.try_remove(0) ?? break
             if done.kind is .Texture(edge) {
-                let image: Option<Blit> = if done.image is .Some(raster) { .Some(Blit.of(upload_texture(gpu, raster, true))) } else { .None }
+                let image: Option<Blit> = if done.image is .Some(raster) { .Some(s.upload(raster)) } else { .None }
                 let _ = textures.finish(done.id, done.picture_id, edge, image)
             }
         }
         let jobs = textures.frame(requests)
         let images: Map<str, Blit> = Map.new()
+        let names: Vec<u32> = []
+        textures.names(mut names)
+        if !s.own.is_empty() { s.own[0].keep_only(names) }
         for card in b.board.cards {
             if textures.image(card.id) is .Some(sharp) {
                 images.insert(card.id.clone(), sharp)
@@ -162,20 +229,25 @@ priv fn sweep_on_gpu(b: BenchBoard, s: sk.Surface, gpu: sk.Gpu, mut ui: Ui, view
                 images.insert(card.id.clone(), thumb)
             }
         }
-        draw_bench_frame(s.canvas(), mut ui, b, images, camera, size, true)
-        let _ = gpu.flush(true)
-        if step >= WARMUP_FRAMES { samples.push(ms_since(started)) }
+        draw_bench_frame(mut s, mut ui, b, images, camera, size, s.is_gpu())
+        let cpu = ms_since(started)
+        s.wait()
+        if step == 0 { out.first_ms = ms_since(began) }
+        if step >= WARMUP_FRAMES {
+            out.samples_ms.push(ms_since(started))
+            out.cpu_ms.push(cpu)
+            if !s.own.is_empty() { out.gpu_ms.push(s.own[0].last_ns().to_f64() / 1_000_000.0) }
+        }
         for job in jobs {
             let id = requests[job.index].id.clone()
             let page = requests[job.index].viewport
             let picture = b.pictures.lookup(id) ?? continue
             let source = sk.Rect { x: 0.0, y: 0.0, w: page[0].to_f32(), h: page[1].to_f32() }
-            let image = rasterize_region(picture, source, texture_size(page, job.edge))
+            let image: Option<Painted> = if rasterize_region(picture, source, texture_size(page, job.edge)) is .Some(i) { .Some(Painted.of(i, if s.own.is_empty() { 0 } else { s.device }, s.queue, true)) } else { .None }
             painted.push(RasterDone { id, picture_id: picture.id(), kind: .Texture(job.edge), image })
         }
     }
     for done in painted { if done.image is .Some(left) { left.free() } }
     textures.clear()
-    let _ = gpu.flush(true)
-    samples
+    s.wait()
 }

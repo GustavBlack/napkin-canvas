@@ -10,7 +10,11 @@ priv struct EnvNode {
     n: u32
     /// How many nodes are above it.
     depth: u32
+    frame: EnvKind = .Element
 }
+/// What a node is for: an element, or the parameters or own properties of a call.
+@derive(Copy, Eq)
+priv enum EnvKind { Element, Params, Locals }
 @derive(Copy, Eq)
 priv enum VarState { Waiting, Busy, Good, Bad }
 @derive(Copy)
@@ -20,6 +24,8 @@ priv struct Var {
     from: u32
     to: u32
     state: VarState
+    /// The type it has in a function, or `NONE`.
+    syntax: u32 = NONE
 }
 
 priv fn registered(d: Db, name: u32) -> Option<u64> {
@@ -49,6 +55,7 @@ priv fn find_var(e: Eng, env: u32, name: u32) -> u32 {
 /// The environment of an element whose winning custom declarations are `own` (indices into
 /// `Db.customs`).
 priv fn make_env(mut e: Eng, parent: u32, own: Vec<u32>) -> u32 {
+    e.up_env = parent
     let resets: Vec<u32> = []
     for i in 0..e.d.registered.len() {
         if !e.d.registered[i].inherits && find_var(e, parent, e.d.registered[i].name) != NONE {
@@ -159,7 +166,7 @@ priv fn settle(mut e: Eng, env: u32, i: u32, mut stack: Vec<u32>) {
     let _ = stack.try_pop()
     if ok && e.vars[i.to_u64()].state == .Busy {
         // What is not registered stays as it is written, to count wherever it is used.
-        if registered(e.d, v.name) is .Some(_) {
+        if v.syntax != NONE || registered(e.d, v.name) is .Some(_) {
             put_places(e, mut out)
         }
         let r = keep_tokens(mut e.d, out)
@@ -168,7 +175,14 @@ priv fn settle(mut e: Eng, env: u32, i: u32, mut stack: Vec<u32>) {
             settle_wide(mut e, env, i, out[0].word)
             return
         }
-        e.vars[i.to_u64()] = Var { name: v.name, from: r.0, to: r.1, state: .Good }
+        if v.syntax != NONE {
+            let syntax = e.d.names[v.syntax.to_u64()].clone()
+            if !settle_type(mut e.d, mut r, syntax) {
+                e.vars[i.to_u64()].state = .Bad
+                return
+            }
+        }
+        e.vars[i.to_u64()] = Var { from: r.0, to: r.1, state: .Good, ..v }
     } else {
         e.vars[i.to_u64()].state = .Bad
     }
@@ -177,6 +191,12 @@ priv fn settle(mut e: Eng, env: u32, i: u32, mut stack: Vec<u32>) {
 /// Variable `i` of environment `env` turned out to be a CSS-wide keyword.
 priv fn settle_wide(mut e: Eng, env: u32, i: u32, w: W) {
     let name = e.vars[i.to_u64()].name
+    if e.envs[env.to_u64()].frame != .Element {
+        let old = e.vars[i.to_u64()]
+        let v = wide_in_call(e, env, name, w)
+        e.vars[i.to_u64()] = if v is .Some(x) { Var { syntax: old.syntax, ..x } } else { Var { state: .Bad, ..old } }
+        return
+    }
     let r = registered(e.d, name)
     let inherits = if r is .Some(k) { e.d.registered[k].inherits } else { true }
     let up = e.envs[env.to_u64()].parent
@@ -237,6 +257,17 @@ priv fn expand(mut e: Eng, env: u32, from: u32, to: u32, mut out: Vec<Tok>, mut 
             i = close + 1
             continue
         }
+        if t.word == .DashedFunction {
+            let first = out.len()
+            if !call_tokens(mut e, env, i, close, mut out, mut stack, depth) {
+                return false
+            }
+            if first < out.len() {
+                out[first].flags |= t.flags & F_SPACE
+            }
+            i = close + 1
+            continue
+        }
         let name = i + 1
         let comma = name + 1
         while comma < close && e.d.toks[comma.to_u64()].kind != .Comma {
@@ -244,9 +275,9 @@ priv fn expand(mut e: Eng, env: u32, from: u32, to: u32, mut out: Vec<Tok>, mut 
         }
         let first = out.len()
         let done = false
-        if t.word == .Var {
+        if t.word is .Var | .Inherit {
             let n = intern_tok(mut e.d, e.d.toks[name.to_u64()])
-            let k = find_var(e, env, n)
+            let k = find_var(e, if t.word == .Var { env } else { outer_env(e, env) }, n)
             if k != NONE {
                 settle(mut e, env, k, mut stack)
                 let v = e.vars[k.to_u64()]
@@ -265,7 +296,7 @@ priv fn expand(mut e: Eng, env: u32, from: u32, to: u32, mut out: Vec<Tok>, mut 
                 done = true
             }
         } else if t.word == .Attr {
-            done = attr_tokens(mut e, name, close, comma, mut out)
+            done = attr_tokens(mut e, env, name, close, comma, mut out, mut stack, depth)
         } else if e.d.toks[name.to_u64()].word is .SafeAreaInsetTop | .SafeAreaInsetRight | .SafeAreaInsetBottom | .SafeAreaInsetLeft {
             out.push(Tok { kind: .Dimension, flags: 0, ch: 0, word: .Px, start: 0, end: 0, num: 0.0, skip: 0 })
             done = true
@@ -295,12 +326,12 @@ priv fn expand(mut e: Eng, env: u32, from: u32, to: u32, mut out: Vec<Tok>, mut 
 
 /// Puts in what `attr()` stands for: `from..comma` is its name and type, and `comma < close` when it
 /// says what to use instead.
-priv fn attr_tokens(mut e: Eng, from: u32, close: u32, comma: u32, mut out: Vec<Tok>) -> bool {
+priv fn attr_tokens(mut e: Eng, env: u32, from: u32, close: u32, comma: u32, mut out: Vec<Tok>, mut stack: Vec<u32>, depth: u32) -> bool {
     let old = (e.d.at, e.d.end)
     e.d.at = from
     e.d.end = std.num.min(comma, close)
     let first = e.d.toks.len()
-    let ok = attr_value(mut e, comma < close, mut out)
+    let ok = attr_value(mut e, env, comma < close, mut out, mut stack, depth)
     if e.d.toks.len() > first + 100000 {
         ok = false
     }
@@ -308,7 +339,7 @@ priv fn attr_tokens(mut e: Eng, from: u32, close: u32, comma: u32, mut out: Vec<
     e.d.end = old.1
     ok
 }
-priv fn attr_value(mut e: Eng, has_other: bool, mut out: Vec<Tok>) -> bool {
+priv fn attr_value(mut e: Eng, env: u32, has_other: bool, mut out: Vec<Tok>, mut stack: Vec<u32>, depth: u32) -> bool {
     let .Some(name) = attr_name(mut e.d) else { return false }
     let value = NONE
     for i in 0..e.attr_values.len() {
@@ -331,25 +362,26 @@ priv fn attr_value(mut e: Eng, has_other: bool, mut out: Vec<Tok>) -> bool {
     }
     let text = e.d.names[value.to_u64()].clone()
     if kind.kind == .Function {
-        let syntax = ""
-        let w = enter(mut e.d)
-        while !done(e.d) {
-            let t = peek(e.d)
-            if t.kind == .Delim {
-                let _ = syntax.push_scalar(t.ch.to_u32())
-            } else {
-                syntax.push(std.text.from_utf8_lossy(tok_text(e.d, t)))
-            }
-            e.d.at += 1
-        }
-        leave(mut e.d, w)
+        let syntax = type_syntax(mut e.d)
         let r = tokenize(mut e.d, text)
+        let refers = false
+        for i in r.0..r.1 { refers = refers || is_reference(e.d.toks[i.to_u64()]) }
+        if refers {
+            // An attribute that asks for itself has no value.
+            if e.reading.contains(name) { return false }
+            e.reading.push(name)
+            let toks: Vec<Tok> = []
+            let ok = expand(mut e, env, r.0, r.1, mut toks, mut stack, depth + 1)
+            let _ = e.reading.try_pop()
+            if !ok { return false }
+            r = keep_tokens(mut e.d, toks)
+        }
         e.d.at = r.0
         e.d.end = r.1
-        // A page may not load what an attribute says, and references in it stay unread.
+        // A page may not load what an attribute says.
         for i in r.0..r.1 {
             let t = e.d.toks[i.to_u64()]
-            if t.kind is .Url || is_reference(t) || (t.kind == .Function && t.word is .Url | .Src | .Image | .ImageSet) {
+            if t.kind is .Url || (t.kind == .Function && t.word is .Url | .Src | .Image | .ImageSet) {
                 return false
             }
         }
@@ -418,6 +450,36 @@ priv fn attr_of(t: dom.Tree, el: u32, name: str) -> Option<str> {
         return if dom.Tree.attr(t, el, lower) is .Some(v) { .Some(v.to_owned()) } else { .None }
     }
     if dom.Tree.attr(t, el, name) is .Some(v) { .Some(v.to_owned()) } else { .None }
+}
+
+/// Lengths of registered properties count in the font of the element that sets them, not of those that inherit them.
+priv fn fix_lengths(mut e: Eng, tx: TextStyle) {
+    let n = e.envs[e.env.to_u64()]
+    for i in n.at..n.at + n.n {
+        let v = e.vars[i.to_u64()]
+        if v.state != .Good || v.to == v.from { continue }
+        let .Some(r) = registered(e.d, v.name) else { continue }
+        if !e.d.registered[r].inherits || std.text.trim(e.d.registered[r].syntax) == "*" { continue }
+        let any = false
+        for k in v.from..v.to {
+            let t = e.d.toks[k.to_u64()]
+            any = any || t.kind == .Dimension && is_own_unit(mut e.d, t.word)
+        }
+        if !any { continue }
+        let toks: Vec<Tok> = []
+        for k in v.from..v.to {
+            let t = e.d.toks[k.to_u64()]
+            if t.kind == .Dimension && is_own_unit(mut e.d, t.word) {
+                t.num = t.num * unit_px(mut e, t.word, tx) / e.zoom
+                t.word = .Px
+                t.start = 0
+                t.end = 0
+            }
+            toks.push(t)
+        }
+        let r = keep_tokens(mut e.d, toks)
+        e.vars[i.to_u64()] = Var { from: r.0, to: r.1, ..v }
+    }
 }
 
 /// A registered property holds a value of its syntax, or else what it inherits or starts with.

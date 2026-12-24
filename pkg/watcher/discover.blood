@@ -189,7 +189,7 @@ fn analyze_artboard(root: str, path: str, bytes: [u8], revision: str) -> Artboar
         .None => viewport_from_css(base, tags, mut cache) ?? DEFAULT_VIEWPORT,
     }
 
-    let closure: Vec<str> = dependency_closure(linked_assets_from_tags(base, tags), mut cache)
+    let closure: Vec<str> = dependency_closure(linked_assets_from_tags(base, tags), framed_pages(base, tags), mut cache)
     let deps: Vec<str> = without(closure, normalize_path(path))
 
     ArtboardAnalysis {
@@ -251,6 +251,9 @@ fn is_in_ignored_dir(root: str, path: str) -> bool {
     }
     false
 }
+
+/// Whether a page can frame this file and see through it to others.
+fn is_framed_kind(path: str) -> bool { lower_ascii(extension_of(path)) is "html" | "htm" | "xhtml" | "xht" | "svg" }
 
 fn is_css_path(path: str) -> bool {
     lower_ascii(extension_of(path)) == "css"
@@ -973,7 +976,10 @@ priv fn first_word(s: str) -> str {
     }
 }
 
-priv fn linked_assets_from_tags(base: str, tags: Vec<Tag>) -> Vec<str> {
+/// `srcdoc`s in `srcdoc`s are followed this far.
+priv const MAX_SRCDOC_DEPTH: u32 = 4
+
+priv fn linked_assets_from_tags(base: str, tags: Vec<Tag>, depth: u32 = 0) -> Vec<str> {
     let raw_refs: Vec<str> = []
     for tag in tags {
         for attr in resource_attrs(tag.name) {
@@ -995,7 +1001,17 @@ priv fn linked_assets_from_tags(base: str, tags: Vec<Tag>) -> Vec<str> {
             for found in css_references(tag.raw_text) { raw_refs.push(found.clone()) }
         }
     }
-    resolve_unique(base, raw_refs)
+    let out: Vec<str> = resolve_unique(base, raw_refs)
+    if depth >= MAX_SRCDOC_DEPTH { return out }
+    for tag in tags {
+        if tag.name != "iframe" { continue }
+        // Its base is that of the page around it.
+        let .Some(text) = tag.attr("srcdoc") else { continue }
+        for found in linked_assets_from_tags(base, scan_tags(decode_entities(text)), depth + 1) {
+            if !contains_path(out, found) { out.push(found.clone()) }
+        }
+    }
+    out
 }
 
 priv struct CssRef {
@@ -1116,8 +1132,38 @@ priv fn percent_byte(high: u8, low: u8) -> Option<u8> {
     .Some((h * 16 + l).to_u8())
 }
 
-/// Direct references plus everything reachable through stylesheets, breadth-first.
-priv fn dependency_closure(direct: Vec<str>, mut cache: CssCache) -> Vec<str> needs { std.sys.Fs } {
+/// Pages looked into for one artboard.
+priv const MAX_FRAMED_PAGES: u64 = 64
+
+/// The pages and drawings that `<iframe>`, `<embed>` and `<object>` show.
+priv fn framed_pages(base: str, tags: Vec<Tag>) -> Vec<str> {
+    let raw: Vec<str> = []
+    for tag in tags {
+        let name: str = if tag.name == "object" { "data" } else if tag.name == "iframe" || tag.name == "embed" { "src" } else { continue }
+        if tag.attr(name) is .Some(encoded) { raw.push(decode_entities(encoded)) }
+        if tag.attr("srcdoc") is .Some(text) { for p in framed_in(text) { raw.push(p.clone()) } }
+    }
+    let out: Vec<str> = []
+    for path in resolve_unique(base, raw) {
+        if is_framed_kind(path) { out.push(path.clone()) }
+    }
+    out
+}
+/// What the page in a `srcdoc` frames, one level down.
+priv fn framed_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for tag in scan_tags(decode_entities(text)) {
+        if tag.name is "iframe" | "embed" { if tag.attr("src") is .Some(link) { out.push(decode_entities(link)) } }
+        if tag.name == "object" { if tag.attr("data") is .Some(link) { out.push(decode_entities(link)) } }
+    }
+    out
+}
+
+/// Direct references plus everything reachable through stylesheets and framed pages, breadth-first.
+priv fn dependency_closure(direct: Vec<str>, pages_in: Vec<str>, mut cache: CssCache) -> Vec<str> needs { std.sys.Fs } {
+    let framed: Set<str> = Set.new()
+    for p in pages_in { let _ = framed.insert(p.clone()) }
+    let pages: u64 = 0
     let queue: Vec<str> = []
     let depths: Vec<u64> = []
     for p in direct {
@@ -1138,6 +1184,18 @@ priv fn dependency_closure(direct: Vec<str>, mut cache: CssCache) -> Vec<str> ne
                     queue.push(child.clone())
                     depths.push(depth + 1)
                 }
+            }
+        }
+        // What a framed page links to is seen in the page around it.
+        if depth < MAX_CSS_DEPTH && framed.contains(path) && pages < MAX_FRAMED_PAGES {
+            pages += 1
+            if (try std.sys.Fs.read(path)) is .Ok(bytes) {
+                let tags: Vec<Tag> = scan_tags(std.text.from_utf8_lossy(bytes))
+                for child in linked_assets_from_tags(parent_path(path), tags) {
+                    queue.push(child.clone())
+                    depths.push(depth + 1)
+                }
+                for page in framed_pages(parent_path(path), tags) { let _ = framed.insert(page.clone()) }
             }
         }
         out.push(path)

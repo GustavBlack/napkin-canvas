@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
-"""Drives the windows of two `napkin` binaries through one session and prints where they part.
+"""Drives the window of `napkin` through a session, and beside it that of another build, say from before a change. Prints where they part.
 
     tools/window_parity.py --a target/release/napkin --b /path/to/other/napkin [-v] [--shots DIR]
+    tools/window_parity.py --a target/release/napkin          only what a window has to do by itself
 
 Each has its own copy of examples/demo-deck and its own HOME, on ports 4471 and 4472. The commands go
 through NAPKIN_QA_SOCK (see AGENTS.md), so they are not a real mouse. After each one the state of both
 windows is compared: cards, camera, selection, editors, notices and every control's place. The files
-are compared at the end. Known to differ from the Rust window: the default font is called Times and has
-Chrome's line height, and a refused save names the file and not its temporary copy. Two windows open
-on the screen; the clipboard is left alone.
+are compared at the end. Two windows open on the screen; the clipboard is left alone.
 
-Last comes what only --a has to do (--only more): the caret in text of every script, text being typed
+Last comes what --a has to do by itself (--only more): the caret in text of every script, text being typed
 kept by SIGTERM, log lines, and no process left behind by "Open in a new window"."""
 import argparse, json, os, pathlib, re, shutil, signal, socket, subprocess, tempfile, time, urllib.request
 
@@ -228,7 +227,7 @@ def window_step(w, cmd):
 
 
 def more(binary, work):
-    """What the Rust window does not do. Yields what was checked and whether it holds."""
+    """What needs no other window. Yields what was checked and whether it holds."""
     work.mkdir()
     shutil.copytree(ROOT / "examples/demo-deck", work / "other")
     w = Window("a", binary, 4471, work, "board")
@@ -290,12 +289,14 @@ def more(binary, work):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--a", required=True)
-    p.add_argument("--b", required=True)
+    p.add_argument("--b")
     p.add_argument("--slack", type=float, default=0.6, help="how far numbers may differ")
     p.add_argument("--shots", help="save pictures of both windows into this folder after each step that differs")
     p.add_argument("--only", choices=("board", "edits", "home", "more"))
     p.add_argument("-v", action="store_true")
     o = p.parse_args()
+    if not o.b:
+        o.only = "more"
     work = pathlib.Path(tempfile.mkdtemp(prefix="nwp-", dir="/tmp")).resolve()
     good = total = 0
     for where, script in (("board", BOARD), ("edits", EDITS), ("home", HOME)):

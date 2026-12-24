@@ -6,7 +6,7 @@
 - **HTTP + SSE collaboration API** at `POST /api/{op}` and `GET /api/events`
 - **Unauthenticated health probe** at `GET /health` (`{"ok":true,...}`)
 
-> **Native app vs. Web UI:** The native 120 fps Metal desktop app (`napkin open`) runs locally on macOS. When `napkin-canvas` runs on a Linux VM, every device (Mac, Windows, iPad, iPhone) connects through the embedded Web UI, which renders artboards server-side with the same engine.
+> **Native app vs. Web UI:** The native 120 fps<!-- TODO(mac) --> Metal desktop app (`napkin open`) runs locally on macOS. When `napkin-canvas` runs on a Linux VM, every device (Mac, Windows, iPad, iPhone) connects through the embedded Web UI, which renders artboards server-side with the same engine.
 
 ---
 

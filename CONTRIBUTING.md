@@ -44,6 +44,8 @@ the aim is what Chrome draws. A useful report has:
 - the output of `napkin shot FILE -o out.png`,
 - what Chrome draws for the same file (`tools/chrome_ref.py FILE --png chrome.png`).
 
+[docs/DIFFERENCES.md](docs/DIFFERENCES.md) lists what is known already.
+
 A fix in the engine should name the rule in the specification it follows. `tools/wpt.py` runs the
 reference tests of Web Platform Tests, and a change should not lower its totals.
 
@@ -51,6 +53,8 @@ reference tests of Web Platform Tests, and a change should not lower its totals.
 
 - Keep one change per pull request and say what you tested.
 - Add a test when you fix a bug.
+- When you translate code or take data from another project, say so in the package's `LICENSE-THIRD-PARTY` and in
+  [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 - Report security problems privately: see [SECURITY.md](SECURITY.md).
 
 By contributing you agree that your work is released under the [MIT licence](LICENSE).

@@ -14,7 +14,7 @@ Use it for **any** visual artifact: UI screens, landing pages, slides and decks,
 `napkin-canvas` is an **additive surface**, never a walled garden. Keep using whatever tools best fit the job:
 
 - Your normal file editor, shell commands, Python/Node scripts, SVG/chart generators, image generators, icon libraries, web search, browsers, or `curl`.
-- `napkin-canvas` simply watches plain files on disk and gives you ~10–20 ms native PNG screenshots, layout/overflow diagnostics, local font caching, live human selection context, multi-agent coordination, and vector PDF export.
+- `napkin-canvas` simply watches plain files on disk and gives you ~10–20 ms<!-- TODO(mac) --> native PNG screenshots, layout/overflow diagnostics, local font caching, live human selection context, multi-agent coordination, and vector PDF export.
 - No proprietary project format is required, and starter CSS/SVG templates (such as `recipes/`) are strictly optional.
 
 ---
@@ -61,7 +61,7 @@ Artboards are standard `.html` files. Saving any linked `.html`, `.css`, `.svg`,
 
 Always inspect what actually rendered rather than guessing from HTML alone.
 
-- `artboard_shot` — native headless PNG in ~10–20 ms. Pass `selector` to crop to a specific element and `scale` (`0.1`–`4`, e.g. `0.5` for fast previews, `2` for crisp detail).
+- `artboard_shot` — native headless PNG in ~10–20 ms<!-- TODO(mac) -->. Pass `selector` to crop to a specific element and `scale` (`0.1`–`4`, e.g. `0.5` for fast previews, `2` for crisp detail).
 - `artboard_inspect` — returns laid-out boxes, selectors, computed styles, text, `file:line`, and byte spans (filter with `selector` or hit-test with `x`/`y`), plus two diagnostic arrays:
   - `overflows` — elements overflowing or clipping their container.
   - `netFailures` — blocked remote URLs or missing local assets.
@@ -137,7 +137,7 @@ Artboards render in Napkin Canvas's own HTML, CSS and SVG engine, which aims at 
 
 - **No JavaScript runs.** Render static HTML/CSS/SVG. If you need data-driven charts, diagrams, or procedural graphics, generate the SVG/HTML/PNG with Python, Node, or another tool and include it locally.
 - **`http(s)://` URLs are blocked during render.** Keep CSS, images, and fonts local (download assets to disk, inline SVGs, or use `font_install`). Blocked URLs appear in `artboard_inspect` → `netFailures`.
-- **Works, compared with Chrome tile by tile:** flexbox, grid with `subgrid` and areas, tables, floats and `shape-outside`, columns, vertical writing, `position: sticky`, anchor positioning; container queries, nesting, `:has()`, `@layer`, `@scope`, `@property`, custom properties, `clamp()`, trigonometry, `if()`, `sibling-index()`; `oklch()`, `color-mix()`, relative colours, `light-dark()`, every gradient; `backdrop-filter`, `filter`, `mix-blend-mode`, `mask`, `clip-path` with `shape()`, `corner-shape`, `border-image`, shadows; 2D and 3D `transform`, `offset-path`; `text-wrap: balance`, `line-clamp`, `initial-letter`, hyphenation, `background-clip: text`, variable fonts, `@font-face`, every script and emoji; counters, `::marker`, `<ruby>`, form controls with `field-sizing`; SVG inline and linked, with CSS on it, `<filter>`, `<mask>`, `<pattern>`, `textPath`, markers and `<foreignObject>`; PNG, JPEG, WebP and GIF (no AVIF).
+- **Works, compared with Chrome tile by tile:** flexbox, grid with `subgrid` and areas, tables, floats and `shape-outside`, columns, vertical writing, `position: sticky`, anchor positioning; container queries, nesting, `:has()`, `@layer`, `@scope`, `@property`, custom properties, `clamp()`, trigonometry, `if()`, `sibling-index()`; `oklch()`, `color-mix()`, relative colours, `light-dark()`, every gradient; `backdrop-filter`, `filter`, `mix-blend-mode`, `mask`, `clip-path` with `shape()`, `corner-shape`, `border-image`, shadows; 2D and 3D `transform`, `offset-path`; `text-wrap: balance`, `line-clamp`, `initial-letter`, hyphenation, `background-clip: text`, variable fonts, `@font-face`, every script and emoji; counters, `::marker`, `<ruby>`, form controls with `field-sizing`; SVG inline and linked, with CSS on it, `<filter>`, `<mask>`, `<pattern>`, `textPath`, markers and `<foreignObject>`; PNG, JPEG, WebP, GIF, BMP and ICO (no AVIF).
 - **Frames:** `<iframe>`, `<object>` and `<embed>` show `srcdoc`, `.html`, `.svg` and image files from the board's folder (never from outside it; a refused one is in `netFailures`). The page in a frame is laid out as a page of its own; `artboard_inspect` stops at the frame element, so inspect the framed file itself.
 - **Formulas:** write MathML (`<math display="block">`), or paste what KaTeX makes, with its CSS and fonts in the board's folder. Brackets, roots and sums grow as they should in a font with an OpenType `MATH` table, such as STIX Two Math; in others they keep their size. TeX itself (`\frac{a}{b}`) is not read.
 - **Does not work:** `<canvas>` and `<video>` stay empty. CSS animations and transitions do not run: an artboard shows the state they end in. If a design has to match Chrome pixel for pixel, check it in Chrome.

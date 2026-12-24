@@ -1,5 +1,5 @@
 #!/usr/bin/env -S uv run --quiet --with numpy --with pillow python3
-"""Compares screenshots and layout boxes of pages: this build, a reference `napkin`, and Chrome.
+"""Compares screenshots and layout boxes of pages: this build, another build of `napkin`, and Chrome.
 
     tools/parity.py --napkin BIN [--reference BIN] [--chrome] [--out DIR] page.html...
 
@@ -84,15 +84,15 @@ ENV = dict(os.environ, HOME=os.environ["HOME"], NAPKIN_HOME=str(out / "home"))
 for page in map(pathlib.Path, o.pages):
     name = f"{page.parent.name}-{page.stem}"
     print(name)
-    mine = out / f"{name}.blood.png"
+    mine = out / f"{name}.ours.png"
     if not shot(o.napkin, page, mine):
         continue
     w, h = Image.open(mine).size
     boxes = ours(elements(o.napkin, page))
     if o.reference:
-        theirs = out / f"{name}.rust.png"
+        theirs = out / f"{name}.other.png"
         if theirs.exists() or shot(o.reference, page, theirs):
-            print("  pixels against reference:", difference(mine, theirs, out / f"{name}.vs-rust.png"))
+            print("  pixels against reference:", difference(mine, theirs, out / f"{name}.vs-other.png"))
             box_differences("reference", boxes, ours(elements(o.reference, page)))
     if o.chrome:
         theirs, found = out / f"{name}.chrome.png", out / f"{name}.chrome.json"

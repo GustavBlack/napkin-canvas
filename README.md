@@ -7,6 +7,7 @@ Your agents write slides, landing pages, screens and brand boards as plain HTML 
 https://github.com/user-attachments/assets/ee520c3b-8c3b-4321-8a9a-51d27f8f57fb
 
 <sub>55 s, 1080p, with sound ([the file](docs/napkin-canvas.mp4)). The window in the film is one recording of the app with Claude Opus 5.6 as the agent: it joins a new board and writes the six files in [`examples/tideline`](examples/tideline) (shown at about 4× speed), then answers a note pinned to a headline (its 3.5 s wait is shown at 1.5×). The four comparisons are from [Benchmarks](#benchmarks): they are measured against Chromium, the engine Paper Desktop runs on, not against Paper itself.</sub>
+<!-- TODO(mac): the film shows the app and the numbers of an earlier build. -->
 
 **If you are an agent:** [For agents](#for-agents) is the short path to using this. To change the code, read [AGENTS.md](AGENTS.md).
 
@@ -30,6 +31,7 @@ Every picture here is a plain `.html` file in this repository, drawn by Napkin C
 The same set on the board, with the agent's cursor on the card it is checking:
 
 ![The Tideline set on the board](docs/tideline-board.png)
+<!-- TODO(mac): take docs/tideline-board.png and docs/home-screen.png again, and docs/samples/ with `napkin shot`. -->
 
 **[`examples/demo-deck`](examples/demo-deck)**: four slides about Napkin Canvas, sharing one `tokens.css`.
 
@@ -61,6 +63,7 @@ Several agents can share one board. Each has a named cursor, and a claim on a sl
 ## Fast, because agents make a lot
 
 Agents produce many artboards and look at their work after every change, so the canvas has to stay quick with a full board. Most agent canvases run on a browser engine (Paper Desktop is Electron, so Chromium), and every artboard is a live browser document. Napkin Canvas has an HTML and CSS engine of its own, written in [Blood](https://blood-lang.org), and draws on the graphics card with Metal. It is one 26 MB binary with no Chromium and no V8 in the process.
+<!-- TODO(mac): size of the binary; every number of the table below, and the 12 ms under it. -->
 
 | On the same slides | Napkin Canvas | Chromium |
 |---|---:|---:|
@@ -106,6 +109,7 @@ A frame costs the same with 200 slides on the board as with 20, and an agent tha
 ## Quickstart
 
 Requirements: macOS on Apple Silicon (the window uses Metal), the Xcode command line tools, and [Blood](https://blood-lang.org) **0.0.19**. Every headless command (`serve`, `mcp`, `shot`, `pdf`, `inspect`, `patch`, `api`, `bench`) also runs on Linux.
+<!-- TODO(mac): how long the first build takes ("about a minute" below). -->
 
 ```bash
 # Get Blood, once.
@@ -212,7 +216,7 @@ Every way to export a PDF uses the same exporter: `napkin pdf --compression MODE
 - **Text copies as it was written.** The exporter knows the characters behind every glyph, so ligatures, contextual punctuation (`10-20` in Inter), Arabic, Chinese and emoji come out of the PDF as they went in.
 - **Fonts are embedded as subsets.** Only the glyphs the deck uses go into the file.
 - **Links work:** `http(s)`, `mailto` and `tel`.
-- **Files are small.** The four slides of `examples/demo-deck` take 65 KB. Nothing is written twice: a photo or a logo on every page is in the file once.
+- **Files are small.** The four slides of `examples/demo-deck` take 65 KB<!-- TODO(mac): 65 KB measured on Linux -->. Nothing is written twice: a photo or a logo on every page is in the file once.
 - **JPEG files are not touched.** `original` and `lossless` put the file itself into the PDF, at its full size and quality, also when its EXIF data says to turn it. The exception is a JPEG in CMYK or with a colour profile PDF cannot hold: that one is stored as the pixels you see, like a picture in any other format.
 - **Large decks work.** `original` goes to disk page by page, and files past 2 GB are valid.
 
@@ -376,7 +380,7 @@ The canvas watches the workspace. When an agent writes `03-agents.html` or `toke
 
 ### 2. See the result: headless screenshots in milliseconds
 
-`artboard_shot` (or `napkin shot`) renders the artboard natively, with no browser to launch: about 20 ms for a full 1920×1080 slide including PNG encoding, and less for an element crop or a 0.5× preview. Agents should look after every visual change before saying they are done. `selection_get` with `shot: true` returns a PNG of whatever the person has selected.
+`artboard_shot` (or `napkin shot`) renders the artboard natively, with no browser to launch: about 20 ms<!-- TODO(mac): the same number as in the first table, in SKILL.md and in pkg/mcp/tools.blood --> for a full 1920×1080 slide including PNG encoding, and less for an element crop or a 0.5× preview. Agents should look after every visual change before saying they are done. `selection_get` with `shot: true` returns a PNG of whatever the person has selected.
 
 ### 3. Coordinate
 
@@ -539,7 +543,7 @@ docker compose up -d --build
 ## Limits
 
 - **No JavaScript.** Artboards are rendered, never executed. Charts and anything else a script would draw have to be inline SVG or an image.
-- **It is not a browser.** The engine is our own and young. It is judged against Chrome with the reference tests of [Web Platform Tests](https://web-platform-tests.org): of the 18,184 static tests for CSS, SVG and HTML rendering that Chrome passes, it passes 17,880 (98%). Some of the failing ones need scripts, which never run here. What designs are made of is in there: flexbox, grid with subgrid, tables, floats, `position: sticky`, container queries, custom properties, gradients, shadows, masks, filters, blending, 2D and 3D transforms, counters, columns, vertical writing, anchor positioning, CSS on SVG, formulas in MathML and pages in `<iframe>`s. Running animations are not: a page is drawn as it looks once its animations have finished. If a design has to match Chrome pixel for pixel, check it in Chrome.
+- **It is not a browser.** The engine is our own and young. It is judged against Chrome with the reference tests of [Web Platform Tests](https://web-platform-tests.org): of the 18,184 static tests for CSS, SVG and HTML rendering that Chrome passes, it passes 17,880 (98%). Some of the failing ones need scripts, which never run here. [docs/DIFFERENCES.md](docs/DIFFERENCES.md) lists what a person can still notice. What designs are made of is in there: flexbox, grid with subgrid, tables, floats, `position: sticky`, container queries, custom properties, gradients, shadows, masks, filters, blending, 2D and 3D transforms, counters, columns, vertical writing, anchor positioning, CSS on SVG, formulas in MathML and pages in `<iframe>`s. Running animations are not: a page is drawn as it looks once its animations have finished. If a design has to match Chrome pixel for pixel, check it in Chrome.
 - **The native app is macOS on Apple Silicon only.** Linux and Windows get the headless commands and the Web UI.
 - **No installer yet.** You build it from source, and it assumes you already run a coding agent.
 - **Version 0.1.** The HTTP API, the MCP tool names and `board.json` can still change.
@@ -554,12 +558,12 @@ Everything is written in Blood, in `pkg/`, except two thin wrappers: `sk` over S
 |---|---|
 | [`model`](pkg/model), [`src`](pkg/src) | The board as data (cards, edges, areas, claims, mentions, card codes, wires, undo, the atomic `board.json`), and one HTML file as bytes (every element and text run mapped to its exact span, the surgical patches, the inline text editor). |
 | [`dom`](pkg/dom), [`css`](pkg/css), [`txt`](pkg/txt), [`layout`](pkg/layout), [`vg`](pkg/vg), [`paint`](pkg/paint), [`doc`](pkg/doc) | The engine: HTML5 parser, cascade, text shaping and line breaking, boxes, SVG, drawing. `doc` puts them together for one artboard and answers inspect and hit tests. |
-| [`gfx`](pkg/gfx), [`gpu`](pkg/gpu), [`ras`](pkg/ras), [`ot`](pkg/ot) | Drawings as plain values, what plays them on the graphics card (the window) and on the CPU (everything on Linux), and font files: outlines, metrics, shaping. |
+| [`gfx`](pkg/gfx), [`gpu`](pkg/gpu), [`ras`](pkg/ras), [`ot`](pkg/ot), [`pix`](pkg/pix) | Drawings as plain values, what plays them on the graphics card (the window) and on the CPU (everything on Linux), font files (outlines, metrics, shaping) and picture files. |
 | [`render`](pkg/render), [`pdfw`](pkg/pdfw), [`pdf`](pkg/pdf) | The picture and texture caches, PNG and PDF export, and the interface: board, tool bars, panels, home screen. |
 | [`watcher`](pkg/watcher), [`web`](pkg/web), [`server`](pkg/server), [`mcp`](pkg/mcp) | The file watcher, HTTP and SSE, every operation agents call, and the stdio MCP bridge. |
 | [`app`](pkg/app), [`napkin`](pkg/napkin) | The native macOS app, and the `napkin` binary with its commands. |
 
-How a frame is drawn: each artboard is laid out once and recorded into a resolution-independent recording in CSS pixels. When zoomed out, mipmapped rasters of that picture are blitted instead. A frame is a camera transform plus picture and image draws, so its cost depends on the number of visible cards, not on DOM size. A file change re-records only the artboards that depend on it. See [ARCHITECTURE.md](ARCHITECTURE.md) for the design principles and ownership rules.
+How a frame is drawn: each artboard is laid out once and recorded into a resolution-independent recording in CSS pixels. When zoomed out, mipmapped rasters of that picture are blitted instead. A frame is a camera transform plus picture and image draws, so its cost depends on the number of visible cards, not on DOM size. A file change re-records only the artboards that depend on it. [ARCHITECTURE.md](ARCHITECTURE.md) has all packages, the design principles and what belongs where.
 
 ---
 
@@ -584,6 +588,7 @@ scripts/build.sh
 | 7 | Vector PDF | all N slides: total ms, ms/page, size |
 | 8 | Peak RSS | `getrusage` (MB) |
 
+<!-- TODO(mac): this paragraph, the whole table and the two paragraphs after it (memory a slide, photos). -->
 Measured on an Apple M2 Pro (32 GB, macOS 26.5.1), release build (one `35 MB` binary), a four-slide example deck (the markup and styles of `examples/demo-deck`, with different text) against **Chromium 159** driven by Playwright on identical generated slides. One run, with both engines drawing on the GPU through Metal:
 
 | Metric | Napkin Canvas | Chromium DOM | Difference |
@@ -648,4 +653,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Report security problems privately, as d
 
 ## License
 
-[MIT](LICENSE). Dependencies keep their own licences; Skia is BSD-3-Clause. `pkg/ot` shapes text as HarfBuzz does and has its Old MIT licence beside it.
+[MIT](LICENSE). Some parts are translated from Skia, HarfBuzz, ICU, FreeType and others, or hold their data. [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) says which, and under what licence.

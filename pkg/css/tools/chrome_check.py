@@ -9,7 +9,9 @@ get ours, asks headless Chrome for `getComputedStyle` of every element (remember
 writes the `.expected` files from ours: look at the differences first."""
 import collections, difflib, html, json, math, os, pathlib, re, shutil, subprocess, sys, tempfile
 
-CHROME = os.environ.get("CHROME", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3] / "tools"))
+import chrome_guard  # noqa: E402
+
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 SCRATCH = ROOT / ".scratch"
@@ -48,10 +50,9 @@ def chrome(page, src):
         # Without a picture the window keeps room for its own bars, how much depends on the version.
         high = WINDOW[1]
         for _ in range(4):
-            r = subprocess.run([CHROME, "--headless=new", "--use-mock-keychain", "--disable-gpu", "--no-first-run", "--hide-scrollbars", "--allow-file-access-from-files",
-                                "--force-device-scale-factor=1", f"--user-data-dir={tmp}/profile", f"--window-size={WINDOW[0]},{high}", "--virtual-time-budget=3000",
-                                f"--blink-settings=preferredColorScheme={0 if '<!-- dark -->' in src else 1}", "--dump-dom", (tmp / "p.html").as_uri()],
-                               capture_output=True, text=True, timeout=90)
+            r = chrome_guard.run("css", ["--headless=new", "--use-mock-keychain", "--disable-gpu", "--no-first-run", "--hide-scrollbars", "--allow-file-access-from-files",
+                                         "--force-device-scale-factor=1", f"--window-size={WINDOW[0]},{high}", "--virtual-time-budget=3000",
+                                         f"--blink-settings=preferredColorScheme={0 if '<!-- dark -->' in src else 1}", "--dump-dom", (tmp / "p.html").as_uri()])
             m = re.search(r'<script type="application/json" id="__out">(.*?)</script>', r.stdout, re.S)
             if not m:
                 continue

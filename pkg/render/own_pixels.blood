@@ -1,5 +1,5 @@
-/// Pictures become pixels with `ras`, or with Skia when `NAPKIN_RASTER` says so. The pixels of images still come from Skia,
-/// and so do the files of fonts it found.
+/// Pictures become pixels with `ras`, or with Skia when `NAPKIN_RASTER` says so. The font files still come from Skia,
+/// and the pixels of images that are not photos.
 namespace render
 
 // Which of the two draws, for the whole process
@@ -20,36 +20,34 @@ pub fn own_raster() -> bool needs { sk.Lib } {
     if way == 0 { !(std.os.target() is .MacOs) } else { way == 1 }
 }
 
-priv struct Rasters { free: Vec<Option<OwnRaster>> }
-priv fn rasters() -> u64 needs { sk.Lib } {
-    let raw = sk.shared(RASTERS, 0)
-    if raw != 0 { return raw }
-    sk.shared(RASTERS, std.hot.box_new_shared<Rasters>(Rasters { free: [] }))
+priv struct Rasters {
+    free: Vec<Option<OwnRaster>> = []
+    album: Album = Album {}
 }
 /// Whoever finds it in use tries again: it takes a moment.
+priv fn with_rasters<R: ?Discard>(f: |mut Rasters| -> R from { f }) -> R needs { sk.Lib } {
+    let raw = sk.shared(RASTERS, 0)
+    if raw == 0 { raw = sk.shared(RASTERS, std.hot.box_new_shared<Rasters>(Rasters {})) }
+    loop { if std.hot.try_with_box_mut<Rasters, R>(raw, f) is .Some(v) { return v } }
+}
 priv fn take_raster() -> OwnRaster needs { sk.Lib } {
-    let raw = rasters()
     let got: Option<OwnRaster> = .None
-    loop {
-        if std.hot.try_with_box_mut<Rasters, bool>(raw, |mut r: Rasters| -> bool {
-            for o in mut r.free { if got is .None { std.mem.swap(mut got, mut o) } }
-            true
-        }) is .Some(_) { return got ?? OwnRaster.new() }
-    }
+    with_rasters({ mut r => for o in mut r.free { if got is .None { std.mem.swap(mut got, mut o) } } })
+    got ?? OwnRaster.new()
 }
 priv fn give_raster(move o: OwnRaster) needs { sk.Lib } {
-    let raw = rasters()
     let back: Option<OwnRaster> = .Some(move o)
-    loop {
-        if std.hot.try_with_box_mut<Rasters, bool>(raw, |mut r: Rasters| -> bool {
-            if r.free.len() == 0 { for _ in 0..MOST_RASTERS { r.free.push(.None) } }
-            for o in mut r.free { if o is .None { std.mem.swap(mut back, mut o) } }
-            true
-        }) is .Some(_) { return }
-    }
+    with_rasters({ mut r =>
+        if r.free.len() == 0 { for _ in 0..MOST_RASTERS { r.free.push(.None) } }
+        for o in mut r.free { if o is .None { std.mem.swap(mut back, mut o) } }
+    })
 }
 /// Pixels take four bytes, and 2 GB are the most Skia gives as well.
 priv fn fits_raster(w: i32, h: i32) -> bool { w > 0 && h > 0 && w.to_i64() * h.to_i64() <= 536870911 }
+/// Lets go of the pixels of photos nobody drew for some seconds. Call it now and then.
+pub fn rest_photos() needs { sk.Lib } { if sk.shared(RASTERS, 0) != 0 { with_rasters({ mut r => r.album.tidy(std.perf.now_ns()) }) } }
+/// How many bytes of them are kept.
+pub fn photo_bytes() -> u64 needs { sk.Lib } { if sk.shared(RASTERS, 0) == 0 { 0 } else { with_rasters({ mut r => r.album.bytes }) } }
 /// `r` on `w` times `h` pixels of `back`, seen through `m`.
 priv fn own_page(r: sk.Recorded, m: gfx.Matrix, clip: Option<gfx.Rect>, w: i32, h: i32, back: sk.Color) -> ras.Canvas needs { sk.Lib } {
     let o = take_raster()
@@ -103,11 +101,24 @@ pub fn OwnRaster.draw(mut o: OwnRaster, p: gfx.Picture, handles: sk.Handles, m: 
 }
 /// The same with nothing outside of `clip`, which goes through `m` too.
 priv fn OwnRaster.draw_in(mut o: OwnRaster, p: gfx.Picture, handles: sk.Handles, m: gfx.Matrix, clip: Option<gfx.Rect>, w: i32, h: i32, back: gfx.Color) -> ras.Canvas needs { sk.Lib } {
-    for k in o.store.wanted(p) {
+    // The photos that are lent
+    let photos: Vec<(gfx.Image, pix.Photo, u32)> = []
+    for k in o.store.wanted(p, m, w, h) {
         match k {
-            .Image(i) => {
-                let from = handles.image_of(i)
-                if !from.is_none() { o.store.give_image(i, from.is_opaque(), from.words()) }
+            .Image { image, first, smaller } => {
+                let from = handles.image_of(image)
+                if from.is_none() { continue }
+                let photo = from.photo()
+                if photo.is_none() {
+                    o.store.give_image(image, from.is_opaque(), 0, [ras.Mip { w: image.w, h: image.h, px: from.words() }], smaller)
+                    continue
+                }
+                let have = with_rasters({ mut r => r.album.take(photo, first) })
+                if have is .None { if unpacked_photo(photo, image.w, image.h, first) is .Some(one) { have = .Some((first, [move one])) } }
+                if move have is .Some((at, sizes)) {
+                    o.store.give_image(image, from.is_opaque(), at, move sizes, smaller)
+                    photos.push((image, photo, at))
+                }
             }
             .Face(f) => {
                 let from = handles.face_of(f)
@@ -115,7 +126,6 @@ priv fn OwnRaster.draw_in(mut o: OwnRaster, p: gfx.Picture, handles: sk.Handles,
             }
         }
     }
-    o.store.make_ready(p)
     let c = ras.Canvas.new(w, h)
     c.contrast = text_contrast()
     c.gamma = text_gamma()
@@ -125,6 +135,14 @@ priv fn OwnRaster.draw_in(mut o: OwnRaster, p: gfx.Picture, handles: sk.Handles,
     if clip is .Some(r) { c.clip_rect(r, false, false) }
     c.draw_picture(p, o.store)
     c.swap_cache(mut o.cache)
+    if !photos.is_empty() {
+        let now = std.perf.now_ns()
+        for (i, photo, first) in photos {
+            let sizes = o.store.take_image(i)
+            with_rasters({ mut r => r.album.give(photo, first, std.mem.take(mut sizes), now) })
+        }
+        rest_photos()
+    }
     o.store.drop_images()
     c
 }

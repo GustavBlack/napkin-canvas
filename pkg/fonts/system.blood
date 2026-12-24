@@ -37,16 +37,15 @@ pub struct Pick {
     place: Vec<(u32, f32)>
 }
 
-/// The fonts of this system. Making one reads the names of every font; a font is opened when
-/// `face` asks for it, and which characters it has is found out when a fallback asks.
+/// The fonts of this system. Making one maps every font file and reads the names in it. The files stay
+/// mapped, which costs no memory until something is read; a font is opened when `face` asks for it, and
+/// which characters it has is found out when a fallback asks.
 pub struct System {
     families: Vec<Family>
     entries: Vec<Entry>
-    priv files: Vec<str>
+    priv files: Vec<(str, ot.File)>
     /// Entries by the names a family goes by, in lower case.
     priv named: Map<str, Vec<u32>>
-    /// Opened files, by number.
-    priv maps: Map<u32, ot.File>
     /// Opened faces, by file and font.
     priv faces: Vec<ot.Face>
     priv face_of: Map<u64, u32>
@@ -55,102 +54,35 @@ pub struct System {
     priv f: Falls
 }
 
-/// Reads the list of fonts from the folders this system keeps them in.
-pub fn System.open() -> System needs { std.sys.Fs, std.sys.Env } { System.of_dirs(font_dirs()) }
-/// Reads the list of fonts in some folders and the folders in them.
-pub fn System.of_dirs(dirs: Vec<str>) -> System needs { std.sys.Fs } {
-    let s = System { families: [], entries: [], files: [], named: Map.new(), maps: Map.new(), faces: [], face_of: Map.new(), covers: [], cover_of: Map.new(), f: Falls.new() }
-    let paths: Vec<str> = []
-    for d in dirs { collect(d, 0, mut paths) }
+/// The folders everybody's fonts are in, those that win over others of the same name first.
+pub fn common_dirs() -> Vec<str> {
+    if std.os.target() is .MacOs { return ["/System/Library/Fonts", "/System/Library/PrivateFrameworks/FontServices.framework/Resources/Reserved", "/Library/Fonts", "/Network/Library/Fonts"] }
+    ["/usr/share/fonts", "/usr/local/share/fonts"]
+}
+/// The list of the fonts in some files, which stay mapped. Of two fonts of one PostScript name the first
+/// counts. `pkg/fontfiles` finds the files of this system.
+pub fn System.of_files(move files: Vec<(str, std.ReadMap)>) -> System {
+    let s = System { families: [], entries: [], files: [], named: Map.new(), faces: [], face_of: Map.new(), covers: [], cover_of: Map.new(), f: Falls.new() }
     let seen: Map<str, u32> = Map.new()
-    for p in paths { s.add_file(p, mut seen) }
+    for (path, map) in move files { s.add_file(path, move map, mut seen) }
     s.settle()
     s
 }
 
-/// The folders fonts are in, those that win over others of the same name first.
-pub fn font_dirs() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
-    let home = std.sys.Env.var("HOME") ?? ""
-    if std.os.target() is .MacOs {
-        return [
-            "/System/Library/Fonts", "/System/Library/PrivateFrameworks/FontServices.framework/Resources/Reserved",
-            "/Library/Fonts", "/Network/Library/Fonts", std.path.join(home, "Library/Fonts"),
-        ]
-    }
-    let data = std.sys.Env.var("XDG_DATA_HOME") ?? std.path.join(home, ".local/share")
-    let out: Vec<str> = ["/usr/share/fonts", "/usr/local/share/fonts", std.path.join(data, "fonts"), std.path.join(home, ".fonts")]
-    let conf = std.sys.Env.var("FONTCONFIG_FILE") ?? "/etc/fonts/fonts.conf"
-    configured(conf, home, data, 0, mut out)
-    out
-}
-/// Adds the folders a fontconfig file names in `<dir>`, and those of the files it includes.
-fn configured(path: str, home: str, data: str, depth: u32, mut out: Vec<str>) needs { std.sys.Fs, std.sys.Env } {
-    if depth > 4 { return }
-    let text = std.sys.Fs.read_text(path) catch { _ => {
-        for e in std.sys.Fs.list(path) catch { _ => [] } { if e.name.ends_with(".conf") { configured(std.path.join(path, e.name), home, data, depth + 1, mut out) } }
-        return
-    } }
-    for (tag, prefix, value) in elements(text) {
-        let base = match prefix {
-            "xdg" => if tag == "dir" { data.clone() } else { std.sys.Env.var("XDG_CONFIG_HOME") ?? std.path.join(home, ".config") }
-            "relative" => folder(path)
-            _ => ""
-        }
-        let at = if value.starts_with("~/") { std.path.join(home, value[2..].clone()) } else if value.starts_with("/") { value.clone() } else if base.is_empty() { std.path.join(folder(path), value) } else { std.path.join(base, value) }
-        if tag == "dir" { if !out.contains(at) { out.push(at) } } else { configured(at, home, data, depth + 1, mut out) }
-    }
-}
-fn folder(path: str) -> str { std.path.parent(path) ?? "" }
-/// The `<dir>` and `<include>` elements of a fontconfig file: name, `prefix`, text.
-fn elements(text: str) -> Vec<(str, str, str)> {
-    let out: Vec<(str, str, str)> = []
-    let at: u64 = 0
-    while true {
-        at += text[at..].find("<") catch { NotFound => return out }
-        if text[at..].starts_with("<!--") { at += text[at..].find("-->") catch { NotFound => return out }; continue }
-        let close = at + (text[at..].find(">") catch { NotFound => return out })
-        let head = text[at + 1..close].clone()
-        at = close + 1
-        let tag = if head == "dir" || head.starts_with("dir ") { "dir" } else if head == "include" || head.starts_with("include ") { "include" } else { continue }
-        let end = at + (text[at..].find("</") catch { NotFound => return out })
-        let prefix = ""
-        let p = head.find("prefix=\"") ?? head.len()
-        if p < head.len() {
-            let v = head[p + 8..].clone()
-            prefix = v[..v.find("\"") ?? v.len()].clone()
-        }
-        out.push((tag, prefix, text[at..end].trim().clone()))
-        at = end
-    }
-    out
-}
-
-priv fn collect(dir: str, depth: u32, mut out: Vec<str>) needs { std.sys.Fs } {
-    let all = std.sys.Fs.list(dir) catch { _ => return }
-    for e in all {
-        let path = std.path.join(dir, e.name)
-        if e.kind is .File { out.push(path); continue }
-        if e.kind is .Dir { if depth < 8 { collect(path, depth + 1, mut out) } } else if depth < 8 {
-            // A link, to a file or a folder.
-            let before = out.len()
-            collect(path, depth + 1, mut out)
-            if out.len() == before { out.push(path) }
-        }
-    }
-}
-
-/// Adds the fonts of a file; one with the PostScript name of an earlier font is left out.
-priv fn System.add_file(mut s: System, path: str, mut seen: Map<str, u32>) needs { std.sys.Fs } {
-    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { _ => return }
+/// Adds the fonts of a file, except those with the PostScript name of an earlier one.
+priv fn System.add_file(mut s: System, path: str, move map: std.ReadMap, mut seen: Map<str, u32>) {
     let found: Vec<(u32, ot.About)> = []
     {
         let d = map.view_of()
         for i in 0..ot.face_count(d) { match ot.about(d, i) { .Some(a) => found.push((i, a)), .None => {} } }
     }
-    let _ = try std.ReadMap.close(move map)
-    if found.is_empty() { return }
+    if found.is_empty() {
+        let _ = try std.ReadMap.close(move map)
+        return
+    }
+    let .Some(kept) = ot.File.of(move map) else { return }
     let file = s.files.len().to_u32()
-    s.files.push(path.clone())
+    s.files.push((path.clone(), kept))
     for (index, a) in found {
         if !a.postscript.is_empty() {
             if seen.lookup_str(a.postscript) is .Some(_) { continue }
@@ -341,40 +273,39 @@ pub fn System.by_name(mut s: System, name: str) -> Option<u32> {
 /// The file of an entry and the number of the font in it.
 pub fn System.source(s: System, entry: u32) -> (str, u32) {
     let e = s.entries[entry.to_u64()]
-    (s.files[e.file.to_u64()].clone(), e.index)
+    (s.files[e.file.to_u64()].0.clone(), e.index)
 }
+/// The mapped file of an entry.
+pub fn System.file(s: System, entry: u32) -> ot.File { s.files[s.entries[entry.to_u64()].file.to_u64()].1 }
 
 /// Opens the font of an entry: an index for `System.at`, the same for all entries of one font.
-/// `.None` when the file has gone or is damaged.
-pub fn System.face(mut s: System, entry: u32) -> Option<u32> needs { std.sys.Fs } {
+/// `.None` when it is damaged.
+pub fn System.face(mut s: System, entry: u32) -> Option<u32> {
     let (file, index) = (s.entries[entry.to_u64()].file, s.entries[entry.to_u64()].index)
     let key = (file.to_u64() << 32) | index.to_u64()
     if s.face_of.lookup(key) is .Some(i) { return if i == NOT_YET { .None } else { .Some(i) } }
     let got = NOT_YET
-    if s.file(file) is .Some(m) {
-        match ot.Face.from_file(m, index) { .Some(f) => { got = s.faces.len().to_u32(); s.faces.push(f) }, .None => {} }
+    if ot.Face.from_file(s.files[file.to_u64()].1, index) is .Some(f) {
+        got = s.faces.len().to_u32()
+        s.faces.push(f)
     }
     s.face_of.insert(key, got)
     if got == NOT_YET { .None } else { .Some(got) }
 }
+/// The font of an entry for the caller to keep. `.None` as for `face`.
+pub fn System.load(s: System, entry: u32) -> Option<ot.Face> {
+    let (file, index) = (s.entries[entry.to_u64()].file, s.entries[entry.to_u64()].index)
+    ot.Face.from_file(s.files[file.to_u64()].1, index)
+}
 /// An opened face.
 pub fn System.at(s: System, face: u32) -> view ot.Face { s.faces[face.to_u64()] }
 
-priv fn System.file(mut s: System, file: u32) -> Option<ot.File> needs { std.sys.Fs } {
-    if s.maps.lookup(file) is .Some(m) { return .Some(m) }
-    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(s.files[file.to_u64()])) catch { _ => return .None }
-    match ot.File.of(move map) { .Some(m) => { s.maps.insert(file, m); .Some(m) }, .None => .None }
-}
-
 /// Whether the font of an entry has a character.
-pub fn System.has(mut s: System, entry: u32, c: u32) -> bool needs { std.sys.Fs } {
+pub fn System.has(mut s: System, entry: u32, c: u32) -> bool {
     let (file, index) = (s.entries[entry.to_u64()].file, s.entries[entry.to_u64()].index)
     let key = (file.to_u64() << 32) | index.to_u64()
     if s.cover_of.lookup(key) is .Some(i) { return s.covers[i.to_u64()].has(c) }
-    // A mapping of its own, closed at once: most fonts a fallback looks at are never used.
-    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(s.files[file.to_u64()])) catch { _ => std.ReadMap.empty() }
-    let v = ot.cover(map.view_of(), index)
-    let _ = try std.ReadMap.close(move map)
+    let v = s.files[file.to_u64()].1.chars(index)
     let has = v.has(c)
     s.cover_of.insert(key, s.covers.len().to_u32())
     s.covers.push(v)

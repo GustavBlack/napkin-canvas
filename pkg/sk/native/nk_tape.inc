@@ -567,7 +567,8 @@ private:
                 return;
             }
             if (ink.nothing) continue;
-            put_glyphs(it, at, o, p, ink, text, false);
+            // Without a colour it is only there to be copied.
+            put_glyphs(it, at, o, p, ink, text, p.getAlpha() == 0 && !p.getShader());
         }
     }
     void put_glyphs(const SkTextBlobRunIterator& it, const std::vector<SkPoint>& at, SkPoint o, const SkPaint& p, const Ink& ink, const std::string& text, bool hidden) {

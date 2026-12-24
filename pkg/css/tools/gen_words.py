@@ -98,7 +98,7 @@ inline-math block-math auto-add
 intersection around between overlap-join row-over-column column-over-row avoid avoid-column avoid-page avoid-region recto verso always
 geometricprecision datetime-local textfield searchfield menulist menulist-button listbox progress-bar push-button square-button slider-horizontal base-select antialiased subpixel-antialiased scroll-state anchored block-size min-block-size max-block-size max-inline-size min-inline-size crispedges align clear wrap start text x-start x-end y-start y-end auto-flow border padding content separate ellipsis important infinite bgcolor face cellpadding cellspacing valign hspace vspace nowrap noshade rows cols bordercolor compact marginwidth marginheight leftmargin topmargin frameborder value reversed checkbox radio submit reset range file summary tel email number password date month week time
 scroll-marker scroll-marker-group scroll-button target-current links tabs up down show hide
-function dashed-function returns result
+function dashed-function returns result alpha random element-shared flip-block flip-inline flip-start flip-x flip-y most-width most-height most-block-size most-inline-size fixed circle square disc none
 """.split()
 
 TAGS = """
@@ -113,7 +113,7 @@ font-variant-ligatures! font-variant-caps! font-variant-numeric! font-variant-ea
 text-align! text-align-last! text-indent! text-transform! white-space-collapse! text-wrap-mode! text-wrap-style!
 word-break! overflow-wrap! tab-size! text-shadow! -webkit-text-stroke-width! -webkit-text-stroke-color! -webkit-text-fill-color!
 visibility! list-style-type! list-style-position! list-style-image! border-spacing! border-collapse! quotes!
-writing-mode! text-orientation! text-combine-upright! caption-side! empty-cells! pointer-events! image-rendering! image-orientation! accent-color! -webkit-font-smoothing! text-underline-offset! text-decoration-skip-ink!
+writing-mode! text-orientation! text-combine-upright! caption-side! empty-cells! pointer-events! image-rendering! image-orientation! accent-color! -webkit-font-smoothing! -webkit-text-security! text-underline-offset! text-decoration-skip-ink!
 line-break! hyphens! hyphenate-character! hyphenate-limit-chars! text-emphasis-style! text-emphasis-color! text-emphasis-position! text-underline-position! ruby-position! ruby-align! ruby-overhang! text-box-edge! text-fit!
 font-palette! font-synthesis-weight! font-synthesis-style! font-synthesis-small-caps! font-variant-emoji! font-language-override! text-autospace! text-spacing-trim! text-justify! math-style! math-shift!
 display container-type container-name appearance position top right bottom left inset-inline-start inset-inline-end z-index float clear box-sizing
@@ -139,9 +139,9 @@ unicode-bidi text-box-trim box-decoration-break initial-letter
 object-fit object-position
 border-image-source border-image-slice border-image-width border-image-outset border-image-repeat
 corner-top-left-shape corner-top-right-shape corner-bottom-right-shape corner-bottom-left-shape
-perspective perspective-origin backface-visibility transform-style clip object-view-box resize field-sizing scroll-marker-group overflow-clip-margin
+perspective perspective-origin backface-visibility transform-style clip object-view-box resize field-sizing scroll-marker-group overflow-clip-margin -webkit-box-reflect
 offset-path offset-distance offset-rotate offset-anchor offset-position
-shape-outside shape-margin shape-image-threshold anchor-name anchor-scope position-anchor position-area margin-trim baseline-source
+shape-outside shape-margin shape-image-threshold anchor-name anchor-scope position-anchor position-area margin-trim baseline-source position-try-fallbacks
 column-count column-width column-fill column-span
 column-rule-width column-rule-style column-rule-color column-rule-break column-rule-inset-cap-start column-rule-inset-cap-end column-rule-inset-junction-start column-rule-inset-junction-end column-rule-visibility-items
 row-rule-width row-rule-style row-rule-color row-rule-break row-rule-inset-cap-start row-rule-inset-cap-end row-rule-inset-junction-start row-rule-inset-junction-end row-rule-visibility-items
@@ -161,7 +161,7 @@ all font font-variant margin padding border border-top border-right border-botto
 border-inline border-block border-inline-start border-inline-end border-inline-width border-inline-style border-inline-color border-block-width border-block-style border-block-color
 margin-inline margin-block padding-inline padding-block inset inset-inline inset-block
 overflow container flex flex-flow gap place-items place-content place-self grid grid-template grid-area grid-row grid-column
-background background-position mask mask-position list-style text-decoration outline white-space text-wrap -webkit-text-stroke marker border-image corner-shape offset animation text-emphasis text-box font-synthesis contain-intrinsic-size columns
+background background-position mask mask-position list-style text-decoration outline white-space text-wrap -webkit-text-stroke marker border-image corner-shape corner-top-shape corner-right-shape corner-bottom-shape corner-left-shape offset animation text-emphasis text-box font-synthesis contain-intrinsic-size columns position-try
 column-rule row-rule rule rule-width rule-style rule-color rule-break rule-visibility-items
 column-rule-inset column-rule-inset-start column-rule-inset-end column-rule-inset-cap column-rule-inset-junction row-rule-inset row-rule-inset-start row-rule-inset-end row-rule-inset-cap row-rule-inset-junction rule-inset rule-inset-start rule-inset-end rule-inset-cap rule-inset-junction
 """.split()
@@ -270,6 +270,66 @@ font-width font-stretch
 -webkit-padding-start padding-inline-start
 -webkit-padding-end padding-inline-end
 -webkit-text-decoration-line text-decoration-line
+-webkit-margin-before margin-top
+-webkit-padding-before padding-top
+-webkit-border-before border-top
+-webkit-border-before-width border-top-width
+-webkit-border-before-style border-top-style
+-webkit-border-before-color border-top-color
+-webkit-margin-after margin-bottom
+-webkit-padding-after padding-bottom
+-webkit-border-after border-bottom
+-webkit-border-after-width border-bottom-width
+-webkit-border-after-style border-bottom-style
+-webkit-border-after-color border-bottom-color
+-webkit-border-start border-inline-start
+-webkit-border-start-width border-inline-start-width
+-webkit-border-start-style border-inline-start-style
+-webkit-border-start-color border-inline-start-color
+-webkit-border-end border-inline-end
+-webkit-border-end-width border-inline-end-width
+-webkit-border-end-style border-inline-end-style
+-webkit-border-end-color border-inline-end-color
+-webkit-logical-width width
+-webkit-logical-height height
+-webkit-min-logical-width min-width
+-webkit-min-logical-height min-height
+-webkit-max-logical-width max-width
+-webkit-max-logical-height max-height
+-webkit-column-count column-count
+-webkit-column-gap column-gap
+-webkit-column-rule column-rule
+-webkit-column-rule-color column-rule-color
+-webkit-column-rule-style column-rule-style
+-webkit-column-rule-width column-rule-width
+-webkit-column-span column-span
+-webkit-column-width column-width
+-webkit-columns columns
+-webkit-column-break-before break-before
+-webkit-column-break-after break-after
+-webkit-column-break-inside break-inside
+-webkit-writing-mode writing-mode
+-epub-writing-mode writing-mode
+-webkit-text-orientation text-orientation
+-epub-text-orientation text-orientation
+-epub-text-transform text-transform
+-epub-word-break word-break
+-epub-text-emphasis text-emphasis
+-epub-text-emphasis-color text-emphasis-color
+-epub-text-emphasis-style text-emphasis-style
+-epub-caption-side caption-side
+-webkit-ruby-position ruby-position
+-webkit-shape-outside shape-outside
+-webkit-shape-margin shape-margin
+-webkit-shape-image-threshold shape-image-threshold
+corner-start-start-shape corner-top-left-shape
+corner-start-end-shape corner-top-right-shape
+corner-end-end-shape corner-bottom-right-shape
+corner-end-start-shape corner-bottom-left-shape
+corner-block-start-shape corner-top-shape
+corner-block-end-shape corner-bottom-shape
+corner-inline-start-shape corner-left-shape
+corner-inline-end-shape corner-right-shape
 -webkit-text-decoration-style text-decoration-style
 -webkit-text-decoration-color text-decoration-color
 """.strip().splitlines())
@@ -282,10 +342,15 @@ cursor font-palette font-size-adjust font-synthesis font-synthesis-weight
 font-synthesis-style font-synthesis-small-caps font-variant-emoji forced-color-adjust hanging-punctuation hyphenate-character
 hyphens interactivity interpolate-size line-break mask-border mask-type overflow-anchor
 overscroll-behavior overscroll-behavior-x overscroll-behavior-y page
-position-try print-color-adjust -webkit-print-color-adjust
+position-try-order position-visibility print-color-adjust -webkit-print-color-adjust
 scroll-behavior scroll-margin scroll-margin-top scroll-margin-right scroll-margin-bottom scroll-margin-left scroll-padding scroll-padding-top scroll-padding-right scroll-padding-bottom scroll-padding-left scroll-snap-align scroll-snap-stop scroll-snap-type scroll-timeline scrollbar-color scrollbar-gutter scrollbar-width    shape-rendering speak
 text-box text-box-edge text-box-trim  text-decoration-skip text-emphasis text-emphasis-color text-emphasis-position text-emphasis-style  text-rendering text-size-adjust -webkit-text-size-adjust text-spacing-trim text-underline-position touch-action transform-box  transition transition-behavior transition-delay transition-duration transition-property transition-timing-function
 unicode-bidi user-select -webkit-user-select -webkit-user-drag -webkit-user-modify view-timeline view-transition-name -webkit-tap-highlight-color -webkit-locale
+animation-range-end animation-range-start animation-trigger caret-animation dynamic-range-limit frame-sizing interest-delay interest-delay-end interest-delay-start overlay overscroll-behavior-block overscroll-behavior-inline page-margin-safety page-orientation reading-flow reading-order scroll-axis-lock scroll-initial-target
+scroll-margin-block scroll-margin-block-end scroll-margin-block-start scroll-margin-inline scroll-margin-inline-end scroll-margin-inline-start scroll-padding-block scroll-padding-block-end scroll-padding-block-start scroll-padding-inline scroll-padding-inline-end scroll-padding-inline-start
+scroll-target-group scroll-timeline-axis scroll-timeline-name size timeline-scope timeline-trigger timeline-trigger-activation-range timeline-trigger-activation-range-end timeline-trigger-activation-range-start timeline-trigger-active-range timeline-trigger-active-range-end timeline-trigger-active-range-start timeline-trigger-name timeline-trigger-source trigger-scope
+view-timeline-axis view-timeline-inset view-timeline-name view-transition-class view-transition-group view-transition-scope window-drag -webkit-app-region -webkit-rtl-ordering -webkit-text-decorations-in-effect
+-webkit-transition -webkit-transition-delay -webkit-transition-duration -webkit-transition-property -webkit-transition-timing-function
 """.split()
 
 COLORS = """
@@ -354,7 +419,8 @@ out.append(f"priv const P_IGNORED: u16 = {n}")
 FLOW = 0x8000
 out.append("/// On the code of a property that is named by the direction of lines and blocks: which side or\n/// axis it means has to be worked out, with the rest as the answer for horizontal lines.")
 out.append(f"priv const FLOW: u16 = {FLOW}")
-flows = lambda a: a.startswith(("contain-intrinsic-inline", "contain-intrinsic-block", "overflow-inline", "overflow-block")) or "-block-" in a or a.endswith(("inline-size", "block-size"))
+LOGICAL = tuple(f"-{s}{x}" for s in ("before", "after") for x in ("", "-width", "-style", "-color")) + ("logical-width", "logical-height", "start-shape", "end-shape")
+flows = lambda a: a.startswith(("contain-intrinsic-inline", "contain-intrinsic-block", "overflow-inline", "overflow-block")) or "-block-" in a or a.startswith(("-webkit-", "corner-")) and a.endswith(LOGICAL) or a.endswith(("inline-size", "block-size"))
 table = list(ids.items()) + [(a, ids[b] | (FLOW if flows(a) else 0)) for a, b in ALIAS.items()] + [(p, n) for p in uniq(IGNORED) if p not in ids]
 assert len({a for a, _ in table}) == len(table)
 first = ids["fill"]

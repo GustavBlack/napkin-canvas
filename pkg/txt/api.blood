@@ -70,14 +70,15 @@ pub fn Fonts.put_back(mut f: Fonts, move s: Stash) {
 }
 /// How far a letter goes in the first font of the list whose range has it, as a share of the size;
 /// 0 for one that stands upright in a font without vertical metrics, `.None` when that font lacks it.
-priv fn letter_share(mut f: Fonts, set: u32, letter: str, upright: bool) -> Option<f32> needs { sk.Lib } {
-    let size: f32 = 1000.0
+priv fn letter_share(mut f: Fonts, set: u32, letter: str, size: f32, upright: bool) -> Option<f32> needs { sk.Lib } {
     let c = decode(letter, 0).0
     let k = first_with(mut f, set, c)
     if k == NONE { return .None }
     let i = f.cache.insts[k.to_u64()]
     let at = size * i.scale
     if face_glyph(f.cache, i.face, c) == 0 { return .None }
+    // The letter alone: the tracking of the system's own font does not count, as for tab stops.
+    if !upright && i.web == NONE { return .Some(face_width(f.cache, i.face, at, face_glyph(f.cache, i.face, c).to_u16()) / size) }
     if !upright { return .Some(nominal(mut f, i.face, at, c, []) / size) }
     let g = face_upright(mut f.cache, i.face, at, letter, 0, letter.len(), S_COMMON, "", [], 0.0, 0.0)
     if g.is_empty() { .None } else { .Some(g[0].ax / size) }
@@ -85,7 +86,14 @@ priv fn letter_share(mut f: Fonts, set: u32, letter: str, upright: bool) -> Opti
 /// Metrics behind `ex`, `ch`, `cap`, `ic` and `lh`.
 pub fn Fonts.units(mut f: Fonts, key: css.UnitKey) -> css.Units needs { sk.Lib } {
     // Large enough for rounding not to show.
-    let size: f32 = 1000.0
+    let out = f.units_at(key, 1000.0)
+    if !(key.size > 0.0) { return out }
+    let own = f.units_at(key, key.size)
+    if std.f32.abs(own.ch - out.ch) < 0.002 && std.f32.abs(own.ex - out.ex) < 0.002 { return out }
+    own.by_size = true
+    own
+}
+fn Fonts.units_at(mut f: Fonts, key: css.UnitKey, size: f32) -> css.Units needs { sk.Lib } {
     let black = css.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
     let set = face_set(mut f, css.TextStyle { color: black, stroke_color: black, fill: black, families: key.families.clone(), size, weight: key.weight, slant: key.slant, size_adjust: key.size_adjust })
     let k = primary(mut f, set)
@@ -99,11 +107,17 @@ pub fn Fonts.units(mut f: Fonts, key: css.UnitKey) -> css.Units needs { sk.Lib }
     // `font-size-adjust: 0` leaves nothing to measure.
     if i.scale > 0.0 { out.ex = ex / size }
     out.cap = if m.cap_height > 0.0 { m.cap_height / size } else { h.ascent / size }
-    out.ch = letter_share(mut f, set, "0", key.standing == .All) ?? (if key.standing == .All { 1.0 } else { 0.5 })
-    out.ic = letter_share(mut f, set, "水", key.standing != .None) ?? 1.0
+    out.ch = letter_share(mut f, set, "0", size, key.standing == .All) ?? (if key.standing == .All { 1.0 } else { 0.5 })
+    out.ic = letter_share(mut f, set, "水", size, key.standing != .None) ?? 1.0
     out.up = h.ascent / size
     out.down = h.descent / size
     out.line = (h.ascent + h.descent + h.gap) / size
+    let facts = math_facts(mut f, i.face)
+    if !f.cache.maths[facts].table.is_empty() {
+        let (one, two) = (f.cache.maths[facts].table[0].constant(ot.MATH_SCRIPT_SCALE), f.cache.maths[facts].table[0].constant(ot.MATH_SCRIPT_SCRIPT_SCALE))
+        if one > 0 { out.script = one.to_f32() / 100.0 }
+        if two > 0 { out.script_script = two.to_f32() / 100.0 }
+    }
     if i.web == NONE {
         out.parts = [m.ascent / size, m.descent / size, m.leading / size]
         out.old_mac = std.os.target() is .MacOs && is_old_mac(mut f, i.face)
@@ -120,6 +134,7 @@ pub struct Prepared {
     style: u32 = 0
     /// The text of a field: never broken, and its spaces stay.
     one_line: bool = false
+    line: FieldLine = .AsSaid
     /// Quirks mode: a box counts in the height of a line only if it has text of its own or edges beside it.
     quirks: bool = false
     /// What is laid out: `pieces` after white space processing and `text-transform`.
@@ -153,6 +168,7 @@ pub struct Prepared {
     /// The marks of `text-emphasis`, by look.
     dots: Vec<Extra> = []
     colored: Vec<Colored> = []
+    combined: Vec<Combined> = []
     /// `text-autospace`: the room after some characters and before others, and how far shaping has
     /// used them.
     gaps: Vec<Fix> = []
@@ -161,6 +177,11 @@ pub struct Prepared {
     lead: u64 = 0
     /// With `unicode-bidi: plaintext`: where each forced line starts and whether it runs right to left.
     sides: Vec<Side> = []
+    /// With `text-fit`: where a letter has room beside it that does not grow.
+    fits: bool = false
+    still: Vec<Still> = []
+    /// The widths its tabs had before the line was scaled, by item.
+    tab_at: Vec<(u32, f32)> = []
     /// Where the text ends, spaces aside, unless a box or a forced break comes last.
     last_text: u32 = 0xffffffff
     /// `text-indent` with percentages of nothing.
@@ -192,6 +213,8 @@ pub struct LineOptions {
     /// the last line leaves: `Paragraph.spare`.
     above: f32 = 0.0
     spare: bool = false
+    /// Only the lines up to the one with this float, when more are not wanted.
+    until: u32 = 0xFFFFFFFF
 }
 
 /// `style` is the block's own: it gives the strut, alignment, direction and indent.
@@ -209,9 +232,18 @@ pub fn Prepared.strut(p: Prepared) -> (f32, f32) {
     let l = p.looks[0]
     (leaded(l.ascent, l.descent, l.line).0, l.line)
 }
+/// What a control makes of its `line-height`.
+@derive(Copy, Eq)
+pub enum FieldLine {
+    AsSaid
+    /// `normal` when it is no larger than the font.
+    Least
+    /// Always `normal`.
+    Normal
+}
 /// The text of a field of one line, whatever `white-space` says.
-pub fn prepare_field(mut fonts: Fonts, s: css.Styles, style: u32, move pieces: Vec<Piece>) -> Prepared needs { sk.Lib } {
-    let p = Prepared { pieces, style, one_line: true }
+pub fn prepare_field(mut fonts: Fonts, s: css.Styles, style: u32, move pieces: Vec<Piece>, line: FieldLine) -> Prepared needs { sk.Lib } {
+    let p = Prepared { pieces, style, one_line: true, line }
     build(mut p, mut fonts, s)
     p
 }
@@ -228,6 +260,18 @@ pub fn Prepared.set_atom(mut p: Prepared, id: u32, w: f32, h: f32, baseline: f32
             return
         }
     }
+}
+/// Gives an inline box other edges where it starts and ends, unless those are in another paragraph.
+pub fn Prepared.set_edges(mut p: Prepared, id: u32, start: f32, end: f32) {
+    for q in mut p.first { q.set_edges(id, start, end) }
+    for b in mut p.boxes {
+        if b.id != id { continue }
+        let a = if b.cut_start { 0.0f32 } else { start }
+        let z = if b.cut_end { 0.0f32 } else { end }
+        b.left = if b.rtl { z } else { a }
+        b.right = if b.rtl { a } else { z }
+    }
+    if !p.columns.is_empty() { measure_columns(mut p) }
 }
 pub fn Prepared.intrinsic(p: Prepared) -> Intrinsic {
     if p.looks[0].ink && p.looks[0].ink_width > 0.0 { return Intrinsic { min: p.looks[0].ink_width, max: p.looks[0].ink_width } }
@@ -274,9 +318,10 @@ pub fn line(mut fonts: Fonts, s: css.Styles, style: u32, text: str) -> Paragraph
 /// The `sk.Font` that draws a run on a surface with `sk`'s contrast 0 and gamma 0. Chrome on macOS has
 /// two ways: pass `Style.antialiased` of the run's style. A PDF names the real font.
 pub fn Run.font(r: Run, antialiased: bool, pdf: bool) -> sk.Font {
-    let f = sk.Font { face: r.face, size: r.size, skew_x: r.skew, embolden: if r.bold { 1 } else { 0 }, edging: sk.EDGE_LCD, hinting: sk.HINT_SLIGHT, subpixel: 1, baseline_snap: 1 }
+    let f = sk.Font { face: r.face, size: r.size, skew_x: r.skew, embolden: if r.bold { 1 } else { 0 }, edging: sk.EDGE_GRAY, hinting: sk.HINT_SLIGHT, subpixel: 1, baseline_snap: 1 }
     if std.os.target() is .MacOs {
         // Hinting on macOS only asks CoreText for its font smoothing.
+        f.edging = sk.EDGE_LCD
         f.hinting = sk.HINT_NORMAL
         if antialiased {
             f.edging = sk.EDGE_GRAY

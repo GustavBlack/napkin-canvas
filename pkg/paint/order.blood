@@ -10,6 +10,9 @@ priv enum Op {
     /// Transform and effects of a stacking context, until its `GroupOut`.
     GroupIn
     GroupOut
+    /// A table's header or footer once more: what comes is moved by repeat `id` of the layout.
+    MoveIn
+    MoveOut
     /// The page's background, when the root is transformed: that stays where it is.
     Canvas
     /// Shadows, backgrounds and borders.
@@ -30,7 +33,7 @@ priv struct Step {
     op: Op
     id: u32
     /// `Lines`: the inline box whose part of the text this is, or `NONE` for what is left after all
-    /// such parts. `GroupIn`: the index of its `GroupOut`.
+    /// such parts. `GroupIn`, `MoveIn`: the index of its end.
     more: u32 = layout.NONE
 }
 
@@ -54,6 +57,9 @@ priv struct Plan {
     all: bool
     /// Some box escapes the overflow clip of an ancestor.
     escapes: bool = false
+    /// The copy of a header or footer is being put.
+    copying: bool = false
+    copied: u32 = 0
     /// A marker is being put under the text beside it.
     under: bool = false
 }
@@ -171,7 +177,7 @@ priv fn clips(s: css.Styles, l: layout.Layout, id: u32) -> bool {
 priv fn kids(s: css.Styles, l: layout.Layout, id: u32) -> Vec<u32> {
     let b = l.boxes[id.to_u64()]
     let out = b.children.clone()
-    out.retain(|k| !l.boxes[k.to_u64()].cut)
+    out.retain(|k| !l.boxes[k.to_u64()].cut && !l.boxes[k.to_u64()].gone)
     if b.kind != .Flex && b.kind != .Grid { return out }
     let sorted = true
     for k in out {
@@ -297,7 +303,7 @@ priv fn survey(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32, around: u3
         if !st.backdrop.is_empty() && root != 0 { p.behind[root.to_u64()] = true }
         if has_effects(st) || st.holds_backdrop { back = id }
     }
-    for k in inside(s, l, p, id) { survey(s, l, mut p, k, inner, next, back) }
+    for k in inside(s, l, p, id) { survey(s, l, mut p, k, if is_legend(b, k) { clip } else { inner }, next, back) }
 }
 
 priv fn emit(mut p: Plan, step: Step) {
@@ -340,7 +346,7 @@ priv fn is_within(p: Plan, inner: u32, outer: u32) -> bool {
 /// The innermost clip that everything in a stacking context is under.
 priv fn shared_clip(s: css.Styles, l: layout.Layout, p: Plan, id: u32) -> u32 {
     let own = p.clip[id.to_u64()]
-    if !p.escapes { return own }
+    if !p.escapes || p.copying { return own }
     let b = l.boxes[id.to_u64()]
     if !b.anonymous && b.kind != .Inline && (!style_of(s, b).transforms.is_empty() || style_of(s, b).perspective.is_some() || style_of(s, b).preserve_3d) { return own }
     widen_clip(l, p, id, own)
@@ -418,6 +424,8 @@ priv fn is_solid(s: css.Styles, l: layout.Layout, id: u32) -> bool {
 priv fn collect(s: css.Styles, l: layout.Layout, p: Plan, id: u32, mut out: Vec<Item>) {
     for k in inside(s, l, p, id) {
         if is_item(s, l, k) && !is_part(l, p, k) {
+            // What goes by a box around the header is there once.
+            if p.copying && style_of(s, l.boxes[k.to_u64()]).position is .Absolute | .Fixed && (l.boxes[k.to_u64()].container == layout.NONE || l.boxes[k.to_u64()].container < p.copied) { continue }
             let own = is_context(s, l, k)
             let z = if own { style_of(s, l.boxes[k.to_u64()]).z ?? 0 } else { 0 }
             let counts = is_positioned(s, l.boxes[k.to_u64()]) || in_flex_or_grid(l, l.boxes[k.to_u64()])
@@ -429,11 +437,14 @@ priv fn collect(s: css.Styles, l: layout.Layout, p: Plan, id: u32, mut out: Vec<
 }
 
 priv fn item(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32, outer: u32) {
+    let clip = p.clip[id.to_u64()]
     if is_context(s, l, id) {
         context(s, l, mut p, id, outer)
+        open_clips(mut p, clip, outer)
+        copies(s, l, mut p, id)
+        close_clips(mut p, clip, outer)
         return
     }
-    let clip = p.clip[id.to_u64()]
     open_clips(mut p, clip, outer)
     atom(s, l, mut p, id)
     close_clips(mut p, clip, outer)
@@ -448,6 +459,24 @@ priv fn atom(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32) {
     flow(s, l, mut p, id)
     if cut { emit(mut p, Step { op: .ClipOut, id }) }
     outline(s, l, mut p, id)
+    copies(s, l, mut p, id)
+}
+
+/// The header or footer of a table in the other columns: there they are painted in one go, right after the
+/// flow they are in.
+priv fn copies(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32) {
+    if l.repeats.is_empty() || p.copying { return }
+    p.copying = true
+    p.copied = id
+    for i in 0..l.repeats.len() {
+        if l.repeats[i].id != id { continue }
+        let at = p.steps.len()
+        p.steps.push(Step { op: .MoveIn, id: i.to_u32() })
+        context(s, l, mut p, id, p.clip[id.to_u64()])
+        p.steps[at].more = p.steps.len().to_u32()
+        p.steps.push(Step { op: .MoveOut, id: i.to_u32() })
+    }
+    p.copying = false
 }
 
 priv fn flow(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32) {
@@ -463,8 +492,15 @@ priv fn flow(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32) {
 priv enum Phase { Blocks, Floats, Front, Outlines }
 
 priv fn walk(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32, phase: Phase) {
+    let cuts = l.boxes[id.to_u64()].legend.is_some() && clips(s, l, id)
     for k in inside(s, l, p, id) {
         if is_item(s, l, k) && !is_part(l, p, k) { continue }
+        if cuts && is_legend(l.boxes[id.to_u64()], k) {
+            emit(mut p, Step { op: .ClipOut, id })
+            walk_in(s, l, mut p, k, phase)
+            emit(mut p, Step { op: .ClipIn, id })
+            continue
+        }
         let b = l.boxes[k.to_u64()]
         if is_float(s, l, b) {
             if phase == .Floats { atom(s, l, mut p, k) }
@@ -474,18 +510,24 @@ priv fn walk(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32, phase: Phase
             if phase == .Front { atom(s, l, mut p, k) }
             continue
         }
-        if phase == .Blocks {
-            decor(s, l, mut p, k)
-            gap_step(s, l, mut p, k)
-        }
-        let cut = clips(s, l, k)
-        if cut { emit(mut p, Step { op: .ClipIn, id: k }) }
-        if phase == .Front { front(s, l, mut p, k) }
-        walk(s, l, mut p, k, phase)
-        if phase == .Blocks { rules(s, l, mut p, k) }
-        if cut { emit(mut p, Step { op: .ClipOut, id: k }) }
-        if phase == .Outlines { outline(s, l, mut p, k) }
+        walk_in(s, l, mut p, k, phase)
     }
+}
+
+/// One phase of a box in flow and what is in it.
+priv fn walk_in(s: css.Styles, l: layout.Layout, mut p: Plan, k: u32, phase: Phase) {
+    if phase == .Blocks {
+        decor(s, l, mut p, k)
+        gap_step(s, l, mut p, k)
+    }
+    let cut = clips(s, l, k)
+    if cut { emit(mut p, Step { op: .ClipIn, id: k }) }
+    if phase == .Front { front(s, l, mut p, k) }
+    walk(s, l, mut p, k, phase)
+    if phase == .Blocks { rules(s, l, mut p, k) }
+    if phase == .Floats { copies(s, l, mut p, k) }
+    if cut { emit(mut p, Step { op: .ClipOut, id: k }) }
+    if phase == .Outlines { outline(s, l, mut p, k) }
 }
 
 priv fn rules(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32) {

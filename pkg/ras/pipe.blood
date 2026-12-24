@@ -79,6 +79,8 @@ const S_LUMA: u8 = 68
 const S_DYE: u8 = 20
 const S_PARK: u8 = 21
 const S_MEET: u8 = 22
+/// With perspective.
+const S_DEEP: u8 = 23
 const S_DYE_WILD: u8 = 69
 const S_MEET_WILD: u8 = 70
 /// The place kept, and one so far from it.
@@ -188,7 +190,7 @@ priv fn put_matrix(mut p: Code, m: gfx.Matrix) {
     if m.is_identity() { return }
     if m.is_translate() { put_stage(mut p, S_MOVE, [m.tx, m.ty]) } else if m.is_scale_translate() {
         put_stage(mut p, S_SCALE, [m.sx, m.sy, m.tx, m.ty])
-    } else { put_stage(mut p, S_AFFINE, [m.sx, m.kx, m.tx, m.ky, m.sy, m.ty]) }
+    } else if m.is_deep() { put_stage(mut p, S_DEEP, [m.sx, m.kx, m.tx, m.ky, m.sy, m.ty, m.p0, m.p1, m.p2]) } else { put_stage(mut p, S_AFFINE, [m.sx, m.kx, m.tx, m.ky, m.sy, m.ty]) }
 }
 /// All of `c` after what is there.
 priv fn put_code(mut p: Code, c: Code) {
@@ -245,12 +247,45 @@ priv fn wfrom_bits(a: simd<u32, 8>) -> simd<f32, 8> {
 @inline(always)
 priv fn wfloat(a: simd<u32, 8>) -> simd<f32, 8> { std.simd.u32x8.to_f32(a) }
 @inline(always)
-priv fn wtrunc(a: simd<f32, 8>) -> simd<u32, 8> { std.simd.f32x8.to_u32(a) }
-/// To the nearest whole number, halves to the even one.
+/// To the whole number below, for what is less than 8388608; more counts as 8388607, less than 0 and NaN as 0.
+/// `std.simd` does that number by number, which one instruction does on ARM and dozens on x86.
+priv fn wtrunc(a: simd<f32, 8>) -> simd<u32, 8> { if on_arm() { std.simd.f32x8.to_u32(a) } else { wtrunc_bits(a) } }
+@inline(always)
+priv fn on_arm() -> bool { std.os.target() is .MacOs }
+@inline(always)
+priv fn wtrunc_bits(a: simd<f32, 8>) -> simd<u32, 8> {
+    let most = wsplat(8388607.0)
+    let v = wif(a > wsplat(0.0), a, wsplat(0.0))
+    // The sum's last bits are the number
+    wbits(wfloor(wif(v < most, v, most)) + wsplat(8388608.0)) & usplat(8388607)
+}
+/// To the whole number below, stopping at the ends of an `i32`; NaN counts as 0.
+@inline(always)
+priv fn wwhole(a: simd<f32, 8>) -> simd<i32, 8> { if on_arm() { std.simd.f32x8.to_i32(wfloor(a)) } else { wwhole_bits(a) } }
+@inline(always)
+@overflow(wrap)
+priv fn wwhole_bits(a: simd<f32, 8>) -> simd<i32, 8> {
+    let v = wif(a == a, a, wsplat(0.0))
+    v = wfloor(wif(v > wsplat(-2147483648.0), v, wsplat(-2147483648.0)))
+    let over = v >= wsplat(2147483648.0)
+    v = wif(over, wsplat(0.0), v)
+    // In halves, which are exact
+    let hi = wfloor(v * wsplat(1.0 / 65536.0))
+    let lo = wtrunc_bits(v - hi * wsplat(65536.0))
+    let q = (wtrunc_bits(hi + wsplat(32768.0)) - usplat(32768)) << usplat(16) | lo
+    ibits(std.simd.u32x8.select(over, usplat(2147483647), q))
+}
+@inline(always)
+@overflow(wrap)
+priv fn ibits(a: simd<u32, 8>) -> simd<i32, 8> {
+    let v = std.simd.u32x8.to_array(a)
+    std.simd.i32x8.from_array([v[0].to_i32(), v[1].to_i32(), v[2].to_i32(), v[3].to_i32(), v[4].to_i32(), v[5].to_i32(), v[6].to_i32(), v[7].to_i32()])
+}
+/// To the nearest whole number, halves to the even one, for 0 to 2147483520.
 @inline(always)
 priv fn wround(a: simd<f32, 8>) -> simd<u32, 8> {
     let big = wsplat(8388608.0)
-    wtrunc(wif(a < big, a + big - big, a))
+    ubits(wwhole(wif(a < big, a + big - big, a)))
 }
 @inline(always)
 priv fn usplat(x: u32) -> simd<u32, 8> { std.simd.u32x8.splat(x) }
@@ -269,6 +304,12 @@ priv fn wrcp(v: simd<f32, 8>) -> simd<f32, 8> {
     let e = (usplat(253) - (b >> usplat(23) & usplat(255))) << usplat(23)
     let est = wfrom_bits((b & usplat(2147483648)) | e | (near & usplat(255)) << usplat(15))
     wnmad(v, est, wsplat(2.0)) * est
+}
+/// The same with two steps: rcp_precise.
+@inline(always)
+priv fn wrcp2(v: simd<f32, 8>) -> simd<f32, 8> {
+    let e = wrcp(v)
+    wnmad(v, e, wsplat(2.0)) * e
 }
 @inline(always)
 @overflow(wrap)
@@ -369,6 +410,13 @@ priv fn wide_stage(mut w: Wide, s: Stage, all: [f32], x: i32, y: i32, m: u64) {
             let v = w.g[i]
             w.r[i] = wmad(u, wsplat(k[0]), wmad(v, wsplat(k[1]), wsplat(k[2])))
             w.g[i] = wmad(u, wsplat(k[3]), wmad(v, wsplat(k[4]), wsplat(k[5])))
+        }
+        S_DEEP => for i in 0..m {
+            let u = w.r[i]
+            let v = w.g[i]
+            let z = wrcp2(wmad(u, wsplat(k[6]), wmad(v, wsplat(k[7]), wsplat(k[8]))))
+            w.r[i] = wmad(u, wsplat(k[0]), wmad(v, wsplat(k[1]), wsplat(k[2]))) * z
+            w.g[i] = wmad(u, wsplat(k[3]), wmad(v, wsplat(k[4]), wsplat(k[5]))) * z
         }
         S_CLAMP => for i in 0..m { w.r[i] = wunit(w.r[i]) }
         S_REPEAT => for i in 0..m { w.r[i] = wunit(wfract(w.r[i])) }
@@ -1133,6 +1181,13 @@ priv fn thin_stage(mut t: Thin, s: Stage, all: [f32], x: i32, y: i32, m: u64) {
             t.x[i] = wplus(u, wsplat(k[0]), wplus(v, wsplat(k[1]), wsplat(k[2])))
             t.y[i] = wplus(u, wsplat(k[3]), wplus(v, wsplat(k[4]), wsplat(k[5])))
         }
+        S_DEEP => for i in 0..(2 * m) {
+            let u = t.x[i]
+            let v = t.y[i]
+            let z = wrcp2(wplus(u, wsplat(k[6]), wplus(v, wsplat(k[7]), wsplat(k[8]))))
+            t.x[i] = wplus(u, wsplat(k[0]), wplus(v, wsplat(k[1]), wsplat(k[2]))) * z
+            t.y[i] = wplus(u, wsplat(k[3]), wplus(v, wsplat(k[4]), wsplat(k[5]))) * z
+        }
         S_CLAMP => for i in 0..(2 * m) { t.x[i] = wunit(t.x[i]) }
         S_REPEAT => for i in 0..(2 * m) { t.x[i] = wunit(wfract(t.x[i])) }
         S_MIRROR => for i in 0..(2 * m) { t.x[i] = wunit(wmirror(t.x[i])) }
@@ -1380,7 +1435,7 @@ priv fn wrow5(r: simd<f32, 8>, g: simd<f32, 8>, b: simd<f32, 8>, a: simd<f32, 8>
 }
 @inline(always)
 priv fn wlook(v: simd<f32, 8>, t: [f32]) -> simd<f32, 8> {
-    let i = std.simd.u32x8.to_array(wround(wunit(v) * wsplat(255.0)))
+    let i = std.simd.u32x8.to_array(wpack(v * wsplat(255.0)))
     std.simd.f32x8.from_array([t[i[0]], t[i[1]], t[i[2]], t[i[3]], t[i[4]], t[i[5]], t[i[6]], t[i[7]]])
 }
 priv fn wide_block(mut p: Pipe, st: Store, mut row: [u32], x: i32, y: i32, whole: bool, one: f32, cov: [u8]) {

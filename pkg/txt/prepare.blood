@@ -26,6 +26,8 @@ pub struct AtomBox {
     w: f32
     h: f32
     baseline: f32
+    /// Index into `Prepared.combined`.
+    combined: u32 = NONE
 }
 
 /// A short text that is not in the source: a hyphen or the ellipsis.
@@ -35,6 +37,8 @@ pub struct Extra {
     upright: bool
     glyphs: Vec<Glyph>
     width: f32
+    /// Those of one group stand together unrounded.
+    group: u32 = 0
 }
 
 priv fn same_shaping(a: Look, b: Look) -> bool {
@@ -46,7 +50,7 @@ priv fn use_inst(mut p: Prepared, mut f: Fonts, inst: u32, size: f32) -> u32 nee
     let h = heights(mut f, inst, size)
     let i = if inst == NONE { Inst { face: sk.NO_FACE } } else { f.cache.insts[inst.to_u64()] }
     let em = if inst == NONE { (h.ascent, h.descent) } else { em_of(typo_share(mut f, i.face), size, h.ascent, h.descent) }
-    p.used.push(Used { em_up: std.f32.ceil(em.0), em_down: std.f32.ceil(em.1), inst, face: i.face, em: size, size: size * i.scale, skew: i.skew, bold: i.bold, ascent: h.ascent, descent: h.descent, line: h.ascent + h.descent + round_px(h.gap) })
+    p.used.push(Used { em_up: std.f32.ceil(em.0), em_down: std.f32.ceil(em.1), inst, face: i.face, em: size, size: drawn_size(size) * i.scale, skew: i.skew, bold: i.bold, ascent: h.ascent, descent: h.descent, line: h.ascent + h.descent + round_px(h.gap) })
     (p.used.len() - 1).to_u32()
 }
 
@@ -57,6 +61,13 @@ priv fn local_look(mut p: Prepared, mut f: Fonts, s: css.Styles, style: u32) -> 
     p.styles.push(style)
     let l = f.looks.looks[k.to_u64()]
     if p.one_line {
+        if p.line != .AsSaid && !(s.all[style.to_u64()].text.line_height is .Normal) {
+            let t = s.all[style.to_u64()].text.clone()
+            t.line_height = .Normal
+            let m = look_of(mut f, t)
+            let least = f.looks.looks[m.to_u64()].line
+            if p.line == .Normal || l.line <= l.size { l.line = least }
+        }
         l.wrap = false
         l.collapse = .Preserve
     }
@@ -89,6 +100,7 @@ priv fn build(mut p: Prepared, mut f: Fonts, s: css.Styles) needs { sk.Lib } {
     if f.shapes.glyphs > 400_000 { f.shapes = ShapeCache {} }
     if f.looks.looks.len() > 4096 { forget_styles(mut f) }
     let root = local_look(mut p, mut f, s, p.style)
+    p.fits = !(s.all[p.style.to_u64()].text.fit.way is .None)
     let look_at: Vec<u32> = Vec.with_capacity(p.pieces.len())
     let last_style = p.style
     let last = root
@@ -131,11 +143,13 @@ priv fn build(mut p: Prepared, mut f: Fonts, s: css.Styles) needs { sk.Lib } {
     } else {
         mark(mut p.marks, p.text, c.wide, c.bidi && p.looks[root.to_u64()].way != UPRIGHT, rtl)
     }
+    let asked = Asked {}
     for it in c.items {
         if it.kind is .Text && p.looks[it.look.to_u64()].styled {
-            mark_style(mut p.marks, p.text, it.start.to_u64(), it.end.to_u64(), p.looks[it.look.to_u64()], s.all[it.style.to_u64()].text.lang)
+            mark_style(mut p.marks, mut asked, p.text, it.start.to_u64(), it.end.to_u64(), p.looks[it.look.to_u64()], s.all[it.style.to_u64()].text.lang)
         }
     }
+    for i in 0..c.items.len() { if c.items[i].kind is .Atom { combined_breaks(mut p, c.items, i) } }
     if !p.marks.dashes.is_empty() {
         let k = c.items.len()
         for i in 0..c.items.len() { if c.items[i].kind is .Note && i < k { k = i } }
@@ -154,7 +168,19 @@ priv fn build(mut p: Prepared, mut f: Fonts, s: css.Styles) needs { sk.Lib } {
             if p.pieces[it.piece.to_u64()] is .Atom { id, w, h, baseline, .. } {
                 p.items[i].inst = p.atoms.len().to_u32()
                 p.atoms.push(AtomBox { id, w, h, baseline })
+                continue
             }
+            let (raw, from): (str, u32) = match p.pieces[it.piece.to_u64()] {
+                .Text { text, .. } => (text.clone(), 0)
+                .Part { text, from, .. } => (text.clone(), from)
+                _ => ("", 0)
+            }
+            let l = p.looks[it.look.to_u64()]
+            let made = combine(mut p, mut f, s, it, raw, from)
+            p.items[i].inst = p.atoms.len().to_u32()
+            // A letter of the line as wide as its em.
+            p.atoms.push(AtomBox { id: css.NONE, w: floor64(l.size), h: l.ascent + l.descent, baseline: l.ascent, combined: p.combined.len().to_u32() })
+            p.combined.push(move made)
         }
     }
     let loose: Vec<Fix> = []
@@ -164,7 +190,7 @@ priv fn build(mut p: Prepared, mut f: Fonts, s: css.Styles) needs { sk.Lib } {
     find_columns(mut p)
     let every = false
     for l in p.looks { if l.wrap && (l.word_break is .BreakAll || l.line_break is .Anywhere || breaks_anywhere(l, .Show)) { every = true } }
-    if every || s.all[p.style.to_u64()].text.wrap is .Balance | .Pretty { loosen(mut p, mut f, every) }
+    if every || s.all[p.style.to_u64()].text.wrap is .Balance | .Pretty || fit_of(s.all[p.style.to_u64()].text) is .Ends { loosen(mut p, mut f, every) }
     find_colored(mut p, mut f)
     if p.looks[root.to_u64()].ink { ink_edges(mut p, f) }
     shape_marks(mut p, mut f, s)
@@ -174,7 +200,7 @@ priv fn build(mut p: Prepared, mut f: Fonts, s: css.Styles) needs { sk.Lib } {
         p.ellipsis.push(extra(mut p, mut f, s, root, dots))
         if s.all[p.style.to_u64()].text_overflow is .Some(t) {
             p.own_ending = true
-            p.ending = extras(mut p, mut f, s, root, t)
+            p.ending = extras(mut p, mut f, s, root, t, false)
         }
         let auto = false
         for l in p.looks { if l.hyphens is .Auto { auto = true } }
@@ -183,7 +209,11 @@ priv fn build(mut p: Prepared, mut f: Fonts, s: css.Styles) needs { sk.Lib } {
                 let l = p.looks[k]
                 if l.inst == NONE { continue }
                 let t = if s.all[p.styles[k].to_u64()].text.hyphen is .Some(own) { own.clone() } else if has_char(mut f, l.inst, 0x2010) { "\u{2010}" } else { "-" }
-                p.hyphens.push(extra(mut p, mut f, s, k.to_u32(), t))
+                if t.is_empty() || t.len() < 4 && has_char(mut f, l.inst, decode(t, 0).0) {
+                    p.hyphens.push(extra(mut p, mut f, s, k.to_u32(), t))
+                } else {
+                    for x in extras(mut p, mut f, s, k.to_u32(), t, true) { p.hyphens.push(x.clone()) }
+                }
             }
         }
     }
@@ -194,17 +224,17 @@ priv fn extra(mut p: Prepared, mut f: Fonts, s: css.Styles, look: u32, t: str) -
     extra_of(mut p, mut f, s, look, l.inst, t, 0, t.len(), S_COMMON, false)
 }
 
-/// A string of any scripts, a piece for each font and direction, in the order seen.
-priv fn extras(mut p: Prepared, mut f: Fonts, s: css.Styles, look: u32, t: str) -> Vec<Extra> needs { sk.Lib } {
+/// A string of any scripts, a piece for each font and direction, in the order seen. White space
+/// collapses as it does in the line, unless `every` space counts.
+priv fn extras(mut p: Prepared, mut f: Fonts, s: css.Styles, look: u32, t: str, every: bool) -> Vec<Extra> needs { sk.Lib } {
     let plain: Vec<u8> = []
     let i: u64 = 0
     let b: [u8] = t
-    // White space collapses here as it does in the line.
     let spaced = false
     while i < b.len() {
         let (c, n) = decode(b, i)
         if c <= 32 || c is 0x7F | 0x85 | 0x2028 | 0x2029 {
-            if !spaced { plain.push(' ') }
+            if !spaced || every { plain.push(' ') }
             spaced = true
         } else {
             for k in i..i + n { plain.push(b[k]) }
@@ -221,7 +251,9 @@ priv fn extras(mut p: Prepared, mut f: Fonts, s: css.Styles, look: u32, t: str) 
     let order: Vec<(u8, Extra)> = []
     for it in itemize(mut f, [whole], p.looks, text, m) {
         let script = if m.scripts.is_empty() { S_COMMON } else { m.scripts[it.start.to_u64()] }
-        order.push((it.level, extra_of(mut p, mut f, s, look, it.inst, text, it.start.to_u64(), it.end.to_u64(), script, it.level & 1 == 1)))
+        let e = extra_of(mut p, mut f, s, look, it.inst, text, it.start.to_u64(), it.end.to_u64(), script, it.level & 1 == 1)
+        e.group = it.group
+        order.push((it.level, move e))
     }
     let deepest: u8 = 0
     for q in order { deepest = std.num.max(deepest, q.0) }
@@ -252,10 +284,19 @@ priv fn extra_of(mut p: Prepared, mut f: Fonts, s: css.Styles, look: u32, inst: 
         // Shaped in reading order, wanted from left to right.
         let g = f.shapes.list[k.to_u64()].glyphs[if rtl { n - 1 - i } else { i }]
         let (dx, dy) = if upright { (g.dy, 0.0 - g.dx - l.base) } else { (g.dx, g.dy) }
-        out.glyphs.push(Glyph { byte: 0, id: g.id.to_u16(), dx, dy, ax: g.ax })
+        out.glyphs.push(Glyph { byte: from.to_u32() + g.cluster, id: g.id.to_u16(), dx, dy, ax: g.ax })
         out.width += g.ax
     }
     out
+}
+
+/// The script of text that is only ASCII.
+priv fn plain_script(p: Prepared) -> u32 {
+    if p.marks.scripts.is_empty() {
+        let b: [u8] = p.text
+        for c in b { if is_alnum(c.to_u32()) && c > '9' { return S_LATN } }
+    }
+    S_COMMON
 }
 
 priv fn shape_all(mut p: Prepared, mut f: Fonts, s: css.Styles) needs { sk.Lib } {
@@ -263,11 +304,7 @@ priv fn shape_all(mut p: Prepared, mut f: Fonts, s: css.Styles) needs { sk.Lib }
     p.x.reserve(n + 1)
     p.glyph_at.reserve(n + 1)
     p.glyphs.reserve(n)
-    let ascii = S_COMMON
-    if p.marks.scripts.is_empty() {
-        let b: [u8] = p.text
-        for c in b { if is_alnum(c.to_u32()) && c > '9' { ascii = S_LATN } }
-    }
+    let ascii = plain_script(p)
     let pos: f64 = 0.0
     let i: u64 = 0
     while i < p.items.len() {
@@ -338,12 +375,14 @@ priv fn shape_all(mut p: Prepared, mut f: Fonts, s: css.Styles) needs { sk.Lib }
 priv fn loosen(mut p: Prepared, mut f: Fonts, every: bool) needs { sk.Lib } {
     let more: Vec<Fix> = []
     let back: Vec<Fix> = []
+    let ascii = plain_script(p)
     for it in p.items {
         if !(it.kind is .Text) || p.used[it.inst.to_u64()].inst == NONE { continue }
         let l = p.looks[it.look.to_u64()]
         if it.upright { continue }
         let face = p.used[it.inst.to_u64()].face
         let size = p.used[it.inst.to_u64()].size
+        let script = if p.marks.scripts.is_empty() { ascii } else { p.marks.scripts[it.start.to_u64()] }
         for g in p.glyph_at[it.start.to_u64()] + 1..p.glyph_at[it.end.to_u64()] {
             let at = p.glyphs[g.to_u64()].byte
             if !every && !is_space_at(p, at) { continue }
@@ -352,10 +391,10 @@ priv fn loosen(mut p: Prepared, mut f: Fonts, every: bool) needs { sk.Lib } {
             if last.byte.to_u64() + c.1 != at.to_u64() || is_space_at(p, last.byte) { continue }
             let d = decode(p.text, at.to_u64()).0
             let features = f.looks.features[l.features.to_u64()].clone()
-            let dx = first_kern(mut f, face, size, c.0, d, features)
+            let dx = first_kern(mut f, face, size, c.0, d, script, features)
             if std.f32.abs(dx) > 0.001 { more.push(Fix { byte: last.byte, dx: 0.0 - dx }) }
             if !every || d == ' ' { continue }
-            let dy = second_kern(mut f, face, size, c.0, d, features)
+            let dy = second_kern(mut f, face, size, c.0, d, script, features)
             if std.f32.abs(dy) > 0.001 { back.push(Fix { byte: at, dx: 0.0 - dy }) }
         }
     }
@@ -422,6 +461,9 @@ priv fn pour(mut p: Prepared, glyphs: Vec<sk.Glyph>, start: u32, end: u32, look:
             wide += more
             let k = if rtl { first.to_u64() } else { p.glyphs.len() - 1 }
             p.glyphs[k].ax += more
+            // The parts that are lengths do not grow with the text.
+            let still = (if more == 0.0 || (is_ignorable(c) || cursive && c >= 0x600) { 0.0 } else { look.letter_px }) + if c == ' ' || c == 0xa0 { look.word_px } else { 0.0 }
+            if p.fits && still != 0.0 { p.still.push(Still { byte: stop, glyph: k.to_u32(), dx: still }) }
         }
         p.x.push(pos)
         p.glyph_at.push(first)

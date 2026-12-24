@@ -26,7 +26,7 @@ priv const MASK_MIN_BYTES: u64 = 16_384
 priv const PREDICT_MIN_BYTES: u64 = 4096
 
 @derive(Copy, Eq)
-priv enum ImageColorSpace { DeviceRgb, DeviceGray, Other }
+priv enum ImageColorSpace { DeviceRgb, DeviceGray, Profile, Other }
 
 @derive(Copy, Eq)
 priv enum ImageFilter { None, Flate, Dct, Other }
@@ -87,6 +87,8 @@ priv fn inspect_image(dict: [u8], entries: [DictSpan]) -> Option<ImageInfo> {
         ImageColorSpace.DeviceRgb
     } else if entry_is(dict, entries, b"/ColorSpace", b"/DeviceGray") {
         ImageColorSpace.DeviceGray
+    } else if std.bytes.starts_with(find_dict_entry(dict, entries, b"/ColorSpace") ?? b"", b"[/ICCBased") {
+        ImageColorSpace.Profile
     } else {
         ImageColorSpace.Other
     }
@@ -108,7 +110,7 @@ priv fn inspect_image(dict: [u8], entries: [DictSpan]) -> Option<ImageInfo> {
 }
 
 /// `rgb` as baseline JPEG with 4:2:0 chroma.
-priv fn encode_baseline_jpeg_rgb(rgb: [u8], width: u32, height: u32, quality: u32) -> Option<Vec<u8>> needs { sk.Lib } {
+priv fn encode_baseline_jpeg_rgb(rgb: [u8], width: u32, height: u32, quality: u32) -> Option<Vec<u8>> {
     let pixels = width.to_u64() * height.to_u64()
     if rgb.len() != pixels * 3 { return .None }
     let rgba: Vec<u8> = Vec.filled(pixels * 4, 255u8)
@@ -117,23 +119,21 @@ priv fn encode_baseline_jpeg_rgb(rgb: [u8], width: u32, height: u32, quality: u3
         rgba[i * 4 + 1] = rgb[i * 3 + 1]
         rgba[i * 4 + 2] = rgb[i * 3 + 2]
     }
-    sk.jpeg_encode(width.to_i32(), height.to_i32(), false, rgba, quality.to_i32(), 0)
+    pix.jpeg_of_rgba(width, height, rgba, quality, .Quarter)
 }
 
 /// `gray`, one byte a pixel, as baseline JPEG.
-priv fn encode_baseline_jpeg_gray(gray: [u8], width: u32, height: u32, quality: u32) -> Option<Vec<u8>> needs { sk.Lib } {
+priv fn encode_baseline_jpeg_gray(gray: [u8], width: u32, height: u32, quality: u32) -> Option<Vec<u8>> {
     if gray.len() != width.to_u64() * height.to_u64() { return .None }
-    sk.jpeg_encode(width.to_i32(), height.to_i32(), true, gray, quality.to_i32(), 0)
+    pix.jpeg_of_gray(width, height, gray, quality)
 }
 
 /// The pixels of a JPEG that is exactly `width`×`height`.
-priv fn decode_jpeg_rgb(jpeg: [u8], width: u32, height: u32) -> Option<Vec<u8>> needs { sk.Lib } {
+priv fn decode_jpeg_rgb(jpeg: [u8], width: u32, height: u32) -> Option<Vec<u8>> {
     if !at(jpeg, 0, b"\xff\xd8\xff") { return .None }
-    let image = sk.Image.from_encoded(jpeg)
-    defer sk.Image.free(image)
-    let (w, h) = (width.to_i32(), height.to_i32())
-    if image.width() != w || image.height() != h { return .None }
-    let px = image.pixels(0, 0, w, h)
+    let .Some(p) = pix.decode(jpeg, pix.How { upright: false, colors: false }) else { return .None }
+    if p.w != width || p.h != height { return .None }
+    let px = p.rgba
     let pixels = width.to_u64() * height.to_u64()
     if px.len() != pixels * 4 { return .None }
     // Packed in place: the copy would be the size of the image again.
@@ -255,7 +255,7 @@ priv fn find_uses(src: [u8], doc: ParsedPdf) -> Uses {
 /// Preserves Skia's own q90 baseline grayscale encoding for smooth box-shadow blur masks
 /// emitted as FlateDecode when Share runs Skia at encoding_quality = 101, avoiding ~10x
 /// shadow bloat without changing resolution or touching sharp/bilevel/image masks.
-priv fn share_blur_mask(src: [u8], mut o: PdfObj, info: ImageInfo) needs { sk.Lib } {
+priv fn share_blur_mask(src: [u8], mut o: PdfObj, info: ImageInfo) {
     let pixels = info.width.to_u64() * info.height.to_u64()
     let before = piece_bytes(src, o.stream).len()
     let .Some(gray) = inflate_zlib(piece_bytes(src, o.stream), pixels) else { return }
@@ -265,7 +265,7 @@ priv fn share_blur_mask(src: [u8], mut o: PdfObj, info: ImageInfo) needs { sk.Li
 }
 
 /// The image's pixels, three bytes each; `.None` when the stream does not hold exactly them.
-priv fn rgb_pixels(data: [u8], info: ImageInfo) -> Option<Vec<u8>> needs { sk.Lib } {
+priv fn rgb_pixels(data: [u8], info: ImageInfo) -> Option<Vec<u8>> {
     let expected = info.width.to_u64() * info.height.to_u64() * 3
     let rgb = match info.filter {
         .None => data.to_vec(),
@@ -283,7 +283,7 @@ priv fn keep_flate(src: [u8], mut o: PdfObj, info: ImageInfo, rgb: Option<Vec<u8
     stats.kept_skia_flate_rgb_bytes += piece_bytes(src, o.stream).len()
 }
 
-priv fn share_photo(src: [u8], mut o: PdfObj, info: ImageInfo, from_skia_lossless: bool, mut stats: OptimizeStats) needs { sk.Lib } {
+priv fn share_photo(src: [u8], mut o: PdfObj, info: ImageInfo, from_skia_lossless: bool, mut stats: OptimizeStats) {
     let pixels = info.width.to_u64() * info.height.to_u64()
     let before = piece_bytes(src, o.stream).len()
     let skia_flate = from_skia_lossless && info.filter == .Flate
@@ -321,7 +321,10 @@ priv fn share_photo(src: [u8], mut o: PdfObj, info: ImageInfo, from_skia_lossles
     replace_with_jpeg(src, mut o, jpeg, target_w, target_h)
 }
 
-priv fn share_optimize_images(src: [u8], mut doc: ParsedPdf, from_skia_lossless: bool) -> OptimizeStats needs { sk.Lib } {
+/// Its numbers mean the same after it is made smaller, whatever its profile.
+priv fn is_color_jpeg(d: [u8]) -> bool { if pix.head_of(d) is .Some(h) { h.parts == 3 && pix.is_jpeg(d) } else { false } }
+
+priv fn share_optimize_images(src: [u8], mut doc: ParsedPdf, from_skia_lossless: bool) -> OptimizeStats {
     let stats = OptimizeStats.default()
     let uses = find_uses(src, doc)
     for o in mut doc.objs {
@@ -338,7 +341,7 @@ priv fn share_optimize_images(src: [u8], mut doc: ParsedPdf, from_skia_lossless:
             && !uses.elsewhere[o.id] && pixels >= MASK_MIN_PIXELS && pixels <= MAX_STREAM_BYTES
             && piece_bytes(src, o.stream).len() >= MASK_MIN_BYTES {
             share_blur_mask(src, mut o, info)
-        } else if info.color_space == .DeviceRgb && !in_mask && pixels <= MAX_STREAM_BYTES / 3 {
+        } else if (info.color_space == .DeviceRgb || (info.color_space == .Profile && is_color_jpeg(piece_bytes(src, o.stream)))) && !in_mask && pixels <= MAX_STREAM_BYTES / 3 {
             share_photo(src, mut o, info, from_skia_lossless, mut stats)
         }
     }

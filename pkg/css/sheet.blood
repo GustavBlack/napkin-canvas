@@ -10,6 +10,11 @@ priv struct Scope {
     depth: u32
     /// Index into `Db.queries`.
     query: u32 = NONE
+    /// Index into `Db.scopes`, and whether `parent` is just its `:scope`.
+    within: u32 = NONE
+    top: bool = false
+    /// In a conditional rule straight in an `@scope`, where declarations have no place.
+    strict: bool = false
 }
 
 /// Reads a whole stylesheet.
@@ -23,6 +28,7 @@ priv fn read_sheet(mut d: Db, sheet: Sheet, imports: Map<str, str>) {
         }
     }
     let open: Vec<str> = [sheet.base.clone()]
+    d.owner = sheet.owner
     read_text(mut d, sheet.text, sheet.base, 0, imports, mut open)
 }
 
@@ -359,7 +365,7 @@ priv fn end_run(mut d: Db, s: Scope, from: u32) {
     for i in from..to {
         important = important || d.decls[i.to_u64()].important
     }
-    d.rules.push(Rule { sels: l.at, sel_count: l.n, decls: from, decl_end: to, layer: s.layer, important, query: s.query })
+    d.rules.push(Rule { sels: l.at, sel_count: l.n, decls: from, decl_end: to, layer: s.layer, important, query: s.query, within: s.within })
 }
 
 /// The contents of the window: rules, and declarations when inside a style rule.
@@ -368,10 +374,11 @@ priv fn rules(mut d: Db, s: Scope) {
         d.at = d.end
         return
     }
+    let bare = s.parent != NONE && !s.strict
     let from = d.decls.len().to_u32()
     while !done(d) {
         let t = peek(d)
-        if t.kind == .Semi && s.parent != NONE {
+        if t.kind == .Semi && bare {
             d.at += 1
             continue
         }
@@ -385,7 +392,7 @@ priv fn rules(mut d: Db, s: Scope) {
             from = d.decls.len().to_u32()
             continue
         }
-        if s.parent != NONE && t.kind == .Ident && peek_at(d, 1).kind == .Colon {
+        if bare && t.kind == .Ident && peek_at(d, 1).kind == .Colon {
             let start = d.at
             let old = d.end
             let end = start
@@ -419,7 +426,7 @@ priv fn style_rule(mut d: Db, s: Scope) {
         if t.kind == .Open && t.ch == '{' {
             break
         }
-        if t.kind == .Semi && s.parent != NONE {
+        if t.kind == .Semi && s.parent != NONE && !s.strict {
             d.at = open + 1
             return
         }
@@ -431,7 +438,9 @@ priv fn style_rule(mut d: Db, s: Scope) {
     }
     let old = d.end
     d.end = open
+    d.in_scope = s.top
     let list = selector_list(mut d, if s.parent == NONE { .Plain } else { .Nested }, s.parent, false, 0) catch { Bad {} => NONE }
+    d.in_scope = false
     d.at = open
     d.end = old
     if list == NONE {
@@ -439,7 +448,7 @@ priv fn style_rule(mut d: Db, s: Scope) {
         return
     }
     let w = enter(mut d)
-    rules(mut d, Scope { parent: list, layer: s.layer, depth: s.depth + 1, query: s.query })
+    rules(mut d, Scope { parent: list, layer: s.layer, depth: s.depth + 1, query: s.query, within: s.within })
     leave(mut d, w)
 }
 
@@ -488,6 +497,34 @@ priv fn one_container(mut d: Db, outer: u32) -> u32 {
     d.queries.len().to_u32() - 1
 }
 
+/// `(<selector-list>)? [to (<selector-list>)]?`
+priv fn scope_prelude(mut d: Db, s: Scope) -> Reach fails { Bad } {
+    let r = Reach { outer: s.within, from: NONE, to: NONE, owner: d.owner }
+    if !done(d) && peek(d).kind == .Open && peek(d).ch == '(' {
+        let w = enter(mut d)
+        d.in_scope = s.top
+        let list = (try selector_list(mut d, if s.parent == NONE { .Plain } else { .Nested }, s.parent, false, 1))
+        d.in_scope = false
+        leave(mut d, w)
+        r.from = list?
+    }
+    if eat_kw(mut d, .To) {
+        if done(d) || peek(d).kind != .Open || peek(d).ch != '(' { fail Bad {} }
+        d.simples.push(.Scope)
+        d.sels.push(Sel { at: d.simples.len().to_u32() - 1, n: 1, spec: 0, pseudo: .None, mask: 0 })
+        d.sel_lists.push(SelList { at: d.sels.len().to_u32() - 1, n: 1 })
+        let own = d.sel_lists.len().to_u32() - 1
+        let w = enter(mut d)
+        d.in_scope = true
+        let list = (try selector_list(mut d, .Nested, own, false, 1))
+        d.in_scope = false
+        leave(mut d, w)
+        r.to = list?
+    }
+    if !done(d) { fail Bad {} }
+    r
+}
+
 priv fn at_rule(mut d: Db, s: Scope) {
     let t = peek(d)
     let stop = statement_end(d)
@@ -498,8 +535,25 @@ priv fn at_rule(mut d: Db, s: Scope) {
     let into = s.layer
     let read = false
     let query = s.query
+    let (parent, within, top) = (s.parent, s.within, s.top)
     if block {
         match t.word {
+            .Scope => {
+                match (try scope_prelude(mut d, s)) {
+                    .Ok(r) => {
+                        d.scopes.push(r)
+                        within = d.scopes.len().to_u32() - 1
+                        // `&` in it, and what declarations straight in it apply to.
+                        d.simples.push(.Scope)
+                        d.sels.push(Sel { at: d.simples.len().to_u32() - 1, n: 1, spec: 0, pseudo: .None, mask: 0 })
+                        d.sel_lists.push(SelList { at: d.sels.len().to_u32() - 1, n: 1 })
+                        parent = d.sel_lists.len().to_u32() - 1
+                        top = true
+                        read = true
+                    }
+                    .Err(_) => {}
+                }
+            }
             .Container => {
                 query = container_query(mut d, s.query)
                 read = true
@@ -560,6 +614,10 @@ priv fn at_rule(mut d: Db, s: Scope) {
                 leave(mut d, w)
                 return
             }
+            .Function => {
+                function_rule(mut d, stop, old, s.layer)
+                return
+            }
             .Property => {
                 let name = peek(d)
                 d.at = stop
@@ -584,7 +642,7 @@ priv fn at_rule(mut d: Db, s: Scope) {
     }
     if read {
         let w = enter(mut d)
-        rules(mut d, Scope { parent: s.parent, layer: into, depth: s.depth + 1, query })
+        rules(mut d, Scope { parent, layer: into, depth: s.depth + 1, query, within, top, strict: s.top && t.word != .Scope })
         leave(mut d, w)
     } else {
         step(mut d)

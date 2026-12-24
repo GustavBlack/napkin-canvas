@@ -38,7 +38,7 @@ if(c.display!=='none'&&c.display!=='contents')out.push(['B',p,f(r.x),f(r.y),f(r.
 if(e.localName==='svg')return;
 let k=0,i=0;for(const n of e.childNodes){
 if(n.nodeType===1)walk(n,p+'/'+i++);
-else if(n.nodeType===3&&n.data.replace(/[ \t\n\f\r]/g,'')){const q=k++;if(c.display==='none')continue;const g=document.createRange();g.selectNodeContents(n);
+else if(n.nodeType===3&&!(e.localName==='details'&&!e.open)&&n.data.replace(/[ \t\n\f\r]/g,'')){const q=k++;if(c.display==='none')continue;const g=document.createRange();g.selectNodeContents(n);
 const v=getComputedStyle(e).writingMode!=='horizontal-tb';if(v)continue;
 for(const b of g.getClientRects())if(b.width>0)out.push(['T',p,q,f(b.x),f(b.y),f(b.width),f(b.height),n.data.replace(/\s+/g,' ').slice(0,60)].join('\t'))}}};
 walk(document.documentElement,'0');return out.join('\n')})()"""

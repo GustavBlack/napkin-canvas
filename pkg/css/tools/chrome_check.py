@@ -44,7 +44,7 @@ def chrome(page, src):
         at = m.end() if m else 0
         (tmp / "p.html").write_text(src[:at] + head + src[at:] + JS % (json.dumps(PROPS), live(src)))
         for _ in range(4):
-          r = subprocess.run([CHROME, "--headless=new", "--disable-gpu", "--no-first-run", "--hide-scrollbars", "--allow-file-access-from-files",
+          r = subprocess.run([CHROME, "--headless=new", "--use-mock-keychain", "--disable-gpu", "--no-first-run", "--hide-scrollbars", "--allow-file-access-from-files",
                             "--force-device-scale-factor=1", f"--user-data-dir={tmp}/profile", "--window-size=1280,800", "--virtual-time-budget=3000",
                             f"--blink-settings=preferredColorScheme={0 if '<!-- dark -->' in src else 1}", "--dump-dom", (tmp / "p.html").as_uri()],
                            capture_output=True, text=True, timeout=90)

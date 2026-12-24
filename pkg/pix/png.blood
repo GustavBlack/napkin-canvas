@@ -1,0 +1,140 @@
+/// PNGs `image` refuses: cut off or damaged. What can be read is shown, the rest is clear.
+namespace pix
+
+priv const STARTS: [[u32; 4]; 7] = [[0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4], [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2]]
+
+@inline
+priv fn be4(d: [u8], at: u64) -> u32 { be2(d, at) << 16 | be2(d, at + 2) }
+
+priv struct PngHead {
+    w: u32
+    h: u32
+    depth: u32
+    color: u32
+    laced: bool
+    palette: Vec<u32> = []
+    /// The colour that is clear, 16 bits each.
+    key: Option<(u32, u32, u32)> = .None
+}
+fn png_mended(d: [u8], most: u64) -> Option<Pixels> {
+    if d.len() < 33 || !d[0..8].eq(b"\x89PNG\x0d\x0a\x1a\x0a") || be4(d, 8) != 13 || !d[12..16].eq(b"IHDR") || be4(d, 29) != std.hash.crc32(d[12..29]) { return .None }
+    let p = PngHead { w: be4(d, 16), h: be4(d, 20), depth: d[24].to_u32(), color: d[25].to_u32(), laced: d[28] == 1 }
+    let parts: u32 = match p.color { 0 | 3 => 1, 2 => 3, 4 => 2, 6 => 4, _ => { return .None } }
+    let fits = match p.depth { 8 => true, 16 => p.color != 3, 1 | 2 | 4 => p.color == 0 || p.color == 3, _ => false }
+    if !fits || p.w == 0 || p.h == 0 || p.w.to_u64() * p.h.to_u64() > most || d[26] != 0 || d[27] != 0 || d[28] > 1 { return .None }
+    let packed: Vec<u8> = []
+    let at: u64 = 33
+    while at + 8 <= d.len() {
+        let n = be4(d, at).to_u64()
+        let name = d[at + 4..at + 8]
+        let body = d[at + 8..std.num.min(at + 8 + n, d.len())]
+        let whole = at + 12 + n <= d.len() && std.hash.crc32(d[at + 4..at + 8 + n]) == be4(d, at + 8 + n)
+        if name.eq(b"IDAT") {
+            packed.push_bytes(body)
+            if !whole { break }
+        } else if !packed.is_empty() || name.eq(b"IEND") { break } else if name.eq(b"PLTE") {
+            if !whole || n % 3 != 0 || n > 768 { return .None }
+            for k in 0..n / 3 { p.palette.push(body[3 * k].to_u32() | body[3 * k + 1].to_u32() << 8 | body[3 * k + 2].to_u32() << 16 | 0xff00_0000) }
+        } else if name.eq(b"tRNS") && whole {
+            if p.color == 3 {
+                for k in 0..std.num.min(n, p.palette.len()) { p.palette[k] = p.palette[k] & 0xff_ffff | body[k].to_u32() << 24 }
+            } else if p.color == 0 && n == 2 { p.key = .Some((be2(body, 0), 0, 0)) } else if p.color == 2 && n == 6 { p.key = .Some((be2(body, 0), be2(body, 2), be2(body, 4))) }
+        } else if name[0] & 32 == 0 || !whole && at + 12 + n > d.len() { return .None }
+        at += 12 + n
+    }
+    if packed.is_empty() || (p.color == 3 && p.palette.is_empty()) { return .None }
+    while p.color == 3 && p.palette.len() < 256 { p.palette.push(0xff00_0000) }
+    let bits = parts * p.depth
+    let passes: Vec<[u32; 4]> = []
+    if p.laced { for s in STARTS { passes.push(s) } } else { passes.push([0, 0, 1, 1]) }
+    let size: u64 = 0
+    for s in passes {
+        let (w, h) = pass_size(p, s)
+        if w > 0 { size += (row_size(w, bits) + 1) * h.to_u64() }
+    }
+    // A thousand to one is the best deflate can do
+    if size / 1100 > packed.len() * 64 { return .None }
+    let raw = inflate_some(packed, size)
+    let px: Vec<u8> = Vec.filled(p.w.to_u64() * p.h.to_u64() * 4, 0u8)
+    let step = std.num.max(bits / 8, 1).to_u64()
+    let from: u64 = 0
+    let done = true
+    for s in passes {
+        let (w, h) = pass_size(p, s)
+        if w == 0 || h == 0 { continue }
+        let row = row_size(w, bits)
+        for y in 0..h {
+            if from + row + 1 > raw.len() || raw[from] > 4 { done = false; break }
+            unfilter(mut raw, from, row, step, y > 0)
+            p.put_row(raw[from + 1..from + 1 + row], w, s, s[1] + y * s[3], mut px)
+            from += row + 1
+        }
+        if !done { break }
+    }
+    .Some(Pixels { w: p.w, h: p.h, rgba: px, opaque: done && p.color != 4 && p.color != 6 && p.key is .None && !has_clear(p.palette) })
+}
+priv fn has_clear(p: [u32]) -> bool {
+    for c in p { if c < 0xff00_0000 { return true } }
+    false
+}
+priv fn row_size(w: u32, bits: u32) -> u64 { (w.to_u64() * bits.to_u64() + 7) / 8 }
+priv fn pass_size(p: PngHead, s: [u32; 4]) -> (u32, u32) {
+    if p.w <= s[0] || p.h <= s[1] { return (0, 0) }
+    ((p.w - s[0] + s[2] - 1) / s[2], (p.h - s[1] + s[3] - 1) / s[3])
+}
+@overflow(wrap)
+priv fn unfilter(mut d: [u8], at: u64, row: u64, step: u64, more: bool) {
+    let how = d[at]
+    if how == 0 { return }
+    let up = row + 1
+    for i in at + 1..at + 1 + row {
+        let a = if i > at + step { d[i - step].to_i32() } else { 0i32 }
+        let b = if more { d[i - up].to_i32() } else { 0i32 }
+        let c = if more && i > at + step { d[i - up - step].to_i32() } else { 0i32 }
+        let q = match how {
+            1 => a
+            2 => b
+            3 => (a + b) >> 1
+            _ => {
+                let (x, y, z) = ((b - c).abs(), (a - c).abs(), (a + b - 2 * c).abs())
+                if x <= y && x <= z { a } else if y <= z { b } else { c }
+            }
+        }
+        d[i] = (d[i].to_i32() + q).to_u8()
+    }
+}
+priv fn part(row: [u8], i: u64, wide: bool) -> u32 { row[if wide { i * 2 } else { i }].to_u32() }
+priv fn full(row: [u8], i: u64, wide: bool) -> u32 { if wide { be2(row, i * 2) } else { row[i].to_u32() } }
+/// Writes the pixels of a row, as large as the pass leaves room for: later passes write over them.
+priv fn PngHead.put_row(p: PngHead, row: [u8], w: u32, s: [u32; 4], y: u32, mut px: [u8]) {
+    let wide = p.depth == 16
+    let (dx, dy) = (s[2] - s[0], s[3] - s[1])
+    for x in 0..w {
+        let k = x.to_u64()
+        let v: u32 = match p.color {
+            2 => {
+                let clear = p.key is .Some(q) && q.0 == full(row, 3 * k, wide) && q.1 == full(row, 3 * k + 1, wide) && q.2 == full(row, 3 * k + 2, wide)
+                part(row, 3 * k, wide) | part(row, 3 * k + 1, wide) << 8 | part(row, 3 * k + 2, wide) << 16 | if clear { 0 } else { 0xff00_0000 }
+            }
+            4 => part(row, 2 * k, wide) * 0x10101 | part(row, 2 * k + 1, wide) << 24
+            6 => part(row, 4 * k, wide) | part(row, 4 * k + 1, wide) << 8 | part(row, 4 * k + 2, wide) << 16 | part(row, 4 * k + 3, wide) << 24
+            _ => {
+                let q = if p.depth >= 8 { full(row, k, wide) } else {
+                    let bit = x * p.depth
+                    row[(bit >> 3).to_u64()].to_u32() >> (8 - p.depth - (bit & 7)) & ((1u32 << p.depth) - 1)
+                }
+                if p.color == 3 { p.palette[q.to_u64()] } else {
+                    let g = if wide { q >> 8 } else { q * (255 / ((1u32 << p.depth) - 1)) }
+                    g * 0x10101 | if p.key is .Some(t) && t.0 == q { 0 } else { 0xff00_0000 }
+                }
+            }
+        }
+        let left = s[0] + x * s[2]
+        for b in y..std.num.min(y + dy, p.h) {
+            for a in left..std.num.min(left + dx, p.w) {
+                let o = (b.to_u64() * p.w.to_u64() + a.to_u64()) * 4
+                std.bytes.store_u32_le_slice(mut px, o, v)
+            }
+        }
+    }
+}

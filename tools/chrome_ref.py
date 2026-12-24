@@ -12,7 +12,7 @@ SCRIPT = """<script id="__ref">addEventListener('load',async()=>{await document.
 const out=[];const walk=(e,p)=>{if(e.id==='__ref'||e.id==='__out')return;const r=e.getBoundingClientRect();
 out.push({path:p,tag:e.localName,id:e.id,class:e.getAttribute('class')||'',x:r.x,y:r.y,w:r.width,h:r.height});
 [...e.children].forEach((c,i)=>walk(c,p+'/'+i))};walk(document.documentElement,'0');
-const s=document.createElement('script');s.type='application/json';s.id='__out';s.textContent=JSON.stringify(out);
+const s=document.createElement('script');s.type='application/json';s.id='__out';s.textContent=JSON.stringify({inner:[innerWidth,innerHeight],out});
 document.documentElement.append(s)})</script>"""
 
 
@@ -45,11 +45,21 @@ def main():
             src = src[: m.end()] + head + src[m.end():] if m else head + src
             copy = tmp / "page.html"
             copy.write_text(src + SCRIPT, encoding="utf-8")
-            r = subprocess.run(base + ["--dump-dom", copy.as_uri()], capture_output=True, text=True, timeout=90)
-            m = re.search(r'<script type="application/json" id="__out">(.*?)</script>', r.stdout, re.S)
-            if not m:
-                raise SystemExit(f"Chrome gave no boxes for {page}: {r.stderr[-500:]}")
-            boxes = [b for b in json.loads(m.group(1)) if not (b["tag"] == "base")]
+            # Without a picture the window keeps room for its own bars, how much depends on the version
+            # (200 px in 159): ask again for a window that much larger, or `vh` and percentages are wrong.
+            size = [o.W, o.H]
+            for _ in range(3):
+                r = subprocess.run(base + [f"--window-size={size[0]},{size[1]}", "--dump-dom", copy.as_uri()], capture_output=True, text=True, timeout=90)
+                m = re.search(r'<script type="application/json" id="__out">(.*?)</script>', r.stdout, re.S)
+                if not m:
+                    raise SystemExit(f"Chrome gave no boxes for {page}: {r.stderr[-500:]}")
+                got = json.loads(m.group(1))
+                if got["inner"] == [o.W, o.H]:
+                    break
+                size = [size[0] + o.W - got["inner"][0], size[1] + o.H - got["inner"][1]]
+            else:
+                raise SystemExit(f"Chrome's window for {page} is {got['inner']}, not {[o.W, o.H]}")
+            boxes = [b for b in got["out"] if not (b["tag"] == "base")]
             pathlib.Path(o.boxes).write_text(json.dumps(boxes, indent=0))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

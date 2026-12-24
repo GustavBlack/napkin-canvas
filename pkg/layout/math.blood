@@ -1,0 +1,615 @@
+/// Layout of formulas, after MathML Core and what Chrome does where that leaves room.
+namespace layout
+
+/// A child as a margin box around its baseline.
+@derive(Copy)
+priv struct Part {
+    id: u64
+    w: f32
+    up: f32
+    down: f32
+    /// Where it goes: its left edge, and its baseline below that of the box it is in.
+    x: f32 = 0.0
+    y: f32 = 0.0
+}
+
+/// The content of a box around its baseline, and its line if it has one.
+priv struct Extent {
+    w: f32 = 0.0
+    up: f32 = 0.0
+    down: f32 = 0.0
+    parts: Vec<Part> = []
+    bar: Rect
+    /// The sign of a root: how far it is from the left edge.
+    sign: Vec<txt.MathShape> = []
+    sign_x: f32 = 0.0
+}
+
+/// Widths go in steps of 1/64 px, as all of Chrome's layout does.
+priv fn unit(x: f32) -> f32 { std.f32.floor(x * 64.0 + 0.01) / 64.0 }
+
+priv fn math_const(e: Eng, k: u64, i: u64) -> f32 { unit(e.maths[k].font.c[i]) }
+
+/// Tells a child what to cover. What it was like before does not count any more then.
+priv fn set_ask(mut e: Eng, c: u64, ask: Ask) {
+    if e.nd[c].disp != .Math { return }
+    let k = math_of(e, c)
+    if e.maths[k].ask == ask { return }
+    e.maths[k].ask = ask
+    forget(mut e, c)
+}
+
+priv fn lay_part(mut e: Eng, s: css.Styles, c: u64, cw: f32, ask: Ask, perform: bool) -> Part {
+    set_ask(mut e, c, ask)
+    set_margin(mut e, s, c, cw)
+    set_padding(mut e, s, c, cw)
+    let room = if e.nd[c].disp == .Math { std.f32.INFINITY } else { cw - margins_x(e, c) }
+    let fw = fit_w(mut e, s, c, room, cw, std.f32.NAN)
+    let o = layout(mut e, s, c, Space { w: cw, fw, perform })
+    let h = o.h + e.nd[c].cap_top + e.nd[c].cap_bottom
+    let base = match e.axes.lookup(c.to_u32()) {
+        // A table has its middle where fractions have their line.
+        .Some(axis) => h / 2.0 + axis
+        .None => if o.first.is_nan() { h } else { e.nd[c].cap_top + o.first }
+    }
+    Part { id: c, w: o.w + margins_x(e, c), up: e.boxes[c].margin_w[0] + base, down: h - base + e.boxes[c].margin_w[2] }
+}
+
+/// The operator a child is built around, if there is one that `what` is true for.
+priv fn core_at(e: Eng, c: u64) -> Option<Operator> {
+    if e.nd[c].disp != .Math { return .None }
+    let core = e.maths[math_of(e, c)].core
+    if core == NONE { .None } else { .Some(e.maths[math_of(e, core.to_u64())].op) }
+}
+priv fn stretches(e: Eng, c: u64, wide: bool) -> bool {
+    match core_at(e, c) { .Some(o) => o.stretchy && o.wide == wide, .None => false }
+}
+/// The slant of a large operator, which scripts beside it follow.
+priv fn slant_of(e: Eng, c: u64) -> f32 {
+    match core_at(e, c) {
+        .Some(o) => if o.large { e.maths[math_of(e, e.maths[math_of(e, c)].core.to_u64())].italic } else { 0.0 }
+        .None => 0.0
+    }
+}
+
+/// Lays out children so that operators among them get as large as the others are.
+priv fn lay_parts(mut e: Eng, s: css.Styles, id: u64, cw: f32, wide: bool, perform: bool) -> Vec<Part> {
+    let k = math_of(e, id)
+    let ids = parts_of(e, id)
+    let ask = e.maths[k].ask
+    let out: Vec<Part> = Vec.with_capacity(ids.len())
+    let later: Vec<u64> = []
+    let (w, up, down): (f32, f32, f32) = (0.0, 0.0, 0.0)
+    let some = false
+    for i in 0..ids.len() {
+        let c = ids[i]
+        let own = if ask != .None && (if wide { i == 0 } else { core_at(e, c).is_some() }) { ask } else { Ask.None }
+        if own == .None && (wide || ask == .None) && stretches(e, c, wide) {
+            later.push(i)
+            out.push(Part { id: c, w: 0.0, up: 0.0, down: 0.0 })
+            continue
+        }
+        let p = lay_part(mut e, s, c, cw, own, perform)
+        w = max(w, p.w)
+        up = if some { max(up, p.up) } else { p.up }
+        down = if some { max(down, p.down) } else { p.down }
+        some = true
+        out.push(p)
+    }
+    for i in later { out[i] = lay_part(mut e, s, ids[i], cw, if wide { .Wide(w) } else { .Tall(up, down) }, perform) }
+    out
+}
+
+/// The part's place among those laid out in `x`, with the room that operators have around them.
+priv fn row_places(e: Eng, id: u64, mut parts: Vec<Part>) -> f32 {
+    let k = math_of(e, id)
+    let spaced = e.maths[k].spaced || e.maths[k].core == NONE
+    let x: f32 = 0.0
+    for i in 0..parts.len() {
+        let op = core_at(e, parts[i].id)
+        if spaced && op is .Some(o) { x += unit(o.lspace) }
+        parts[i].x = x
+        x += parts[i].w
+        if spaced && op is .Some(o) { x += unit(o.rspace) }
+    }
+    max(0.0, x)
+}
+
+/// Widest and narrowest: they differ only for what is no formula inside of it.
+priv fn measure_math(mut e: Eng, s: css.Styles, id: u64, hb: f32) -> (f32, f32) {
+    let k = math_of(e, id)
+    let kind = e.maths[k].kind
+    match kind {
+        .Token | .Operator => {
+            let lines = e.maths[k].ink
+            let w = if lines == NONE { 0.0 } else { content_max(mut e, s, lines.to_u64(), hb) }
+            let o = e.maths[k].op
+            if kind == .Operator && !e.maths[k].forms.is_empty() && !(o.stretchy && o.wide) { w = e.maths[k].forms[0].widest }
+            return (w, w)
+        }
+        .Space => return (0.0, 0.0)
+        _ => {}
+    }
+    let lo: Vec<Part> = []
+    let hi: Vec<Part> = []
+    for c in parts_of(e, id) {
+        let (a, b) = contribution(mut e, s, c, std.f32.NAN)
+        lo.push(Part { id: c, w: a, up: 0.0, down: 0.0 })
+        hi.push(Part { id: c, w: b, up: 0.0, down: 0.0 })
+    }
+    (math_width(e, id, lo), math_width(e, id, hi))
+}
+priv fn math_width(e: Eng, id: u64, mut parts: Vec<Part>) -> f32 {
+    let k = math_of(e, id)
+    match e.maths[k].kind {
+        .Fraction => max(parts[0].w, parts[1].w)
+        .Root => e.maths[k].forms[0].widest + parts[0].w
+        .IndexedRoot => index_room(e, k, parts[1].w).1 + e.maths[k].forms[0].widest + parts[0].w
+        .Scripts => script_places(e, id, mut parts)
+        .Limits => if moves_limits(e, id) { script_places(e, id, mut parts) } else { limit_places(e, id, mut parts) }
+        _ => row_places(e, id, mut parts)
+    }
+}
+
+/// Where the index of a root is, and where the root starts after it.
+priv fn index_room(e: Eng, k: u64, w: f32) -> (f32, f32) {
+    let before = max(0.0, math_const(e, k, ot.MATH_RADICAL_BEFORE))
+    let after = max(0.0 - w, math_const(e, k, ot.MATH_RADICAL_AFTER))
+    (before, before + w + after)
+}
+
+/// In a line of text the limits of a sum go beside it.
+priv fn moves_limits(e: Eng, id: u64) -> bool {
+    let k = math_of(e, id)
+    e.maths[k].compact && (match core_at(e, parts_of(e, id)[0]) { .Some(o) => o.movable, .None => false })
+}
+
+/// Places scripts along the line, returns how wide all of it is.
+priv fn script_places(e: Eng, id: u64, mut parts: Vec<Part>) -> f32 {
+    let k = math_of(e, id)
+    let (sub, sup) = (e.maths[k].sub, e.maths[k].sup)
+    let space = math_const(e, k, ot.MATH_SPACE_AFTER_SCRIPT)
+    let slant = slant_of(e, parts[0].id)
+    let n = parts.len()
+    if !(sub && sup) {
+        parts[1].x = parts[0].w - if sub { slant } else { 0.0 }
+        return max(0.0, parts[1].x + parts[1].w + space)
+    }
+    let after = e.maths[k].after
+    let x: f32 = 0.0
+    let i = after + 2
+    while i + 1 < n {
+        let w = max(parts[i].w, parts[i + 1].w)
+        x += space
+        parts[i].x = x + w - parts[i].w
+        parts[i + 1].x = x + w - parts[i + 1].w
+        x += w
+        i += 2
+    }
+    parts[0].x = x
+    if after + 1 < n { parts[after + 1].x = x }
+    x += parts[0].w
+    let far = x
+    i = 1
+    while i + 1 <= after {
+        parts[i].x = x - slant
+        parts[i + 1].x = x
+        let w = max(parts[i].w - slant, parts[i + 1].w)
+        far = max(far, x + w + space)
+        x += w + space
+        i += 2
+    }
+    max(0.0, far)
+}
+
+/// Places limits over and under the middle of their base.
+priv fn limit_places(e: Eng, id: u64, mut parts: Vec<Part>) -> f32 {
+    let k = math_of(e, id)
+    let slant = slant_of(e, parts[0].id) / 2.0
+    let lo = 0.0 - parts[0].w / 2.0
+    let hi = parts[0].w / 2.0
+    parts[0].x = lo
+    for i in 1..parts.len() {
+        let under = i == 1 && e.maths[k].sub
+        parts[i].x = 0.0 - parts[i].w / 2.0 + if under { 0.0 - slant } else { slant }
+        lo = min(lo, parts[i].x)
+        hi = max(hi, parts[i].x + parts[i].w)
+    }
+    for i in 0..parts.len() { parts[i].x -= lo }
+    hi - lo
+}
+
+priv fn layout_math(mut e: Eng, s: css.Styles, id: u64, sp: Space) -> Out {
+    let k = math_of(e, id)
+    let w = if sp.fw.is_nan() { flow_w(mut e, s, id, sp.w - margins_x(e, id), sp.w, sp.h) } else { sp.fw }
+    let known = known_h(e, s, id, sp, w)
+    let cw = max(0.0, w - pads_x(e, id))
+    let left = left_of(e, id)
+    let top = top_of(e, id)
+    let m = match e.maths[k].kind {
+        .Token | .Operator => math_token(mut e, s, id, sp.perform)
+        .Space => {
+            let up = max(0.0, px0(s, e.maths[k].lens.height ?? css.Len.Px(0.0), 0.0))
+            Extent { w: cw, up, down: max(0.0, px0(s, e.maths[k].lens.depth ?? css.Len.Px(0.0), 0.0)), bar: zero_rect() }
+        }
+        .Fraction => math_fraction(mut e, s, id, cw, sp.perform)
+        .Root | .IndexedRoot => math_root(mut e, s, id, cw, sp.perform)
+        .Scripts => math_scripts(mut e, s, id, cw, sp.perform)
+        .Limits => if moves_limits(e, id) { math_scripts(mut e, s, id, cw, sp.perform) } else { math_limits(mut e, s, id, cw, sp.perform) }
+        .Padded => math_padded(mut e, s, id, cw, sp.perform)
+        .Row => math_row(mut e, s, id, cw, sp.perform)
+    }
+    if e.maths[k].kind == .Operator && e.maths[k].ask is .Wide(_) && e.maths[k].op.wide && is_auto(e.st[id].width) {
+        w = m.w + pads_x(e, id)
+        cw = m.w
+    }
+    let rtl = e.st[id].rtl
+    // The middle of what is laid out over each other, and a formula of its own in the middle of its line.
+    let more = cw - m.w
+    let dx = if e.maths[k].kind is .Fraction | .Limits || stands_alone(e, s, id) { more / 2.0 } else if rtl { more } else { 0.0 }
+    for p in m.parts {
+        let c = p.id
+        let x = if rtl { m.w - p.x - p.w } else { p.x }
+        e.boxes[c].border.x = left + dx + x + e.boxes[c].margin_w[3]
+        e.boxes[c].border.y = top + m.up + p.y - p.up + e.boxes[c].margin_w[0] + e.nd[c].cap_top
+    }
+    for g in m.sign {
+        let c = e.maths[k].ink.to_u64()
+        put_glyphs(mut e, c, g, e.maths[k].font, e.boxes[id].style, e.boxes[id].node, "\u{221a}")
+        e.boxes[c].border = Rect { x: left + dx + (if rtl { m.w - m.sign_x - g.w } else { m.sign_x }), y: top + m.up + m.bar.y, w: g.w, h: g.up + g.down }
+    }
+    if m.bar.h > 0.0 {
+        let x = if rtl { m.w - m.bar.x - m.bar.w } else { m.bar.x }
+        e.maths[k].bar = Rect { x: left + dx + x, y: top + m.up + m.bar.y, w: m.bar.w, h: m.bar.h }
+        if e.maths[k].kind == .Fraction {
+            // All across, also what is wider than its parts.
+            e.maths[k].bar.x = left
+            e.maths[k].bar.w = cw
+        }
+    }
+    let natural = pads_y(e, id) + m.up + m.down
+    let out = Out { w, raw: natural, h: if known.is_nan() { clamp_h(e, s, id, natural, sp.h) } else { known } }
+    out.first = top + m.up
+    out.last = out.first
+    out.spare = 0.0
+    for i in 0..kids(e, id) {
+        let c = kid(e, id, i)
+        if e.nd[c].level != .Abs { continue }
+        e.nd[c].static_x = left + if rtl { cw } else { 0.0 }
+        e.nd[c].static_ax = if rtl { 1 } else { -1 }
+        e.nd[c].static_y = top
+    }
+    out
+}
+
+/// Whether a box is a formula in the middle of the room it has: `<math>` as a block, or a cell's content.
+priv fn stands_alone(e: Eng, s: css.Styles, id: u64) -> bool {
+    let i = e.boxes[id].style.to_u64()
+    if e.boxes[id].anonymous { return e.nd[e.boxes[id].parent.to_u64()].disp != .Math && s.all[i].text.align is .Center }
+    e.maths[math_of(e, id)].spaced && s.all[i].outside is .Block
+}
+
+/// Has a box of lines show these glyphs and nothing else.
+priv fn put_glyphs(mut e: Eng, c: u64, g: txt.MathShape, font: txt.MathFont, style: u32, piece: u32, text: str) {
+    if e.boxes[c].text == NONE {
+        e.boxes[c].text = e.text.len().to_u32()
+        e.text.push(txt.Paragraph {})
+    }
+    e.text[e.boxes[c].text.to_u64()] = g.paragraph(font, style, piece, text, g.up)
+    e.boxes[c].baseline = g.up
+    // Text laid out here next is laid out anew.
+    e.nd[c].para_w = std.f32.NAN
+    e.nd[c].done = false
+    e.nd[c].memo_n = 0
+}
+
+/// The glyphs an operator needs to cover what it is asked to, and how far their baseline is below that
+/// of the text.
+priv fn grown(e: Eng, id: u64) -> Option<(txt.MathShape, f32)> {
+    let k = math_of(e, id)
+    if e.maths[k].forms.is_empty() { return .None }
+    let op = e.maths[k].op
+    let axis = math_const(e, k, ot.MATH_AXIS_HEIGHT)
+    if !op.stretchy {
+        if !op.large || e.maths[k].compact { return .None }
+        let g = e.maths[k].forms[0].shape(e.maths[k].font.c[ot.MATH_DISPLAY_OPERATOR_MIN])
+        let dy = if op.symmetric { (g.up - g.down) / 2.0 - axis } else { 0.0 }
+        return .Some((move g, dy))
+    }
+    match e.maths[k].ask {
+        .Wide(w) => if op.wide { .Some((e.maths[k].forms[0].shape(w), 0.0)) } else { .None }
+        .Tall(a, b) => {
+            if op.wide { return .None }
+            let (up, down) = (a, b)
+            if op.symmetric {
+                let half = max(a - axis, b + axis)
+                up = half + axis
+                down = half - axis
+            }
+            let own = e.maths[k].forms[0].sizes[0]
+            let least = max(0.0, own_size(e, k, e.maths[k].lens.minsize, own.up + own.down, own.up + own.down))
+            let most = max(least, own_size(e, k, e.maths[k].lens.maxsize, own.up + own.down, std.f32.INFINITY))
+            let t = up + down
+            if t <= 0.0 {
+                up = least / 2.0 + axis
+                down = least - up
+            } else if t < least {
+                up = max(0.0, (up - axis) * (least / t) + axis)
+                down = least - up
+            } else if most < t {
+                up = max(0.0, (up - axis) * (most / t) + axis)
+                down = most - up
+            }
+            let g = e.maths[k].forms[0].shape(up + down)
+            let dy = ((g.up - g.down) - (up - down)) / 2.0
+            .Some((move g, dy))
+        }
+        .None => .None
+    }
+}
+priv fn own_size(e: Eng, k: u64, l: Option<css.Len>, basis: f32, usual: f32) -> f32 {
+    match l {
+        .Some(.Px(v)) => v
+        .Some(.Pct(p)) => p * basis
+        .Some(.Calc(i)) => e.maths[k].font.size.max(basis)
+        _ => usual
+    }
+}
+
+priv fn math_token(mut e: Eng, s: css.Styles, id: u64, perform: bool) -> Extent {
+    let k = math_of(e, id)
+    let c = e.maths[k].ink
+    let out = Extent { up: e.maths[k].up, down: e.maths[k].down, bar: zero_rect() }
+    e.maths[k].italic = 0.0
+    if c == NONE { return out }
+    let lines = c.to_u64()
+    if grown(e, id) is .Some(g) {
+        out.w = g.0.w
+        out.up = g.0.up - g.1
+        out.down = g.0.down + g.1
+        e.maths[k].italic = unit(g.0.italic)
+        put_glyphs(mut e, lines, g.0, e.maths[k].font, e.boxes[id].style, e.maths[k].piece, e.maths[k].text)
+        e.boxes[lines].border = Rect { x: 0.0, y: 0.0, w: out.w, h: out.up + out.down }
+        // From its own top: the box is as high as the glyphs.
+        out.parts.push(Part { id: lines, w: out.w, up: out.up, down: out.down })
+        return out
+    }
+    out.w = content_max(mut e, s, lines, std.f32.NAN)
+    // The room above and below the letters that lines of text have is not there.
+    e.nd[lines].para_w = std.f32.NAN
+    e.nd[lines].done = false
+    e.nd[lines].memo_n = 0
+    let o = layout(mut e, s, lines, Space { w: out.w, fw: out.w, perform })
+    let dy = out.up - or(o.first, 0.0)
+    if e.boxes[lines].text != NONE {
+        let at = e.boxes[lines].text.to_u64()
+        for i in 0..e.text[at].runs.len() { e.text[at].runs[i].y += dy }
+        for i in 0..e.text[at].marks.len() { e.text[at].marks[i].y += dy }
+        for i in 0..e.text[at].lines.len() {
+            e.text[at].lines[i].y = 0.0
+            e.text[at].lines[i].h = out.up + out.down
+            e.text[at].lines[i].baseline = out.up
+        }
+        e.text[at].height = out.up + out.down
+    }
+    e.nd[lines].done = false
+    e.nd[lines].memo_n = 0
+    e.boxes[lines].border.h = out.up + out.down
+    e.boxes[lines].baseline = out.up
+    out.parts.push(Part { id: lines, w: out.w, up: out.up, down: out.down })
+    out
+}
+
+/// How far the parts reach up and down where they are.
+priv fn reach(mut m: Extent) {
+    let up = std.f32.NEG_INFINITY
+    let down = std.f32.NEG_INFINITY
+    for p in m.parts {
+        up = max(up, p.up - p.y)
+        down = max(down, p.down + p.y)
+    }
+    if m.parts.is_empty() { return }
+    m.up = up
+    m.down = down
+}
+
+priv fn math_row(mut e: Eng, s: css.Styles, id: u64, cw: f32, perform: bool) -> Extent {
+    let m = Extent { parts: lay_parts(mut e, s, id, cw, false, perform), bar: zero_rect() }
+    m.w = row_places(e, id, mut m.parts)
+    reach(mut m)
+    m
+}
+
+priv fn math_padded(mut e: Eng, s: css.Styles, id: u64, cw: f32, perform: bool) -> Extent {
+    let m = math_row(mut e, s, id, cw, perform)
+    let l = e.maths[math_of(e, id)].lens
+    m.w = cw
+    if l.lspace is .Some(v) { m.parts[0].x += max(0.0, px0(s, v, 0.0)) }
+    if l.voffset is .Some(v) { m.parts[0].y -= px0(s, v, 0.0) }
+    if l.height is .Some(v) { m.up = max(0.0, px0(s, v, 0.0)) }
+    if l.depth is .Some(v) { m.down = max(0.0, px0(s, v, 0.0)) }
+    m
+}
+
+priv fn math_fraction(mut e: Eng, s: css.Styles, id: u64, cw: f32, perform: bool) -> Extent {
+    let k = math_of(e, id)
+    let ids = parts_of(e, id)
+    let small = e.maths[k].compact
+    let m = Extent { bar: zero_rect() }
+    m.parts.push(lay_part(mut e, s, ids[0], cw, e.maths[k].ask, perform))
+    m.parts.push(lay_part(mut e, s, ids[1], cw, .None, perform))
+    m.w = max(m.parts[0].w, m.parts[1].w)
+    for i in 0..2 { m.parts[i].x = (m.w - m.parts[i].w) / 2.0 }
+    let usual = e.maths[k].font.c[ot.MATH_FRACTION_RULE]
+    let line = unit(max(0.0, px0(s, e.maths[k].lens.line ?? css.Len.Pct(1.0), usual)))
+    if line > 0.0 {
+        let axis = math_const(e, k, ot.MATH_AXIS_HEIGHT)
+        let above = axis + line / 2.0
+        let up = max(math_const(e, k, if small { ot.MATH_NUM_SHIFT } else { ot.MATH_NUM_SHIFT_DISPLAY }), above + math_const(e, k, if small { ot.MATH_NUM_GAP } else { ot.MATH_NUM_GAP_DISPLAY }) + m.parts[0].down)
+        let down = max(math_const(e, k, if small { ot.MATH_DENOM_SHIFT } else { ot.MATH_DENOM_SHIFT_DISPLAY }), line / 2.0 - axis + math_const(e, k, if small { ot.MATH_DENOM_GAP } else { ot.MATH_DENOM_GAP_DISPLAY }) + m.parts[1].up)
+        m.parts[0].y = 0.0 - up
+        m.parts[1].y = down
+        m.bar = Rect { x: 0.0, y: 0.0 - above, w: m.w, h: line }
+        reach(mut m)
+        m.up = max(m.up, above)
+        m.down = max(max(m.down, line / 2.0 - axis), 0.0)
+        return m
+    }
+    let up = math_const(e, k, if small { ot.MATH_STACK_TOP } else { ot.MATH_STACK_TOP_DISPLAY })
+    let down = math_const(e, k, if small { ot.MATH_STACK_BOTTOM } else { ot.MATH_STACK_BOTTOM_DISPLAY })
+    let lack = math_const(e, k, if small { ot.MATH_STACK_GAP } else { ot.MATH_STACK_GAP_DISPLAY }) - (down - m.parts[1].up + up - m.parts[0].down)
+    if lack > 0.0 {
+        up += lack / 2.0
+        down += lack / 2.0
+    }
+    m.parts[0].y = 0.0 - up
+    m.parts[1].y = down
+    reach(mut m)
+    m.down = max(m.down, 0.0)
+    m
+}
+
+priv fn math_root(mut e: Eng, s: css.Styles, id: u64, cw: f32, perform: bool) -> Extent {
+    let k = math_of(e, id)
+    let ids = parts_of(e, id)
+    let gap = math_const(e, k, if e.maths[k].compact { ot.MATH_RADICAL_GAP } else { ot.MATH_RADICAL_GAP_DISPLAY })
+    let line = math_const(e, k, ot.MATH_RADICAL_RULE)
+    let extra = math_const(e, k, ot.MATH_RADICAL_EXTRA)
+    let base = lay_part(mut e, s, ids[0], cw, .None, perform)
+    let sign = e.maths[k].forms[0].shape(line + gap + base.up + base.down)
+    let m = Extent { bar: zero_rect() }
+    m.up = max(base.up, base.up + gap + line + extra)
+    m.down = max(base.down, sign.up + sign.down + extra - m.up)
+    let x: f32 = 0.0
+    if e.maths[k].kind == .IndexedRoot {
+        let index = lay_part(mut e, s, ids[1], cw, .None, perform)
+        let (before, start) = index_room(e, k, index.w)
+        x = start
+        index.x = before
+        index.y = m.down - e.maths[k].font.c[ot.MATH_RADICAL_RAISE] * (m.up + m.down) - index.down
+        m.bar.y = 0.0 - m.up + extra
+        m.up = max(m.up, index.up - index.y)
+        m.down = max(m.down, index.down + index.y)
+        m.parts.push(index)
+    } else {
+        m.bar.y = 0.0 - m.up + extra
+    }
+    base.x = x + sign.w
+    m.w = base.x + base.w
+    m.bar = Rect { x: base.x, y: m.bar.y, w: base.w, h: line }
+    m.sign_x = x
+    m.sign.push(move sign)
+    m.parts.push(base)
+    m
+}
+
+/// How far scripts are moved from the baseline of their base, for a pair of them.
+priv fn script_shifts(e: Eng, k: u64, base: Part, sub: Option<Part>, sup: Option<Part>) -> (f32, f32) {
+    let down: f32 = 0.0
+    let up: f32 = 0.0
+    if sub is .Some(p) { down = max(max(math_const(e, k, ot.MATH_SUB_SHIFT_DOWN), p.up - math_const(e, k, ot.MATH_SUB_TOP_MAX)), math_const(e, k, ot.MATH_SUB_DROP_MIN) + base.down) }
+    if sup is .Some(p) { up = max(max(math_const(e, k, if e.maths[k].cramped { ot.MATH_SUP_SHIFT_UP_CRAMPED } else { ot.MATH_SUP_SHIFT_UP }), math_const(e, k, ot.MATH_SUP_BOTTOM_MIN) + p.down), base.up - math_const(e, k, ot.MATH_SUP_DROP_MAX)) }
+    if sub is .Some(a) && sup is .Some(b) {
+        let least = math_const(e, k, ot.MATH_SUB_SUP_GAP)
+        let gap = down - a.up + up - b.down
+        if gap < least {
+            let more = math_const(e, k, ot.MATH_SUP_BOTTOM_WITH_SUB) - (up - b.down)
+            if more > 0.0 {
+                more = min(more, least - gap)
+                up += more
+                gap += more
+            }
+            if gap < least { down += least - gap }
+        }
+    }
+    (down, up)
+}
+
+priv fn math_scripts(mut e: Eng, s: css.Styles, id: u64, cw: f32, perform: bool) -> Extent {
+    let k = math_of(e, id)
+    let ids = parts_of(e, id)
+    let m = Extent { bar: zero_rect() }
+    for i in 0..ids.len() { m.parts.push(lay_part(mut e, s, ids[i], cw, if i == 0 { e.maths[k].ask } else { .None }, perform)) }
+    m.w = script_places(e, id, mut m.parts)
+    let (sub, sup) = (e.maths[k].sub, e.maths[k].sup)
+    if !(sub && sup) {
+        let (down, up) = script_shifts(e, k, m.parts[0], if sub { .Some(m.parts[1]) } else { .None }, if sup { .Some(m.parts[1]) } else { .None })
+        m.parts[1].y = if sub { down } else { 0.0 - up }
+        reach(mut m)
+        return m
+    }
+    let n = m.parts.len()
+    let after = e.maths[k].after
+    let (down, up): (f32, f32) = (0.0, 0.0)
+    for turn in 0..2 {
+        let i: u64 = 1
+        while i + 1 < n {
+            if i == after + 1 {
+                i += 1
+                continue
+            }
+            if turn == 0 {
+                let (a, b) = script_shifts(e, k, m.parts[0], .Some(m.parts[i]), .Some(m.parts[i + 1]))
+                down = max(down, a)
+                up = max(up, b)
+            } else {
+                m.parts[i].y = down
+                m.parts[i + 1].y = 0.0 - up
+            }
+            i += 2
+        }
+    }
+    reach(mut m)
+    m
+}
+
+priv fn math_limits(mut e: Eng, s: css.Styles, id: u64, cw: f32, perform: bool) -> Extent {
+    let k = math_of(e, id)
+    let m = Extent { parts: lay_parts(mut e, s, id, cw, true, perform), bar: zero_rect() }
+    m.w = limit_places(e, id, mut m.parts)
+    let base = m.parts[0]
+    let op = core_at(e, base.id) ?? Operator {}
+    let large = op.large
+    let arrow = op.stretchy && op.wide
+    let (over, under): (f32, f32) = (0.0, 0.0)
+    if e.maths[k].sub {
+        let p = m.parts[1]
+        let gap = if large {
+            max(math_const(e, k, ot.MATH_LOWER_DROP), math_const(e, k, ot.MATH_LOWER_GAP) + p.up) - p.up
+        } else if arrow {
+            max(math_const(e, k, ot.MATH_STRETCH_BOTTOM), math_const(e, k, ot.MATH_STRETCH_GAP_BELOW) + p.up) - p.up
+        } else {
+            under = math_const(e, k, ot.MATH_UNDER_EXTRA)
+            if e.maths[k].accent_under { 0.0 } else { math_const(e, k, ot.MATH_UNDER_GAP) }
+        }
+        m.parts[1].y = base.down + gap + p.up
+    }
+    if e.maths[k].sup {
+        let i = m.parts.len() - 1
+        let p = m.parts[i]
+        let gap = if large {
+            max(math_const(e, k, ot.MATH_UPPER_RISE), math_const(e, k, ot.MATH_UPPER_GAP) + p.down) - p.down
+        } else if arrow {
+            max(math_const(e, k, ot.MATH_STRETCH_TOP), math_const(e, k, ot.MATH_STRETCH_GAP_ABOVE) + p.down) - p.down
+        } else {
+            over = math_const(e, k, ot.MATH_OVER_EXTRA)
+            if e.maths[k].accent { max(0.0, math_const(e, k, ot.MATH_ACCENT_BASE) - base.up) } else { math_const(e, k, ot.MATH_OVER_GAP) }
+        }
+        m.parts[i].y = 0.0 - base.up - gap - p.down
+    }
+    reach(mut m)
+    if over > 0.0 { m.up = max(m.up, m.parts[m.parts.len() - 1].up - m.parts[m.parts.len() - 1].y + over) }
+    if under > 0.0 { m.down = max(m.down, m.parts[1].down + m.parts[1].y + under) }
+    m
+}
+
+/// The lines of fractions and roots, once all is in its place.
+priv fn math_bars(e: Eng, s: css.Styles, mut out: Vec<GapLine>) {
+    for id in 0..e.boxes.len() {
+        if e.nd[id].disp != .Math { continue }
+        let r = e.maths[math_of(e, id)].bar
+        if r.h <= 0.0 || r.w <= 0.0 { continue }
+        let b = e.boxes[id].border
+        out.push(GapLine { owner: id.to_u32(), rect: Rect { x: b.x + r.x, y: b.y + r.y, w: r.w, h: r.h }, edge: css.Edge { width: r.h, style: .Solid, color: s.all[e.boxes[id].style.to_u64()].text.color }, upright: false })
+    }
+}

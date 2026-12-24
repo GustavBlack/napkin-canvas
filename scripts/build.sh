@@ -11,5 +11,11 @@ if ! command -v blood >/dev/null; then
 fi
 scripts/native.sh
 mkdir -p target/release
-[ -d .blood/pkgs ] || blood pkg fetch
+# Fetched packages are kept by their hash.
+for hash in $(sed -n 's/.*hash: "blake3:\([0-9a-f]*\)".*/\1/p' package.lock); do
+	[ -d ".blood/pkgs/$hash" ] || {
+		blood pkg fetch
+		break
+	}
+done
 blood build --release pkg/napkin -o target/release/napkin

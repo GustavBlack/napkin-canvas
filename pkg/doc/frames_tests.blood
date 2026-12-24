@@ -1,0 +1,163 @@
+/// Tests of documents in frames, on files in temporary folders.
+namespace doc
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(path[0..path.rfind("/") ?? 0])?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+/// The page in the frame of `id`.
+priv fn framed(d: ArtboardDoc, id: str) -> Option<ArtboardDoc> {
+    for f in d.frames { if (d.attr(f.node, "id") ?? "") == id { return .Some(f.page.clone()) } }
+    .None
+}
+
+priv fn width_in(d: ArtboardDoc, frame: str, class: str) -> f64 {
+    match framed(d, frame) { .Some(p) => box_of(p, class).w, .None => -1.0 }
+}
+
+priv fn depth_of(d: ArtboardDoc) -> u64 { if d.frames.is_empty() { 0 } else { 1 + depth_of(d.frames[0].page) } }
+
+priv fn refused(d: ArtboardDoc, why: str) -> u64 {
+    let n: u64 = 0
+    for f in d.net_failures() { if f.reason.contains(why) { n += 1 } }
+    n
+}
+
+test "a frame is a page with its own viewport, styles and units" {
+    provide { sk.Lib, std.sys.Host } {
+        let e = Engine.new()
+        let d = page(mut e, "<!doctype html><style>html{font-size:40px}div{width:7px}iframe{border:0}</style><iframe id=a width=200 height=100 srcdoc=\"<style>.r{width:2rem}.v{width:50vw}@media(max-width:200px){.m{width:33px}}</style><div class=r></div><div class=v></div><div class=m></div><div class=p style='width:10%'></div>\"></iframe>", 800, 600)?
+        assert width_in(d, "a", "r") == 32.0 && width_in(d, "a", "v") == 100.0 && width_in(d, "a", "m") == 33.0
+        // 8 px of margin on both sides: it is a page.
+        assert width_in(d, "a", "p") == 18.40625 || std.f64.abs(width_in(d, "a", "p") - 18.4) < 0.02
+        d.free()
+        e.free()
+    }
+}
+
+test "a frame follows the size of its element" {
+    provide { sk.Lib, std.sys.Host } {
+        let e = Engine.new()
+        let d = page(mut e, "<!doctype html><body style='margin:0'><iframe id=a style='border:0;width:50vw' srcdoc=\"<body style='margin:0'><div class=w>x</div>\"></iframe>", 800, 600)?
+        assert width_in(d, "a", "w") == 400.0
+        d.set_viewport(mut e, [600, 600], 1.0)
+        assert width_in(d, "a", "w") == 300.0 && d.frames.len() == 1
+        // Frames that come and go do not use up the room.
+        for i in 0..400 { d.set_viewport(mut e, [if i % 2 == 0 { 500 } else { 600 }, 600], 1.0) }
+        assert width_in(d, "a", "w") == 300.0
+        d.free()
+        e.free()
+    }
+}
+
+test "frames show files of the board's folder and nothing else" {
+    provide { sk.Lib, std.sys.Host } {
+        std.r#test.with_temp_dir("frames", { dir: str =>
+            let root: str = std.sys.Fs.resolve(dir)?
+            put("$root/out/secret.html", "<p class=s>secret")?
+            put("$root/deck/sub/kid.html", "<link rel=stylesheet href=kid.css><p class=k>kid<iframe id=in src='../../out/secret.html'></iframe><iframe id=up src='../top.html'></iframe>")?
+            put("$root/deck/sub/kid.css", ".k{width:77px}")?
+            put("$root/deck/top.html", "<p class=t style='width:5px'>top")?
+            put("$root/deck/notes.txt", "notes")?
+            std.sys.Fs.symlink("$root/out/secret.html", "$root/deck/link.html")?
+            std.sys.Fs.symlink("$root/out", "$root/deck/folder")?
+            let frames = ""
+            for (id, src) in [("kid", "sub/kid.html"), ("abs", "file://$root/out/secret.html"), ("up", "../out/secret.html"), ("link", "link.html"), ("dir", "folder/secret.html"), ("none", "folder/none.html"), ("txt", "notes.txt"), ("net", "https://example.com/"), ("enc", "%2e%2e/out/secret.html")] {
+                frames.push("<iframe id=$id src='$src'></iframe>")
+            }
+            put("$root/deck/a.html", frames)?
+            let e = Engine.new()
+            e.folder = "$root/deck"
+            let d = ArtboardDoc.from_file(mut e, "$root/deck/a.html", [900, 900], 1.0)?
+            assert d.frames.len() == 1 && width_in(d, "kid", "k") == 77.0
+            let .Some(kid) = framed(d, "kid") else { assert false; return }
+            assert framed(kid, "in").is_none() && width_in(kid, "up", "t") == 5.0
+            // A file that is not there and one that is get the same answer.
+            assert refused(d, "only files in the folder of its board") == 7
+            assert refused(d, "network access is disabled") == 1 && refused(d, ".html, .svg and image files only") == 1
+            for f in ["a.html", "sub/kid.html", "sub/kid.css", "top.html"] { assert f == "a.html" || d.depends_on("$root/deck/$f") }
+            assert !d.depends_on("$root/out/secret.html")
+            d.free()
+            // `<base>` moves URLs, not the folder.
+            put("$root/deck/b.html", "<base href='file://$root/out/'><iframe id=x src='secret.html'></iframe>")?
+            let b = ArtboardDoc.from_file(mut e, "$root/deck/b.html", [900, 900], 1.0)?
+            assert b.frames.is_empty() && refused(b, "only files in the folder") == 1
+            b.free()
+            // Without a board: the folder of the page.
+            e.folder = ""
+            let k = ArtboardDoc.from_file(mut e, "$root/deck/sub/kid.html", [900, 900], 1.0)?
+            assert k.frames.is_empty() && refused(k, "only files in the folder") == 2
+            k.free()
+            e.free()
+        })?
+    }
+}
+
+test "frames in frames end" {
+    provide { sk.Lib, std.sys.Host } {
+        std.r#test.with_temp_dir("frames-deep", { dir: str =>
+            let root: str = std.sys.Fs.resolve(dir)?
+            put("$root/self.html", "<iframe src='self.html'></iframe>")?
+            put("$root/a.html", "<iframe src='b.html?1'></iframe><iframe src='b.html?2'></iframe>")?
+            put("$root/b.html", "<iframe src='a.html?1'></iframe><iframe src='a.html?2'></iframe><iframe src='a.html?3'></iframe>")?
+            let e = Engine.new()
+            let s = ArtboardDoc.from_file(mut e, "$root/self.html", [900, 900], 1.0)?
+            assert depth_of(s) == 1
+            s.free()
+            for file in ["a.html", "b.html"] {
+                let d = ArtboardDoc.from_file(mut e, "$root/$file", [900, 900], 1.0)?
+                let room = Room {}
+                d.count_frames(mut room)
+                assert depth_of(d) <= MAX_FRAME_DEPTH && d.frames.len() >= 1
+                d.free()
+            }
+            let many = ""
+            for i in 0..1000 { many.push("<iframe srcdoc=x></iframe>") }
+            let m = page(mut e, many, 900, 900)?
+            assert m.frames.len() == MAX_FRAMES.to_u64() && m.net_failures().len() <= 2
+            m.free()
+            e.free()
+        })?
+    }
+}
+
+test "an object with nothing to show has its content shown" {
+    provide { sk.Lib, std.sys.Host } {
+        let e = Engine.new()
+        let d = page(mut e, "<object data='file:///none/x.html'><b class=one>one</b></object><object data='file:///none/x.png'><object data='file:///none/y.html'><b class=two>two</b></object></object><object id=o type='text/html' data='data:text/html,<p class=k style=width:9px>'><b class=three>three</b></object>", 900, 900)?
+        assert box_of(d, "one").w > 5.0 && box_of(d, "two").w > 5.0 && box_of(d, "three").w <= 0.0
+        assert width_in(d, "o", "k") == 9.0
+        d.free()
+        e.free()
+    }
+}
+
+test "links in a frame are where they show" {
+    provide { sk.Lib, std.sys.Host } {
+        let e = Engine.new()
+        let d = page(mut e, "<!doctype html><body style='margin:0'><iframe style='position:absolute;left:100px;top:50px;border:5px solid;width:200px;height:60px' srcdoc=\"<!doctype html><body style='margin:0'><a href='https://a.example/' style='position:absolute;left:10px;top:20px;width:30px;height:12px'>a</a><a href='https://b.example/' style='position:absolute;left:190px;top:50px;width:30px;height:30px'>b</a><a href='https://c.example/' style='position:absolute;top:500px'>c</a>\"></iframe>", 900, 900)?
+        let links = extract_links(d)
+        assert links.len() == 2
+        assert links[0].0 == model.Rect { x: 115.0, y: 75.0, w: 30.0, h: 12.0 }
+        assert links[1].0 == model.Rect { x: 295.0, y: 105.0, w: 10.0, h: 10.0 }
+        d.free()
+        e.free()
+    }
+}
+
+test "margins of a frame and the part of a drawing its fragment names" {
+    provide { sk.Lib, std.sys.Host } {
+        let e = Engine.new()
+        let d = page(mut e, "<iframe id=a width=200 height=100 marginwidth=20 marginheight=30 srcdoc=\"<div class=x>x</div>\"></iframe><iframe id=b width=200 height=100 marginwidth=20 srcdoc=\"<body leftmargin=50 topmargin=9><div class=x>x</div>\"></iframe>", 900, 900)?
+        let .Some(a) = framed(d, "a") else { assert false; return }
+        let .Some(b) = framed(d, "b") else { assert false; return }
+        assert box_of(a, "x").x == 20.0 && box_of(a, "x").y == 30.0 && box_of(a, "x").w == 160.0
+        assert box_of(b, "x").x == 20.0 && box_of(b, "x").y == 9.0 && box_of(b, "x").w == 160.0
+        let t = vg.parse("<svg xmlns='http://www.w3.org/2000/svg'><view id='v' viewBox='1 2 3 4' preserveAspectRatio='none'/></svg>")
+        vg.show_part(mut t, "file:///a.svg#v")
+        assert t.attr(t.root(), "viewBox") == .Some("1 2 3 4") && t.attr(t.root(), "preserveAspectRatio") == .Some("none")
+        d.free()
+        e.free()
+    }
+}

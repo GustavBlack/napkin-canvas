@@ -12,7 +12,44 @@ priv fn outer_h(e: Eng, id: u64, v: f32) -> f32 {
     if e.st[id].border_box { max(v, p) } else { max(v, 0.0) + p }
 }
 
-/// `avail` is the room for `fit-content`.
+/// What `calc-size()` makes of the border box size `got`. Shares of nothing are none.
+priv fn sized(e: Eng, s: css.Styles, id: u64, i: u32, got: f32, basis: f32, across: bool) -> f32 {
+    let p = if across { pads_x(e, id) } else { pads_y(e, id) }
+    let own = if e.st[id].border_box { got } else { max(0.0, got - p) }
+    let v = match s.sized[i.to_u64()].then {
+        .Calc(k) => css.run_calc(s.calcs[k.to_u64()], or(basis, 0.0), own)
+        _ => px0(s, s.sized[i.to_u64()].then, or(basis, 0.0))
+    }
+    v = std.f32.clamp(v, 0.0, FAR)
+    if across { outer_w(e, id, v) } else { outer_h(e, id, v) }
+}
+/// Whether that is about the size the box has by itself.
+priv fn of_auto(s: css.Styles, l: css.Len) -> bool {
+    match l {
+        .Sized(i) => is_auto(s.sized[i.to_u64()].basis)
+        _ => false
+    }
+}
+/// The automatic minimum width of a box that is no flex item: only one that a ratio gave its width has any.
+priv fn least_w(mut e: Eng, s: css.Styles, id: u64, hb: f32) -> f32 {
+    let bound = !e.st[id].aspect.is_nan() && !e.nd[id].replaced && !scrolls(e.st[id].over_x) && !own_h(e, s, id, hb).is_nan()
+    pads_x(e, id) + if bound { content_min(mut e, s, id, hb) } else { 0.0 }
+}
+/// Takes the `calc-size()` out of `width`, leaving what it is about, and the limits. Returns what they were.
+priv fn plain_width(mut e: Eng, s: css.Styles, id: u64, i: u32) -> (css.Len, css.Len, css.Len) {
+    let was = (e.st[id].width, e.st[id].min_w, e.st[id].max_w)
+    e.st[id].width = s.sized[i.to_u64()].basis
+    e.st[id].min_w = .Auto
+    e.st[id].max_w = .Auto
+    was
+}
+priv fn put_width(mut e: Eng, id: u64, was: (css.Len, css.Len, css.Len)) {
+    e.st[id].width = was.0
+    e.st[id].min_w = was.1
+    e.st[id].max_w = was.2
+}
+
+/// `avail` is the room for `fit-content`. NaN for `calc-size()` of `auto`.
 priv fn width_len(mut e: Eng, s: css.Styles, id: u64, l: css.Len, basis: f32, avail: f32, hb: f32) -> f32 {
     match l {
         .Auto => std.f32.NAN
@@ -24,6 +61,10 @@ priv fn width_len(mut e: Eng, s: css.Styles, id: u64, l: css.Len, basis: f32, av
             if !r.is_nan() { return r }
             let p = pads_x(e, id)
             max(content_min(mut e, s, id, hb) + p, min(avail, content_max(mut e, s, id, hb) + p))
+        }
+        .Sized(i) => {
+            let got = width_len(mut e, s, id, s.sized[i.to_u64()].basis, basis, avail, hb)
+            if got.is_nan() { got } else { sized(e, s, id, i, got, basis, true) }
         }
         _ => {
             let v = px(s, l, basis)
@@ -60,6 +101,10 @@ priv fn height_len(e: Eng, s: css.Styles, id: u64, l: css.Len, basis: f32) -> f3
         let mb = if meets_edge(e, id, 2) { 0.0 } else { px0(s, e.st[id].margin[2], 0.0) }
         return max(basis - mt - mb, pads_y(e, id))
     }
+    if l is .Sized(i) {
+        let got = height_len(e, s, id, s.sized[i.to_u64()].basis, basis)
+        return if got.is_nan() { got } else { sized(e, s, id, i, got, basis, false) }
+    }
     let v = px(s, l, basis)
     if v.is_nan() { v } else { outer_h(e, id, v) }
 }
@@ -85,6 +130,7 @@ priv fn clamp_w(mut e: Eng, s: css.Styles, id: u64, w: f32, basis: f32, avail: f
         let m = width_len(mut e, s, id, e.st[id].min_w, basis, avail, hb)
         // What `calc()` adds to a share of nothing is still asked for.
         if m.is_nan() && e.st[id].min_w is .Calc(_) { m = width_len(mut e, s, id, e.st[id].min_w, 0.0, avail, hb) }
+        if m.is_nan() && e.st[id].min_w is .Sized(i) { m = sized(e, s, id, i, least_w(mut e, s, id, hb), basis, true) }
         if m > out {
             out = m
         }
@@ -106,12 +152,18 @@ priv fn clamp_h(e: Eng, s: css.Styles, id: u64, h: f32, basis: f32) -> f32 {
     max(out, pads_y(e, id))
 }
 
-/// `min-height` and `max-height` in keywords are the height of the content, which has to be found
+/// The heights a box was styled with.
+priv struct Heights {
+    own: css.Len
+    lo: css.Len
+    hi: css.Len
+}
+
+/// `min-height` and `max-height` in keywords, and any height in `calc-size()`, are the height of the content, which has to be found
 /// first: they become that length until `unname_heights`. Returns what they were.
-priv fn name_heights(mut e: Eng, s: css.Styles, id: u64, sp: Space) -> Option<(css.Len, css.Len)> {
-    let was = (e.st[id].min_h, e.st[id].max_h)
-    if !is_keyword(was.0) && !is_keyword(was.1) || e.nd[id].disp is .Cell | .Table || e.boxes[id].anonymous { return .None }
-    let own = e.st[id].height
+priv fn name_heights(mut e: Eng, s: css.Styles, id: u64, sp: Space) -> Option<Heights> {
+    let was = Heights { own: e.st[id].height, lo: e.st[id].min_h, hi: e.st[id].max_h }
+    if !named_h(was.lo) && !named_h(was.hi) && !is_sized(was.own) || e.nd[id].disp is .Cell | .Table || e.boxes[id].anonymous { return .None }
     e.st[id].min_h = .Auto
     e.st[id].max_h = .Auto
     e.st[id].height = .Auto
@@ -119,24 +171,45 @@ priv fn name_heights(mut e: Eng, s: css.Styles, id: u64, sp: Space) -> Option<(c
     let look = Space { w: sp.w, h: sp.h, fw: sp.fw, fw_def: sp.fw_def, perform: false, bfc: sp.bfc, bx: sp.bx, by: sp.by }
     let beside = if sp.bfc.to_u64() < e.bfcs.len() { e.bfcs[sp.bfc.to_u64()].len() } else { 0 }
     let h: f32 = 0.0
+    // The automatic minimum: the content of a box that a ratio gave its height.
+    let least = pads_y(e, id)
     if e.nd[id].replaced {
+        // A width that follows the height has that height in it already.
+        if is_auto(e.st[id].width) && is_sized(was.own) { look.fw = std.f32.NAN }
         h = replaced_size(mut e, s, id, look).1
     } else {
         let o = layout(mut e, s, id, look)
         h = if e.st[id].aspect.is_nan() { o.raw } else { ratio_h(e, id, o.w) }
+        if !e.st[id].aspect.is_nan() && !scrolls(e.st[id].over_y) { least = max(least, o.raw) }
     }
     if sp.bfc.to_u64() < e.bfcs.len() { e.bfcs[sp.bfc.to_u64()].truncate(beside) }
     forget(mut e, id)
-    e.st[id].height = own
-    let len = css.Len.Px(if e.st[id].border_box { h } else { max(0.0, h - pads_y(e, id)) })
-    e.st[id].min_h = if is_keyword(was.0) { len } else { was.0 }
-    e.st[id].max_h = if is_keyword(was.1) { len } else { was.1 }
+    e.st[id].height = if is_sized(was.own) { found_h(e, s, id, was.own, h, h, sp.h) } else { was.own }
+    e.st[id].min_h = if named_h(was.lo) { found_h(e, s, id, was.lo, h, least, sp.h) } else { was.lo }
+    e.st[id].max_h = if named_h(was.hi) { found_h(e, s, id, was.hi, h, h, sp.h) } else { was.hi }
+    e.nd[id].soft_h = is_sized(was.own)
     .Some(was)
 }
-priv fn unname_heights(mut e: Eng, id: u64, was: Option<(css.Len, css.Len)>) {
+priv fn named_h(l: css.Len) -> bool { is_keyword(l) || is_sized(l) }
+/// The length that `l` is once the content is `h` high and an `auto` in it means `auto`.
+priv fn found_h(e: Eng, s: css.Styles, id: u64, l: css.Len, h: f32, auto: f32, basis: f32) -> css.Len {
+    // From the inside out: what each `calc-size()` is about.
+    let steps: Vec<u32> = []
+    let at = l
+    while at is .Sized(i) {
+        steps.push(i)
+        at = s.sized[i.to_u64()].basis
+    }
+    let got = or(height_len(e, s, id, at, basis), if is_auto(at) { auto } else { h })
+    while steps.try_pop() is .Some(i) { got = sized(e, s, id, i, got, basis, false) }
+    .Px(if e.st[id].border_box { got } else { max(0.0, got - pads_y(e, id)) })
+}
+priv fn unname_heights(mut e: Eng, id: u64, was: Option<Heights>) {
     if was is .Some(w) {
-        e.st[id].min_h = w.0
-        e.st[id].max_h = w.1
+        e.st[id].height = w.own
+        e.st[id].min_h = w.lo
+        e.st[id].max_h = w.hi
+        e.nd[id].soft_h = false
     }
 }
 
@@ -201,6 +274,12 @@ priv fn ratio_grows(e: Eng, s: css.Styles, id: u64, sp: Space) -> bool {
 
 /// Shrink-to-fit width of a float, atom, positioned box or table. `avail` excludes its margins.
 priv fn fit_w(mut e: Eng, s: css.Styles, id: u64, avail: f32, basis: f32, hb: f32) -> f32 {
+    if e.st[id].width is .Sized(i) {
+        let was = plain_width(mut e, s, id, i)
+        let got = fit_w(mut e, s, id, avail, basis, hb)
+        put_width(mut e, id, was)
+        return clamp_w(mut e, s, id, sized(e, s, id, i, got, basis, true), basis, avail, hb)
+    }
     if e.nd[id].replaced {
         if e.st[id].width is .Stretch && !avail.is_nan() {
             return clamp_replaced_w(mut e, s, id, max(avail, pads_x(e, id)), basis, used_ratio(e, id), hb)
@@ -253,6 +332,12 @@ priv fn transferred(e: Eng, s: css.Styles, id: u64, w: f32, hb: f32) -> f32 {
 priv fn flow_w(mut e: Eng, s: css.Styles, id: u64, avail: f32, basis: f32, hb: f32) -> f32 {
     if e.nd[id].replaced || e.nd[id].given || e.nd[id].disp == .Table || crosses(e.nd[id].mode, e.nd[id].outer) {
         return fit_w(mut e, s, id, avail, basis, hb)
+    }
+    if e.st[id].width is .Sized(i) {
+        let was = plain_width(mut e, s, id, i)
+        let got = flow_w(mut e, s, id, avail, basis, hb)
+        put_width(mut e, id, was)
+        return clamp_w(mut e, s, id, sized(e, s, id, i, got, basis, true), basis, avail, hb)
     }
     if is_auto(e.st[id].width) && is_auto(e.st[id].max_w) && is_auto(e.st[id].min_w) && e.st[id].aspect.is_nan() {
         return max(avail, pads_x(e, id))

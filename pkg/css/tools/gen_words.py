@@ -145,7 +145,7 @@ row-rule-width row-rule-style row-rule-color row-rule-break row-rule-inset-cap-s
 rule-overlap
 column-height column-wrap break-before break-after break-inside orphans! widows!
 content counter-reset counter-increment counter-set
--webkit-box-orient -webkit-box-align -webkit-box-pack
+-webkit-box-flex -webkit-box-orient -webkit-box-align -webkit-box-pack
 animation-name animation-duration animation-delay animation-iteration-count animation-direction animation-fill-mode animation-play-state animation-timing-function animation-timeline
 fill! fill-opacity! fill-rule! clip-rule! stroke! stroke-width! stroke-opacity! stroke-linecap! stroke-linejoin! stroke-miterlimit! stroke-dasharray! stroke-dashoffset!
 text-anchor! paint-order! marker-start! marker-mid! marker-end! color-interpolation! shape-rendering! color-interpolation-filters!

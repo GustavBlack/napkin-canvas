@@ -16,7 +16,8 @@ pub struct FlatHow {
     /// How many pixels an image gets for one px, and for its longer side at most.
     scale: f32
     most: f32 = 8000.0
-    /// Whether text that became pixels or shapes is there a second time, unseen, to be found and copied. So are links.
+    /// For a PDF: text that became pixels or shapes is there a second time, unseen, to be found and copied, and so are
+    /// links. What throws a shadow stays what it is, and only the shadow becomes an image.
     text: bool
     /// How many px images end inside their place on each side. Some PDF readers take the pixel after the last one too when an
     /// image ends right between two.
@@ -74,18 +75,46 @@ pub fn flattened(p: gfx.Picture, known: sk.Handles, w: f32, h: f32, how: FlatHow
 priv fn walk(mut f: Flattener, p: gfx.Picture) needs { sk.Lib } {
     let base = f.m
     let before: Vec<(gfx.Matrix, bool)> = []
+    // Layers that end with a second one of ours around them, by how deep they are
+    let doubled: Vec<u64> = []
     let i: u64 = 0
     while i < p.ops.len() {
         let o = p.ops[i]
         if p.paint_of(i) is .Some(k) {
             let q = p.paints[k.to_u64()]
             if o is .Layer { layer, end } {
+                let l = p.layers[layer.to_u64()]
                 if !q.filter.is_none() || !is_luma(q.color_filter) {
-                    put_part(mut f, p, i, end.to_u64() + 1, base)
-                    i = end.to_u64() + 1
+                    let after = end.to_u64() + 1
+                    if !f.how.text || f.deep || !l.backdrop.is_none() || !q.color_filter.is_none() || shadow_apart(q.filter).is_none() {
+                        put_part(mut f, p, i, after, base)
+                        i = after
+                        continue
+                    }
+                    // Shadows first, the last one lowest
+                    f.c.save_layer(gfx.Paint { blend: q.blend, ..gfx.Paint.alpha(q.color.a) })
+                    let own = gfx.Paint { blend: gfx.SRC_OVER, color: gfx.Color { a: 1.0, ..q.color }, ..q.clone() }
+                    while shadow_apart(own.filter) is .Some((shadow, rest)) {
+                        put_part_as(mut f, p, i, after, base, gfx.Paint { filter: shadow, ..own.clone() })
+                        own.filter = rest
+                    }
+                    if !own.filter.is_none() {
+                        put_part_as(mut f, p, i, after, base, own)
+                        put_unseen(mut f, p, i, after, base)
+                        f.c.restore()
+                        i = after
+                        continue
+                    }
+                    before.push((f.m, f.deep))
+                    doubled.push(before.len())
+                    if l.bounds is .Some(b) {
+                        f.c.save_layer_in(b.l, b.t, b.width(), b.height(), own, gfx.NO_FILTER)
+                        // Under a filter nothing outside is seen, and the shadow has none of it
+                        f.c.clip_rect(b.l, b.t, b.width(), b.height())
+                    } else { f.c.save_layer(own) }
+                    i += 1
                     continue
                 }
-                let l = p.layers[layer.to_u64()]
                 let behind = seen_through(mut f, l)
                 before.push((f.m, f.deep))
                 if l.bounds is .Some(b) && !f.deep { f.c.save_layer_in(b.l, b.t, b.width(), b.height(), q, gfx.NO_FILTER) } else { f.c.save_layer(q) }
@@ -104,6 +133,10 @@ priv fn walk(mut f: Flattener, p: gfx.Picture) needs { sk.Lib } {
             }
             .Restore => {
                 f.c.restore()
+                if doubled.len() > 0 && doubled[doubled.len() - 1] == before.len() {
+                    f.c.restore()
+                    doubled.truncate(doubled.len() - 1)
+                }
                 let n = before.len() - 1
                 f.m = before[n].0
                 f.deep = before[n].1
@@ -220,10 +253,26 @@ priv fn largest(m: gfx.Matrix) -> f32 { std.f32.max(0.001, std.f32.max(std.f32.s
 
 // Pixels
 
+/// The shadow that a filter throws last, and what is left of the filter without it.
+priv fn shadow_apart(f: gfx.Filter) -> Option<(gfx.Filter, gfx.Filter)> {
+    let n = f.steps.len()
+    if n == 0 { return .None }
+    let last = f.steps[n - 1]
+    if last.crop.is_some() || last.from.len() != 1 || last.from[0].to_u64() != n - 1 { return .None }
+    let .Shadow { dx, dy, sx, sy, color, only: false } = last.kind else { return .None }
+    let (shadow, rest) = (f.steps.clone(), f.steps.clone())
+    shadow[n - 1].kind = .Shadow { dx, dy, sx, sy, color, only: true }
+    rest.truncate(n - 1)
+    .Some((gfx.Filter { steps: move shadow }, gfx.Filter { steps: move rest }))
+}
 /// Operations `from` up to `to`, a layer or a single one, as an image.
 priv fn put_part(mut f: Flattener, p: gfx.Picture, from: u64, to: u64, base: gfx.Matrix) needs { sk.Lib } {
     let .Some(k) = p.paint_of(from) else { return }
-    let q = p.paints[k.to_u64()].clone()
+    put_part_as(mut f, p, from, to, base, p.paints[k.to_u64()].clone())
+    put_unseen(mut f, p, from, to, base)
+}
+/// The same with another paint, and without its text.
+priv fn put_part_as(mut f: Flattener, p: gfx.Picture, from: u64, to: u64, base: gfx.Matrix, move q: gfx.Paint) needs { sk.Lib } {
     let blend = q.blend
     q.blend = gfx.SRC_OVER
     let layer: Option<gfx.LayerOp> = if p.ops[from] is .Layer { layer, .. } { .Some(p.layers[layer.to_u64()].clone()) } else { .None }
@@ -265,7 +314,6 @@ priv fn put_part(mut f: Flattener, p: gfx.Picture, from: u64, to: u64, base: gfx
         if image is .Some((i, at)) { put_image(mut f.c, i, at, gfx.SRC_OVER) }
         f.c.restore()
     } else if image is .Some((i, at)) { put_image(mut f.c, i, at, blend) }
-    put_unseen(mut f, p, from, to, base)
 }
 /// An image at a place on the page, whatever the matrix.
 priv fn put_image(mut c: gfx.Canvas, i: gfx.Image, at: gfx.Rect, blend: i32) {

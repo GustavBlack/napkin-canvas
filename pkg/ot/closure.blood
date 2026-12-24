@@ -1,0 +1,189 @@
+/// Which glyphs the substitutions of a writing can make of others.
+namespace ot
+
+/// What looking for them may cost, counted in entries read: several times what the largest fonts take.
+priv const CLOSURE_WORK: u64 = 1 << 23
+
+priv struct Closure { covered: Vec<(u32, u32)>, lookups: Vec<bool>, changed: bool, work: u64 }
+
+fn Closure.pay(mut c: Closure, n: u64) -> bool {
+    if n > c.work { c.work = 0; return false }
+    c.work -= n
+    true
+}
+fn Closure.look_up(mut c: Closure, i: u32) {
+    if i.to_u64() < c.lookups.len() && !c.lookups[i.to_u64()] {
+        c.lookups[i.to_u64()] = true
+        c.changed = true
+    }
+}
+/// The glyphs of the coverage table at `at`, each with its index.
+@overflow(wrap)
+fn Closure.cover(mut c: Closure, d: [u8], at: u64) {
+    c.covered.clear()
+    let format = r16(d, at)
+    let n = r16l(d, at + 2)
+    if format == 1 {
+        if !c.pay(n) { return }
+        for i in 0..n { c.covered.push((r16(d, at + 4 + i * 2), i.to_u32())) }
+    } else if format == 2 {
+        for i in 0..n {
+            let r = at + 4 + i * 6
+            let (a, b) = (r16(d, r), r16(d, r + 2))
+            if a > b { continue }
+            if !c.pay((b - a + 1).to_u64()) { return }
+            for g in a..(b + 1) { c.covered.push((g, r16(d, r + 4) + g - a)) }
+        }
+    }
+}
+/// The lookups of a feature table.
+@overflow(wrap)
+fn Closure.add_feature(mut c: Closure, d: [u8], at: u64) {
+    let n = r16l(d, at + 2)
+    if !c.pay(n + 1) { return }
+    for i in 0..n { c.look_up(r16(d, at + 4 + i * 2)) }
+}
+/// Every feature of every language of a script, and what design positions put in place of features.
+@overflow(wrap)
+fn Closure.add_script(mut c: Closure, d: [u8], tag: u32, mut features: Vec<bool>) {
+    let scripts = o16(d, 0, 4)
+    let e = find_record(d, scripts, tag)
+    if e == NIL { return }
+    let script = o16(d, scripts, e + 4)
+    let langs = r16l(d, script + 2)
+    for l in 0..(langs + 1) {
+        let lang = o16(d, script, if l == 0 { script } else { script + 4 + (l - 1) * 6 + 4 })
+        let n = r16l(d, lang + 4)
+        if !c.pay(n + 1) { return }
+        for i in 0..(n + 1) {
+            let f = r16(d, lang + (if i == 0 { 2 } else { 4 + i * 2 }))
+            if f.to_u64() >= features.len() || features[f.to_u64()] { continue }
+            features[f.to_u64()] = true
+            c.add_feature(d, feature_table(d, f, NONE))
+        }
+    }
+}
+@overflow(wrap)
+fn Closure.add_variations(mut c: Closure, d: [u8], features: [bool]) {
+    if r16(d, 2) < 1 { return }
+    let v = o32(d, 0, 10)
+    for i in 0..r32l(d, v + 4) {
+        let s = o32(d, v, v + 8 + i * 8 + 4)
+        let n = r16l(d, s + 4)
+        if !c.pay(n + 1) { return }
+        for k in 0..n {
+            let f = r16l(d, s + 6 + k * 6)
+            if f < features.len() && features[f] { c.add_feature(d, o32(d, s, s + 8 + k * 6)) }
+        }
+    }
+}
+/// The lookups that `n` records at `at` name.
+@overflow(wrap)
+fn Closure.add_nested(mut c: Closure, d: [u8], at: u64, n: u64) {
+    if !c.pay(n) { return }
+    for i in 0..n { c.look_up(r16(d, at + i * 4 + 2)) }
+}
+/// A subtable that runs others where a context fits. Whether the context can occur is not asked.
+@overflow(wrap)
+fn Closure.add_context(mut c: Closure, d: [u8], at: u64, chained: bool) {
+    let format = r16(d, at)
+    if format == 3 {
+        if !chained { return c.add_nested(d, at + 6 + 2 * r16l(d, at + 2), r16l(d, at + 4)) }
+        let p = at + 2
+        for _ in 0..3 { p += 2 + 2 * r16l(d, p) }
+        return c.add_nested(d, p + 2, r16l(d, p))
+    }
+    if format != 1 && format != 2 { return }
+    let sets = at + (if format == 1 { 4 } else if chained { 10 } else { 6 })
+    let n = r16l(d, sets)
+    if !c.pay(n) { return }
+    for i in 0..n {
+        let set = o16(d, at, sets + 2 + i * 2)
+        let rules = r16l(d, set)
+        if !c.pay(rules) { return }
+        for k in 0..rules {
+            let r = o16(d, set, set + 2 + k * 2)
+            let p = r
+            if chained {
+                p += 2 + 2 * r16l(d, p)
+                p += 2 * std.num.max(r16l(d, p), 1)
+                p += 2 + 2 * r16l(d, p)
+                c.add_nested(d, p + 2, r16l(d, p))
+            } else { c.add_nested(d, r + 4 + 2 * (std.num.max(r16l(d, r), 1) - 1), r16l(d, r + 2)) }
+        }
+    }
+}
+/// Gives `g` to writing `no`, if it is nobody's.
+fn Closure.claim(mut c: Closure, mut of: Vec<u16>, no: u16, g: u32) {
+    if g.to_u64() < of.len() && of[g.to_u64()] == 0 {
+        of[g.to_u64()] = no
+        c.changed = true
+    }
+}
+@overflow(wrap)
+fn Closure.run(mut c: Closure, d: [u8], type: u32, at: u64, no: u16, mut of: Vec<u16>) {
+    if type == 5 || type == 6 { return c.add_context(d, at, type == 6) }
+    if type < 1 || type > 8 || type == 7 { return }
+    c.cover(d, o16(d, at, at + 2))
+    // The substitutes of a reverse chain follow what comes before and after
+    let list = at + 4
+    if type == 8 { for _ in 0..2 { list += 2 + 2 * r16l(d, list) } }
+    let format = r16(d, at)
+    let count = r16(d, list)
+    for i in 0..c.covered.len() {
+        let (g, k) = c.covered[i]
+        if g.to_u64() >= of.len() || of[g.to_u64()] & 0x3fff != no { continue }
+        if type == 1 && format == 1 { c.claim(mut of, no, (g + r16(d, at + 4)) & 0xffff); continue }
+        if k >= count { continue }
+        let v = list + 2 + k.to_u64() * 2
+        if type == 1 || type == 8 { c.claim(mut of, no, r16(d, v)); continue }
+        let set = o16(d, at, v)
+        let n = r16l(d, set)
+        if !c.pay(n) { return }
+        for j in 0..n {
+            if type != 4 { c.claim(mut of, no, r16(d, set + 2 + j * 2)); continue }
+            let l = o16(d, set, set + 2 + j * 2)
+            let parts = std.num.max(r16l(d, l + 2), 1) - 1
+            if !c.pay(parts) { return }
+            let all = true
+            for q in 0..parts {
+                let part = r16l(d, l + 4 + q * 2)
+                if part >= of.len() || of[part] & 0x3fff != no { all = false; break }
+            }
+            if all { c.claim(mut of, no, r16(d, l)) }
+        }
+    }
+}
+
+/// `of` has a number for each glyph, 0 for none. Gives `no` to all glyphs without one that substitutions for `script`, an ISO 15924 code, can
+/// make of glyphs that have it; with `any` also those for writings the font does not name. The upper two bits of the numbers are left aside.
+@overflow(wrap)
+pub fn Face.spread_by_substitution(f: Face, script: u32, any: bool, no: u16, mut of: Vec<u16>) {
+    let d = f.t(T_GSUB)
+    let count = lookup_count(d)
+    if count == 0 { return }
+    let c = Closure { covered: [], lookups: Vec.filled(count.to_u64(), false), changed: false, work: CLOSURE_WORK }
+    let features: Vec<bool> = Vec.filled(r16l(d, o16(d, 0, 6)), false)
+    for t in script_tags(script) { if t != 0 { c.add_script(d, t, mut features) } }
+    if any { c.add_script(d, DFLT, mut features) }
+    c.add_variations(d, features.view_of())
+    let list = o16(d, 0, 8)
+    while c.changed && c.work > 0 {
+        c.changed = false
+        for i in 0..count.to_u64() {
+            if !c.lookups[i] { continue }
+            let at = o16(d, list, list + 2 + i * 2)
+            let n = r16l(d, at + 4)
+            if !c.pay(n + 1) { break }
+            for k in 0..n {
+                let s = o16(d, at, at + 6 + k * 2)
+                let type = r16(d, at)
+                if type == 7 {
+                    type = r16(d, s + 2)
+                    s = o32(d, s, s + 4)
+                }
+                c.run(d, type, s, no, mut of)
+            }
+        }
+    }
+}

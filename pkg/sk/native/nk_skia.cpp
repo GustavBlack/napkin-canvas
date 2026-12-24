@@ -1282,6 +1282,15 @@ NK void* nk_gpu_upload(void*, void*, int32_t) { return nullptr; }
 
 NK uint64_t nk_live_pool() { return pool().paths.size() + pool().flats.size(); }
 NK uint64_t nk_unpacked() { return SkGraphics::GetResourceCacheTotalBytesUsed(); }
+#ifdef __GLIBC__
+// glibc has a heap for every thread, up to eight per core, and what one has free no other can use: with a thread per
+// connection that was most of the server's memory. With 16 shots take as long as without a limit; with 8 pages of
+// photos were slower.
+__attribute__((constructor)) static void few_heaps() {
+    const char* asked = getenv("GLIBC_TUNABLES");
+    if (!getenv("MALLOC_ARENA_MAX") && !(asked && strstr(asked, "arena_max"))) mallopt(M_ARENA_MAX, 16);
+}
+#endif
 // Large blocks that were freed stay with the process until it is asked for them.
 NK void nk_give_back() {
 #if defined(__APPLE__)

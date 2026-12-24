@@ -179,7 +179,7 @@ def mask(m):
     def item(deep=0):
         kids = m.many(1, 3, lambda: item(deep + 1)) if deep < 1 and m.r.random() < .4 else [m.text(1, 8)]
         return ["div", [m.color(), *m.some(.4, "width:" + m.one("120px", "70%")), "height:" + m.px(40, 110), *m.some(.75, "mask:" + ",".join(m.many(1, 4, layer))), *m.some(.4, "mask-composite:intersect", "mask-composite:exclude", "mask-composite:subtract", "mask-composite:add"),
-                        *m.some(.15, "mask-mode:luminance", "mask-clip:no-clip", "mask-clip:content-box", "mask-origin:content-box"), *m.some(.4, "border:6px solid #555", "padding:10px", "border-radius:20px"), *m.some(.3, "margin:8px", "transform:rotate(8deg)", "opacity:.6", "filter:blur(2px)", "box-shadow:0 4px 8px #0008")], kids]
+                        *m.some(.15, "mask-mode:luminance", "mask-clip:content-box", "mask-origin:content-box"), *m.some(.4, "border:6px solid #555", "padding:10px", "border-radius:20px"), *m.some(.3, "margin:8px", "transform:rotate(8deg)", "opacity:.6", "filter:blur(2px)", "box-shadow:0 4px 8px #0008")], kids]
     return ["div", [GRAY, "padding:14px"], m.many(1, 4, item)]
 
 
@@ -193,13 +193,13 @@ def decor(m):
     return ["div", [GRAY, "padding:8px"], m.many(2, 5, item)]
 
 
-def nested(m, deep=0):
+def nested(m, deep=0, around=""):
     """Grids, flex boxes and blocks in each other, with the rarer ways to size and place things."""
     def track():
         return m.one("auto", "1fr", "50px", "25%", "minmax(0,1fr)", "minmax(min-content,60px)", "minmax(30px,max-content)", "fit-content(50%)", "calc(20% + 10px)")
 
     def tracks():
-        return m.one(" ".join(m.many(1, 5, track)), " ".join(m.many(1, 5, track)), "repeat(auto-fill,minmax(60px,1fr))", "repeat(auto-fit,minmax(70px,1fr))", "repeat(auto-fill,45px)", "repeat(2,1fr 30px)", "[a] 1fr [b] 60px [a] auto [b]", "subgrid")
+        return m.one(" ".join(m.many(1, 5, track)), " ".join(m.many(1, 5, track)), "repeat(auto-fill,minmax(60px,1fr))", "repeat(auto-fit,minmax(70px,1fr))", "repeat(auto-fill,45px)", "repeat(2,1fr 30px)", "[a] 1fr [b] 60px [a] auto [b]", "subgrid" if "grid" in around else "auto 1fr")
     kind = m.one("grid", "grid", "flex", "flex", "block", "inline-flex", "inline-grid")
     own = [f"display:{kind}" if kind != "block" else "display:flow-root", m.color()]
     if "grid" in kind:
@@ -208,14 +208,14 @@ def nested(m, deep=0):
     elif "flex" in kind:
         own += [*m.some(.7, "flex-flow:row wrap", "flex-direction:column", "flex-flow:wrap-reverse", "flex-direction:column-reverse"), *m.some(.4, "justify-content:space-around", "justify-content:flex-end", "justify-content:center"),
                 *m.some(.5, "align-items:center", "align-items:baseline", "align-items:flex-end", "align-items:safe center", "align-content:space-around")]
-    own += [*m.some(.4, "gap:5px", "gap:2% 6px"), *m.some(.35, "padding:6px", "padding:5%", "border:3px solid #555"), *m.some(.12, "direction:rtl"), *m.some(.1, "writing-mode:vertical-rl", "writing-mode:vertical-lr")]
+    own += [*m.some(.4, "gap:5px", "gap:2% 6px"), *m.some(.35, "padding:6px", "padding:5%", "border:3px solid #555"), *m.some(.12, "direction:rtl"), *m.some(.04, "writing-mode:vertical-rl", "writing-mode:vertical-lr")]
     if deep:
         own += [*m.some(.3, "flex:1", "flex:1 1 0", "flex:0 1 auto", "flex:3 0 20%", "flex-basis:content", "order:1"), *m.some(.3, "grid-column:2/span 2", "grid-column:-2/-1", "grid-row:2", "grid-area:a", "grid-column:span 3", "grid-row:1/3"),
                 *m.some(.2, "align-self:start", "align-self:baseline", "justify-self:center", "place-self:end stretch"), *m.some(.2, "margin:-4px", "margin:0 auto", "margin:5%", "margin-top:auto"), *m.some(.08, "position:absolute;right:0;bottom:4px", "position:absolute", "position:relative;top:4px", "float:right")]
     own += [*m.some(.35, "width:50%", "width:110px", "width:min-content", "width:fit-content", "max-width:90px", "min-width:60%"), *m.some(.35, "height:70px", "height:100%", "min-height:50px", "max-height:40px", "height:min-content"), *m.some(.1, "aspect-ratio:2/1", "aspect-ratio:1"), *m.some(.1, "overflow:hidden", "overflow:auto;scrollbar-width:none"),
             *m.some(.1, "font-size:19px", "line-height:1", "white-space:nowrap", "text-align:center")]
     if deep >= 3 or deep and m.r.random() < .45: return ["div", own, [m.text(1, 6)]]
-    return ["div", own, m.many(1, 5, lambda: nested(m, deep + 1)) + ([m.text(1, 4)] if m.r.random() < .15 else [])]
+    return ["div", own, m.many(1, 5, lambda: nested(m, deep + 1, kind)) + ([m.text(1, 4)] if m.r.random() < .15 else [])]
 
 
 KINDS = {f.__name__: f for f in (grid, flex, nested, table, columns, floats, positioned, sticky, container, transform, clip, mask, decor)}

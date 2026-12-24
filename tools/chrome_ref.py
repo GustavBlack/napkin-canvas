@@ -12,7 +12,7 @@ SCRIPT = """<script id="__ref">addEventListener('load',async()=>{await document.
 const out=[];const walk=(e,p)=>{if(e.id==='__ref'||e.id==='__out')return;const r=e.getBoundingClientRect();
 out.push({path:p,tag:e.localName,id:e.id,class:e.getAttribute('class')||'',x:r.x,y:r.y,w:r.width,h:r.height});
 [...e.children].forEach((c,i)=>walk(c,p+'/'+i))};walk(document.documentElement,'0');
-const s=document.createElement('script');s.type='application/json';s.id='__out';s.textContent=JSON.stringify(out);
+document.documentElement.dataset.high=innerHeight;const s=document.createElement('script');s.type='application/json';s.id='__out';s.textContent=JSON.stringify(out);
 document.documentElement.append(s)})</script>"""
 
 
@@ -45,7 +45,16 @@ def main():
             src = src[: m.end()] + head + src[m.end():] if m else head + src
             copy = tmp / "page.html"
             copy.write_text(src + SCRIPT, encoding="utf-8")
-            r = subprocess.run(base + ["--dump-dom", copy.as_uri()], capture_output=True, text=True, timeout=90)
+            # Without a picture to take, the window of newer versions is less high than asked for.
+            bar = pathlib.Path(tempfile.gettempdir()) / "chrome-ref-bar"
+            for _ in range(2):
+                more = int(bar.read_text() or 0) if bar.exists() else 0
+                r = subprocess.run(base + [f"--window-size={o.W},{o.H + more}", "--dump-dom", copy.as_uri()], capture_output=True, text=True, timeout=90)
+                m = re.search(r'data-high="(\d+)"', r.stdout)
+                if not m or int(m.group(1)) == o.H: break
+                fresh = bar.with_suffix(f".{os.getpid()}")
+                fresh.write_text(str(more + o.H - int(m.group(1))))
+                fresh.replace(bar)
             m = re.search(r'<script type="application/json" id="__out">(.*?)</script>', r.stdout, re.S)
             if not m:
                 raise SystemExit(f"Chrome gave no boxes for {page}: {r.stderr[-500:]}")

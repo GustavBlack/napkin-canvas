@@ -206,6 +206,8 @@ grid-gap gap
 grid-row-gap row-gap
 grid-column-gap column-gap
 font-width font-stretch
+-webkit-text-combine text-combine-upright
+-epub-text-combine text-combine-upright
 -webkit-hyphens hyphens
 -webkit-box-decoration-break box-decoration-break
 -webkit-hyphenate-character hyphenate-character

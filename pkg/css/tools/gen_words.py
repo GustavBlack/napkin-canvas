@@ -97,7 +97,7 @@ last-baseline symbolic visiblestroke box fixed-position weight none-font loose o
 inline-math block-math auto-add
 intersection around between overlap-join row-over-column column-over-row avoid avoid-column avoid-page avoid-region recto verso always
 geometricprecision datetime-local textfield searchfield menulist menulist-button listbox progress-bar push-button square-button slider-horizontal base-select antialiased subpixel-antialiased scroll-state anchored block-size min-block-size max-block-size max-inline-size min-inline-size crispedges align clear wrap start text x-start x-end y-start y-end auto-flow border padding content separate ellipsis important infinite bgcolor face cellpadding cellspacing valign hspace vspace nowrap noshade rows cols bordercolor compact marginwidth marginheight leftmargin topmargin frameborder value reversed checkbox radio submit reset range file summary tel email number password date month week time
-scroll-marker scroll-marker-group scroll-button target-current links tabs up down
+scroll-marker scroll-marker-group scroll-button target-current links tabs up down show hide
 """.split()
 
 TAGS = """
@@ -112,7 +112,7 @@ font-variant-ligatures! font-variant-caps! font-variant-numeric! font-variant-ea
 text-align! text-align-last! text-indent! text-transform! white-space-collapse! text-wrap-mode! text-wrap-style!
 word-break! overflow-wrap! tab-size! text-shadow! -webkit-text-stroke-width! -webkit-text-stroke-color! -webkit-text-fill-color!
 visibility! list-style-type! list-style-position! list-style-image! border-spacing! border-collapse! quotes!
-writing-mode! text-orientation! text-combine-upright! caption-side! pointer-events! image-rendering! image-orientation! accent-color! -webkit-font-smoothing! text-underline-offset! text-decoration-skip-ink!
+writing-mode! text-orientation! text-combine-upright! caption-side! empty-cells! pointer-events! image-rendering! image-orientation! accent-color! -webkit-font-smoothing! text-underline-offset! text-decoration-skip-ink!
 line-break! hyphens! hyphenate-character! hyphenate-limit-chars! text-emphasis-style! text-emphasis-color! text-emphasis-position! text-underline-position! ruby-position! ruby-align! ruby-overhang! text-box-edge!
 font-palette! font-synthesis-weight! font-synthesis-style! font-synthesis-small-caps! font-variant-emoji! font-language-override! text-autospace! text-spacing-trim! text-justify! math-style! math-shift!
 display container-type container-name appearance position top right bottom left inset-inline-start inset-inline-end z-index float clear box-sizing
@@ -275,7 +275,7 @@ font-width font-stretch
 IGNORED = """
 align-tracks alignment-baseline animation-composition animation-range app-region buffered-rendering caret-color
 caret-shape color-interpolation color-rendering
-cursor empty-cells font-palette font-size-adjust font-synthesis font-synthesis-weight
+cursor font-palette font-size-adjust font-synthesis font-synthesis-weight
 font-synthesis-style font-synthesis-small-caps font-variant-emoji forced-color-adjust hanging-punctuation hyphenate-character
 hyphens interactivity interpolate-size line-break mask-border mask-type overflow-anchor
 overscroll-behavior overscroll-behavior-x overscroll-behavior-y page

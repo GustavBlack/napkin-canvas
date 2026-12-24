@@ -77,6 +77,8 @@ priv struct HubState {
     last_id: u64
     listeners: Vec<Listener>
     ringers: Vec<Ringer>
+    /// Events were sent to listeners that wait with a waker, which is still to be woken.
+    told: bool = false
 }
 
 /// Presence and events of one project. A handle: every one ends in [[server.ProjectHub.release]].
@@ -108,7 +110,7 @@ pub fn ProjectHub.release(move h: ProjectHub) {
 }
 
 priv fn drop_hub(move s: HubState) {
-    let HubState { presence: _, ring: _, seq: _, last_id: _, listeners, ringers } = move s
+    let HubState { presence: _, ring: _, seq: _, last_id: _, listeners, ringers, told: _ } = move s
     Vec.drain_with(move listeners, { move l => drop_listener(move l) })
     Vec.drain_with(move ringers, { move r => drop_ringer(move r) })
 }
@@ -139,7 +141,7 @@ priv fn announce(mut s: HubState, seq: u64, event: model.BoardEvent) {
             .Ok(_) => {}
             .Err(why) => if why is .Full { .. } { s.listeners[i].lagged = true }
         }
-        if s.listeners[i].waker is .Some(w) { w.wake() }
+        if s.listeners[i].waker.is_some() { s.told = true }
     }
     for i in 0..s.ringers.len() {
         // A bell already ringing need not ring twice.
@@ -156,10 +158,25 @@ priv fn record(mut s: HubState, event: model.BoardEvent) -> u64 {
     s.seq
 }
 
+/// Wakes who waits for the events just sent. After the lock is given back, as Blood wants it.
+priv fn ProjectHub.wake_told(h: ProjectHub) {
+    let due = std.sync.Shared.with_mutex(h.state) { mut s => take_due(mut s) }
+    Vec.drain_with(move due, { move w => { w.wake(); std.sys.Waker.release(move w) } })
+}
+
+priv fn take_due(mut s: HubState) -> Vec<std.sys.Waker> {
+    let due = Vec.new_linear<std.sys.Waker>()
+    if !std.mem.replace(mut s.told, false) { return due }
+    for i in 0..s.listeners.len() {
+        if s.listeners[i].waker is .Some(w) { due.push_linear(w.share()) }
+    }
+    due
+}
+
 /// Sequences `event`, records it, sends it to every listener and wakes every waiter. `ping`
 /// events go to listeners only and get sequence 0.
 pub fn ProjectHub.publish(h: ProjectHub, event: model.BoardEvent) -> u64 {
-    std.sync.Shared.with_mutex(h.state) { mut s =>
+    let out = std.sync.Shared.with_mutex(h.state) { mut s =>
         if event is .Ping { .. } {
             announce(mut s, 0, event)
             0
@@ -167,6 +184,8 @@ pub fn ProjectHub.publish(h: ProjectHub, event: model.BoardEvent) -> u64 {
             record(mut s, event)
         }
     }
+    h.wake_told()
+    out
 }
 
 /// The sequence number of the newest event (0 before the first).
@@ -236,6 +255,7 @@ pub fn ProjectHub.touch(h: ProjectHub, agent: str, status: Option<model.AgentSta
         }
         tell_if_changed(mut s, h.project, before)
     }
+    h.wake_told()
 }
 
 pub fn ProjectHub.set_status(h: ProjectHub, agent: str, status: model.AgentStatus) needs { std.sys.Clock } {
@@ -253,12 +273,13 @@ pub fn ProjectHub.focus(h: ProjectHub, agent: str, card_id: str, selector: Optio
         s.presence.roster[at].cursor = .Some(cursor)
         tell_if_changed(mut s, h.project, before)
     }
+    h.wake_told()
 }
 
 /// Says the agent is here, with `status` and, when given, a new note.
 pub fn ProjectHub.join(h: ProjectHub, agent: str, status: model.AgentStatus, note: Option<str>) -> model.AgentPresence needs { std.sys.Clock } {
     let now = model.now_ms()
-    std.sync.Shared.with_mutex(h.state) { mut s =>
+    let out = std.sync.Shared.with_mutex(h.state) { mut s =>
         let before = outlook(s.presence, now)
         let at = s.presence.upsert(agent, now)
         s.presence.roster[at].status = status
@@ -266,6 +287,8 @@ pub fn ProjectHub.join(h: ProjectHub, agent: str, status: model.AgentStatus, not
         tell_if_changed(mut s, h.project, before)
         s.presence.roster[at].clone()
     }
+    h.wake_told()
+    out
 }
 
 /// What `agent.cursor` changes; nothing stays as it was.
@@ -279,7 +302,7 @@ pub struct CursorMove {
 
 pub fn ProjectHub.move_cursor(h: ProjectHub, agent: str, to: CursorMove) -> model.AgentPresence needs { std.sys.Clock } {
     let now = model.now_ms()
-    std.sync.Shared.with_mutex(h.state) { mut s =>
+    let out = std.sync.Shared.with_mutex(h.state) { mut s =>
         let before = outlook(s.presence, now)
         let at = s.presence.upsert(agent, now)
         let me = s.presence.roster[at].clone()
@@ -296,6 +319,8 @@ pub fn ProjectHub.move_cursor(h: ProjectHub, agent: str, to: CursorMove) -> mode
         tell_if_changed(mut s, h.project, before)
         me
     }
+    h.wake_told()
+    out
 }
 
 pub fn ProjectHub.claim(h: ProjectHub, target_id: str, agent: str, note: Option<str>, ttl_ms: u64) -> model.Claim
@@ -307,6 +332,7 @@ needs { std.sys.Clock } fails { model.ModelError } {
         tell_if_changed(mut s, h.project, before)
         outcome
     }
+    h.wake_told()
     match move claimed {
         .Ok(claim) => claim
         .Err(e) => fail e
@@ -327,23 +353,27 @@ pub fn ProjectHub.claim_on(h: ProjectHub, target_id: str) -> Option<model.Claim>
 /// Gives up the agent's claim on `target_id`; false when it had none.
 pub fn ProjectHub.release_claim(h: ProjectHub, target_id: str, agent: str) -> bool needs { std.sys.Clock } {
     let now = model.now_ms()
-    std.sync.Shared.with_mutex(h.state) { mut s =>
+    let out = std.sync.Shared.with_mutex(h.state) { mut s =>
         let before = outlook(s.presence, now)
         let released = s.presence.release(target_id, agent)
         tell_if_changed(mut s, h.project, before)
         released
     }
+    h.wake_told()
+    out
 }
 
 /// Gives up everything the agent claimed; how many claims that was.
 pub fn ProjectHub.release_claims(h: ProjectHub, agent: str) -> u64 needs { std.sys.Clock } {
     let now = model.now_ms()
-    std.sync.Shared.with_mutex(h.state) { mut s =>
+    let out = std.sync.Shared.with_mutex(h.state) { mut s =>
         let before = outlook(s.presence, now)
         let released = s.presence.release_all(agent)
         tell_if_changed(mut s, h.project, before)
         released
     }
+    h.wake_told()
+    out
 }
 
 /// The `presence` snapshot.
@@ -371,18 +401,21 @@ pub fn ProjectHub.set_selection(h: ProjectHub, selection: model.HumanSelection) 
         s.presence.set_selection(stamped)
         let _ = record(mut s, .Selection { project: h.project.clone(), selection: stamped.clone() })
     }
+    h.wake_told()
     stamped
 }
 
 /// Posts to the feed and publishes a `broadcast` event.
 pub fn ProjectHub.broadcast_message(h: ProjectHub, agent: str, text: str, card_id: Option<str>) -> model.AgentMessage needs { std.sys.Clock, std.sys.Random } {
     let now = model.now_ms()
-    std.sync.Shared.with_mutex(h.state) { mut s =>
+    let out = std.sync.Shared.with_mutex(h.state) { mut s =>
         let _ = s.presence.upsert(agent, now)
         let message = s.presence.broadcast(agent, text, card_id, now)
         let _ = record(mut s, .Broadcast { project: h.project.clone(), message: message.clone() })
         message
     }
+    h.wake_told()
+    out
 }
 
 /// The newest `limit` feed messages, oldest first.
@@ -393,13 +426,15 @@ pub fn ProjectHub.recent_messages(h: ProjectHub, limit: u64) -> Vec<model.AgentM
 
 /// Drops expired claims and idle agents; publishes `presence` when anything went.
 pub fn ProjectHub.maintain(h: ProjectHub, now: u64, idle_ms: u64) -> bool {
-    std.sync.Shared.with_mutex(h.state) { mut s =>
+    let out = std.sync.Shared.with_mutex(h.state) { mut s =>
         let expired = s.presence.prune_expired(now)
         let idle = s.presence.prune_idle(now, idle_ms)
         let gone = !expired.is_empty() || !idle.is_empty()
         if gone { let _ = record(mut s, s.presence.presence_event(h.project, now)) }
         gone
     }
+    h.wake_told()
+    out
 }
 
 // ----- listening ------------------------------------------------------------------------
@@ -468,13 +503,15 @@ priv fn take_lag(mut s: HubState, id: u64) -> bool {
     false
 }
 
+priv fn take_listener(mut s: HubState, id: u64) -> Option<Listener> {
+    let .Some(at) = s.listeners.find_index({ l => l.id == id }) else { return .None }
+    s.listeners.try_remove(at)
+}
+
 pub fn Subscription.close(move s: Subscription) {
     let Subscription { id, events, hub } = move s
-    std.sync.Shared.with_mutex(hub.state) { mut state =>
-        if state.listeners.find_index({ l => l.id == id }) is .Some(at) {
-            if move state.listeners.try_remove(at) is .Some(gone) { drop_listener(move gone) }
-        }
-    }
+    let gone = std.sync.Shared.with_mutex(hub.state) { mut state => take_listener(mut state, id) }
+    if move gone is .Some(l) { drop_listener(move l) }
     std.sync.Channel.release(move events)
     hub.release()
 }

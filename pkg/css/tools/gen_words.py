@@ -97,6 +97,7 @@ last-baseline symbolic visiblestroke box fixed-position weight none-font loose o
 inline-math block-math auto-add
 intersection around between overlap-join row-over-column column-over-row avoid avoid-column avoid-page avoid-region recto verso always
 geometricprecision datetime-local textfield searchfield menulist menulist-button listbox progress-bar push-button square-button slider-horizontal base-select antialiased subpixel-antialiased scroll-state anchored block-size min-block-size max-block-size max-inline-size min-inline-size crispedges align clear wrap start text x-start x-end y-start y-end auto-flow border padding content separate ellipsis important infinite bgcolor face cellpadding cellspacing valign hspace vspace nowrap noshade rows cols bordercolor compact marginwidth marginheight leftmargin topmargin frameborder value reversed checkbox radio submit reset range file summary tel email number password date month week time
+scroll-marker scroll-marker-group scroll-button target-current links tabs up down
 """.split()
 
 TAGS = """
@@ -137,7 +138,7 @@ unicode-bidi text-box-trim box-decoration-break initial-letter
 object-fit object-position
 border-image-source border-image-slice border-image-width border-image-outset border-image-repeat
 corner-top-left-shape corner-top-right-shape corner-bottom-right-shape corner-bottom-left-shape
-perspective perspective-origin backface-visibility transform-style clip object-view-box resize field-sizing overflow-clip-margin
+perspective perspective-origin backface-visibility transform-style clip object-view-box resize field-sizing scroll-marker-group overflow-clip-margin
 offset-path offset-distance offset-rotate offset-anchor offset-position
 shape-outside shape-margin shape-image-threshold anchor-name anchor-scope position-anchor position-area margin-trim baseline-source
 column-count column-width column-fill column-span
@@ -366,4 +367,6 @@ out.append(f"priv const PROP_NAMES: [str; {len(table)}] = [\n{strs([a for a, _ i
 out.append(f"priv const PROP_CODES: [u16; {len(table)}] = [\n" + "\n".join("    " + ", ".join(str(c) for _, c in table[i:i + 20]) + "," for i in range(0, len(table), 20)) + "\n]")
 out.append(f"priv const INHERITED: [bool; {len(long) + 2}] = [\n" + "\n".join("    " + ", ".join(str(c).lower() for c in ([False] + [i for _, i in long] + [True])[k:k + 16]) + "," for k in range(0, len(long) + 2, 16)) + "\n]")
 (HERE / "props.blood").write_text("\n".join(out) + "\n")
+room = int(re.search(r"let slots: \[u32; (\d+)\]", (HERE / "build.blood").read_text())[1])
+assert len(long) + 1 < room, "`slots` in build.blood is too short"
 print(len(words), "words", len(table), "properties", len(long), "longhands")

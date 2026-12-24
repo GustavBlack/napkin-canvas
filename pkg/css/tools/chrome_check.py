@@ -15,6 +15,8 @@ import chrome_guard  # noqa: E402
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 SCRATCH = ROOT / ".scratch"
+# What `pages_tests.blood` computes with.
+WINDOW = (1280, 713)
 PROPS = re.findall(r'"([-a-z]+)"', re.search(r"PAGE_PROPS: \[str; \d+\] = \[(.*?)\n\]", (HERE.parent / "pages_tests.blood").read_text(), re.S)[1])
 
 # The root is not displayed while values are read, so that they are computed and not used ones. A
@@ -45,13 +47,20 @@ def chrome(page, src):
         m = re.search(r"<head[^>]*>", src, re.I) or re.search(r"<!doctype[^>]*>", src, re.I)
         at = m.end() if m else 0
         (tmp / "p.html").write_text(src[:at] + head + src[at:] + JS % (json.dumps(PROPS), live(src)))
+        # Without a picture the window keeps room for its own bars, how much depends on the version.
+        high = WINDOW[1]
         for _ in range(4):
-          r = chrome_guard.run("css", ["--headless=new", "--use-mock-keychain", "--disable-gpu", "--no-first-run", "--hide-scrollbars", "--allow-file-access-from-files",
-                            "--force-device-scale-factor=1", "--window-size=1280,800", "--virtual-time-budget=3000",
-                            f"--blink-settings=preferredColorScheme={0 if '<!-- dark -->' in src else 1}", "--dump-dom", (tmp / "p.html").as_uri()])
-          if '__out">' in r.stdout:
-              break
-        return json.loads(re.search(r'<script type="application/json" id="__out">(.*?)</script>', r.stdout, re.S)[1])
+            r = chrome_guard.run("css", ["--headless=new", "--use-mock-keychain", "--disable-gpu", "--no-first-run", "--hide-scrollbars", "--allow-file-access-from-files",
+                                         "--force-device-scale-factor=1", f"--window-size={WINDOW[0]},{high}", "--virtual-time-budget=3000",
+                                         f"--blink-settings=preferredColorScheme={0 if '<!-- dark -->' in src else 1}", "--dump-dom", (tmp / "p.html").as_uri()])
+            m = re.search(r'<script type="application/json" id="__out">(.*?)</script>', r.stdout, re.S)
+            if not m:
+                continue
+            got = json.loads(m[1])
+            if got["h"] == WINDOW[1]:
+                return got
+            high += WINDOW[1] - got["h"]
+        sys.exit(f"Chrome gave no values for {page} in a window of {WINDOW}: {r.stderr[-500:]}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -92,7 +101,7 @@ def norm(p, v):
     v=re.sub(r'file://[^")]*/','',v.strip())
     v=re.sub(r'\b(oklab|oklch|lab|lch|color)\(([^()]*)\)',fcol,v)
     v=re.sub(r'(?<=, )(0?\.\d+)\)',lambda m:'%.2f)'%float(m[1]),v)
-    if p=='font-family': v=v.replace('"','').replace("'",'').replace('BlinkMacSystemFont','system-ui')
+    if p=='font-family': v=v.replace('"','').replace("'",'').replace('Times New Roman','Times').replace('BlinkMacSystemFont','system-ui')
     if p.startswith(('align','justify')): v=v.replace('flex-start','flow-start').replace('flex-end','flow-end')
     if p=='clip-path': v=re.sub(r'(?<=[A-Za-z]) (?=[-\d])','',v)
     if p in('column-gap','row-gap'): v={'0px':'normal'}.get(v,v)
@@ -121,7 +130,6 @@ def main():
         if not kept.exists() or kept.stat().st_mtime < page.stat().st_mtime:
             kept.write_text(json.dumps(chrome(page, src)))
         c = theirs[page] = json.loads(kept.read_text())
-        assert (c["w"], c["h"]) == (1280, 713), "Chrome's window is not the one the test uses"
         if c["cq"]:
             now = re.sub(r"\n?<!-- containers .*? -->", "", src).rstrip("\n") + f"\n<!-- containers {c['cq']} -->\n"
             if now != src:

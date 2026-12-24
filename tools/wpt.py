@@ -3,7 +3,7 @@
 
     git clone --depth 1 --filter=blob:none --sparse https://github.com/web-platform-tests/wpt DIR
     git -C DIR sparse-checkout set css svg html/rendering fonts images common
-    tools/wpt.py prepare DIR                      once: makes the pages readable from plain files
+    tools/wpt.py prepare DIR                      makes the pages readable from plain files; the others do it when it is due
     tools/wpt.py run DIR css/css-flexbox css/CSS2/floats [-o results.json] [--all]
     tools/wpt.py survive DIR css                  draws every page, and lists those that crash or hang
     tools/wpt.py show DIR css/css-flexbox/align-items-001.htm -o FOLDER
@@ -11,7 +11,7 @@
 A reference test is a page and another one that must look the same (or must not). Tests with scripts,
 pages printed on paper and tests current Chrome fails itself are left out; `--all` lists every failure
 instead of the first 60. The clone is data: nothing in it is executed."""
-import argparse, collections, gzip, json, os, pathlib, re, subprocess, sys, tempfile, threading, urllib.request
+import argparse, collections, gzip, hashlib, json, os, pathlib, re, subprocess, sys, tempfile, threading, urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 RUNNER = ROOT / "target/release/reftest"
@@ -60,9 +60,14 @@ def without_xml(s):
 
 
 def prepare(folder):
-    done = folder / ".prepared"
+    # Results only compare when the pages were made the same way, so a change of these functions makes them anew.
+    code = ROOT.joinpath("tools/wpt.py").read_text().split("\nSERVER = ")[1].split("\ndef chrome_passes")[0]
+    done, made = folder / ".prepared", hashlib.sha256(code.encode()).hexdigest()
     if done.exists():
-        return print("already prepared")
+        if done.read_text() == made:
+            return
+        subprocess.run(["git", "-C", str(folder), "checkout", "-q", "--", "."], check=True)
+        done.unlink()
     n = 0
     roots = "|".join(p.name for p in folder.iterdir() if p.is_dir() and not p.name.startswith("."))
     absolute = re.compile(r"""((?:href|src|srcset|data)\s*=\s*["']?|url\(\s*["']?|@import\s+["'])/(?=(?:%s)/)""" % roots)
@@ -81,8 +86,8 @@ def prepare(folder):
         if t != s:
             f.write_bytes(t.encode("utf-8", "surrogateescape"))
             n += 1
-    done.write_text("")
-    print(f"{n} files changed")
+    done.write_text(made)
+    print(f"{n} files changed", file=sys.stderr)
 
 
 def chrome_passes(folder):
@@ -253,6 +258,7 @@ def main():
         return prepare(pathlib.Path(o.folder).resolve())
     if not RUNNER.exists():
         sys.exit("first: blood build --release pkg/reftest -o target/release/reftest")
+    prepare(pathlib.Path(o.folder).resolve())
     {"run": run, "survive": survive, "show": show}[o.what](o)
 
 

@@ -150,7 +150,11 @@ def record(pages, out):
         tries = 0
         while left:
             done, why = set(), None
-            with chrome_guard.Chrome("pages", ["--headless=new", "--use-mock-keychain", "--disable-gpu", "--no-first-run", "--hide-scrollbars",
+            # Put together as with a graphics card, only in software: without one Chrome fades blurred backdrops at the right and at the
+            # bottom when a page has more pixels than CSS px. Letters and shapes are drawn as without.
+            with chrome_guard.Chrome("pages", [
+                    "--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist", "--disable-gpu-rasterization",
+                    "--headless=new", "--use-mock-keychain", "--no-first-run", "--hide-scrollbars",
                     "--host-resolver-rules=MAP * ~NOTFOUND", "--font-render-hinting=none", "--disable-lcd-text", "--allow-file-access-from-files",
                     *(f"--{a}-{b}={v}" for a in ("default-tile", "max-untiled-layer") for b, v in (("width", w), ("height", h))),
                     "--force-color-profile=srgb", "--remote-debugging-port=0", "about:blank"]) as held:

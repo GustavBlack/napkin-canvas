@@ -82,17 +82,83 @@ priv fn layers(cx: Cx, mut c: gfx.Canvas, mut fonts: txt.Fonts, id: u32, st: css
 /// Under an opaque rounded border the background stops half way, so that its colour does not shine
 /// through the anti-aliased edge.
 priv fn tuck(st: css.Style, f: Frame) -> Contour {
-    let whole = area_shape(f, .Border)
-    if !has_radii(f.radii) || !st.edge_shapes.is_empty() { return whole }
+    if f.spill > 0.0 { return rounded(frame_rect(f), NO_RADII) }
+    if !is_framed(st, f) { return area_shape(f, .Border) }
+    // Behind a double line it stops under the outer one.
+    let by = f.border
+    for i in 0..4 { if style_at(st.border[i], by[i]) == .Double { by[i] /= 3.0 } }
+    contour(f, scale_sides(by, 0.5))
+}
+/// Whether an opaque border without gaps goes all around a box with round corners.
+priv fn is_framed(st: css.Style, f: Frame) -> bool {
+    if !has_radii(f.radii) || !st.edge_shapes.is_empty() { return false }
     for i in 0..4 {
         let e = st.border[i]
-        if !(f.border[i] > 0.0) || e.color.a < 1.0 { return whole }
+        if !(f.border[i] > 0.0) || e.color.a < 1.0 { return false }
         match e.style {
-            .None | .Hidden | .Dotted | .Dashed => return whole
+            .None | .Hidden | .Dotted | .Dashed => return false
             _ => {}
         }
     }
-    contour(f, scale_sides(f.border, 0.5))
+    true
+}
+/// Whether the background would shine through the round edge of a border that does not hide it all around:
+/// the two are painted together then, and cut as one.
+priv fn shines_through(cx: Cx, st: css.Style, f: Frame) -> bool {
+    if cx.o.pdf || !has_radii(f.radii) || is_bent(f) || !st.edge_shapes.is_empty() || !has_background(st) || has_border_image(cx, st) { return false }
+    let any = false
+    for i in 0..4 {
+        if !draws(st.border[i], f.border[i]) { continue }
+        any = true
+    }
+    any && !is_framed(st, f)
+}
+
+/// Whether the background of a box with round corners is wholly behind an opaque box inside it. Chrome does
+/// not paint it then, and none of its colour shows at the edge of a picture that fills a card.
+priv fn is_covered(cx: Cx, id: u32, st: css.Style, f: Frame) -> bool {
+    if !has_radii(f.radii) || !st.shadows.is_empty() || !has_background(st) { return false }
+    let (x, y) = clip_axes(cx.s, cx.l, id)
+    if !x || !y { return false }
+    // What is inside never reaches under the border.
+    for i in 0..4 { if f.border[i] > 0.0 && !(fills(st.border[i].style) && st.border[i].color.a >= 1.0) { return false } }
+    let r = inset(f.exact ?? frame_rect(f), f.border)
+    !is_empty(r) && fills_in(cx, id, r, 4)
+}
+/// Whether something opaque in the flow of `id`, up to `depth` boxes down, covers `r`.
+priv fn fills_in(cx: Cx, id: u32, r: layout.Rect, depth: u32) -> bool {
+    if depth == 0 { return false }
+    for k in box_of(cx, id).children {
+        let b = box_of(cx, k)
+        if b.gone { continue }
+        if b.anonymous {
+            if fills_in(cx, k, r, depth) { return true }
+            continue
+        }
+        // Boxes that are painted on their own do not count.
+        let st = css_of(cx, k)
+        let clips = st.overflow_x != .Visible || st.overflow_y != .Visible || st.contain & css.CONTAIN_PAINT != 0
+        if is_positioned(cx.s, b) || is_context(cx.s, cx.l, k) || clips || is_broken(b) { continue }
+        let q = b.border
+        let over = q.x <= r.x + 0.001 && q.y <= r.y + 0.001 && q.x + q.w >= r.x + r.w - 0.001 && q.y + q.h >= r.y + r.h - 0.001
+        if over && st.text.visibility == .Visible && !has_radii(corner_radii(cx.s, st.radius, q.w, q.h)) && is_opaque(st, b) { return true }
+        if fills_in(cx, k, r, depth - 1) { return true }
+    }
+    false
+}
+/// Whether the background of a box leaves nothing to see behind the box.
+priv fn is_opaque(st: css.Style, b: layout.Box) -> bool {
+    let flush = b.border_w == NO_SIDES && b.padding_w == NO_SIDES
+    if st.background.a >= 1.0 && (st.background_clip == .Border || flush && st.background_clip is .Padding | .Content) { return true }
+    for l in st.backgrounds {
+        if !(l.clip == .Border || flush && l.clip is .Padding | .Content) || l.tile_x != .Repeat || l.tile_y != .Repeat { continue }
+        if l.image is .Gradient(g) {
+            let solid = true
+            for s in g.stops { solid = solid && (s.hint || s.color.a >= 1.0) }
+            if solid { return true }
+        }
+    }
+    false
 }
 
 /// The positioning area of a layer.
@@ -249,11 +315,11 @@ priv fn fit_ratio(ratio: f32, room_w: f32, room_h: f32) -> (f32, f32) {
     if room_w / ratio <= room_h { (room_w, std.f32.max(1.0, std.f32.round(room_w / ratio))) } else { (std.f32.max(1.0, std.f32.round(room_h * ratio)), room_h) }
 }
 
-priv fn place_tiles(cx: Cx, zoom: f32, upright: bool, l: css.Layer, origin: layout.Rect, clip: layout.Rect) -> Option<Tiles> {
+priv fn place_tiles(cx: Cx, zoom: f32, upright: bool, l: css.Layer, exact: layout.Rect, clip: layout.Rect) -> Option<Tiles> {
     let .Some(nat) = natural_of(cx, l.image, upright, l.density, zoom) else { return .None }
-    // What has no size of its own is made for the whole pixels that the box covers.
-    let room = if nat.0.is_nan() && nat.1.is_nan() { snap(origin) } else { origin }
-    let (w, h) = image_size(cx.s, l.size, nat, room.w, room.h)
+    // What has no size of its own is made for the whole pixels that the box covers, and starts with them.
+    let origin = if nat.0.is_nan() && nat.1.is_nan() { snap(exact) } else { exact }
+    let (w, h) = image_size(cx.s, l.size, nat, origin.w, origin.h)
     if !(w > 0.0 && h > 0.0) { return .None }
     // Chrome lays images out in 1/64 px and draws the tiles of a generated one in whole px.
     let auto_x = l.size is .Size(p) && !is_length(p.x)
@@ -291,14 +357,13 @@ priv fn draw_layer(cx: Cx, mut c: gfx.Canvas, mut fonts: txt.Fonts, st: css.Styl
 
     if one {
         if l.image is .Gradient(g) {
-            let p = ink_paint(gradient_ink(cx.s, g, t.x, t.y, t.w, t.h), blend)
             if covered {
-                fill_shape(mut c, shape, p)
+                fill_shape(mut c, shape, ink_paint(gradient_ink(cx.s, g, t.x, t.y, t.w, t.h), blend))
             } else {
                 let _ = c.save()
                 clip_shape(mut c, shape)
                 let r = on_pixels(l, t)
-                c.draw_rect(r.x, r.y, r.w, r.h, p)
+                c.draw_rect(r.x, r.y, r.w, r.h, ink_paint(gradient_ink(cx.s, g, r.x, r.y, r.w, r.h), blend))
                 c.restore()
             }
             return

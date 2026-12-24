@@ -53,7 +53,7 @@ async def ask_chrome(pages, out):
     import websockets
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="chrome-pages-"))
     chrome = subprocess.Popen(
-        [CHROME, "--headless=new", "--disable-gpu", "--no-first-run", "--hide-scrollbars", "--allow-file-access-from-files",
+        [CHROME, "--headless=new", "--use-mock-keychain", "--disable-gpu", "--no-first-run", "--hide-scrollbars", "--allow-file-access-from-files",
          "--force-color-profile=srgb", "--remote-debugging-port=0", f"--user-data-dir={tmp}/profile", "about:blank"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
@@ -214,6 +214,9 @@ def compare(name, ours, chrome, out):
             lines += 1
             said.append(f"text {key[0]}#{key[1]} {len(m)} lines, Chrome {len(t)}: {rects[0][-1]!r}")
             continue
+        # A first letter with a style of its own is the last run of its text for us and the first for Chrome.
+        if len(m) > 1 and abs(m[0][0] - t[0][0]) > OFF:
+            m, t = (sorted(v, key=lambda r: (round(r[1] / 4), r[0])) for v in (m, t))
         for i, (p, q) in enumerate(zip(m, t)):
             # Chrome counts a space that hangs at the end of a line in some places, we in others.
             if key[0] in cut and p[2] < q[2]:

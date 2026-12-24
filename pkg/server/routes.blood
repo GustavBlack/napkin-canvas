@@ -7,8 +7,6 @@ pub const AGENT_HEADER: str = "x-canvas-agent"
 priv const MAX_BODY_BYTES: u64 = 67_108_864
 /// `ping` interval on the event stream.
 priv const HEARTBEAT_NS: u64 = 15_000_000_000
-/// How often an event stream looks whether its reader is still there.
-priv const STREAM_SLICE_MS: u64 = 50
 
 priv const INDEX_CSP: str = "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'"
 priv const MEDIA_CSP: str = "default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox"
@@ -20,7 +18,6 @@ layer Routes(state: AppState): web.Handler needs { OpServices, std.sys.Net, std.
     }
 
     fn handle(request: web.Request, mut exchange: web.Exchange) {
-        if request.path.starts_with("/api/") { state.stir_watcher() }
         route(state, request, mut exchange)
     }
 }
@@ -240,6 +237,10 @@ priv fn media(state: AppState, said: str, file: str) -> web.Response needs { std
     let dir = real_path(join_path(project_dir(state.store, project)?, "media")) catch { _ => fail missing }
     let path = real_path(join_path(dir, file)) catch { _ => fail missing }
     if !is_below(path, dir) || !is_file(path) { fail missing }
+    file_response(path, move missing)?
+}
+
+priv fn file_response(path: str, move missing: ServerError) -> web.Response needs { std.sys.Fs } fails { ServerError } {
     let bytes = std.sys.Fs.read_os(std.path.OsPath.from_str(path)) catch { _ => fail missing }
     let r = web.Response.new(200)
     r.add_header("content-type", content_type(path))
@@ -258,13 +259,26 @@ priv fn asked_scale(request: web.Request) -> f32 fails { ServerError } {
     if scale < 0.25 { 0.25 } else if scale > 2.0 { 2.0 } else { scale }
 }
 
+/// The file a picture card shows, wherever it is on this machine. Of a card, not a path, so only what somebody put
+/// on the board can be asked for.
+priv fn picture_of(card: model.Card) -> web.Response needs { std.sys.Fs } fails { ServerError } {
+    let said = card.image ?? ""
+    let missing = ServerError.not_found("The picture of ${card.code ?? card.id} is not on this machine")
+    if is_url(said) || !is_image(said) { fail missing }
+    let path = real_path(said) catch { _ => fail missing }
+    if !is_image(path) || !is_file(path) { fail missing }
+    file_response(path, move missing)?
+}
+
 /// `GET /render/{project}/{card_id}?rev=REVISION&scale=N`: the artboard as raw PNG bytes, with an
-/// `ETag` and conditional 304 replies.
+/// `ETag` and conditional 304 replies; of a picture card, the picture's own file.
 priv fn render_artboard(state: AppState, said: str, card_id: str, request: web.Request, live: () -> bool) -> web.Response
 needs { std.sys.Fs } fails { ServerError } {
     let project = checked_name(said)?
     let scale = asked_scale(request)?
-    let source = source_of(card_named(state.board(project)?, card_id)?, state.board_folder(project))?
+    let card = card_named(state.board(project)?, card_id)?
+    if card.kind is .Image { return picture_of(card)? }
+    let source = source_of(card, state.board_folder(project))?
     let shot = state.worker.shot(source.page, .None, scale, live)?
     let etag = "\"${shot.revision}-${std.f32.to_bits(scale)}\""
     let settled = !shot.revision.is_empty() && filled(request.param("rev")) == .Some(shot.revision.clone())
@@ -359,17 +373,20 @@ needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     }
     if !exchange.start_sse() { return }
     for event in first { if !exchange.send_event(event) { return } }
+    // An event ends the rest below, as do the reader, when it leaves, and the stop.
+    if move exchange.waker() is .Some(waker) { live.wake_with(move waker) }
     let due = std.sys.Clock.now() + HEARTBEAT_NS
     while exchange.live() {
-        if std.sys.Clock.now() >= due {
+        let now = std.sys.Clock.now()
+        if now >= due {
             if !exchange.send_event(sse(0, .Ping { timestamp_ms: model.now_ms() })) { return }
             due += HEARTBEAT_NS
         }
-        match live.next(STREAM_SLICE_MS) {
+        match live.next(0) {
             .Event(heard) => if !exchange.send_event(sse(heard.seq, heard.event)) { return }
             // A slow reader missed events: hand it the current board instead.
             .Lagged => if (try state.board(project)) is .Ok(board) { if !exchange.send_event(sse(hub.seq(), board_event(project, board))) { return } }
-            .Quiet => {}
+            .Quiet => exchange.rest(due.saturating_sub(now) / 1_000_000 + 1)
         }
     }
 }

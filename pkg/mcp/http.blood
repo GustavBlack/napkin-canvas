@@ -1,9 +1,9 @@
 /// One POST and its answer: plain HTTP/1.1 on a socket, `https` through the system `curl`
-/// because Blood's TLS is unaudited. Both give up when `cancelled` answers true.
+/// because Blood's TLS is unaudited. Both give up when `stop` says so.
 namespace mcp
 
-// How often a blocked transfer looks at `cancelled` and its deadline.
-priv const SLICE_NS: u64 = 100_000_000
+// How often a transfer by `curl` looks whether it was given up: nothing ends the wait for a child early.
+priv const CURL_LOOK_NS: u64 = 500_000_000
 // curl refuses a config line of 10 MB, so larger bodies go through a private file.
 priv const CURL_INLINE_BODY: u64 = 8_000_000
 priv const NS_PER_SECOND: u64 = 1_000_000_000
@@ -148,7 +148,7 @@ priv fn addresses(target: Target) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns
 }
 
 /// Waits until `fd` is ready, the deadline passes (`Timeout`) or the call is cancelled.
-priv fn await_fd(fd: i32, writable: bool, deadline: u64, op: str, cancelled: () -> bool)
+priv fn await_fd(fd: i32, writable: bool, deadline: u64, op: str, stop: web.Stop)
     needs { std.sys.Poll, std.sys.Clock }
     fails { McpError }
 {
@@ -157,12 +157,16 @@ priv fn await_fd(fd: i32, writable: bool, deadline: u64, op: str, cancelled: () 
         defer std.sys.Poll.close(mut poller) ?? ()
         let flag: std.sys.InterestFlag = if writable { .Writable } else { .Readable }
         std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(flag))?
+        let bell = stop.hang(poller.waker(std.sys.Token { raw: 2 })?)
+        defer stop.unhang(bell)
         let events: Vec<std.sys.PollEvent> = []
         loop (_n: u64 = 0) {
-            if cancelled() { fail McpError.Http("cancelled") }
+            if stop.is_stopped() { fail McpError.Http("cancelled") }
             let now = std.sys.Clock.now()
             if now >= deadline { fail McpError.Timeout { op: op.clone() } }
-            if std.sys.Poll.wait(mut poller, mut events, .Some(std.num.min(deadline - now, SLICE_NS)))? > 0 { break }
+            events.clear()
+            let _ = std.sys.Poll.wait(mut poller, mut events, .Some(deadline - now))?
+            if events.any({ e => e.token.raw == 1 }) { break }
             continue(0)
         }
     } catch {
@@ -171,7 +175,7 @@ priv fn await_fd(fd: i32, writable: bool, deadline: u64, op: str, cancelled: () 
     }
 }
 
-priv fn exchange(request: Request, cancelled: () -> bool) -> Reply
+priv fn exchange(request: Request, stop: web.Stop) -> Reply
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
     fails { McpError }
 {
@@ -183,12 +187,12 @@ priv fn exchange(request: Request, cancelled: () -> bool) -> Reply
     }
     let reason = "no addresses to connect to"
     for address in resolved {
-        if cancelled() { fail McpError.Http("cancelled") }
+        if stop.is_stopped() { fail McpError.Http("cancelled") }
         let wait = std.os.Timespec { sec: request.connect_seconds.to_i64(), nsec: 0 }
         try {
             let fd = std.sys.Net.connect(address, .Some(wait))?
             defer std.sys.Net.close_quiet(move fd)
-            return transfer(fd, target, request, deadline, cancelled)?
+            return transfer(fd, target, request, deadline, stop)?
         } catch {
             std.sys.IoError { kind, .. } => {
                 if kind is .TimedOut { fail McpError.Timeout { op: request.op.clone() } }
@@ -200,7 +204,7 @@ priv fn exchange(request: Request, cancelled: () -> bool) -> Reply
     fail McpError.Unreachable { base_url: request.base_url.clone(), reason: move reason }
 }
 
-priv fn transfer(fd: std.os.Fd, target: Target, request: Request, deadline: u64, cancelled: () -> bool) -> Reply
+priv fn transfer(fd: std.os.Fd, target: Target, request: Request, deadline: u64, stop: web.Stop) -> Reply
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { McpError }
 {
@@ -230,14 +234,14 @@ priv fn transfer(fd: std.os.Fd, target: Target, request: Request, deadline: u64,
                     send_failure = os_reason(kind)
                     break
                 }
-                await_fd(raw, true, deadline, request.op, cancelled)?
+                await_fd(raw, true, deadline, request.op, stop)?
             }
         }
     }
     let got: std.bytes.Bytes = std.bytes.Bytes.new()
     let parser = Parser {}
     loop (_n: u64 = 0) {
-        await_fd(raw, false, deadline, request.op, cancelled)?
+        await_fd(raw, false, deadline, request.op, stop)?
         let eof = false
         try {
             eof = std.sys.Net.recv(fd, mut got)? == 0
@@ -429,26 +433,26 @@ priv fn curl_config(request: Request, data: str) -> std.bytes.Bytes {
     out
 }
 
-priv fn curl_exchange(request: Request, cancelled: () -> bool) -> Reply
+priv fn curl_exchange(request: Request, stop: web.Stop) -> Reply
     needs { std.sys.Process, std.sys.Fs }
     fails { McpError }
 {
     if request.body.len() <= CURL_INLINE_BODY {
-        return run_curl(request, curl_config(request, request.body), cancelled)?
+        return run_curl(request, curl_config(request, request.body), stop)?
     }
     try {
         let dir = std.r#test.TempDir.new_in("/tmp", "napkin-mcp")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = dir.join("body.json")?
         std.sys.Fs.write(path, std.bytes.of_str(request.body))?
-        run_curl(request, curl_config(request, "@$path"), cancelled)?
+        run_curl(request, curl_config(request, "@$path"), stop)?
     } catch {
         std.sys.IoError { kind, path } => fail McpError.Io("$path: ${os_reason(kind)}")
         e => fail e
     }
 }
 
-priv fn run_curl(request: Request, config: std.bytes.Bytes, cancelled: () -> bool) -> Reply
+priv fn run_curl(request: Request, config: std.bytes.Bytes, stop: web.Stop) -> Reply
     needs { std.sys.Process }
     fails { McpError }
 {
@@ -461,13 +465,13 @@ priv fn run_curl(request: Request, config: std.bytes.Bytes, cancelled: () -> boo
         child.write_all(config.view_of()) ?? ()
         child.close_stdin()
         loop (_n: u64 = 0) {
-            if cancelled() {
+            if stop.is_stopped() {
                 child.abort()
                 fail McpError.Http("cancelled")
             }
             let ended = false
             try {
-                ended = child.read_stdout_within(mut got, SLICE_NS)? == 0
+                ended = child.read_stdout_within(mut got, CURL_LOOK_NS)? == 0
             } catch {
                 std.sys.IoError { kind, .. } => {
                     if !(kind is .TimedOut) { ended = true }

@@ -1,0 +1,437 @@
+/// Documents inside a page: `<iframe>`, and `<object>` and `<embed>` that show a page or a drawing.
+/// Each is an `ArtboardDoc` of its own whose viewport is the content box of its element.
+namespace doc
+
+/// Frames in frames: deeper ones stay empty.
+priv const MAX_FRAME_DEPTH: u64 = 12
+/// All documents inside one artboard, and the bytes of their pages and style sheets.
+priv const MAX_FRAMES: u32 = 300
+/// Elements of one page that are looked at.
+priv const MAX_FRAMING: u64 = 2000
+priv const MAX_FRAME_BYTES: u64 = 48 * 1024 * 1024
+
+/// What the documents inside an artboard share.
+priv struct Room {
+    /// Real path of the folder that the files of frames have to be in, however deep the frame and
+    /// whatever `<base>` says; empty allows none.
+    folder: str = ""
+    frames: u32 = MAX_FRAMES
+    bytes: u64 = MAX_FRAME_BYTES
+}
+
+priv struct PageFrame {
+    node: u32
+    page: ArtboardDoc
+    url: str
+    /// What it took of `Room.bytes`.
+    bytes: u64
+    /// Where it shows: the content box of its element.
+    at: layout.Rect
+    /// The element's `zoom`, which its page is drawn with.
+    zoom: f32
+    /// How far the page is scrolled to the fragment of its URL.
+    scroll: f32 = 0.0
+    fragment: str
+    /// Its canvas is filled, because its colour scheme is not that of its element.
+    opaque: bool = false
+}
+
+/// What an element frames.
+priv enum Framed {
+    Nothing
+    Text(str)
+    File(str)
+}
+
+/// Whether `<object>` or `<embed>` shows a document and not an image, by its `type` or its URL.
+priv fn names_page(kind: str, url: str) -> bool {
+    let k: str = std.text.ascii_lower_str(kind[0..kind.find(";") ?? kind.len()].trim().clone())
+    if k == "" && url.len() > 5 && url[0..5].eq_ignore_ascii_case("data:") {
+        let rest: str = url[5..std.num.min(url.len(), 105)].clone()
+        k = std.text.ascii_lower_str(rest[0..rest.find(";") ?? (rest.find(",") ?? rest.len())].trim().clone())
+    }
+    match k {
+        "text/html" | "application/xhtml+xml" | "image/svg+xml" => true
+        "" => is_page_file(path_part(url)) || is_svg_file(path_part(url))
+        _ => false
+    }
+}
+/// Whether what `names_page` is a page and not a drawing.
+priv fn is_page(kind: str, url: str) -> bool {
+    let k = std.text.ascii_lower_str("$kind ${url[0..std.num.min(url.len(), 40)]}")
+    !k.contains("svg") && !is_svg_file(path_part(url))
+}
+/// A URL without its query and fragment.
+priv fn path_part(url: str) -> str { url[0..url.find("?") ?? (url.find("#") ?? url.len())].clone() }
+priv fn without_fragment(url: str) -> str { url[0..url.find("#") ?? url.len()].clone() }
+priv fn ends_in(path: str, ends: [str]) -> bool {
+    let p = std.text.ascii_lower_str(path)
+    for e in ends { if p.ends_with(e) { return true } }
+    false
+}
+priv fn is_page_file(path: str) -> bool { ends_in(path, [".html", ".htm", ".xhtml", ".xht"]) }
+priv fn is_svg_file(path: str) -> bool { ends_in(path, [".svg"]) }
+priv fn is_image_file(path: str) -> bool { ends_in(path, [".png", ".jpg", ".jpeg", ".gif", ".webp"]) }
+
+/// What `<iframe>`, `<object>` and `<embed>` show as a document of its own.
+fn ArtboardDoc.framed_by(d: ArtboardDoc, id: u32) -> Framed {
+    let link = ""
+    match d.tree.nodes[id.to_u64()].tag {
+        "iframe" => {
+            if d.attr(id, "srcdoc") is .Some(text) { return .Text(text) }
+            link = d.attr(id, "src") ?? ""
+        }
+        "object" => link = d.attr(id, "data") ?? ""
+        "embed" => link = d.attr(id, "src") ?? ""
+        _ => return .Nothing
+    }
+    if link.trim() == "" { return .Nothing }
+    let .Some(url) = resolve_url(d.base, link) else { return .Nothing }
+    if d.tree.nodes[id.to_u64()].tag != "iframe" && !names_page(d.attr(id, "type") ?? "", url) { return .Nothing }
+    if without_fragment(url).eq_ignore_ascii_case("about:blank") { .Nothing } else { .File(url) }
+}
+
+/// Brings the documents inside the page in step with its layout. `above`: the URLs of the documents
+/// around them, from the artboard down.
+fn ArtboardDoc.fill_frames(mut d: ArtboardDoc, mut e: Engine, mut room: Room, above: Vec<str>) needs { sk.Lib, std.sys.Fs } {
+    if d.framing.is_empty() { return }
+    let old = std.mem.take(mut d.frames)
+    for id in d.framing {
+        let .Some(b) = framed_box(d.layout, id) else { continue }
+        let zoom = std.f32.max(0.01, d.styles.zoom_of(id))
+        let x = std.f32.round(b.x)
+        let y = std.f32.round(b.y)
+        let at = layout.Rect { x, y, w: std.f32.round(b.x + b.w) - x, h: std.f32.round(b.y + b.h) - y }
+        if !(at.w >= 1.0 && at.h >= 1.0) { continue }
+        let size: [u32; 2] = [frame_px(at.w / zoom), frame_px(at.h / zoom)]
+        let had: Option<u64> = .None
+        for i in 0..old.len() { if old[i].node == id { had = .Some(i) } }
+        if had is .Some(i) {
+            if move old.try_remove(i) is .Some(f) {
+                f.at = at
+                f.zoom = zoom
+                let chain = above.clone()
+                chain.push(f.url.clone())
+                f.page.resize(mut e, size, d.scale, mut room, chain)
+                d.keep_frame(move f)
+            }
+        } else if !d.dead.contains(id) {
+            if move d.open_frame(mut e, id, size, mut room, above) is .Some(f) {
+                f.at = at
+                f.zoom = zoom
+                d.keep_frame(move f)
+            } else {
+                let _ = d.dead.insert(id)
+                if d.tree.nodes[id.to_u64()].tag == "object" { let _ = d.lost.insert(id) }
+            }
+        }
+    }
+    for f in move old { f.page.free() }
+    for file in d.net.loaded_files { if !d.loaded_assets.contains(file) { d.loaded_assets.push(file.clone()) } }
+    // What is in the `<object>`s that turned out to have nothing takes their place, and may have frames.
+    if d.lost.len() > d.styles.lost.len() && d.lost_rounds < MAX_LOST_ROUNDS {
+        d.lost_rounds += 1
+        d.styles.lost = d.lost.clone()
+        d.relayout(mut e)
+        d.fill_frames(mut e, mut room, above)
+    }
+}
+
+/// `<object>`s in `<object>`s that all have nothing to show.
+priv const MAX_LOST_ROUNDS: u32 = 8
+
+fn ArtboardDoc.lose(mut d: ArtboardDoc, id: u32) {
+    let _ = d.lost.insert(id)
+    if d.frames.is_empty() { let _ = d.styles.lost.insert(id) }
+}
+
+fn ArtboardDoc.add_framing(mut d: ArtboardDoc, id: u32) { if d.framing.len() < MAX_FRAMING { d.framing.push(id) } }
+
+/// Takes what the frames there are already need out of `room`.
+fn ArtboardDoc.count_frames(d: ArtboardDoc, mut room: Room) {
+    for f in d.frames {
+        room.frames -= std.num.min(room.frames, 1)
+        room.bytes -= std.num.min(room.bytes, f.bytes)
+        f.page.count_frames(mut room)
+    }
+}
+
+fn ArtboardDoc.keep_frame(mut d: ArtboardDoc, move f: PageFrame) {
+    f.scroll = f.page.scroll_to(f.fragment)
+    f.opaque = f.page.is_dark(f.page.tree.root()) != d.is_dark(f.node)
+    for file in f.page.loaded_assets { if !d.loaded_assets.contains(file) { d.loaded_assets.push(file.clone()) } }
+    d.frames.push(move f)
+}
+
+fn ArtboardDoc.is_dark(d: ArtboardDoc, id: u32) -> bool {
+    if id == dom.NONE { return false }
+    let st = d.styles.entry(id).style
+    st != css.NONE && d.styles.all[st.to_u64()].dark
+}
+
+priv fn frame_px(v: f32) -> u32 { std.num.clamp(std.f32.round(v).to_u32(), 1, 32768) }
+
+/// The content box of `node`, also in a `<foreignObject>`, whose frames have a size but no place.
+priv fn framed_box(l: layout.Layout, node: u32) -> Option<layout.Rect> {
+    if node.to_u64() < l.of_node.len() {
+        let id = l.of_node[node.to_u64()]
+        if id != layout.NONE { return .Some(l.boxes[id.to_u64()].content_box()) }
+    }
+    for part in l.parts.keys() {
+        if l.parts.get_view(part) is .Some(inner) {
+            if framed_box(inner, node) is .Some(r) { return .Some(r) }
+        }
+    }
+    .None
+}
+
+fn ArtboardDoc.open_frame(mut d: ArtboardDoc, mut e: Engine, id: u32, size: [u32; 2], mut room: Room, above: Vec<str>) -> Option<PageFrame> needs { sk.Lib, std.sys.Fs } {
+    let what = d.framed_by(id)
+    let url = "about:srcdoc"
+    let base = d.base.clone()
+    let tree = dom.Tree.new()
+    let size_of_text: u64 = 0
+    match what {
+        .Nothing => return .None
+        .Text(text) => {
+            if !d.has_room(url, above, room, text.len()) { return .None }
+            size_of_text = text.len()
+            room.bytes -= text.len()
+            tree = dom.parse(text)
+            tree.quirks = false
+            d.pass_margins(id, mut tree)
+        }
+        .File(link) => {
+            url = link.clone()
+            base = if link.starts_with("file:") { link.clone() } else { "" }
+            // One page may show itself once more, as in browsers; pages that show each other end there too.
+            let same: u32 = 0
+            for u in above { if without_fragment(u) == without_fragment(url) { same += 1 } }
+            if same > 1 || !d.has_room(url, above, room, 0) { return .None }
+            let told = d.net.failures.len()
+            let .Some((kind, bytes)) = d.net.load_page(url, room) else {
+                // It is still there as an image.
+                if d.assets.url_of(id).is_some() { d.net.failures.truncate(told) }
+                return .None
+            }
+            size_of_text = bytes.len()
+            room.bytes -= std.num.min(room.bytes, bytes.len())
+            match kind {
+                .Page => {
+                    tree = dom.parse(page_text(bytes))
+                    d.pass_margins(id, mut tree)
+                }
+                .Drawing => {
+                    tree = vg.parse(std.text.from_utf8_lossy(bytes))
+                    vg.show_part(mut tree, url)
+                }
+                .Image => tree = image_page(url)
+            }
+        }
+    }
+    room.frames -= 1
+    let before = room.bytes
+    let page = ArtboardDoc.blank(mut e, move tree, base, size, d.scale)
+    page.target = fragment_of(url)
+    page.dark = d.is_dark(id)
+    page.load(mut e)
+    room.bytes -= std.num.min(room.bytes, page.net.read)
+    let bytes = size_of_text + before - room.bytes
+    let chain = above.clone()
+    chain.push(url.clone())
+    page.fill_frames(mut e, mut room, chain)
+    .Some(PageFrame { node: id, page, url, bytes, at: layout.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, zoom: 1.0, fragment: fragment_of(url) })
+}
+
+/// `marginwidth` and `marginheight` of a frame are those of the `<body>` in it.
+fn ArtboardDoc.pass_margins(d: ArtboardDoc, id: u32, mut t: dom.Tree) {
+    let body = t.body()
+    if body == dom.NONE { return }
+    for name in ["marginwidth", "marginheight"] { if d.attr(id, name) is .Some(v) { t.set_attr(body, name, v) } }
+}
+
+fn ArtboardDoc.has_room(mut d: ArtboardDoc, url: str, above: Vec<str>, room: Room, more: u64) -> bool {
+    if above.len() > MAX_FRAME_DEPTH {
+        d.net.fail_with(url, "frames are nested more than $MAX_FRAME_DEPTH deep")
+        return false
+    }
+    if room.frames == 0 || room.bytes <= more {
+        if !d.full { d.net.fail_with(url, "the artboard has more or larger frames than are drawn ($MAX_FRAMES frames, ${MAX_FRAME_BYTES / 1024 / 1024} MB)") }
+        d.full = true
+        return false
+    }
+    true
+}
+
+/// Another viewport for a page in a frame.
+fn ArtboardDoc.resize(mut d: ArtboardDoc, mut e: Engine, size: [u32; 2], scale: f32, mut room: Room, above: Vec<str>) needs { sk.Lib, std.sys.Fs } {
+    if size == d.viewport && scale == d.scale { return }
+    d.viewport = size
+    d.scale = scale
+    d.restyle(mut e)
+    d.relayout(mut e)
+    d.fill_frames(mut e, mut room, above)
+}
+
+priv fn fragment_of(url: str) -> str {
+    let at = url.find("#") ?? return ""
+    if url.starts_with("data:") { return "" }
+    std.text.from_utf8_lossy(percent_decode(url[at + 1..url.len()]))
+}
+
+/// How far down the page is scrolled to show the element with the id `id`.
+fn ArtboardDoc.scroll_to(d: ArtboardDoc, id: str) -> f32 {
+    if id == "" { return 0.0 }
+    let .Some(node) = d.assets.ids.lookup(id) else { return 0.0 }
+    let b = d.box_of(node)
+    if b == layout.NONE { return 0.0 }
+    let most = std.f32.max(0.0, d.layout.height - d.viewport[1].to_f32())
+    std.f32.round(std.f32.max(0.0, std.f32.min(d.layout.boxes[b.to_u64()].border.y, most)))
+}
+
+/// An image on its own in a frame, as browsers show it.
+priv fn image_page(url: str) -> dom.Tree {
+    let t = dom.parse("<!doctype html><body style=\"margin:0\"><img style=\"display:block\">")
+    for i in 0..t.nodes.len() {
+        if t.nodes[i].tag == "img" { t.set_attr(i.to_u32(), "src", url) }
+    }
+    t
+}
+
+/// The text of a page: its byte order mark or `<meta charset>` says how to read it, else it is UTF-8 or,
+/// when it cannot be that, Windows-1252.
+priv fn page_text(bytes: [u8]) -> str {
+    let head = std.text.ascii_lower_str(std.text.from_utf8_lossy(bytes[0..std.num.min(bytes.len(), 1024)]))
+    let name = ""
+    let at = head.find("charset=") ?? head.len()
+    if at < head.len() {
+        let tail: str = head[at + 8..head.len()].clone()
+        let rest = tail.replace("\"", " ").replace("'", " ").replace(">", " ").replace("/", " ").replace(";", " ")
+        let words = rest.split_whitespace()
+        if words.len() > 0 { name = words[0].clone() }
+    }
+    if name == "" && !std.bytes.is_valid_utf8(bytes) { name = "windows-1252" }
+    // A page whose `<meta>` could be read as ASCII is not UTF-16.
+    sheet_text(bytes, if name.starts_with("utf-16") { "" } else { name })
+}
+
+priv enum PageKind { Page, Drawing, Image }
+
+/// The file or `data:` URL a frame shows. More is refused than for images and style sheets, because
+/// what a page says can be read in the picture: a file has to be of a kind that is made to be shown, and
+/// its real path has to be in the folder of the board.
+fn FileNet.load_page(mut n: FileNet, url: str, room: Room) -> Option<(PageKind, Vec<u8>)> needs { std.sys.Fs } {
+    if url.len() > 5 && url[0..5].eq_ignore_ascii_case("data:") {
+        match decode_data_url(url) {
+            .Ok(d) => {
+                let kind = std.text.ascii_lower_str(d.0[0..d.0.find(";") ?? d.0.len()].trim().clone())
+                match kind {
+                    "text/html" | "application/xhtml+xml" => return .Some((.Page, d.1))
+                    "image/svg+xml" => return .Some((.Drawing, d.1))
+                    _ => if kind.starts_with("image/") { return .Some((.Image, d.1)) }
+                }
+                n.fail_with(url, "a frame shows HTML, SVG and images, not $kind")
+            }
+            .Err(why) => n.fail_with(url, why)
+        }
+        return .None
+    }
+    if !url.starts_with("file:") {
+        // Says why it is refused.
+        let _ = n.load(url)
+        return .None
+    }
+    let .Some(path) = path_of_url(url) else {
+        n.fail_with(url, "not a local file path: $url")
+        return .None
+    }
+    let real: str = std.sys.Fs.resolve(path) catch { _ => "" }
+    // Whether a file outside exists is nobody's business either.
+    if !is_inside(if real == "" { "${real_folder(path)}/x" } else { real }, room.folder) {
+        n.fail_with(url, "a frame shows only files in the folder of its board")
+        return .None
+    }
+    if real == "" {
+        let _ = n.load_file(url)
+        return .None
+    }
+    let kind: PageKind = if is_page_file(real) { .Page } else if is_svg_file(real) { .Drawing } else if is_image_file(real) { .Image } else {
+        n.fail_with(url, "a frame shows .html, .svg and image files only")
+        return .None
+    }
+    let info = std.sys.Fs.stat(real) catch { _ => { n.fail_with(url, "failed to read $path"); return .None } }
+    if !(info.kind is .File) || info.len >= room.bytes {
+        n.fail_with(url, if info.kind is .File { "$path is too large for a frame" } else { "$path is not a file" })
+        return .None
+    }
+    match n.load_file(url_of_path(real)) {
+        .Some(bytes) => .Some((kind, bytes))
+        .None => .None
+    }
+}
+
+priv fn is_inside(path: str, folder: str) -> bool {
+    if folder == "" { return false }
+    folder == "/" || (path.len() > folder.len() && path.starts_with(folder) && path.byte(folder.len()) == '/')
+}
+
+/// The real path of the nearest folder above `path` that exists.
+priv fn real_folder(path: str) -> str needs { std.sys.Fs } {
+    let at: str = std.path.normalize(path)
+    while at != "" {
+        at = at[0..at.rfind("/") ?? 0].clone()
+        if at == "" { break }
+        let real: str = std.sys.Fs.resolve(at) catch { _ => "" }
+        if real != "" { return if real == "/" { "" } else { real } }
+    }
+    ""
+}
+
+/// The folder for the frames of a page at `path`: the engine's when the page is in it, else its own.
+fn Engine.folder_for(e: Engine, path: Option<str>, base: str) -> str needs { std.sys.Fs } {
+    let file = path.clone() ?? (path_of_url(base) ?? "")
+    if file == "" { return "" }
+    let own = real_folder(file)
+    let folder: str = if e.folder == "" { "" } else { std.sys.Fs.resolve(e.folder) catch { _ => "" } }
+    if is_inside("$own/x", folder) { folder } else if own == "" { "/" } else { own }
+}
+
+/// Records the page, and those inside it first: each wants its own fonts in the engine.
+fn ArtboardDoc.record(d: ArtboardDoc, mut e: Engine, mut c: gfx.Canvas, scale: f32, pdf: bool) needs { sk.Lib } {
+    let inside: Map<u32, paint.Framed> = Map.new()
+    for f in d.frames {
+        let (w, h) = (f.page.viewport[0].to_f32(), f.page.viewport[1].to_f32())
+        let p = gfx.Canvas.new(gfx.Rect.xywh(0.0, 0.0, w, h))
+        p.clip_rect(0.0, 0.0, w, h)
+        // Nothing in it blends with, or filters, what is behind the frame.
+        if blends(f.page.styles) { p.save_layer(gfx.Paint.alpha(1.0)) }
+        if f.opaque { f.page.fill_canvas(mut p) }
+        p.translate(0.0, 0.0 - f.scroll)
+        f.page.record(mut e, mut p, scale * f.zoom, pdf)
+        p.restore_to(1)
+        inside.insert(f.node, paint.Framed { picture: p.finish(), w, h })
+    }
+    d.enter(mut e)
+    let o = paint.Options { scale, pdf, width: d.viewport[0].to_f32(), height: d.viewport[1].to_f32() }
+    paint.draw(mut c, d.tree, d.styles, d.layout, mut e.fonts, d.assets, o, inside)
+}
+
+fn ArtboardDoc.fill_canvas(d: ArtboardDoc, mut c: gfx.Canvas) {
+    let k = d.styles.canvas
+    c.draw_rect(0.0, 0.0, d.viewport[0].to_f32(), d.viewport[1].to_f32(), gfx.Paint.fill(gfx.Color { r: k.r, g: k.g, b: k.b, a: 1.0 }))
+}
+
+priv fn blends(s: css.Styles) -> bool {
+    for st in s.all { if st.blend != .Normal || !st.backdrop.is_empty() { return true } }
+    false
+}
+
+/// The pages in the frames of this one, for those who need the text or the links of all of them.
+pub fn ArtboardDoc.frame_count(d: ArtboardDoc) -> u64 { d.frames.len() }
+pub fn ArtboardDoc.frame_page(d: ArtboardDoc, i: u64) -> view ArtboardDoc from { d } { d.frames[i].page }
+
+/// Text without the rim of macOS font smoothing, here and in frames.
+pub fn ArtboardDoc.without_smoothing(mut d: ArtboardDoc) {
+    for i in 0..d.styles.all.len() { d.styles.all[i].antialiased = true }
+    for i in 0..d.frames.len() { d.frames[i].page.without_smoothing() }
+}

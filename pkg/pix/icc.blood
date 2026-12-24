@@ -353,7 +353,13 @@ fn Grid.xyz(g: Grid, d: [u8], lab: bool, v: [f32; 4]) -> [f32; 3] {
 fn uncube(v: f32) -> f32 { if v * v * v > 0.008856 { v * v * v } else { (v - 16.0 / 116.0) / 7.787 } }
 
 /// Of light, between 0 and 1.
-fn encode(v: f32) -> u8 { (std.f32.clamp(TO_SRGB.at([], if finite(v) { v } else { 0.0 }), 0.0, 1.0) * 255.0 + 0.5).to_u8() }
+fn encode(v: f32) -> u8 { byte_of(encoded(v)) }
+/// 0 to 255 for what sRGB has, not rounded; what it has not goes on below and above.
+priv fn encoded(v: f32) -> f32 {
+    let u = if finite(v) { std.f32.clamp(v, -8.0, 8.0) } else { 0.0f32 }
+    if u < 0.0 { TO_SRGB.at([], -u) * -255.0 } else { TO_SRGB.at([], u) * 255.0 }
+}
+priv fn byte_of(v: f32) -> u8 { (std.f32.clamp(v, 0.0, 255.0) + 0.5).to_u8() }
 
 /// What is brighter than white has to find room below it: Chrome's curve, measured, by the brightest of
 /// the three as BT.2020 has them. 4.926 is 1000 candela.
@@ -375,6 +381,11 @@ fn less_bright(v: [f32; 3]) -> [f32; 3] {
 
 /// One colour, 0 to 1 each.
 fn Profile.one(p: Profile, v: [f32; 4]) -> [u8; 3] {
+    let o = p.near(v)
+    [byte_of(o[0]), byte_of(o[1]), byte_of(o[2])]
+}
+/// The same before it is rounded and cut off at 0 and 255.
+priv fn Profile.near(p: Profile, v: [f32; 4]) -> [f32; 3] {
     let light = if p.grid is .Some(g) { apply(XYZ_TO_SRGB, g.xyz(p.data, p.lab, v)) } else {
         let own = [p.curves[0].at(p.data, v[0]), p.curves[1].at(p.data, v[1]), p.curves[2].at(p.data, v[2])]
         let xyz = apply(p.to_xyz ?? [0.0; 9], own)
@@ -386,7 +397,7 @@ fn Profile.one(p: Profile, v: [f32; 4]) -> [u8; 3] {
         let bright = apply(XYZ_TO_SRGB, xyz)
         if p.curves[0].kind == PLAIN { bright } else { less_bright(bright) }
     }
-    [encode(light[0]), encode(light[1]), encode(light[2])]
+    [encoded(light[0]), encoded(light[1]), encoded(light[2])]
 }
 
 /// Whether it does as good as nothing.
@@ -419,6 +430,7 @@ fn Profile.convert(p: Profile, mut px: [u8]) {
     let known: Vec<u32> = Vec.filled(4096, 0u32)
     let made: Vec<u32> = Vec.filled(4096, 0u32)
     let inks = p.space == .Cmyk
+    if n > MANY && p.grid.is_some() { return p.convert_between(mut px, inks) }
     let first = true
     for i in 0..n {
         let c = std.bytes.load_u32_le(px, 4 * i)
@@ -434,6 +446,47 @@ fn Profile.convert(p: Profile, mut px: [u8]) {
         }
         std.bytes.store_u32_le_slice(mut px, 4 * i, made[slot] & 0xff_ffff | c & 0xff00_0000)
     }
+}
+/// So many pixels are worth a table of colours.
+priv const MANY: u64 = 600_000
+/// Points on each side of the table: every fifth of 256 values.
+priv const SIDE: u64 = 52
+/// Profiles that mix all three colours: each colour from the eight around it in a table. A few are off
+/// by up to five. Not for the bends in the curves of bright films, where it would be thirty.
+fn Profile.convert_between(p: Profile, mut px: [u8], inks: bool) {
+    let table: Vec<f32> = Vec.with_capacity(SIDE * SIDE * SIDE * 4)
+    for b in 0..SIDE {
+        for g in 0..SIDE {
+            for r in 0..SIDE {
+                let o = p.near([r.to_f32() / 51.0, g.to_f32() / 51.0, b.to_f32() / 51.0, if inks { 0.0 } else { 1.0 }])
+                for v in o { table.push(v) }
+                table.push(0.0)
+            }
+        }
+    }
+    let (half, zero, most) = (std.simd.f32x4.splat(0.5), std.simd.f32x4.splat(0.0), std.simd.f32x4.splat(255.0))
+    let flip: u32 = if inks { 0xff_ffff } else { 0 }
+    for i in 0..px.len() / 4 {
+        let c = std.bytes.load_u32_le(px, 4 * i)
+        let k = c ^ flip
+        let (r, g, b) = (k & 255, k >> 8 & 255, k >> 16 & 255)
+        let at = 4 * (((b / 5).to_u64() * SIDE + (g / 5).to_u64()) * SIDE + (r / 5).to_u64())
+        let (x, y, z) = (if r < 255 { 4u64 } else { 0 }, if g < 255 { 4 * SIDE } else { 0 }, if b < 255 { 4 * SIDE * SIDE } else { 0 })
+        let u = std.simd.f32x4.splat((r % 5).to_f32() * 0.2)
+        let v = std.simd.f32x4.splat((g % 5).to_f32() * 0.2)
+        let w = std.simd.f32x4.splat((b % 5).to_f32() * 0.2)
+        let near = pair(table, at, x, y, u, v)
+        let far = pair(table, at + z, x, y, u, v)
+        let o = std.simd.i32x4.to_array(std.simd.f32x4.to_i32(std.simd.f32x4.min(std.simd.f32x4.max(near + (far - near) * w, zero), most) + half))
+        std.bytes.store_u32_le_slice(mut px, 4 * i, o[0].to_u32() | o[1].to_u32() << 8 | o[2].to_u32() << 16 | c & 0xff00_0000)
+    }
+}
+@inline(always)
+priv fn pair(t: [f32], at: u64, x: u64, y: u64, u: simd<f32, 4>, v: simd<f32, 4>) -> simd<f32, 4> {
+    let (a, b) = (std.simd.f32x4.load_slice(t, at), std.simd.f32x4.load_slice(t, at + x))
+    let (c, d) = (std.simd.f32x4.load_slice(t, at + y), std.simd.f32x4.load_slice(t, at + y + x))
+    let (e, f) = (a + (b - a) * u, c + (d - c) * u)
+    e + (f - e) * v
 }
 const STEPS: u64 = 32768
 /// Curves and a matrix, for photos: what each red, green and blue adds is looked up.

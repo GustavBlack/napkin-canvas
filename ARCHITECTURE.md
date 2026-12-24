@@ -16,7 +16,7 @@ Written in Blood, in `pkg/`: the HTML parser, CSS, text layout, page layout, SVG
 Two things are used through a thin C interface:
 
 - **The system** (`pkg/sk`): threads, files and the fonts of macOS, in a few lines of C and calls of CoreFoundation and CoreText.
-- **AppKit and Metal** (`pkg/mac`): the window, input events, input methods, menus, dialogs and the clipboard, in Blood through the Objective-C runtime.
+- **AppKit and Metal** (`pkg/mac`): the window, input events, input methods, menus, dialogs, the clipboard, and Metal in small calls. All of it is Blood that sends messages through the Objective-C runtime.
 
 HTTPS requests that the program itself makes (Google Fonts, a remote server) go through the system's `curl`.
 
@@ -39,7 +39,7 @@ From the bottom up. A package may use only those above it in this table.
 | `gfx` | What drawings are made of, as plain values: shapes, paths, colours, paints, shaders, filters, and recordings of whole drawings (`Canvas`, `Picture`). No foreign code |
 | `ot` | Font files: faces, metrics, outlines, variable fonts, shaping. No foreign code |
 | `ras` | Turns `gfx` drawings into pixels on the CPU: screenshots, previews, PDFs' pictures, and what `gpu` cannot draw |
-| `gpu` | Plays `gfx` drawings on the graphics card with Metal, for the window: shapes with exact edges, letters from textures, paths from masks. What it has no way to draw, the CPU draws once. |
+| `gpu` | Plays `gfx` drawings on the graphics card with Metal, for the window: shapes with exact edges, letters from textures, paths from masks. What it has no way to draw, the CPU draws once |
 | `shot` | Pictures as pixels: which photos, fonts and glyphs `ras` needs for one, and what it keeps for the next |
 | `pdfw` | Writes PDF: pages, paths, gradients, masks, images and font subsets, straight from memory to the file. Uses `gfx`, `ot` and `ras`, no foreign code |
 | `pdf` | Makes a PDF smaller (`lossless`, `share`). |

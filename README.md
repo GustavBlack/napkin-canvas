@@ -218,7 +218,7 @@ Every way to export a PDF uses the same exporter: `napkin pdf --compression MODE
 
 | Mode | What it does |
 |---|---|
-| `original` *(default)* | The file as it is drawn. Opaque images other than JPEGs are stored as JPEG at quality 90, images with transparency without loss. |
+| `original` *(default)* | The file as it is drawn. Photos in other files than JPEG (an opaque PNG or WebP) are stored as JPEG at quality 90 with full colour. Logos, drawings, screenshots, small images and everything with transparency are stored without loss. |
 | `lossless` | The same pictures, packed harder. Usually a few percent smaller. Files over 1 GB are left as they are. |
 | `share` | For sending: photos larger than `2880×1620` (75% of 4K) are scaled down to fit, and photos are stored as JPEG at quality 86 when that is smaller. QR codes, line art, small images and transparency are left alone. Files over 4 GB are refused with a message; export fewer slides at a time. |
 

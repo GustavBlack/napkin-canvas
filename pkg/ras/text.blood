@@ -225,6 +225,10 @@ priv struct StrikeKey {
     table: u32
     /// See `Canvas.set_letters`.
     apple: bool
+    /// The text's colour, for fonts whose glyphs are pictures on a Mac. How clear it is comes later.
+    ink: u32 = 0
+    /// Whether those pictures get the clear pixels around them that Skia leaves there.
+    room: bool = false
 }
 @derive(Copy)
 priv struct Mark {
@@ -334,8 +338,9 @@ priv fn fake_bold(size: f32) -> f32 {
     size * k
 }
 
-priv fn strike_key(mut b: Blitter, f: gfx.Font, p: gfx.Paint, m: gfx.Matrix, contrast: f32, gamma: f32, apple: bool) -> StrikeKey {
+priv fn strike_key(mut b: Blitter, r: FaceRec, f: gfx.Font, p: gfx.Paint, m: gfx.Matrix, contrast: f32, gamma: f32, apple: bool) -> StrikeKey {
     let o = StrikeKey { font: f, m: [relax(m.sx), relax(m.kx), relax(m.ky), relax(m.sy)], width: -1.0, miter: 0.0, cap: 0, join: 0, inside: false, blur: fmax(p.blur, 0.0), table: NO_TABLE, apple }
+    if apple && !(r.pictures is .Outlines) { o.ink = color_u32(p.color) & 0xffffff }
     if p.style != gfx.FILL && p.width >= 0.0 {
         o.width = p.width
         o.miter = p.miter
@@ -426,12 +431,17 @@ priv fn mark_of(mut g: Glyphs, n: u64, mut s: Scan, mut u: Blurs, mut ink: Blitt
     // Letters whose baseline lies between two rows of pixels keep their heights
     if y != 0.0 { shape.small = 0.0 }
     if !(r.pictures is .Outlines) { m = picture_mark(mut g, n, st, r, id >> 4, x, y) } else if shape.a != 0.0 || shape.b != 0.0 || shape.c != 0.0 || shape.d != 0.0 {
-        if k.width >= 0.0 || p.has_dash() { m = stroked_mark(mut g, n, mut s, mut u, mut ink, mut pen, mut dashed, st, r, p, id >> 4, x, y) } else if trace_glyph(mut g.tracer, st.fonts[r.font], r.at, id >> 4, shape) {
+        if k.width >= 0.0 || p.has_dash() { m = stroked_mark(mut g, n, mut s, mut u, mut ink, mut pen, mut dashed, st, r, p, id >> 4, x, y) } else if shape.grid {
+            if glyph_path(mut g.tracer, st.fonts[r.font], r.at, id >> 4, shape, mut g.path) {
+                shift_path(mut g.path, x, y)
+                m = path_mark(mut g, n, mut s, mut u, mut ink, st, MARK_PIXELS)
+            }
+        } else if trace_glyph(mut g.tracer, st.fonts[r.font], r.at, id >> 4, shape) {
             let box = traced_box(g.tracer, x, y)
             if box.width().to_i64() * box.height().to_i64() <= MARK_PIXELS && !box.is_empty() {
                 m.box = box
                 let table = g.strikes[n].table
-                if shape.grid { cover_grid(mut g.tracer, box, x, y, table, mut g.strikes[n].px) } else { cover_traced(mut g.tracer, box, x, y, shape.bold, table, mut g.strikes[n].px) }
+                cover_traced(mut g.tracer, box, x, y, shape.bold, table, mut g.strikes[n].px)
             }
         }
     }
@@ -458,12 +468,12 @@ priv fn picture_mark(mut g: Glyphs, n: u64, st: Store, r: FaceRec, id: u32, x: f
     let from = g.strikes[n].px.len()
     let k = g.strikes[n].key
     let a = if r.pictures is .Strikes { strike_picture(st.fonts[r.font], id, g.strikes[n].size_x, g.strikes[n].size, g.strikes[n].turn, x.to_f32(), y.to_f32()) } else {
-        picture_of(st.fonts[r.font], r.at, r.pictures, id, g.strikes[n].size.to_f64(), g.strikes[n].turn, x, y, mut g.tracer.out)
+        picture_of(st.fonts[r.font], r.at, r.pictures, id, g.strikes[n].size.to_f64(), g.strikes[n].turn, x, y, k.room, mut g.tracer.out)
     }
     let m = Mark { box: a.box, from }
     if a.box.is_empty() {
         if r.pictures is .Strikes { return m }
-        // Digits and such are outlines, which hang as low but do not grow
+        // Digits and such are outlines, which hang as low but do not grow. They too become pictures, in the text's colour
         let (_, hang) = emoji_size(r.pictures, g.strikes[n].size.to_f64())
         let t = g.strikes[n].turn
         let e = g.strikes[n].shape
@@ -476,8 +486,14 @@ priv fn picture_mark(mut g: Glyphs, n: u64, st: Store, r: FaceRec, id: u32, x: f
         m.box = box
         let flat: [u8; 256] = [0; 256]
         for i in 0..256u32 { flat[i.to_u64()] = i.to_u8() }
-        cover_traced(mut g.tracer, box, dx, dy, 0.0, flat, mut g.strikes[n].px)
-        return m
+        let cover: Vec<u8> = []
+        cover_traced(mut g.tracer, box, dx, dy, 0.0, flat, mut cover)
+        let px: Vec<u32> = Vec.with_capacity(cover.len())
+        for v in cover {
+            let a = v.to_u32()
+            px.push(a << 24 | ((k.ink & 255) * a + 127) / 255 << 16 | ((k.ink >> 8 & 255) * a + 127) / 255 << 8 | ((k.ink >> 16 & 255) * a + 127) / 255)
+        }
+        a = Shown { box, px: move px }
     }
     if k.blur > 0.0 && !too_sharp(pixel_sigma(k.blur, gfx.Matrix { sx: k.m[0], kx: k.m[1], ky: k.m[2], sy: k.m[3], ..gfx.IDENTITY }).to_f64()) {
         for v in a.px { g.strikes[n].px.push((v >> 24).to_u8()) }
@@ -486,12 +502,29 @@ priv fn picture_mark(mut g: Glyphs, n: u64, st: Store, r: FaceRec, id: u32, x: f
     m.image = g.strikes[n].pictures.image_of(a.box.width(), a.box.height(), PREMULTIPLIED, move a.px)
     m
 }
+priv fn shift_path(mut o: gfx.Path, x: f64, y: f64) {
+    if x != 0.0 || y != 0.0 { for q in mut o.pts { q = pt(q.x + x.to_f32(), q.y + y.to_f32()) } }
+}
+/// The coverage of the outline in `g.path`, which is in pixels. Chrome on Linux fills letters like any other shape: FreeType, which has
+/// rules of its own for that, only sets them onto rows.
+priv fn path_mark(mut g: Glyphs, n: u64, mut s: Scan, mut u: Blurs, mut ink: Blitter, st: Store, most: i64) -> Mark {
+    let m = Mark { box: gfx.NO_IRECT, from: g.strikes[n].px.len() }
+    let .Some(area) = gfx.bounds_of(g.path.pts) else { return m }
+    if !(area.l > -32000.0 && area.t > -32000.0 && area.r < 32000.0 && area.b < 32000.0) { return m }
+    let box = area.round_out()
+    if box.is_empty() || box.width().to_i64() * box.height().to_i64() > most { return m }
+    g.path.convexity = gfx.CX_UNKNOWN
+    let a = path_mask(mut s, mut u, mut ink, st, g.path, false, box, 0.0)
+    for v in a.px { g.strikes[n].px.push(g.strikes[n].table[v.to_u64()]) }
+    m.box = box
+    m
+}
 /// A glyph drawn with a pen: the outline goes back to the units it is stroked in, and forth again.
 priv fn stroked_mark(mut g: Glyphs, n: u64, mut s: Scan, mut u: Blurs, mut ink: Blitter, mut pen: gfx.Stroker, mut dashed: gfx.Path, st: Store, r: FaceRec, p: gfx.Paint, id: u32, x: f64, y: f64) -> Mark {
     let none = Mark { box: gfx.NO_IRECT, from: g.strikes[n].px.len() }
     if !glyph_path(mut g.tracer, st.fonts[r.font], r.at, id, g.strikes[n].shape, mut g.path) { return none }
     let k = g.strikes[n].key
-    if x != 0.0 || y != 0.0 { for q in mut g.path.pts { q = pt(q.x + x.to_f32(), q.y + y.to_f32()) } }
+    shift_path(mut g.path, x, y)
     let m = gfx.Matrix { sx: k.m[0], kx: k.m[1], ky: k.m[2], sy: k.m[3], ..gfx.IDENTITY }
     let .Some(back) = m.invert() else { return none }
     gfx.transform_into(g.path, back, mut g.local)
@@ -502,8 +535,8 @@ priv fn stroked_mark(mut g: Glyphs, n: u64, mut s: Scan, mut u: Blurs, mut ink: 
     let .Some(area) = gfx.bounds_of(g.path.pts) else { return none }
     if area.l < -32000.0 || area.t < -32000.0 || area.r > 32000.0 || area.b > 32000.0 { return none }
     let box = area.round_out()
-    // Text for pixels of three parts: four samples a pixel across, then a filter. On the Mac only large text was seen to go this way
-    let wide = k.font.edging == gfx.EDGE_LCD && (!k.apple || (k.m[0] * k.m[3] - k.m[2] * k.m[1]) * (k.font.size * k.font.size) > 2304.0)
+    // Text for pixels of three parts: four samples a pixel across, then a filter
+    let wide = k.font.edging == gfx.EDGE_LCD
     if box.is_empty() || box.width().to_i64() * box.height().to_i64() > MARK_PIXELS / 4 { return none }
     g.path.convexity = gfx.CX_UNKNOWN
     if wide {
@@ -514,9 +547,7 @@ priv fn stroked_mark(mut g: Glyphs, n: u64, mut s: Scan, mut u: Blurs, mut ink: 
         filter_wide(a, table, mut g.strikes[n].px)
         return Mark { box: o, from: none.from }
     }
-    let a = path_mask(mut s, mut u, mut ink, st, g.path, false, box, 0.0)
-    for v in a.px { g.strikes[n].px.push(g.strikes[n].table[v.to_u64()]) }
-    Mark { box, from: none.from }
+    path_mark(mut g, n, mut s, mut u, mut ink, st, MARK_PIXELS / 4)
 }
 /// pack4xHToMask, from the three parts of a pixel to one number.
 priv const WIDE: [[u32; 12]; 3] = [
@@ -572,7 +603,7 @@ priv fn draw_run(mut c: Canvas, ids: [u16], at: [gfx.Point], x: f32, y: f32, f: 
     let all = m.concat(text_matrix(f, f.size))
     if r.pictures is .Outlines && (m.is_deep() || (p.style == gfx.STROKE && p.width == 0.0) || all.sx * all.sx + all.ky * all.ky > 65536.0 || all.kx * all.kx + all.sy * all.sy > 65536.0) { return draw_large(mut c, ids[0..n], at, x, y, f, p, st) }
     if m.is_deep() { return draw_deep_pictures(mut c, ids[0..n], at, x, y, f, p, st, face) }
-    let key = strike_key(mut c.blit, f, p, m, c.contrast, c.gamma, c.apple)
+    let key = strike_key(mut c.blit, r, f, p, m, c.contrast, c.gamma, c.apple)
     set_ink(mut c.blit, st, p, c.m, gfx.NO_RECT, c.look)
     // A pattern that is nothing hides outlines, but pictures take no pattern
     let hidden = c.blit.kind == B_NONE
@@ -626,7 +657,8 @@ priv fn draw_deep_pictures(mut c: Canvas, ids: [u16], at: [gfx.Point], x: f32, y
             if most * f.size > 256.0 { most = 256.0 / f.size }
         }
         let r = st.faces[face.to_u64()]
-        let key = strike_key(mut c.blit, f, p, if turn == 0 { gfx.IDENTITY } else { gfx.Matrix.scale(most, most) }, c.contrast, c.gamma, c.apple)
+        let key = strike_key(mut c.blit, r, f, p, if turn == 0 { gfx.IDENTITY } else { gfx.Matrix.scale(most, most) }, c.contrast, c.gamma, c.apple)
+        key.room = c.apple
         k = find_strike(mut c.glyphs, key, r, p.has_dash())
         for i in 0..ids.len() {
             if !finite(at[i].x) || !finite(at[i].y) { continue }
@@ -683,7 +715,7 @@ priv fn draw_picture(mut c: Canvas, k: u64, i: gfx.Image, box: gfx.IRect, paint:
 /// The font's box around each glyph: glyphrun_source_bounds.
 priv fn run_box(mut c: Canvas, ids: [u16], r: FaceRec, at: [gfx.Point], x: f32, y: f32, f: gfx.Font, p: gfx.Paint, st: Store) -> Option<gfx.Rect> {
     if !r.exact || (c.apple && !(r.pictures is .Outlines)) {
-        let key = strike_key(mut c.blit, f, p, gfx.IDENTITY, c.contrast, c.gamma, c.apple)
+        let key = strike_key(mut c.blit, r, f, p, gfx.IDENTITY, c.contrast, c.gamma, c.apple)
         let k = find_strike(mut c.glyphs, key, r, p.has_dash())
         let o = gfx.NO_RECT
         for i in 0..std.num.min(ids.len(), at.len()) {

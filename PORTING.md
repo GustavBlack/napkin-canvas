@@ -121,6 +121,9 @@ Columns: cells and `strip` rects are in the frame of `strip_base(k)`, from its c
 `strip_back` turn them to the page and back. A box whose `mode` is not its `outer` is whole in a strip, and
 what is in it goes by its border (`flow` stays `NONE`). `Piece.whole` is the rect of the unbroken box, so that
 pieces beside each other work like pieces below each other. `GapSet`s are in the frame of their container.
+Something that cannot be broken makes its cell higher (`Cell.more`, `by`). What is beside it, or comes after a
+box that it overflows, does not have that room: `holes.blood` gives those boxes ranges of the strip that they
+leave out, and does the same for a flow root where floats fill the start of its next column.
 
 ## Blood in practice
 

@@ -13,8 +13,11 @@ FAMILIES = """sans-serif;serif;monospace;system-ui;cursive;fantasy;math;emoji;ui
 Times;Times New Roman;Courier;Courier New;Georgia;Verdana;Tahoma;Trebuchet MS;Impact;Comic Sans MS;Palatino;Palatino Linotype;Garamond;Bookman;Bookman Old Style;Century Schoolbook
 Calibri;Cambria;Consolas;Menlo;Monaco;SF Mono;SF Pro Text;Segoe UI;Roboto;Inter;Ubuntu;Cantarell;Noto Sans;Noto Serif;Noto Sans Mono;DejaVu Sans;DejaVu Serif;DejaVu Sans Mono
 Liberation Sans;Liberation Serif;Liberation Mono;Liberation Sans Narrow;FreeSans;FreeSerif;FreeMono;Nimbus Sans;Nimbus Roman;Nimbus Mono PS;URW Bookman;P052;C059;Z003;Loma;IPAGothic;IPAPGothic
-Noto Color Emoji;Symbol;Wingdings;Zapf Dingbats;WenQuanYi Zen Hei;MS Gothic;SimSun;Nobody At All""".replace("\n", ";").split(";")
-GENERIC = {"sans-serif", "serif", "monospace", "system-ui", "cursive", "fantasy", "math", "emoji", "ui-sans-serif", "ui-serif", "ui-monospace", "ui-rounded"}
+Noto Color Emoji;Symbol;Wingdings;Zapf Dingbats;WenQuanYi Zen Hei;MS Gothic;SimSun;Nobody At All
+BlinkMacSystemFont;-apple-system;SFMono-Regular;Segoe UI Symbol;Segoe UI Emoji;Apple Color Emoji;Lato;Open Sans;Source Code Pro;Inconsolata;Oxygen;Quicksand;Carlito;Avenir;Avenir Next
+Didot;Rockwell;Charter;Bitstream Charter;URW Bookman L;URW Palladio L;URW Gothic;Nimbus Sans Narrow;Microsoft YaHei;PingFang SC;Linux Libertine;Apple Chancery;Snell Roundhand;Corbel;Georgia Pro
+Droid Sans Mono;Droid Sans Fallback;Franklin Gothic Medium;Arial Rounded MT Bold;ITC Bookman;ITC Avant Garde Gothic;New Century Schoolbook;Zapf Chancery;Book Antiqua;Bookman L;Ubuntu Mono;OpenSymbol""".replace("\n", ";").split(";")
+GENERIC = {"-apple-system", "BlinkMacSystemFont", "sans-serif", "serif", "monospace", "system-ui", "cursive", "fantasy", "math", "emoji", "ui-sans-serif", "ui-serif", "ui-monospace", "ui-rounded"}
 
 
 def ours(*args):

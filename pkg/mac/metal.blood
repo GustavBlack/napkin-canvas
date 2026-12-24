@@ -1,0 +1,445 @@
+/// The calls of `gpu.blood`: each is one or two of Metal's.
+///
+/// Every number a `new_*` call returns is an object to give back with `free`, 0 when Metal could not
+/// make it; what a command buffer uses lives until the GPU is done with it. Any thread may call, one
+/// at a time for each object. Where there is no Metal nothing can be made, and everything else does
+/// nothing.
+namespace mac.metal
+
+const UTF8: u64 = 4
+
+// MTLPixelFormat
+const R8: u64 = 10
+const R16F: u64 = 25
+const BGRA8: u64 = 80
+
+const STORAGE_SHARED: u64 = 0
+const STORAGE_MANAGED: u64 = 1
+const STORAGE_PRIVATE: u64 = 2
+
+fn sel(name: std.ffi.CStr) -> mac.Sel needs { mac.Metal } { mac.Metal.register_sel(name) }
+
+fn pixels(format: u32) -> u64 {
+    match format {
+        mac.PX_COVERAGE => R8
+        mac.PX_SUMS => R16F
+        _ => BGRA8
+    }
+}
+
+fn pixel_bytes(format: u64) -> u64 {
+    match format {
+        R8 => 1
+        R16F => 2
+        _ => 4
+    }
+}
+
+/// In the pool around the call.
+fn text(s: str) -> Option<mac.Obj> needs { mac.Metal } {
+    let string = mac.Metal.find(mac.Metal.ns_string(), sel(c"alloc"))?
+    let bytes = std.bytes.of_str(s)
+    let made = move mac.Metal.init_string(string, sel(c"initWithBytes:length:encoding:"), bytes, bytes.len(), UTF8)
+    match move made {
+        .Some(o) => .Some(mac.metal_pooled(move o))
+        .None => .None
+    }
+}
+
+/// What an `NSError` says.
+fn words(error: mac.Obj) -> str needs { mac.Metal } {
+    let Some(said) = mac.Metal.find(error, sel(c"localizedDescription")) else { return "" }
+    let Some(data) = mac.Metal.find_u64(said, sel(c"dataUsingEncoding:"), UTF8) else { return "" }
+    let len = mac.Metal.u64_of(data, sel(c"length"))
+    let bytes = std.bytes.Bytes.zeroed(len)
+    if len > 0 { mac.Metal.get_bytes(data, sel(c"getBytes:length:"), mut bytes.slice_mut(0, len), len) }
+    std.bytes.Bytes.into_str_lossy(move bytes)
+}
+
+pub fn new_device() -> u64 needs { mac.Metal } {
+    if std.os.target() is .MacOs { return mac.number(move mac.Metal.device()) }
+    0
+}
+
+pub fn new_queue(device: u64) -> u64 needs { mac.Metal } {
+    if std.os.target() is .MacOs {
+        let Some(d) = mac.object(device) else { return 0 }
+        return mac.number(move mac.Metal.find_own(d, sel(c"newCommandQueue")))
+    }
+    0
+}
+
+/// Compiles Metal source. When it cannot, the compiler's words are in `why`.
+pub fn new_library(device: u64, source: str, mut why: str) -> u64 needs { mac.Metal } {
+    if std.os.target() is .MacOs {
+        let Some(d) = mac.object(device) else { return 0 }
+        let pool = mac.Metal.pool_push()
+        defer mac.Metal.pool_pop(pool)
+        let Some(written) = text(source) else { return 0 }
+        let error: u64 = 0
+        let made = mac.number(
+            move mac.Metal.compile(d, sel(c"newLibraryWithSource:options:error:"), written, .None, mut error),
+        )
+        // Warnings come as an error beside the library.
+        if made == 0 { if mac.object(error) is .Some(e) { why = words(e) } }
+        return made
+    }
+    0
+}
+
+pub fn new_pipeline(library: u64, vertex: str, fragment: str, format: u32, blend: u32) -> u64 needs { mac.Metal } {
+    if std.os.target() is .MacOs {
+        let Some(l) = mac.object(library) else { return 0 }
+        let pool = mac.Metal.pool_push()
+        defer mac.Metal.pool_pop(pool)
+        return pipeline_of(l, vertex, fragment, format, blend) ?? 0
+    }
+    0
+}
+
+priv fn pipeline_of(l: mac.Obj, vertex: str, fragment: str, format: u32, blend: u32) -> Option<u64> needs { mac.Metal } {
+    let d = made_in_pool(move mac.Metal.find_own(mac.Metal.pipeline_class(), sel(c"new")))?
+    let corner = made_in_pool(move mac.Metal.find_own_obj(l, sel(c"newFunctionWithName:"), text(vertex)?))?
+    let pixel = made_in_pool(move mac.Metal.find_own_obj(l, sel(c"newFunctionWithName:"), text(fragment)?))?
+    mac.Metal.send_obj(d, sel(c"setVertexFunction:"), corner)
+    mac.Metal.send_obj(d, sel(c"setFragmentFunction:"), pixel)
+    let c = first_color(d)?
+    let (add, most): (u64, u64) = (0, 4)
+    let (one, one_minus_source_alpha): (u64, u64) = (1, 5)
+    let how = if blend == mac.DRAW_MAX { most } else { add }
+    let ground = if blend == mac.DRAW_OVER { one_minus_source_alpha } else { one }
+    mac.Metal.send_u64(c, sel(c"setPixelFormat:"), pixels(format))
+    mac.Metal.send_bool(c, sel(c"setBlendingEnabled:"), blend != mac.DRAW_REPLACE)
+    mac.Metal.send_u64(c, sel(c"setRgbBlendOperation:"), how)
+    mac.Metal.send_u64(c, sel(c"setAlphaBlendOperation:"), how)
+    mac.Metal.send_u64(c, sel(c"setSourceRGBBlendFactor:"), one)
+    mac.Metal.send_u64(c, sel(c"setSourceAlphaBlendFactor:"), one)
+    mac.Metal.send_u64(c, sel(c"setDestinationRGBBlendFactor:"), ground)
+    mac.Metal.send_u64(c, sel(c"setDestinationAlphaBlendFactor:"), ground)
+    let device = mac.Metal.find(l, sel(c"device"))?
+    let made = mac.number(
+        move mac.Metal.find_own_obj_opt(device, sel(c"newRenderPipelineStateWithDescriptor:error:"), d, .None),
+    )
+    .Some(made)
+}
+
+/// The first of a descriptor's colour attachments.
+priv fn first_color(descriptor: mac.Obj) -> Option<mac.Obj> needs { mac.Metal } {
+    let all = mac.Metal.find(descriptor, sel(c"colorAttachments"))?
+    mac.Metal.find_u64(all, sel(c"objectAtIndexedSubscript:"), 0)
+}
+
+priv fn made_in_pool(move made: Option<mac.Owned>) -> Option<mac.Obj> needs { mac.Metal } {
+    match move made {
+        .Some(o) => .Some(mac.metal_pooled(move o))
+        .None => .None
+    }
+}
+
+/// Written by the CPU, read by the GPU.
+pub fn new_buffer(device: u64, bytes: u64) -> u64 needs { mac.Metal } {
+    if std.os.target() is .MacOs {
+        let Some(d) = mac.object(device) else { return 0 }
+        let shared_and_write_combined: u64 = 1
+        return mac.number(
+            move mac.Metal.find_own_u64_u64(d, sel(c"newBufferWithLength:options:"), bytes, shared_and_write_combined),
+        )
+    }
+    0
+}
+
+/// To write into the whole of a buffer, while it lives.
+pub fn room(buffer: u64) -> Option<mac.Room> needs { mac.Metal } {
+    if std.os.target() is .MacOs {
+        let b = mac.object(buffer)?
+        let start = mac.Metal.addr_of(b, sel(c"contents"))?
+        return .Some(mac.room_of(start, mac.Metal.u64_of(b, sel(c"length"))))
+    }
+    .None
+}
+
+/// `target` is for one that is drawn into, which the CPU cannot write; 0 or 1, as `mips`.
+pub fn new_texture(device: u64, format: u32, w: u32, h: u32, mips: u32, target: u32) -> u64 needs { mac.Metal } {
+    if std.os.target() is .MacOs {
+        let Some(d) = mac.object(device) else { return 0 }
+        let pool = mac.Metal.pool_push()
+        defer mac.Metal.pool_pop(pool)
+        let most = max_size(device)
+        // Metal ends the process when asked for more.
+        if w == 0 || h == 0 || w > most || h > most { return 0 }
+        let Some(t) = mac.Metal.describe_texture(
+            mac.Metal.texture_class(),
+            sel(c"texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),
+            pixels(format),
+            w.to_u64(),
+            h.to_u64(),
+            mips != 0,
+        ) else {
+            return 0
+        }
+        let (read_by_shaders, drawn_into): (u64, u64) = (1, 4)
+        mac.Metal.send_u64(t, sel(c"setUsage:"), if target != 0 { read_by_shaders | drawn_into } else { read_by_shaders })
+        let storage = if target != 0 {
+            STORAGE_PRIVATE
+        } else if mac.Metal.ask(d, sel(c"hasUnifiedMemory")) {
+            STORAGE_SHARED
+        } else {
+            STORAGE_MANAGED
+        }
+        mac.Metal.send_u64(t, sel(c"setStorageMode:"), storage)
+        return mac.number(move mac.Metal.find_own_obj(d, sel(c"newTextureWithDescriptor:"), t))
+    }
+    0
+}
+
+/// Bytes of a pixel, when a part of a texture is inside it and `len` bytes hold it.
+priv fn inside(t: mac.Obj, x: u32, y: u32, w: u32, h: u32, len: u64) -> Option<u64> needs { mac.Metal } {
+    let (width, height) = (mac.Metal.u64_of(t, sel(c"width")), mac.Metal.u64_of(t, sel(c"height")))
+    let (x, y, w, h) = (x.to_u64(), y.to_u64(), w.to_u64(), h.to_u64())
+    let each = pixel_bytes(mac.Metal.u64_of(t, sel(c"pixelFormat")))
+    if w == 0 || h == 0 || x + w > width || y + h > height || len < w * h * each { .None } else { .Some(each) }
+}
+
+/// Rows without gaps. 0 when it does not fit.
+pub fn write_texture(texture: u64, x: u32, y: u32, w: u32, h: u32, bytes: [u8]) -> u32 needs { mac.Metal } {
+    if std.os.target() is .MacOs {
+        let Some(t) = mac.object(texture) else { return 0 }
+        let Some(each) = inside(t, x, y, w, h, bytes.len()) else { return 0 }
+        if mac.Metal.u64_of(t, sel(c"storageMode")) == STORAGE_PRIVATE { return 0 }
+        let part = mac.Region3 {
+            origin: mac.Origin3 { x: x.to_u64(), y: y.to_u64(), z: 0 },
+            size: mac.Size3 { width: w.to_u64(), height: h.to_u64(), depth: 1 },
+        }
+        mac.Metal.replace(
+            t, sel(c"replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), part, 0, bytes, w.to_u64() * each,
+        )
+        return 1
+    }
+    0
+}
+
+/// Waits for a copy; for tests and pictures of the window.
+pub fn read_texture(texture: u64, x: u32, y: u32, w: u32, h: u32, mut out: [u8]) -> u32 needs { mac.Metal } {
+    if std.os.target() is .MacOs {
+        let Some(t) = mac.object(texture) else { return 0 }
+        let Some(each) = inside(t, x, y, w, h, out.len()) else { return 0 }
+        let pool = mac.Metal.pool_push()
+        defer mac.Metal.pool_pop(pool)
+        let line = w.to_u64() * each
+        let row = (line + 255) / 256 * 256
+        let Some(from) = copied(t, x, y, w, h, row) else { return 0 }
+        for i in 0..h.to_u64() {
+            let Some(at) = from.at(i * row, line) else { return 0 }
+            let _ = mac.Metal.load_bytes(mut out[i * line..(i + 1) * line], at, line)
+        }
+        return 1
+    }
+    0
+}
+
+/// A part of a texture in a buffer that the CPU can read, with `row` bytes from line to line. In the pool
+/// around the call.
+priv fn copied(t: mac.Obj, x: u32, y: u32, w: u32, h: u32, row: u64) -> Option<mac.Room> needs { mac.Metal } {
+    let device = mac.Metal.find(t, sel(c"device"))?
+    let size = row * h.to_u64()
+    let b = made_in_pool(
+        move mac.Metal.find_own_u64_u64(device, sel(c"newBufferWithLength:options:"), size, STORAGE_SHARED),
+    )?
+    let queue = made_in_pool(move mac.Metal.find_own(device, sel(c"newCommandQueue")))?
+    let commands = mac.Metal.find(queue, sel(c"commandBuffer"))?
+    let e = mac.Metal.find(commands, sel(c"blitCommandEncoder"))?
+    mac.Metal.copy_texture(
+        e,
+        sel(
+            c"copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:",
+        ),
+        t,
+        0,
+        0,
+        mac.Origin3 { x: x.to_u64(), y: y.to_u64(), z: 0 },
+        mac.Size3 { width: w.to_u64(), height: h.to_u64(), depth: 1 },
+        b,
+        0,
+        row,
+        size,
+    )
+    mac.Metal.send(e, sel(c"endEncoding"))
+    mac.Metal.send(commands, sel(c"commit"))
+    mac.Metal.send(commands, sel(c"waitUntilCompleted"))
+    if mac.Metal.u64_of(commands, sel(c"status")) != COMPLETED { return .None }
+    .Some(mac.room_of(mac.Metal.addr_of(b, sel(c"contents"))?, size))
+}
+
+pub fn free(object: u64) needs { mac.Metal } {
+    if std.os.target() is .MacOs { if mac.object(object) is .Some(o) { mac.Metal.release(o) } }
+}
+
+/// The longest side of a texture.
+pub fn max_size(device: u64) -> u32 needs { mac.Metal } {
+    if std.os.target() is .MacOs {
+        let (apple3, mac2): (i64, i64) = (1003, 2002)
+        let Some(d) = mac.object(device) else { return 8192 }
+        let large = mac.Metal.ask_i64(d, sel(c"supportsFamily:"), apple3)
+            || mac.Metal.ask_i64(d, sel(c"supportsFamily:"), mac2)
+        return if large { 16384 } else { 8192 }
+    }
+    0
+}
+
+/// Bytes this process has on the device.
+pub fn memory(device: u64) -> u64 needs { mac.Metal } {
+    if std.os.target() is .MacOs {
+        if mac.object(device) is .Some(d) { return mac.Metal.u64_of(d, sel(c"currentAllocatedSize")) }
+    }
+    0
+}
+
+pub fn new_commands(queue: u64) -> u64 needs { mac.Metal } {
+    if std.os.target() is .MacOs {
+        let Some(q) = mac.object(queue) else { return 0 }
+        let pool = mac.Metal.pool_push()
+        defer mac.Metal.pool_pop(pool)
+        return kept(mac.Metal.find(q, sel(c"commandBuffer")))
+    }
+    0
+}
+
+/// An autoreleased object, for longer than the pool.
+priv fn kept(o: Option<mac.Obj>) -> u64 needs { mac.Metal } {
+    match o {
+        .Some(object) => mac.number(.Some(move mac.Metal.retain(object)))
+        .None => 0
+    }
+}
+
+/// Draws into `target`, over one colour when `clear` is 1; ends with `end_pass`, which frees it.
+pub fn new_pass(
+    commands: u64, target: u64, clear: u32, r: f64, g: f64, b: f64, a: f64,
+) -> u64 needs { mac.Metal } {
+    if std.os.target() is .MacOs {
+        let Some(into) = mac.object(commands) else { return 0 }
+        let pool = mac.Metal.pool_push()
+        defer mac.Metal.pool_pop(pool)
+        let Some(d) = mac.Metal.find(mac.Metal.pass_class(), sel(c"renderPassDescriptor")) else { return 0 }
+        let Some(c) = first_color(d) else { return 0 }
+        let (load, clear_first, store): (u64, u64, u64) = (1, 2, 1)
+        if mac.object(target) is .Some(t) { mac.Metal.send_obj(c, sel(c"setTexture:"), t) }
+        mac.Metal.send_u64(c, sel(c"setLoadAction:"), if clear != 0 { clear_first } else { load })
+        mac.Metal.send_u64(c, sel(c"setStoreAction:"), store)
+        mac.Metal.send_color(c, sel(c"setClearColor:"), mac.ClearColor { r, g, b, a })
+        return kept(mac.Metal.find_obj(into, sel(c"renderCommandEncoderWithDescriptor:"), d))
+    }
+    0
+}
+
+pub fn pipeline(pass: u64, pipeline: u64) needs { mac.Metal } {
+    if std.os.target() is .MacOs {
+        let (Some(e), Some(p)) = (mac.object(pass), mac.object(pipeline)) else { return }
+        mac.Metal.send_obj(e, sel(c"setRenderPipelineState:"), p)
+    }
+}
+
+pub fn buffer(pass: u64, buffer: u64, at: u64, slot: u32) needs { mac.Metal } {
+    if std.os.target() is .MacOs {
+        let (Some(e), Some(b)) = (mac.object(pass), mac.object(buffer)) else { return }
+        mac.Metal.send_obj_u64_u64(e, sel(c"setVertexBuffer:offset:atIndex:"), b, at, slot.to_u64())
+        mac.Metal.send_obj_u64_u64(e, sel(c"setFragmentBuffer:offset:atIndex:"), b, at, slot.to_u64())
+    }
+}
+
+/// Up to 4 KB, copied into the pass itself.
+pub fn small(pass: u64, bytes: [u8], slot: u32) needs { mac.Metal } {
+    if std.os.target() is .MacOs {
+        let Some(e) = mac.object(pass) else { return }
+        mac.Metal.send_bytes(e, sel(c"setVertexBytes:length:atIndex:"), bytes, bytes.len(), slot.to_u64())
+        mac.Metal.send_bytes(e, sel(c"setFragmentBytes:length:atIndex:"), bytes, bytes.len(), slot.to_u64())
+    }
+}
+
+pub fn texture(pass: u64, texture: u64, slot: u32) needs { mac.Metal } {
+    if std.os.target() is .MacOs {
+        let (Some(e), Some(t)) = (mac.object(pass), mac.object(texture)) else { return }
+        mac.Metal.send_obj_u64(e, sel(c"setFragmentTexture:atIndex:"), t, slot.to_u64())
+    }
+}
+
+/// `count` instances of four corners.
+pub fn quads(pass: u64, first: u32, count: u32) needs { mac.Metal } {
+    if std.os.target() is .MacOs {
+        if count == 0 { return }
+        let Some(e) = mac.object(pass) else { return }
+        let triangle_strip: u64 = 4
+        mac.Metal.draw(
+            e,
+            sel(c"drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:"),
+            triangle_strip,
+            0,
+            4,
+            count.to_u64(),
+            first.to_u64(),
+        )
+    }
+}
+
+pub fn end_pass(pass: u64) needs { mac.Metal } {
+    if std.os.target() is .MacOs {
+        let Some(e) = mac.object(pass) else { return }
+        let pool = mac.Metal.pool_push()
+        mac.Metal.send(e, sel(c"endEncoding"))
+        mac.Metal.release(e)
+        mac.Metal.pool_pop(pool)
+    }
+}
+
+pub fn make_mips(commands: u64, texture: u64) needs { mac.Metal } {
+    if std.os.target() is .MacOs {
+        let (Some(c), Some(t)) = (mac.object(commands), mac.object(texture)) else { return }
+        let pool = mac.Metal.pool_push()
+        defer mac.Metal.pool_pop(pool)
+        if mac.Metal.u64_of(t, sel(c"mipmapLevelCount")) < 2 { return }
+        if mac.Metal.find(c, sel(c"blitCommandEncoder")) is .Some(e) {
+            mac.Metal.send_obj(e, sel(c"generateMipmapsForTexture:"), t)
+            mac.Metal.send(e, sel(c"endEncoding"))
+        }
+    }
+}
+
+pub fn commit(commands: u64) needs { mac.Metal } { tell(commands, c"commit") }
+
+pub fn wait(commands: u64) needs { mac.Metal } { tell(commands, c"waitUntilCompleted") }
+
+priv fn tell(commands: u64, what: std.ffi.CStr) needs { mac.Metal } {
+    if std.os.target() is .MacOs {
+        let Some(c) = mac.object(commands) else { return }
+        let pool = mac.Metal.pool_push()
+        mac.Metal.send(c, sel(what))
+        mac.Metal.pool_pop(pool)
+    }
+}
+
+// MTLCommandBufferStatus
+const COMPLETED: u64 = 4
+const FAILED: u64 = 5
+
+/// 0 while it works, 1 when it is done, 2 when it failed.
+pub fn state(commands: u64) -> u32 needs { mac.Metal } {
+    if std.os.target() is .MacOs {
+        let Some(c) = mac.object(commands) else { return 0 }
+        return match mac.Metal.u64_of(c, sel(c"status")) {
+            COMPLETED => 1
+            FAILED => 2
+            _ => 0
+        }
+    }
+    2
+}
+
+/// What a finished one took on the GPU.
+pub fn time_ns(commands: u64) -> u64 needs { mac.Metal } {
+    if std.os.target() is .MacOs {
+        let Some(c) = mac.object(commands) else { return 0 }
+        let seconds = mac.Metal.f64_of(c, sel(c"GPUEndTime")) - mac.Metal.f64_of(c, sel(c"GPUStartTime"))
+        return (seconds.max(0.0) * 1e9).to_u64()
+    }
+    0
+}

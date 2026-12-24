@@ -15,7 +15,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).parent))
 from math_corpus import F, NEST, PLAIN
 
 OUT = pathlib.Path(__file__).resolve().parents[1] / "fixtures" / "pages"
-EM = 1024
+EM, X_HEIGHT = 1024, 470
 TALL, BIG, WIDE = "()[]{}|‖⌊⌋⌈⌉⟨⟩√", "∑∏∫∮∬∭⋃⋂", "→⟶⏞⏟¯^~˜ˇ⟹"
 # Not what the defaults without a table are, and no two alike.
 CONSTANTS = dict(
@@ -47,13 +47,15 @@ def font(chars, name, table):
         elif c in TALL: add(g, 330 + k * 9, -190 - k, 745 + k)
         elif c in BIG: add(g, 700 + k * 20, -220, 730)
         elif c in WIDE: add(g, 610 + k * 10, 520, 680) if c not in "→⟶⟹" else add(g, 900 + k * 10, 90, 430)
+        # Chrome takes `ex` from this letter on macOS, and from the font's table elsewhere.
+        elif c == "x": add(g, 500, 0, X_HEIGHT)
         else: add(g, 440 + k * 23, -200 if k % 4 == 0 else -12, 470 if k % 3 == 0 else 690)
         w, lo, hi = boxes[g]
         if c in TALL:
             mid = (lo + hi) // 2
             sizes = [g] + [add(f"{g}.{n}", w + n * 40, mid - h // 2, mid + h // 2) for n, h in ((1, 1300), (2, 1900), (3, 2700))]
             parts = [(add(f"{g}.b", w + 90, 0, 900), 0, 0, 200), (add(f"{g}.x", w + 90, 0, 500), 1, 250, 250), (add(f"{g}.t", w + 90, 0, 900), 0, 200, 0)]
-            tall[g] = sizes, ([(p, a, b, boxes[p][2], f) for p, f, a, b in parts], 0) if c not in "⟨⟩" else None
+            tall[g] = sizes, ([(p, f, a, b, boxes[p][2]) for p, f, a, b in parts], 0) if c not in "⟨⟩" else None
         elif c in BIG:
             tall[g] = [g, add(f"{g}.1", w + 330, -460, 1040)], None
             if c in "∫∮∬∭": slants[g], slants[f"{g}.1"] = 130, 210
@@ -69,7 +71,7 @@ def font(chars, name, table):
     b.setupCFF(name, {"FullName": name}, strings, {})
     b.setupHorizontalMetrics({g: (v[0], 0) for g, v in boxes.items()}); b.setupHorizontalHeader(ascent=832, descent=-256)
     b.setupNameTable({"familyName": name, "styleName": "Regular"}); b.setupPost(underlinePosition=-120, underlineThickness=60)
-    b.setupOS2(sTypoAscender=832, sTypoDescender=-256, usWinAscent=832, usWinDescent=256, sxHeight=470, sCapHeight=690)
+    b.setupOS2(sTypoAscender=832, sTypoDescender=-256, usWinAscent=832, usWinDescent=256, sxHeight=X_HEIGHT, sCapHeight=690)
     if table:
         cover = lambda of: {g: ([(v, boxes[v][0] if of is wide else boxes[v][2] - boxes[v][1]) for v in s]) for g, (s, _) in of.items()}
         joined = lambda of: {g: a for g, (_, a) in of.items() if a}
@@ -87,7 +89,7 @@ def main():
 *{{box-sizing:border-box}}body{{margin:0;font:28px/1.4 T;display:grid;grid-template-columns:repeat(3,400px)}}math{{font-family:T}}div{{overflow:hidden;padding:4px}}</style>
 {cells}
 """
-    chars = set(re.sub(r"<[^>]*>", "", html.unescape("".join([*F.values(), *NEST.values(), *PLAIN.values()])))) | set("so it is") | {"√"}
+    chars = set(html.unescape(re.sub(r"<[^>]*>", "", "".join([*F.values(), *NEST.values(), *PLAIN.values()])))) | set("so it is") | {"√"}
     # The slanted letters that `<mi>` shows.
     for i, c in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"):
         if c in chars: chars.add("\u210e" if c == "h" else chr(0x1d434 + i))

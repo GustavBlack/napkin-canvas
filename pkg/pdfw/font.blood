@@ -85,6 +85,37 @@ priv fn picture_size(c: Canvas, f: gfx.Face, size: f32, m: gfx.Matrix) -> i32 {
     let shown = size * std.f32.hypot(m.sx, m.ky) / 72.0 * c.dpi
     if shown <= PICTURE_SIZES[0].to_f32() { PICTURE_SIZES[0] } else if shown <= PICTURE_SIZES[1].to_f32() { PICTURE_SIZES[1] } else { PICTURE_SIZES[2] }
 }
+/// Two decimals at most, and none that say nothing.
+priv fn axis_text(v: f32) -> str {
+    let r = (v.to_f64() * 100.0).round() / 100.0
+    if r == std.f64.floor(r) { "${r.to_i64()}" } else { "$r" }
+}
+/// The name `give_face` should get for one place of a variable font.
+pub fn Canvas.name_at(c: Canvas, file: FontFile, name: str, settings: [(u32, f32)]) -> str {
+    let at = file.at.to_u64()
+    if at == 0 || at > c.fonts.files.len() { name.clone() } else { place_name(name, c.fonts.files[at - 1], settings) }
+}
+/// The name for one place of a variable font, like `Inter_800wght`: programs tell by the name what is bold.
+priv fn place_name(name: str, font: ot.Face, settings: [(u32, f32)]) -> str {
+    if name.contains("_") { return name.clone() }
+    let more = ""
+    for a in font.axes() {
+        for s in settings {
+            if s.0 != a.tag || s.1 == a.def { continue }
+            more.push("_")
+            more.push(axis_text(s.1))
+            for i in 0..4u32 { let b = (a.tag >> (24 - i * 8)).to_u8(); if b > 32 && b < 127 { more.push_scalar(b.to_u32()) } }
+        }
+    }
+    if more.is_empty() { return name.clone() }
+    let base = ""
+    for c in name.chars() {
+        if c == '-' { break }
+        base.push_scalar(c)
+    }
+    base.push(more)
+    base
+}
 /// Its place in the document's fonts plus 1, 0 when nothing is known of it.
 priv fn face_at(mut c: Canvas, f: gfx.Face, px: i32) -> u64 {
     if c.fonts.by.lookup((f.id, px)) is .Some(at) { return at }
@@ -134,7 +165,7 @@ priv fn push_face(mut c: Canvas, move e: FaceEntry) -> u64 {
     c.fonts.faces.len()
 }
 priv fn has_outlines(f: ot.Face) -> bool {
-    (f.table(ot.tag("glyf")).len() > 0 && f.table(ot.tag("loca")).len() > 0) || f.table(ot.tag("CFF ")).len() > 0 || f.table(ot.tag("CFF2")).len() > 0
+    (f.has_table(ot.tag("glyf")) && f.has_table(ot.tag("loca"))) || f.has_table(ot.tag("CFF ")) || f.has_table(ot.tag("CFF2"))
 }
 priv fn plain_name(s: str) -> str {
     let out = ""
@@ -238,6 +269,36 @@ priv fn said(text: str, at: [u32], widths: [f32]) -> Vec<Said> {
 }
 priv const NOTHING: u32 = 0xffff_ffff
 
+/// For every glyph of `from..to`: behind the last one of the words that begin there, or 0. Only for more than
+/// one letter, read from left to right, glyph after glyph; blanks at either end stay outside.
+priv fn word_ends(note: str, words: [Said], from: u64, to: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(to - from, 0u64)
+    let i = from
+    while i < to {
+        let end = i
+        let last = i
+        while end < to && end - i < 250 {
+            let w = words[end]
+            if w.from == NOTHING || (end > i && w.from < words[end - 1].from) { break }
+            // The next cluster has to go on where this one ends.
+            if end > i && w.from != words[end - 1].from && w.from != words[end - 1].to { break }
+            end += 1
+            if !is_blank(note[w.from.to_u64()..w.to.to_u64()]) { last = end } else if last == i { break }
+        }
+        if last > i + 1 { out[i - from] = last }
+        i = std.num.max(last, i + 1)
+    }
+    out
+}
+priv fn is_blank(s: view str) -> bool {
+    for ch in s.chars() { if ch > 32 && ch != 0xa0 && ch != 0x3000 && !(ch >= 0x2000 && ch <= 0x200b) { return false } }
+    true
+}
+priv fn one_line(xy: [f32], a: u64, b: u64) -> bool {
+    for i in a..b { if xy[i * 2 + 1] != xy[a * 2 + 1] { return false } }
+    true
+}
+
 /// Characters that only steer the direction of text: whoever copies or searches it cannot see them.
 priv fn is_order_mark(ch: u32) -> bool { ch == 0x61c || ch == 0x200e || ch == 0x200f || (ch >= 0x202a && ch <= 0x202e) || (ch >= 0x2066 && ch <= 0x2069) }
 priv fn has_order_marks(s: str) -> bool {
@@ -314,6 +375,15 @@ priv fn put_glyphs(mut c: Canvas, ids: [u16], xy: [f32], x: f32, y: f32, f: gfx.
     let box = c.m.map_rect(local)
     if !box.is_finite() { return }
     let .Some(seen) = box.intersect(c.box) else { return }
+    // Close to an edge the letters themselves decide: hidden ones could still be copied.
+    let (from, to) = (0u64, n)
+    if !covers(c.box, box) && c.fonts.faces[own].kind != F_PICTURES {
+        let wider = more + (if bold { f.size * 0.1 } else { 0.0 })
+        let (a, b) = shown_part(c, own, ids, xy, gfx.Matrix { sx: f.scale_x * f.size, kx: -f.skew_x * f.size, sy: -f.size, tx: x, ty: y }, wider)
+        from = a
+        to = b
+        if from >= to { return }
+    }
 
     let codes: Vec<u32> = Vec.with_capacity(n)
     let widths: Vec<f32> = Vec.with_capacity(n)
@@ -327,6 +397,11 @@ priv fn put_glyphs(mut c: Canvas, ids: [u16], xy: [f32], x: f32, y: f32, f: gfx.
         widths.clear()
     }
     for i in 0..n {
+        if i < from || i >= to {
+            codes.push(0)
+            widths.push(0.0)
+            continue
+        }
         let text: Option<view str> = .None
         if noted && words[i].from != NOTHING { text = .Some(if words[i].first { note[words[i].from.to_u64()..words[i].to.to_u64()] } else { "" }) }
         let bare = ""
@@ -353,9 +428,16 @@ priv fn put_glyphs(mut c: Canvas, ids: [u16], xy: [f32], x: f32, y: f32, f: gfx.
     // Small numbers come out of the size, not of the matrix.
     let k = if flat && m.sx > 0.0 && m.sx == m.sy { m.sx } else { 1.0 }
     let turn = gfx.Matrix { sx: m.sx / k, kx: m.kx / k, ky: m.ky / k, sy: m.sy / k }.concat(lean)
-    let i: u64 = 0
+    // Readers find words, and their order, by how glyphs follow each other along a level line. Where they do
+    // not, the text is given for the stretch as a whole.
+    // `m` lacks what stands in the file already.
+    let on = c.m
+    let (along, up) = (std.f32.hypot(on.sx, on.ky) * f.scale_x, std.f32.hypot(on.kx, on.sy))
+    let level = ((on.kx == 0.0 && on.ky == 0.0) || (on.sx == 0.0 && on.sy == 0.0)) && along < up * 1.6 && up < along * 1.6
+    let named: Vec<u64> = if noted && (!level || p.style == HIDDEN) { word_ends(note, words, from, to) } else { [] }
+    let i = from
     let font: u32 = 0
-    while i < n {
+    while i < to {
         let id = c.fonts.faces[at].ids[if pictures { (codes[i].to_u64() - 1) / 255 } else { 0 }]
         if id != font {
             font = id
@@ -374,8 +456,18 @@ priv fn put_glyphs(mut c: Canvas, ids: [u16], xy: [f32], x: f32, y: f32, f: gfx.
         out.push_str("Tm [<")
         let pen: f32 = 0.0
         let start = i
-        while i < n && xy[i * 2 + 1] == xy[start * 2 + 1] {
+        // Behind the word that is being written.
+        let stop: u64 = 0
+        let ended = false
+        while i < to && xy[i * 2 + 1] == xy[start * 2 + 1] {
             if pictures && c.fonts.faces[at].ids[(codes[i].to_u64() - 1) / 255] != font { break }
+            if !pictures && !named.is_empty() && named[i - from] > i && one_line(xy, i, named[i - from]) {
+                stop = named[i - from]
+                if i > start { out.push_str(">] TJ\n") } else { out.truncate(out.len() - 2) }
+                out.push_str("/Span <</ActualText ")
+                put_text(mut out, without_order_marks(note[words[i].from.to_u64()..words[stop - 1].to.to_u64()]))
+                out.push_str(">> BDC\n[<")
+            }
             let want = (xy[i * 2] - xy[start * 2]) / (f.size * f.scale_x) * 1000.0
             let off = (pen - want).round()
             if off != 0.0 {
@@ -387,8 +479,12 @@ priv fn put_glyphs(mut c: Canvas, ids: [u16], xy: [f32], x: f32, y: f32, f: gfx.
             if pictures { out.push_hex(((codes[i] - 1) % 255 + 1).to_u64(), 2, .Lower) } else { out.push_hex(codes[i].to_u64(), 4, .Lower) }
             pen += widths[i]
             i += 1
+            if i == stop {
+                out.push_str(">] TJ\nEMC\n")
+                if i < to && xy[i * 2 + 1] == xy[start * 2 + 1] { out.push_str("[<") } else { ended = true }
+            }
         }
-        out.push_str(">] TJ\n")
+        if !ended { out.push_str(">] TJ\n") }
     }
     if ink_of(c, p.shader) is .Some(ink) {
         if p.style == gfx.FILL && !pictures {
@@ -439,6 +535,20 @@ priv fn letters(c: Canvas, at: u64, ids: [u16], xy: [f32], m: gfx.Matrix) -> gfx
     }
     all
 }
+/// From the first glyph that the clip shows a part of to behind the last. What has no ink counts by its origin.
+priv fn shown_part(c: Canvas, at: u64, ids: [u16], xy: [f32], m: gfx.Matrix, more: f32) -> (u64, u64) {
+    let (from, to) = (ids.len(), 0u64)
+    for i in 0..ids.len() {
+        let ink = letters(c, at, ids[i..i + 1], xy[i * 2..i * 2 + 2], m).bounds()
+        let (x, y) = (m.tx + xy[i * 2], m.ty + xy[i * 2 + 1])
+        let r = if ink.l < ink.r || ink.t < ink.b { ink.outset(more, more) } else { gfx.Rect { l: x, t: y, r: x, b: y } }
+        // Half a point more, for the soft edge.
+        if c.m.map_rect(r).outset(0.5, 0.5).intersect(c.box) is .None { continue }
+        if i < from { from = i }
+        to = i + 1
+    }
+    (from, to)
+}
 priv fn height_of(f: ot.Face) -> (f32, f32) {
     let h = f.table(ot.tag("head"))
     let u = std.num.max(f.units_per_em, 1).to_f32()
@@ -487,8 +597,8 @@ priv fn put_tagged_name(mut o: Vec<u8>, e: FaceEntry) {
     o.push_str(e.name)
 }
 priv fn write_outlines(mut f: File, e: FaceEntry, font: ot.Face) {
-    let whole_font = font.table(ot.tag("glyf")).len() > 0 && font.table(ot.tag("loca")).len() > 0
-    let made = e.kind == F_GIVEN || e.bold > 0.0 || (!whole_font && font.table(ot.tag("CFF2")).len() > 0)
+    let whole_font = font.has_table(ot.tag("glyf")) && font.has_table(ot.tag("loca"))
+    let made = e.kind == F_GIVEN || e.bold > 0.0 || (!whole_font && font.has_table(ot.tag("CFF2")))
     let glyf = made || whole_font
     let box: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
     let data = if made { made_subset(e, font, mut box) } else if glyf { truetype_subset(e, font, mut box) } else { cff_subset(e, font, mut box) }

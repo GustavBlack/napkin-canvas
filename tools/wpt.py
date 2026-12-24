@@ -18,6 +18,9 @@ RUNNER = ROOT / "target/release/reftest"
 PAGES = (".html", ".xht", ".htm", ".xhtml")
 VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
 SVG = {"svg", "math"}
+# Frames from other hosts of the tests' server. What it has of theirs is here, and which host a file is from only
+# matters to pictures, fonts and style sheets: those stay where they are.
+SERVER = re.compile(r"""(<(?:iframe|frame|object|embed)\b[^>]*?\b(?:src|data)\s*=\s*["']?)(?:https?:)?//\{\{[^{}]*\}\}(?::\{\{[^{}]*\}\})?/""")
 
 
 def as_html(s):
@@ -26,6 +29,8 @@ def as_html(s):
     s = re.sub(r"<!DOCTYPE[^>\[]*(\[.*?\])?[^>]*>", "<!DOCTYPE html>", s, count=1, flags=re.S)
     if "<!DOCTYPE" not in s:
         s = "<!DOCTYPE html>" + s
+    # HTML leaves out a line break right after these tags, XML does not.
+    s = re.sub(r"(<(?:pre|textarea|listing)\b[^>]*(?<!/)>)(\r?\n)", r"\1\2\2", s)
     out, at, inside = [], 0, 0
     for m in re.finditer(r"<!--.*?-->|<(/?)([A-Za-z][\w:-]*)((?:[^>\"']|\"[^\"]*\"|'[^']*')*?)(/?)>", s, re.S):
         if m[2] is None:
@@ -45,9 +50,11 @@ def without_xml(s):
         s = re.sub(rf"(</?){prefix}:", r"\1", s)
 
     def sheet(m):
-        inner = re.sub(r"<!--.*?-->", "", m[2], flags=re.S)
-        inner = re.sub(r"<!\[CDATA\[|\]\]>", "", inner)
-        return m[1] + inner.replace("&gt;", ">").replace("&lt;", "<").replace("&quot;", '"').replace("&amp;", "&") + m[3]
+        # In CDATA everything stands for itself, outside of it comments are none of the style sheet's.
+        inner = ""
+        for part in re.finditer(r"<!\[CDATA\[(.*?)\]\]>|<!--.*?-->|((?:(?!<!--|<!\[CDATA\[).)+)", m[2], re.S):
+            inner += part[1] or (part[2] or "").replace("&gt;", ">").replace("&lt;", "<").replace("&quot;", '"').replace("&amp;", "&")
+        return m[1] + inner + m[3]
 
     return re.sub(r"(<style\b[^>]*>)(.*?)(</style>)", sheet, s, flags=re.S)
 
@@ -67,7 +74,8 @@ def prepare(folder):
             continue
         s = raw.decode("utf-8", "surrogateescape")
         up = "../" * (len(f.relative_to(folder).parts) - 1)
-        t = absolute.sub(lambda m: m[1] + up, s)
+        t = SERVER.sub(r"\1/", s) if ".sub." in f.name else s
+        t = absolute.sub(lambda m: m[1] + up, t)
         if f.suffix in (".xht", ".xhtml"):
             t = as_html(without_xml(t))
         if t != s:

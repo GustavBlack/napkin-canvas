@@ -1,0 +1,196 @@
+/// Recording parts of a picture once more, for those who change something in between.
+namespace gfx
+
+/// Records operations `from` up to `to` of `p`, which close what they open. `base` is where `p` lies: what an operation
+/// that sets the matrix sets it on top of.
+pub fn Canvas.redo(mut c: Canvas, p: Picture, from: u64, to: u64, base: Matrix) { for i in from..to { c.redo_one(p, i, base) } }
+pub fn Canvas.redo_one(mut c: Canvas, p: Picture, i: u64, base: Matrix) {
+    if p.paint_of(i) is .Some(k) { return c.redo_with(p, i, p.paints[k.to_u64()]) }
+    match p.ops[i] {
+        .Save { .. } => { let _ = c.save() }
+        .Restore => c.restore()
+        .Concat(m) => c.concat(m)
+        .Concat9(k) => c.concat_9(p.matrices[k.to_u64()])
+        .SetMatrix(m) => c.place(base.concat(m))
+        .ClipRect { r, out } => {
+            act(mut c, .ClipRect { r, out })
+            if !out { narrow(mut c, r) }
+        }
+        .ClipRRect { rrect, out } => {
+            let q = p.rrects[rrect.to_u64()]
+            c.p.rrects.push(q)
+            act(mut c, .ClipRRect { rrect: (c.p.rrects.len() - 1).to_u32(), out })
+            if !out { narrow(mut c, q.rect) }
+        }
+        .ClipPath { path, out, aa } => clip_to(mut c, p.paths[path.to_u64()], out, aa)
+        .Clear(k) => c.clear(k)
+        .Picture(k) => c.draw_picture(p.pictures[k.to_u64()])
+        .Link(k) => {
+            let l = p.links[k.to_u64()]
+            c.annotate_url(l.r.l, l.r.t, l.r.width(), l.r.height(), p.link_text(l).to_owned())
+        }
+        _ => {}
+    }
+}
+/// The paint of an operation, by its place among those of the picture.
+pub fn Picture.paint_of(p: Picture, i: u64) -> Option<u32> {
+    match p.ops[i] {
+        .Paint(k) => .Some(k)
+        .Layer { layer, .. } => .Some(p.layers[layer.to_u64()].paint)
+        .Rect { paint, .. } | .RRect { paint, .. } | .Between { paint, .. } | .Oval { paint, .. } | .Line { paint, .. } | .Points { paint, .. } | .Path { paint, .. } | .Image { paint, .. } | .Glyphs { paint, .. } => .Some(paint)
+        _ => .None
+    }
+}
+/// The same operation with another paint. A layer has to be closed by a `restore`.
+pub fn Canvas.redo_with(mut c: Canvas, p: Picture, i: u64, q: Paint) {
+    match p.ops[i] {
+        .Paint(_) => c.draw_paint(q)
+        .Layer { layer: k, .. } => {
+            let l = p.layers[k.to_u64()]
+            let _ = layer(mut c, l.bounds, q, l.backdrop)
+        }
+        .Rect { r, .. } => {
+            let paint = paint_at(mut c, q)
+            mark(mut c, .Rect { r, paint }, reach_of(c, r, q))
+        }
+        .RRect { rrect, .. } => {
+            let r = p.rrects[rrect.to_u64()]
+            c.p.rrects.push(r)
+            let paint = paint_at(mut c, q)
+            mark(mut c, .RRect { rrect: (c.p.rrects.len() - 1).to_u32(), paint }, reach_of(c, r.rect, q))
+        }
+        .Between { outer, .. } => {
+            let r = p.rrects[outer.to_u64()]
+            c.p.rrects.push(r)
+            c.p.rrects.push(p.rrects[outer.to_u64() + 1])
+            let paint = paint_at(mut c, q)
+            mark(mut c, .Between { outer: (c.p.rrects.len() - 2).to_u32(), paint }, reach_of(c, r.rect, q))
+        }
+        .Oval { r, .. } => oval(mut c, r, q)
+        .Line { a, b, .. } => c.draw_line(a.x, a.y, b.x, b.y, q)
+        .Points { from, to, .. } => c.draw_points(numbers(p.at[from.to_u64()..to.to_u64()]), q)
+        .Path { path, .. } => c.draw_path(p.paths[path.to_u64()], q)
+        .Image { image: k, .. } => image(mut c, p.images[k.to_u64()], q)
+        .Glyphs { run, .. } => {
+            let r = p.runs[run.to_u64()]
+            if r.text_from != r.text_to { c.glyph_text(p.run_text(r), p.run_begins(r)) }
+            c.draw_glyphs(p.run_ids(r), numbers(p.run_at(r)), r.x, r.y, r.font, q)
+        }
+        _ => {}
+    }
+}
+priv fn numbers(p: [Point]) -> Vec<f32> {
+    let o: Vec<f32> = Vec.with_capacity(p.len() * 2)
+    for q in p { o.push(q.x); o.push(q.y) }
+    o
+}
+/// The shape an operation draws, before its paint makes a line or a blur of it; none for what is no shape.
+pub fn Picture.shape_of(p: Picture, i: u64) -> Option<Path> {
+    let o = Path.new()
+    match p.ops[i] {
+        .Rect { r, .. } => o.add_rect(r.l, r.t, r.width(), r.height())
+        .RRect { rrect, .. } => o.add_rrect(p.rrects[rrect.to_u64()], false)
+        .Between { outer, .. } => {
+            o.add_rrect(p.rrects[outer.to_u64()], false)
+            o.add_rrect(p.rrects[outer.to_u64() + 1], false)
+            o.set_even_odd(true)
+        }
+        .Oval { r, .. } => o.add_oval(r.l, r.t, r.width(), r.height())
+        .Line { a, b, .. } => { o.move_to(a.x, a.y); o.line_to(b.x, b.y) }
+        .Path { path, .. } => { return .Some(p.paths[path.to_u64()].clone()) }
+        .ClipRect { r, .. } => o.add_rect(r.l, r.t, r.width(), r.height())
+        .ClipRRect { rrect, .. } => o.add_rrect(p.rrects[rrect.to_u64()], false)
+        .ClipPath { path, .. } => { return .Some(p.paths[path.to_u64()].clone()) }
+        _ => { return .None }
+    }
+    .Some(move o)
+}
+
+/// Puts `m`, which may have perspective, in place of the matrix there is.
+pub fn Canvas.place(mut c: Canvas, m: Matrix) {
+    if !m.is_deep() { return c.set_matrix(m) }
+    c.set_matrix(IDENTITY)
+    c.concat_9([m.sx, m.kx, m.tx, m.ky, m.sy, m.ty, m.p0, m.p1, m.p2])
+}
+/// Clips to `p`, or to all but `p`.
+pub fn Canvas.clip_shape(mut c: Canvas, p: Path, out: bool, aa: bool) { clip_to(mut c, p, out, aa) }
+/// Around what the clips still let through, in the units of the picture and not those drawn in.
+pub fn Canvas.clip_reach(c: Canvas) -> Rect { c.now.clip }
+
+/// What has been drawn so far where a layer opened now would see its backdrop: in the innermost layer that is open,
+/// and true, or else on the page.
+pub fn Canvas.ground(c: Canvas) -> (Picture, bool) {
+    let p = c.p.clone()
+    p.bounds = c.all
+    let open: Vec<u64> = []
+    for i in 1..c.saved.len() { open.push(c.saved[i].op.to_u64()) }
+    if c.saved.len() > 0 { open.push(c.now.op.to_u64()) }
+    let inner: Option<u64> = .None
+    for k in open { if p.ops[k] is .Layer { .. } { inner = .Some(k) } }
+    // Below that layer only matrices and clips count.
+    if inner is .Some(k) { for i in 0..k { p.reach[i] = NO_RECT } }
+    let i = open.len()
+    while i > 0 {
+        i -= 1
+        p.ops[open[i]] = .Save { end: p.ops.len().to_u32() }
+        p.reach[open[i]] = c.all
+        p.ops.push(.Restore)
+        p.reach.push(NO_RECT)
+    }
+    (move p, inner.is_some())
+}
+
+/// How far a filter reaches from something as large as `r`; none when it can colour everything.
+pub fn Filter.reach(f: Filter, r: Rect) -> Option<Rect> {
+    if f.is_none() { return .Some(r) }
+    let made: Vec<Option<Rect>> = [.Some(r)]
+    for s in f.steps {
+        let a: Option<Rect> = if s.from.len() > 0 { made[s.from[0].to_u64()] } else { .None }
+        let all: Option<Rect> = a
+        for i in 1..s.from.len() {
+            all = match (all, made[s.from[i].to_u64()]) {
+                (.Some(x), .Some(y)) => .Some(x.join(y))
+                _ => .None
+            }
+        }
+        let o: Option<Rect> = match s.kind {
+            .Blur { sx, sy, tile } => if tile == TILE_DECAL || s.crop is .None { wider(a, sx * 3.0 + 1.0, sy * 3.0 + 1.0) } else { .None }
+            .Shadow { dx, dy, sx, sy, only, .. } => match a {
+                .Some(x) => {
+                    let q = x.offset(dx, dy).outset(sx * 3.0 + 1.0, sy * 3.0 + 1.0)
+                    .Some(if only { q } else { q.join(x) })
+                }
+                .None => .None
+            }
+            .Color(k) => if keeps_nothing(k) { a } else { .None }
+            .Offset { dx, dy } => match a { .Some(x) => .Some(x.offset(dx, dy)), .None => .None }
+            .Blend(_) => all
+            .Arithmetic(k) => if k[3] == 0.0 { all } else { .None }
+            .Merge => if s.from.is_empty() { .Some(NO_RECT) } else { all }
+            .Dilate { rx, ry } => wider(a, rx + 1.0, ry + 1.0)
+            .Erode { .. } => a
+            .Displace { scale, .. } => wider(if s.from.len() > 1 { made[s.from[1].to_u64()] } else { .None }, fabs(scale) * 0.5 + 1.0, fabs(scale) * 0.5 + 1.0)
+            .Tile { dst, .. } => .Some(dst)
+            .Image { dst, .. } => .Some(dst)
+            .Picture { rect, .. } => .Some(rect)
+            .Crop(q) => cut(a, q)
+            .Shader(_) | .Convolve(_) | .Light(_) => .None
+        }
+        made.push(if s.crop is .Some(q) { cut(o, q) } else { o })
+    }
+    made[made.len() - 1]
+}
+priv fn wider(r: Option<Rect>, x: f32, y: f32) -> Option<Rect> { match r { .Some(q) => .Some(if q.is_empty() { q } else { q.outset(x, y) }), .None => .None } }
+priv fn cut(r: Option<Rect>, by: Rect) -> Option<Rect> { match r { .Some(q) => .Some(q.intersect(by) ?? NO_RECT), .None => .Some(by) } }
+/// Whether nothing stays nothing.
+priv fn keeps_nothing(f: ColorFilter) -> bool {
+    for s in f.steps {
+        match s {
+            .Matrix(m) => { if m[19] != 0.0 { return false } }
+            .Table(t) => { if t[768] != 0 { return false } }
+            .Luma | .ToLinear | .ToSrgb => {}
+            .Blend { mode, .. } => { if !(mode == SRC_IN || mode == DST_IN || mode == SRC_ATOP || mode == CLEAR || mode == DST_OUT || mode == MODULATE) { return false } }
+        }
+    }
+    true
+}

@@ -1,0 +1,337 @@
+/// JPEGs `image` refuses: cut off, damaged, or coded arithmetically. Only the coefficients are found
+/// here; `image` makes the pixels of them, so what is whole looks as it does in a whole file.
+namespace pix
+
+/// Of the coefficients, and how many rows of pixels the file reached.
+struct Found {
+    parts: Vec<image.jpeg.Component>
+    meta: image.jpeg.Metadata
+    rows: u32
+}
+
+/// More visits to each block than any encoder makes; a file that wants more is cut there.
+priv const MOST_VISITS: u64 = 60
+
+struct JpegFile {
+    b: Bits
+    quant: [[u16; 64]; 4] = [[0; 64]; 4]
+    has_quant: [bool; 4] = [false; 4]
+    dc: Vec<Huffman>
+    ac: Vec<Huffman>
+    arith: bool = false
+    coder: Arith
+    parts: Vec<image.jpeg.Component> = []
+    meta: image.jpeg.Metadata
+    framed: bool = false
+    scans: u32 = 0
+    visits: u64 = 0
+    rows: u32 = 0
+}
+
+@derive(Copy, Eq)
+priv enum Step { Go, Stop, Refuse }
+
+@inline
+fn be2(d: [u8], at: u64) -> u32 { if at + 2 <= d.len() { d[at].to_u32() << 8 | d[at + 1].to_u32() } else { 0 } }
+
+fn jpeg_coefficients(d: [u8], most: u64) -> Option<Found> {
+    if d.len() < 4 || d[0] != 0xff || d[1] != 0xd8 { return .None }
+    let f = JpegFile {
+        b: Bits { at: 2 }, dc: [], ac: [], coder: Arith.new(),
+        meta: image.jpeg.Metadata {
+            w: 0, h: 0, max_h: 1, max_v: 1, restart_interval: 0, adobe_transform: 0, has_adobe: false, has_jfif: false, rgb_component_ids: false, scanned: 0,
+            progressive: false,
+        },
+    }
+    // Files of one frame of a film leave out the codes everybody uses
+    for i in 0..4u32 {
+        let k = i == 0
+        f.dc.push(if i > 1 { Huffman {} } else { usual_codes(if k { image.jpeg.DEFAULT_DC_LUMA_COUNTS } else { image.jpeg.DEFAULT_DC_CHROMA_COUNTS }, image.jpeg.DEFAULT_DC_SYMBOLS) })
+        f.ac.push(if i > 1 { Huffman {} } else if k { usual_codes(image.jpeg.DEFAULT_AC_LUMA_COUNTS, image.jpeg.DEFAULT_AC_LUMA_SYMBOLS) } else { usual_codes(image.jpeg.DEFAULT_AC_CHROMA_COUNTS, image.jpeg.DEFAULT_AC_CHROMA_SYMBOLS) })
+    }
+    while true {
+        let m = if f.b.marker != 0 { f.b.marker } else { f.b.next_marker(d) }
+        f.b.marker = 0
+        if m == 0 || m == 0xd9 { break }
+        if m == 1 || (m >= 0xd0 && m <= 0xd7) { continue }
+        match f.segment(d, m, most) {
+            .Go => {}
+            .Stop => { break }
+            .Refuse => { return .None }
+        }
+    }
+    if f.scans == 0 { return .None }
+    let JpegFile { parts, meta, rows, .. } = move f
+    for p in mut parts { make_exact(mut p) }
+    .Some(Found { parts, meta, rows })
+}
+
+fn usual_codes(counts: [u8; 17], symbols: [u8]) -> Huffman { huffman(counts[1..17], symbols) ?? Huffman {} }
+
+fn JpegFile.segment(mut f: JpegFile, d: [u8], m: u32, most: u64) -> Step {
+    // Damage before the first scan leaves nothing to show
+    let bad = if f.scans > 0 { Step.Stop } else { Step.Refuse }
+    let n = be2(d, f.b.at).to_u64()
+    if n < 2 || n > d.len() - f.b.at { return bad }
+    let s = d[f.b.at + 2..f.b.at + n]
+    f.b.at += n
+    let good = match m {
+        0xdb => f.quants(s)
+        0xc4 => f.codes(s)
+        0xcc => f.conditions(s)
+        0xdd => {
+            f.meta.restart_interval = be2(s, 0)
+            s.len() == 2
+        }
+        0xc0 | 0xc1 | 0xc2 | 0xc9 | 0xca => f.frame(s, m, most)
+        0xda => { return if f.scan(d, s) { .Go } else { bad } }
+        0xd8 | 0xc3 | 0xc5 | 0xc6 | 0xc7 | 0xc8 | 0xcb | 0xcd | 0xce | 0xcf => false
+        0xe0 => {
+            if s.len() >= 12 && s[0..5].eq(b"JFIF\0") { f.meta.has_jfif = true }
+            true
+        }
+        0xee => {
+            if s.len() >= 12 && s[0..5].eq(b"Adobe") {
+                f.meta.has_adobe = true
+                f.meta.adobe_transform = s[11]
+            }
+            true
+        }
+        _ => true
+    }
+    if good { .Go } else { bad }
+}
+fn JpegFile.quants(mut f: JpegFile, s: [u8]) -> bool {
+    let at: u64 = 0
+    while at < s.len() {
+        let (wide, id) = (s[at] >> 4 != 0, (s[at] & 15).to_u64())
+        at += 1
+        if id > 3 { return false }
+        // Fewer than 64: the rest is as even as can be
+        for k in 0..64u64 {
+            let v: u32 = 1
+            if wide { if at + 2 <= s.len() { v = be2(s, at); at += 2 } } else if at < s.len() { v = s[at].to_u32(); at += 1 }
+            f.quant[id][natural(k.to_u32())] = v.to_u16()
+        }
+        f.has_quant[id] = true
+    }
+    true
+}
+fn JpegFile.codes(mut f: JpegFile, s: [u8]) -> bool {
+    let at: u64 = 0
+    while at + 17 <= s.len() {
+        let (of_ac, id) = (s[at] & 16 != 0, (s[at] & 15).to_u64())
+        let counts = s[at + 1..at + 17]
+        let n: u64 = 0
+        for c in counts { n += c.to_u64() }
+        at += 17
+        if n > 256 || n > s.len() - at || id > 3 || s[at - 17] & 0xe0 != 0 { return false }
+        let .Some(h) = huffman(counts, s[at..at + n]) else { return false }
+        if of_ac { f.ac[id] = h } else { f.dc[id] = h }
+        at += n
+    }
+    at == s.len()
+}
+fn JpegFile.conditions(mut f: JpegFile, s: [u8]) -> bool {
+    for i in 0..s.len() / 2 {
+        let (id, v) = (s[2 * i].to_u64(), s[2 * i + 1].to_u32())
+        if id >= 32 { return false }
+        if id >= 16 { f.coder.k[id - 16] = v } else {
+            f.coder.low[id] = v & 15
+            f.coder.high[id] = v >> 4
+            if v & 15 > v >> 4 { return false }
+        }
+    }
+    s.len() % 2 == 0
+}
+/// Times what they were divided by, in 16 bits as everybody does it: only in damaged files it matters.
+@overflow(wrap)
+fn make_exact(mut p: image.jpeg.Component) {
+    let q: [i16; 64] = [0; 64]
+    for i in 0..64u64 { q[i] = p.quant[i].to_i16() }
+    let n = p.coeffs.len()
+    let c = std.buf.slice_mut<i16>(mut p.coeffs.items, 0, n)
+    for i in 0..n { if c[i] != 0 { c[i] = (c[i].to_i32() * q[i & 63].to_i32()).to_i16() } }
+    // The brightness of a block, four times itself in its first pass
+    for i in 0..n / 64 { c[64 * i] = (c[64 * i] << 2) >> 2 }
+    p.quant = [1; 64]
+}
+fn blocks_over(size: u32, h: u32, max: u32) -> u32 { image.jpeg.ceil_div(size * h, max * 8) }
+fn JpegFile.frame(mut f: JpegFile, s: [u8], m: u32, most: u64) -> bool {
+    if f.framed || s.len() < 6 || s[0] != 8 { return false }
+    let n = s[5].to_u64()
+    let (h, w) = (be2(s, 1), be2(s, 3))
+    if s.len() != 6 + 3 * n || (n != 1 && n != 3 && n != 4) || w == 0 || h == 0 || w.to_u64() * h.to_u64() > most { return false }
+    f.framed = true
+    f.meta.w = w
+    f.meta.h = h
+    f.meta.progressive = m == 0xc2 || m == 0xca
+    f.arith = m >= 0xc9
+    for i in 0..n {
+        let (id, hv, q) = (s[6 + 3 * i], s[7 + 3 * i].to_u32(), s[8 + 3 * i].to_u32())
+        let (x, y) = (hv >> 4, hv & 15)
+        if x == 0 || x > 4 || y == 0 || y > 4 || q > 3 { return false }
+        for p in f.parts { if p.id == id { return false } }
+        f.meta.max_h = std.num.max(f.meta.max_h, x)
+        f.meta.max_v = std.num.max(f.meta.max_v, y)
+        f.parts.push(image.jpeg.Component {
+            id, h: x, v: y, tq: q, quant: [0; 64], quant_latched: false, actual_x: 0, actual_y: 0, alloc_x: 0, alloc_y: 0, coeffs: [], plane: [],
+        })
+    }
+    if n == 1 {
+        // The only component is never interleaved, whatever it says
+        f.parts[0].h = 1
+        f.parts[0].v = 1
+        f.meta.max_h = 1
+        f.meta.max_v = 1
+    }
+    f.meta.rgb_component_ids = n == 3 && f.parts[0].id == 'R' && f.parts[1].id == 'G' && f.parts[2].id == 'B'
+    let (mx, my) = (blocks_over(w, 1, f.meta.max_h), blocks_over(h, 1, f.meta.max_v))
+    for p in mut f.parts {
+        p.actual_x = blocks_over(w, p.h, f.meta.max_h)
+        p.actual_y = blocks_over(h, p.v, f.meta.max_v)
+        p.alloc_x = mx * p.h
+        p.alloc_y = my * p.v
+    }
+    true
+}
+
+fn JpegFile.scan(mut f: JpegFile, d: [u8], s: [u8]) -> bool {
+    if !f.framed || s.is_empty() { return false }
+    let n = s[0].to_u64()
+    if n == 0 || n > 4 || s.len() != 4 + 2 * n { return false }
+    let w = Band { ss: s[1 + 2 * n].to_u32(), se: s[2 + 2 * n].to_u32(), ah: s[3 + 2 * n].to_u32() >> 4, al: s[3 + 2 * n].to_u32() & 15 }
+    if f.meta.progressive {
+        if w.ss > w.se || w.se > 63 || w.al > 13 || (w.ss == 0 && w.se != 0) || (w.ss > 0 && n > 1) || (w.ah != 0 && w.ah != w.al + 1) { return false }
+    } else { w = Band {} }
+    // Of each part of the scan: which component, and its codes
+    let who: [u64; 4] = [0; 4]
+    let dc: [u64; 4] = [0; 4]
+    let ac: [u64; 4] = [0; 4]
+    let units: u32 = 0
+    for i in 0..n {
+        let k = f.parts.len()
+        for j in 0..f.parts.len() { if f.parts[j].id == s[1 + 2 * i] { k = j } }
+        if k == f.parts.len() { return false }
+        for j in 0..i { if who[j] == k { return false } }
+        who[i] = k
+        dc[i] = (s[2 + 2 * i] >> 4).to_u64()
+        ac[i] = (s[2 + 2 * i] & 15).to_u64()
+        if !f.arith {
+            if dc[i] > 3 || ac[i] > 3 { return false }
+            if w.ss == 0 && w.ah == 0 && !f.dc[dc[i]].there { return false }
+            if w.se > 0 && !f.ac[ac[i]].there { return false }
+        }
+        let p = f.parts[k]
+        units += p.h * p.v
+        if !p.quant_latched {
+            if !f.has_quant[p.tq.to_u64()] { return false }
+            f.parts[k].quant = f.quant[p.tq.to_u64()]
+            f.parts[k].quant_latched = true
+        }
+    }
+    if n > 1 && units > 10 { return false }
+    if f.scans == 0 && !f.make_room(d.len()) { return false }
+    f.scans += 1
+    let (cols, rows) = if n == 1 { (f.parts[who[0]].actual_x, f.parts[who[0]].actual_y) } else { (blocks_over(f.meta.w, 1, f.meta.max_h), blocks_over(f.meta.h, 1, f.meta.max_v)) }
+    let total = cols.to_u64() * rows.to_u64()
+    let all: u64 = 0
+    for p in f.parts { all += p.alloc_x.to_u64() * p.alloc_y.to_u64() }
+    let every = f.meta.restart_interval.to_u64()
+    f.b.left = 0
+    f.b.short = false
+    f.b.next_restart = 0
+    f.coder.reset()
+    let last: [i32; 4] = [0; 4]
+    let ends: u32 = 0
+    let until = if every == 0 { total } else { every }
+    let at: u64 = 0
+    while at < total {
+        if at == until {
+            if !f.b.restart(d) { break }
+            until += every
+            last = [0; 4]
+            ends = 0
+            f.coder.reset()
+        }
+        if f.b.short {
+            // What is left of this stretch stays gray, or as exact as it is
+            if every == 0 || f.b.ended { break }
+            at = std.num.min(until, total)
+            continue
+        }
+        if ends > 0 && w.ah == 0 {
+            let skip = std.num.min(ends.to_u64(), std.num.min(until, total) - at)
+            ends -= skip.to_u32()
+            at += skip
+            continue
+        }
+        let (mx, my) = ((at % cols.to_u64()).to_u32(), (at / cols.to_u64()).to_u32())
+        for i in 0..n {
+            let k = who[i]
+            let (nx, ny) = if n == 1 { (1u32, 1u32) } else { (f.parts[k].h, f.parts[k].v) }
+            for y in 0..ny {
+                for x in 0..nx {
+                    let block = ((my * ny + y).to_u64() * f.parts[k].alloc_x.to_u64() + (mx * nx + x).to_u64()) * 64
+                    f.one(d, k, block, i, dc[i], ac[i], w, mut last, mut ends)
+                }
+            }
+            f.visits += (nx * ny).to_u64()
+        }
+        if f.b.ended || f.visits > all * MOST_VISITS { break }
+        at += 1
+    }
+    if f.scans == 1 || (who[0] == 0 && w.ss == 0 && w.ah == 0) {
+        // Rows of blocks that are not whole do not count
+        let whole = if at >= total || !f.b.ended { rows } else { (at / cols.to_u64()).to_u32() }
+        let tall = if n == 1 { f.meta.max_v * 8 / f.parts[who[0]].v } else { f.meta.max_v * 8 }
+        f.rows = std.num.min(whole * tall, f.meta.h)
+    }
+    f.visits <= all * MOST_VISITS
+}
+/// Zeros for all coefficients, unless the file is far too short to be of that size.
+fn JpegFile.make_room(mut f: JpegFile, bytes: u64) -> bool {
+    let all: u64 = 0
+    for p in f.parts { all += p.alloc_x.to_u64() * p.alloc_y.to_u64() }
+    if all > 2_500_000 || all > 4096 + bytes * 256 { return false }
+    for p in mut f.parts { p.coeffs = Vec.filled(p.alloc_x.to_u64() * p.alloc_y.to_u64() * 64, 0i16) }
+    true
+}
+@inline @overflow(wrap)
+fn JpegFile.one(mut f: JpegFile, d: [u8], k: u64, block: u64, i: u64, dc: u64, ac: u64, w: Band, mut last: [i32; 4], mut ends: u32) {
+    let c = std.buf.slice_mut<i16>(mut f.parts[k].coeffs.items, block, block + 64)
+    if f.arith {
+        if w.ss == 0 && w.ah > 0 {
+            if f.coder.bit(mut f.b, d, FIXED) { c[0] = (c[0].to_i32() | 1i32 << w.al.to_i32()).to_i16() }
+            return
+        }
+        if f.coder.ct == -1 { return }
+        if w.ss == 0 {
+            c[0] = (f.coder.dc(mut f.b, d, i, dc) << w.al.to_i32()).to_i16()
+            if f.coder.ct == -1 || w.se == 0 { return }
+            f.coder.ac(mut f.b, d, mut c, ac, Band { ss: 1, ..w })
+        } else if w.ah == 0 { f.coder.ac(mut f.b, d, mut c, ac, w) } else { f.coder.ac_refine(mut f.b, d, mut c, ac, w) }
+        return
+    }
+    if w.se == 63 && w.ss == 0 { last[i] = f.b.whole_block(d, mut c, f.dc[dc], f.ac[ac], last[i]) } else if w.ss == 0 {
+        if w.ah == 0 {
+            let n = f.b.symbol(d, f.dc[dc]) & 15
+            last[i] += extend(f.b.take(d, n), n)
+            c[0] = (last[i] << w.al.to_i32()).to_i16()
+        } else if f.b.take(d, 1) != 0 { c[0] = (c[0].to_i32() | 1i32 << w.al.to_i32()).to_i16() }
+    } else if w.ah == 0 {
+        ends = f.b.ac_first(d, mut c, f.ac[ac], w)
+        if ends > 0 { ends -= 1 }
+    } else { ends = f.b.ac_refine(d, mut c, f.ac[ac], w, ends) }
+}
+
+/// What can be seen of a JPEG that is not whole. Rows it does not reach are clear, as in browsers.
+fn jpeg_mended(d: [u8], most: u64, eighths: u32) -> Option<Pixels> {
+    let .Some(f) = jpeg_coefficients(d, most) else { return .None }
+    let Found { parts, meta, rows } = move f
+    let px: Vec<u8> = []
+    let (w, h) = image.jpeg.render_into(mut parts, meta, image.JpegOptions { scale: eighths }, mut px) catch { _ => return .None }
+    let from = if rows >= meta.h { h.to_u64() } else { rows.to_u64() * eighths.to_u64() / 8 }
+    for i in (from * w.to_u64() * 4)..px.len() { px[i] = 0 }
+    .Some(Pixels { w, h, rgba: px, opaque: from == h.to_u64() })
+}

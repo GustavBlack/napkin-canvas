@@ -1,0 +1,164 @@
+/// Deflate that gives what it has when the data ends or goes wrong.
+namespace pix
+
+priv struct Codes {
+    /// Codes of up to ten bits: length in the low four, symbol above.
+    fast: [u16; 1024] = [0; 1024]
+    count: [u32; 16] = [0; 16]
+    symbols: Vec<u16> = []
+}
+@overflow(wrap)
+priv fn codes_of(lengths: [u8]) -> Option<Codes> {
+    let c = Codes {}
+    for n in lengths { c.count[(n & 15).to_u64()] += 1 }
+    c.count[0] = 0
+    let left: i32 = 1
+    let at: [u32; 16] = [0; 16]
+    let next: [u32; 16] = [0; 16]
+    let (sum, code) = (0u32, 0u32)
+    for n in 1..16u64 {
+        left = left * 2 - c.count[n].to_i32()
+        if left < 0 { return .None }
+        at[n] = sum
+        next[n] = code
+        sum += c.count[n]
+        code = (code + c.count[n]) << 1
+    }
+    c.symbols = Vec.filled(sum.to_u64(), 0u16)
+    for s in 0..lengths.len() {
+        let n = lengths[s].to_u64()
+        if n == 0 || n > 15 { continue }
+        c.symbols[at[n].to_u64()] = s.to_u16()
+        at[n] += 1
+        if n <= 10 {
+            let k = next[n].reverse_bits() >> (32 - n.to_u32())
+            while k < 1024 {
+                c.fast[k.to_u64()] = (s << 4 | n).to_u16()
+                k += 1u32 << n.to_u32()
+            }
+        }
+        next[n] += 1
+    }
+    .Some(c)
+}
+
+priv struct Inflate {
+    at: u64 = 0
+    bits: u64 = 0
+    left: u32 = 0
+    /// Asked for more than there is.
+    over: bool = false
+}
+@inline @overflow(wrap)
+priv fn Inflate.need(mut i: Inflate, d: [u8], n: u32) {
+    while i.left < n {
+        if i.at < d.len() { i.bits |= d[i.at].to_u64() << i.left } else { i.over = true }
+        i.at += 1
+        i.left += 8
+    }
+}
+@inline @overflow(wrap)
+priv fn Inflate.take(mut i: Inflate, d: [u8], n: u32) -> u32 {
+    i.need(d, n)
+    let v = (i.bits & ((1u64 << n) - 1)).to_u32()
+    i.bits >>= n
+    i.left -= n
+    v
+}
+/// 65535 when there is no such code.
+@overflow(wrap)
+priv fn Inflate.symbol(mut i: Inflate, d: [u8], c: Codes) -> u32 {
+    i.need(d, 15)
+    let e = c.fast[i.bits & 1023].to_u32()
+    if e != 0 {
+        i.bits >>= e & 15
+        i.left -= e & 15
+        return e >> 4
+    }
+    let (code, first, index) = (0u32, 0u32, 0u32)
+    for n in 1..16u64 {
+        code |= i.take(d, 1)
+        let k = c.count[n]
+        if code - first < k { return c.symbols[(index + code - first).to_u64()].to_u32() }
+        index += k
+        first = (first + k) << 1
+        code <<= 1
+    }
+    65535
+}
+priv const LENGTH_BASE: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+priv const LENGTH_MORE: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+priv const ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+/// The bytes of a zlib stream, at most `most`, up to where it breaks off.
+@overflow(wrap)
+fn inflate_some(d: [u8], most: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if d.len() < 2 || d[0] & 15 != 8 || (d[0].to_u32() * 256 + d[1].to_u32()) % 31 != 0 || d[1] & 32 != 0 { return out }
+    let i = Inflate { at: 2 }
+    while out.len() < most {
+        let last = i.take(d, 1)
+        let kind = i.take(d, 2)
+        if i.over || kind == 3 { return out }
+        if kind == 0 {
+            let _ = i.take(d, i.left & 7)
+            let n = i.take(d, 16)
+            let m = i.take(d, 16)
+            if i.over || n != m ^ 0xffff { return out }
+            for _ in 0..n {
+                let b = i.take(d, 8)
+                if i.over || out.len() == most { return out }
+                out.push(b.to_u8())
+            }
+        } else {
+            let lengths: Vec<u8> = []
+            let literals: u64 = 288
+            if kind == 1 {
+                for s in 0..288u32 { lengths.push(if s < 144 { 8 } else if s < 256 { 9 } else if s < 280 { 7 } else { 8 }) }
+                for _ in 0..30u32 { lengths.push(5) }
+            } else {
+                literals = 257 + i.take(d, 5).to_u64()
+                let all = literals + 1 + i.take(d, 5).to_u64()
+                let small = Vec.filled(19, 0u8)
+                for k in 0..(4 + i.take(d, 4)) { small[ORDER[k.to_u64()].to_u64()] = i.take(d, 3).to_u8() }
+                let .Some(c) = codes_of(small) else { return out }
+                while lengths.len() < all {
+                    let s = i.symbol(d, c)
+                    if i.over || s > 18 { return out }
+                    if s < 16 { lengths.push(s.to_u8()); continue }
+                    if s == 16 && lengths.is_empty() { return out }
+                    let v = if s == 16 { lengths[lengths.len() - 1] } else { 0u8 }
+                    let n = match s { 16 => 3 + i.take(d, 2), 17 => 3 + i.take(d, 3), _ => 11 + i.take(d, 7) }
+                    for _ in 0..n { lengths.push(v) }
+                }
+                if lengths.len() > all { return out }
+            }
+            let .Some(a) = codes_of(lengths[0..literals]) else { return out }
+            let .Some(b) = codes_of(lengths[literals..lengths.len()]) else { return out }
+            while true {
+                let s = i.symbol(d, a)
+                if i.over && i.at > d.len() + 8 || s == 65535 || s > 285 { return out }
+                if s < 256 {
+                    if i.at * 8 - i.left.to_u64() > d.len() * 8 { return out }
+                    out.push(s.to_u8())
+                } else if s == 256 { break } else {
+                    let k = (s - 257).to_u64()
+                    let n = LENGTH_BASE[k].to_u64() + i.take(d, LENGTH_MORE[k].to_u32()).to_u64()
+                    let q = i.symbol(d, b)
+                    if q > 29 { return out }
+                    let far: u64 = if q < 4 { q.to_u64() + 1 } else {
+                        let more = q / 2 - 1
+                        ((2 + (q & 1)) << more).to_u64() + 1 + i.take(d, more).to_u64()
+                    }
+                    if far > out.len() || i.at * 8 - i.left.to_u64() > d.len() * 8 { return out }
+                    let from = out.len() - far
+                    for z in 0..n { out.push(out[from + z]) }
+                }
+                if out.len() >= most { break }
+            }
+        }
+        if last == 1 { break }
+    }
+    if out.len() > most { out.truncate(most) }
+    out
+}

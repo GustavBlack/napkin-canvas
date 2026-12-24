@@ -106,6 +106,9 @@ async def ask(held, pages, out, done):
         target = (await call("Target.createTarget", url="about:blank"))["targetId"]
         state["session"] = (await call("Target.attachToTarget", targetId=target, flatten=True))["sessionId"]
         await call("Page.enable")
+        # Nothing from the net, and at once: a request that hangs keeps a page from ever being complete.
+        await call("Network.enable")
+        await call("Network.setBlockedURLs", urls=["http://*", "https://*"])
         await call("Emulation.setEmulatedMedia", features=[dict(name="prefers-color-scheme", value="light")])
 
         async def one(page):

@@ -8,8 +8,6 @@ namespace server
 
 /// How often expired claims and idle agents are swept.
 priv const MAINTENANCE_NS: u64 = 5_000_000_000
-/// How often a background task looks whether the server is stopping.
-priv const BACKGROUND_SLICE_NS: u64 = 100_000_000
 /// Tasks running the operations of in-process clients.
 priv const CLIENT_TASKS: u64 = 3
 
@@ -130,7 +128,7 @@ needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.s
             scope {
                 let background = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
                 if watched { background.push_linear(fork { watch(s.state) }) }
-                background.push_linear(fork { bridge(s.state, changes) })
+                if watched { background.push_linear(fork { bridge(s.state, changes) }) }
                 background.push_linear(fork { maintenance(s.state) })
                 for _ in 0..CLIENT_TASKS { background.push_linear(fork { answer_clients(s.state, s.asked) }) }
                 warm_up(s.state)
@@ -156,30 +154,41 @@ priv fn warm_up(state: AppState) needs { std.sys.Fs } {
     state.worker.warm(pages)
 }
 
-/// Turns what the watcher sees into board changes and events.
+/// Turns what the watcher sees into board changes and events, until it stops.
 priv fn bridge(state: AppState, changes: std.sync.Channel<watcher.WatchEvent>)
 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, model.StoreListener } {
-    while !state.is_shutting_down() {
-        match changes.recv_timeout(BACKGROUND_SLICE_NS) {
-            .Ok(event) => state.handle_watch_event(event)
-            .Err(why) => if why is .Closed { return }
-        }
-    }
+    while (try changes.recv()).ok() is .Some(event) { if !state.is_shutting_down() { state.handle_watch_event(event) } }
 }
 
-/// Sweeps expired claims and idle agents.
-priv fn maintenance(state: AppState) needs { std.sys.Clock, std.tasks.Tasks } {
-    let due = std.sys.Clock.now() + MAINTENANCE_NS
-    while !state.is_shutting_down() {
-        std.tasks.sleep(std.time.millis(100)) ?? ()
-        if std.sys.Clock.now() < due { continue }
-        state.collab.maintain(IDLE_AGENT_MS)
-        due += MAINTENANCE_NS
-    }
+/// Sweeps expired claims and idle agents, and tells whoever waits when the server stops.
+priv fn maintenance(state: AppState) needs { std.sys.Clock } {
+    while !state.stop.wait(MAINTENANCE_NS) { state.collab.maintain(IDLE_AGENT_MS) }
+    state.collab.ring_all()
 }
 
-/// How soon Ctrl+C is noticed.
-priv const SIGNAL_SLICE_MS: i64 = 50
+/// How long a wait for Ctrl+C is when it wakes up by itself, and when it does not.
+priv const SIGNAL_WAIT_NS: u64 = 60_000_000_000
+priv const SIGNAL_SLICE_NS: u64 = 50_000_000
+
+/// Waits for Ctrl+C or `SIGTERM`, which it turns into the stop, or for another to stop the server.
+priv fn wait_for_end(signals: std.sys.SignalWatcher, stop: web.Stop) needs { std.sys.Signals, std.sys.Poll, std.sys.Clock } {
+    let .Ok(poller) = try std.sys.Poll.open() else {
+        while !stop.wait(SIGNAL_SLICE_NS) { if (std.sys.Signals.try_recv(signals) ?? .None).is_some() { stop.stop() } }
+        return
+    }
+    let bell: Result<u64, std.sys.IoError> = try {
+        let .Some(fd) = std.sys.Signals.poll_fd(signals) else { fail std.sys.io(.Invalid, "signals") }
+        std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        stop.hang(poller.waker(std.sys.Token { raw: 2 })?)
+    }
+    while !stop.is_stopped() {
+        if (std.sys.Signals.try_recv(signals) ?? .None).is_some() { stop.stop(); break }
+        let events: Vec<std.sys.PollEvent> = []
+        if bell is .Err(_) || (try std.sys.Poll.wait(mut poller, mut events, .Some(SIGNAL_WAIT_NS))) is .Err(_) { let _ = stop.wait(SIGNAL_SLICE_NS) }
+    }
+    if bell is .Ok(id) { stop.unhang(id) }
+    std.sys.Poll.close(mut poller) ?? ()
+}
 
 /// Opens a server and serves until it is stopped or the process is asked to end (Ctrl+C or
 /// `SIGTERM`): the `napkin serve` command. `mirrored` gets the number of artboards once those of
@@ -195,9 +204,7 @@ pub fn start_server(config: ServerConfig, mirrored: |u64| -> (), ready: |CanvasS
         // Read before the first page asks for it.
         let list = fork { doc.use_system_fonts() }
         let serving = fork { server.serve() }
-        while !server.state.stop.is_stopped() {
-            if (std.sys.Signals.try_recv(signals) ?? .None).is_some() { server.state.stop.stop() } else { std.tasks.sleep(std.time.millis(SIGNAL_SLICE_MS)) ?? () }
-        }
+        wait_for_end(signals, server.state.stop)
         std.tasks.Task.join_ok(move serving)
         std.tasks.Task.join_ok(move list)
     }

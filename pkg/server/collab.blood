@@ -61,6 +61,8 @@ priv struct Listener {
     id: u64
     sink: std.sync.Sink<SequencedEvent>
     lagged: bool
+    /// Woken after each event, for a listener that waits for something else too.
+    waker: Option<std.sys.Waker>
 }
 
 priv struct Ringer {
@@ -112,8 +114,9 @@ priv fn drop_hub(move s: HubState) {
 }
 
 priv fn drop_listener(move l: Listener) {
-    let Listener { id: _, sink, lagged: _ } = move l
+    let Listener { id: _, sink, lagged: _, waker } = move l
     std.sync.Sink.release(move sink)
+    if move waker is .Some(w) { std.sys.Waker.release(move w) }
 }
 
 priv fn drop_ringer(move r: Ringer) {
@@ -136,6 +139,7 @@ priv fn announce(mut s: HubState, seq: u64, event: model.BoardEvent) {
             .Ok(_) => {}
             .Err(why) => if why is .Full { .. } { s.listeners[i].lagged = true }
         }
+        if s.listeners[i].waker is .Some(w) { w.wake() }
     }
     for i in 0..s.ringers.len() {
         // A bell already ringing need not ring twice.
@@ -425,8 +429,20 @@ pub fn ProjectHub.subscribe(h: ProjectHub) -> Subscription {
 
 priv fn add_listener(mut s: HubState, move sink: std.sync.Sink<SequencedEvent>) -> u64 {
     s.last_id += 1
-    s.listeners.push_linear(Listener { id: s.last_id, sink: move sink, lagged: false })
+    s.listeners.push_linear(Listener { id: s.last_id, sink: move sink, lagged: false, waker: .None })
     s.last_id
+}
+
+/// Wakes `waker` after each event from now on.
+fn Subscription.wake_with(s: Subscription, move waker: std.sys.Waker) {
+    let left = std.sync.Shared.with_mutex(s.hub.state) { mut state => set_waker(mut state, s.id, move waker) }
+    if move left is .Some(w) { std.sys.Waker.release(move w) }
+}
+
+/// Answers the waker nobody listens with any more.
+priv fn set_waker(mut s: HubState, id: u64, move waker: std.sys.Waker) -> Option<std.sys.Waker> {
+    let .Some(at) = s.listeners.find_index({ l => l.id == id }) else { return .Some(move waker) }
+    std.mem.replace(mut s.listeners[at].waker, .Some(move waker))
 }
 
 /// The next event, waiting up to `timeout_ms` (0 only looks, for a thread that must not block).
@@ -496,8 +512,8 @@ fn Bell.close(move b: Bell) {
     hub.release()
 }
 
-/// How often a wait looks whether its caller is still there.
-priv const WAIT_SLICE_NS: u64 = 250_000_000
+/// How often a wait looks whether its caller is still there. The stop rings the bells.
+priv const WAIT_SLICE_NS: u64 = 1_000_000_000
 
 /// Returns as soon as an event newer than `since` (default: now) whose type is in `types` exists,
 /// or after `timeout_ms` with `timed_out: true`. Nothing when `live` turns false first.

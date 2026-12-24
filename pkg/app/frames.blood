@@ -1,10 +1,7 @@
 /// Drawing into the window's Metal layer.
 namespace app
 
-/// With Skia: keeps decoded photos on the GPU instead of uploading them again on every frame of a
-/// deck with many pictures.
-priv const GPU_CACHE_BYTES: u64 = 512 * 1024 * 1024
-/// Frames that may fail one after another before Skia takes over.
+/// Frames that may fail one after another before asking for more stops.
 priv const MOST_FAILURES: u64 = 3
 
 /// What drawing a frame needs.
@@ -12,11 +9,8 @@ pub bundle Drawing = { gpu.Metal, mac.Sys, mac.Waker, sk.Lib }
 
 /// The one thing that draws in the window. Freed after everything uploaded through it.
 pub struct Frames {
-    /// One, or none when Skia draws: with `NAPKIN_GPU=skia`, or on a device that `gpu` cannot use.
+    /// One, or none while the device is gone.
     own: Vec<gpu.Gpu> = []
-    skia: sk.Gpu
-    /// Whether Skia's programs that draw artboards have been compiled.
-    warmed: bool = false
     failures: u64 = 0
     /// The textures are gone: whoever uploaded some has to do it again.
     pub lost: bool = false
@@ -32,28 +26,16 @@ pub struct Frame {
     pub canvas: gfx.Canvas
 }
 
-pub fn Frames.new() -> Frames needs { Drawing, std.sys.Env } fails { AppError } {
-    if (std.sys.Env.var("NAPKIN_GPU") ?? "") != "skia" {
-        match move (try gpu.Gpu.new(mac.metal_device(), mac.metal_queue())) {
-            .Ok(g) => return Frames { own: [move g], skia: sk.Gpu.new(0, 0) }
-            .Err(_) => {}
-        }
+pub fn Frames.new() -> Frames needs { Drawing } fails { AppError } {
+    match move (try gpu.Gpu.new(mac.metal_device(), mac.metal_queue())) {
+        .Ok(g) => Frames { own: [move g] }
+        .Err(_) => fail AppError.Metal("the graphics card cannot be used")
     }
-    let skia = skia_gpu()
-    if skia.is_none() { fail AppError.Metal("failed to create a Metal context") }
-    Frames { skia }
-}
-
-priv fn skia_gpu() -> sk.Gpu needs { mac.Sys, sk.Lib } {
-    let g = sk.Gpu.new(mac.metal_device(), mac.metal_queue())
-    if !g.is_none() { g.set_cache_limit(GPU_CACHE_BYTES) }
-    g
 }
 
 pub fn Frames.free(move f: Frames) needs { gpu.Metal, sk.Lib } {
-    let Frames { own, skia, .. } = move f
+    let Frames { own, .. } = move f
     Vec.drain_with(move own, { move g => g.free() })
-    if !skia.is_none() { skia.free() }
 }
 
 /// The device workers may make textures on for `upload`; 0 when they cannot.
@@ -62,7 +44,7 @@ pub fn Frames.device(f: Frames) -> u64 { if f.own.is_empty() { 0 } else { f.own[
 /// for what no longer draws here.
 pub fn Frames.upload(mut f: Frames, p: render.Painted, mipmapped: bool) -> Option<render.Blit> needs { gpu.Metal, sk.Lib } {
     match p {
-        .Raster(i) => .Some(render.Blit.of(if f.skia.is_none() { i } else { render.upload_texture(f.skia, i, mipmapped) }))
+        .Raster(i) => .Some(render.Blit.of(i))
         .Texture(m) => {
             if f.own.is_empty() {
                 m.free()
@@ -91,8 +73,8 @@ pub fn Frames.begin(mut f: Frames) -> Option<Frame> needs { mac.Sys, mac.Waker }
 pub fn Frames.finish(mut f: Frames, move frame: Frame, ui: render.Ui) needs { Drawing } {
     let Frame { drawable, canvas } = move frame
     let p = canvas.finish()
-    let drawn = if f.own.is_empty() { f.by_skia(drawable, p, ui) } else {
-        provide { render.SkiaPixels(ui.images) } { f.own[0].draw(drawable.texture, drawable.width.to_i32(), drawable.height.to_i32(), p, gfx.IDENTITY) }
+    let drawn = if f.own.is_empty() { false } else {
+        provide { render.CpuPixels(ui.images) } { f.own[0].draw(drawable.texture, drawable.width.to_i32(), drawable.height.to_i32(), p, gfx.IDENTITY) }
     }
     f.drew_ns = mac.now_ns() - f.began_ns
     if drawn {
@@ -101,44 +83,15 @@ pub fn Frames.finish(mut f: Frames, move frame: Frame, ui: render.Ui) needs { Dr
     }
     mac.discard_drawable()
     f.failures += 1
-    if !f.own.is_empty() && (f.own[0].is_broken() || f.failures >= MOST_FAILURES) { f.renew() }
+    if f.own.is_empty() || f.own[0].is_broken() || f.failures == MOST_FAILURES { f.renew() }
     if f.failures <= MOST_FAILURES * 2 { mac.request_redraw() }
 }
 
-/// The device let go of a frame: starts over, with Skia when that does not help.
+/// The device let go of a frame: starts over.
 priv fn Frames.renew(mut f: Frames) needs { Drawing } {
     f.lost = true
     if (try f.own.pop()) is .Ok(old) { old.free() }
-    if f.failures < MOST_FAILURES {
-        match move (try gpu.Gpu.new(mac.metal_device(), mac.metal_queue())) {
-            .Ok(g) => return f.own.push(move g)
-            .Err(_) => {}
-        }
-    }
-    f.skia = skia_gpu()
-}
-
-priv fn Frames.by_skia(mut f: Frames, to: mac.Drawable, p: gfx.Picture, ui: render.Ui) -> bool needs { sk.Lib } {
-    if f.skia.is_none() { return false }
-    // Text contrast and gamma as Chromium has them on macOS, so glyphs match a browser's.
-    let surface = f.skia.wrap_texture(to.texture, to.width.to_i32(), to.height.to_i32(), 0.0, 0.0)
-    if surface.is_none() { return false }
-    let canvas = surface.canvas()
-    if !f.warmed { f.warm_up(canvas) }
-    canvas.play(p, ui.images)
-    let _ = f.skia.flush(false)
-    surface.free()
-    true
-}
-
-/// Flushed on its own, or the scene's clear would discard it undrawn.
-priv fn Frames.warm_up(mut f: Frames, canvas: sk.Canvas) needs { sk.Lib } {
-    f.warmed = true
-    let white: Vec<u8> = Vec.filled(64 * 64 * 4, 255)
-    let texture = render.upload_texture(f.skia, sk.Image.from_rgba(64, 64, true, white), true)
-    render.warm_up_artboard_blits(canvas, texture)
-    let _ = f.skia.flush(false)
-    texture.free()
+    if move (try gpu.Gpu.new(mac.metal_device(), mac.metal_queue())) is .Ok(g) { f.own.push(move g) }
 }
 
 /// Window size in points.

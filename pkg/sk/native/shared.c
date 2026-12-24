@@ -13,3 +13,9 @@ uint64_t nk_shared(int32_t slot, uint64_t value) {
 }
 // 1 for the first who asks, 0 for all others.
 int32_t nk_claim(int32_t slot) { return !atomic_exchange(&taken[slot & 3], 1); }
+// 1, 2, 3 and so on, never 0.
+uint32_t nk_count_on(void) {
+    static _Atomic uint32_t last;
+    uint32_t n = atomic_fetch_add(&last, 1) + 1;
+    return n ? n : atomic_fetch_add(&last, 1) + 1;
+}

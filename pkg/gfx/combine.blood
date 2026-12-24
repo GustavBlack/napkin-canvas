@@ -1,0 +1,699 @@
+/// Union, intersection and difference of filled paths. Curves stay curves.
+///
+/// Every curve is cut where it turns back in x or y, then where it meets others. Ends that nearly meet
+/// become one node, pieces that lie on each other one piece. How often each path winds around the two
+/// sides of a piece says whether the result has an edge there, and these edges are joined to contours.
+namespace gfx
+
+pub fn Path.minus(a: Path, b: Path) -> Option<Path> { combined(a, b, C_MINUS) }
+pub fn Path.intersection(a: Path, b: Path) -> Option<Path> { combined(a, b, C_BOTH) }
+pub fn Path.union(a: Path, b: Path) -> Option<Path> { combined(a, b, C_EITHER) }
+
+const C_MINUS: u8 = 0
+const C_BOTH: u8 = 1
+const C_EITHER: u8 = 2
+
+/// None for paths that are not finite, or beyond all measure.
+priv fn combined(a: Path, b: Path, op: u8) -> Option<Path> {
+    let (ab, bb) = (loose_bounds(a), loose_bounds(b))
+    if (a.pts.len() > 0 && !p_finite(a)) || (b.pts.len() > 0 && !p_finite(b)) { return .None }
+    let apart = !(ab.l < bb.r && bb.l < ab.r && ab.t < bb.b && bb.t < ab.b)
+    if apart && op == C_BOTH { return .Some(Path.new()) }
+    if apart && op == C_MINUS { return .Some(a.clone()) }
+    let most: f64 = 0.0
+    for r in [ab, bb] { for v in [r.l, r.t, r.r, r.b] { most = std.f64.max(most, std.f64.abs(v.to_f64())) } }
+    if most == 0.0 { return .Some(Path.new()) }
+    // A few steps of a 32 bit float: what was meant to be the same place is that close.
+    let near = most * 4.0e-7
+    for _ in 0..3u32 {
+        let w = Works.new(near, [a.even_odd, b.even_odd], op)
+        if !add_curves(mut w, a, 0) || !add_curves(mut w, b, 1) { return .None }
+        if !cross_all(mut w) { return .None }
+        join_nodes(mut w)
+        merge_same(mut w)
+        choose(mut w)
+        if traced(mut w) is .Some(p) { return .Some(p) }
+        // Two curves ran beside each other and were neither one nor two.
+        near *= 12.0
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct Spot { x: f64, y: f64 }
+@inline
+priv fn spot(p: Point) -> Spot { Spot { x: p.x.to_f64(), y: p.y.to_f64() } }
+@inline
+priv fn away(a: Spot, b: Spot) -> f64 {
+    let (x, y) = (a.x - b.x, a.y - b.y)
+    std.f64.sqrt(x * x + y * y)
+}
+
+/// A curve of a path, whole. `x` and `y` are its points; for a conic `w` is the weight of the middle.
+@derive(Copy)
+priv struct Bow { verb: u8, of: u8, x: [f64; 4], y: [f64; 4], w: f64 }
+/// The part of a curve from `t0` to `t1`; it does not turn back in x or y.
+@derive(Copy)
+priv struct Part { curve: u32, t0: f64, t1: f64, a: Spot, b: Spot }
+/// The same after it was cut where it meets others.
+@derive(Copy)
+priv struct Shard {
+    curve: u32
+    t0: f64
+    t1: f64
+    from: u32
+    to: u32
+    /// How often each path goes this way, minus how often the other way.
+    winds: [i32; 2]
+    /// 0: no edge of the result, 1: goes this way around it, -1: the other way.
+    way: i32
+}
+@derive(Copy)
+priv struct Cut { part: u32, t: f64 }
+
+priv struct Works {
+    near: f64
+    even_odd: [bool; 2]
+    op: u8
+    curves: Vec<Bow>
+    parts: Vec<Part>
+    cuts: Vec<Cut>
+    nodes: Vec<Spot>
+    /// Nodes by cell of a grid.
+    cells: Map<(i64, i64), Vec<u32>>
+    pieces: Vec<Shard>
+}
+priv fn Works.new(near: f64, even_odd: [bool; 2], op: u8) -> Works {
+    Works { near, even_odd, op, curves: [], parts: [], cuts: [], nodes: [], cells: Map.new(), pieces: [] }
+}
+
+priv fn order_of(a: f64, b: f64) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+// ---- curves
+
+@inline
+priv fn axis_at(verb: u8, p: [f64; 4], w: f64, t: f64) -> f64 {
+    let s = 1.0 - t
+    if verb == V_LINE { return p[0] * s + p[1] * t }
+    if verb == V_QUAD { return (p[0] * s + p[1] * 2.0 * t) * s + p[2] * t * t }
+    if verb == V_CONIC { return ((p[0] * s + p[1] * 2.0 * w * t) * s + p[2] * t * t) / ((s + 2.0 * w * t) * s + t * t) }
+    ((p[0] * s + p[1] * 3.0 * t) * s + p[2] * 3.0 * t * t) * s + p[3] * t * t * t
+}
+priv fn at(c: Bow, t: f64) -> Spot { Spot { x: axis_at(c.verb, c.x, c.w, t), y: axis_at(c.verb, c.y, c.w, t) } }
+priv fn slope_axis(verb: u8, p: [f64; 4], w: f64, t: f64) -> f64 {
+    let s = 1.0 - t
+    if verb == V_LINE { return p[1] - p[0] }
+    if verb == V_QUAD { return ((p[1] - p[0]) * s + (p[2] - p[1]) * t) * 2.0 }
+    if verb == V_CONIC {
+        let d = (s + 2.0 * w * t) * s + t * t
+        let n = (p[0] * s + p[1] * 2.0 * w * t) * s + p[2] * t * t
+        let dn = 2.0 * (p[2] * t - p[0] * s + p[1] * w * (s - t))
+        let dd = 2.0 * (t - s + w * (s - t))
+        return (dn * d - n * dd) / (d * d)
+    }
+    ((p[1] - p[0]) * s * s + (p[2] - p[1]) * 2.0 * s * t + (p[3] - p[2]) * t * t) * 3.0
+}
+priv fn slope(c: Bow, t: f64) -> Spot { Spot { x: slope_axis(c.verb, c.x, c.w, t), y: slope_axis(c.verb, c.y, c.w, t) } }
+
+priv fn add_curves(mut w: Works, p: Path, of: u8) -> bool {
+    let e = Edges {}
+    while true {
+        let v = next_edge(mut e, p)
+        if v == V_DONE { break }
+        if v == V_MOVE || v == V_CLOSE { continue }
+        let n = verb_points(v)
+        let c = Bow { verb: v, of, x: [0.0; 4], y: [0.0; 4], w: if v == V_CONIC { e.weight.to_f64() } else { 1.0 } }
+        for i in 0..n + 1 {
+            c.x[i] = e.pts[i].x.to_f64()
+            c.y[i] = e.pts[i].y.to_f64()
+        }
+        add_curve(mut w, c)
+        if w.parts.len() > MOST_PARTS { return false }
+    }
+    true
+}
+priv const MOST_PARTS: u64 = 200000
+
+priv fn add_curve(mut w: Works, c: Bow) {
+    let same = true
+    for i in 1..4u64 {
+        if c.verb != V_CUBIC && (i == 3 || (i == 2 && c.verb == V_LINE)) { break }
+        if c.x[i] != c.x[0] || c.y[i] != c.y[0] { same = false }
+    }
+    if same { return }
+    let k = w.curves.len().to_u32()
+    w.curves.push(c)
+    let turns: Vec<f64> = [0.0]
+    if c.verb != V_LINE {
+        for t in turns_of(c.verb, c.x, c.w) { turns.push(t) }
+        for t in turns_of(c.verb, c.y, c.w) { turns.push(t) }
+        turns.sort_by({ a, b => order_of(a, b) })
+    }
+    turns.push(1.0)
+    for i in 1..turns.len() {
+        if turns[i] - turns[i - 1] < 1.0e-9 { continue }
+        w.parts.push(Part { curve: k, t0: turns[i - 1], t1: turns[i], a: at(c, turns[i - 1]), b: at(c, turns[i]) })
+    }
+}
+/// Where it turns back.
+priv fn turns_of(verb: u8, p: [f64; 4], w: f64) -> Vec<f64> {
+    let (a, b, c): (f64, f64, f64) = if verb == V_QUAD {
+        (0.0, p[0] - 2.0 * p[1] + p[2], p[1] - p[0])
+    } else if verb == V_CONIC {
+        let (all, half) = (p[2] - p[0], w * (p[1] - p[0]))
+        (w * all - all, all - 2.0 * half, half)
+    } else { (p[3] - p[0] + 3.0 * (p[1] - p[2]), 2.0 * (p[0] - 2.0 * p[1] + p[2]), p[1] - p[0]) }
+    let out: Vec<f64> = []
+    let size = std.f64.max(std.f64.abs(a), std.f64.max(std.f64.abs(b), std.f64.abs(c)))
+    if size == 0.0 { return out }
+    let roots: [f64; 2] = [-1.0, -1.0]
+    if std.f64.abs(a) < size * 1.0e-12 {
+        if b != 0.0 { roots[0] = -c / b }
+    } else {
+        let d = b * b - 4.0 * a * c
+        if d < 0.0 { return out }
+        let q = -0.5 * (b + (if b < 0.0 { -std.f64.sqrt(d) } else { std.f64.sqrt(d) }))
+        roots[0] = q / a
+        if q != 0.0 { roots[1] = c / q }
+    }
+    for t in roots { if t > 1.0e-9 && t < 1.0 - 1.0e-9 { out.push(t) } }
+    out
+}
+/// The part from `t0` to `t1` as a curve of its own.
+priv fn cut_out(c: Bow, t0: f64, t1: f64) -> Bow {
+    if c.verb == V_CONIC {
+        // As a parabola in space, seen from the origin.
+        let (h, m, n) = ([1.0f64, c.w, 1.0, 0.0], [c.x[0], c.x[1] * c.w, c.x[2], 0.0], [c.y[0], c.y[1] * c.w, c.y[2], 0.0])
+        let (hw, hx, hy) = (cut_axis(V_QUAD, h, t0, t1), cut_axis(V_QUAD, m, t0, t1), cut_axis(V_QUAD, n, t0, t1))
+        let o = c
+        for i in 0..3u64 {
+            o.x[i] = hx[i] / hw[i]
+            o.y[i] = hy[i] / hw[i]
+        }
+        o.w = hw[1] / std.f64.sqrt(hw[0] * hw[2])
+        return o
+    }
+    Bow { x: cut_axis(c.verb, c.x, t0, t1), y: cut_axis(c.verb, c.y, t0, t1), ..c }
+}
+priv fn cut_axis(verb: u8, p: [f64; 4], a: f64, b: f64) -> [f64; 4] {
+    if verb == V_LINE { return [axis_at(verb, p, 1.0, a), axis_at(verb, p, 1.0, b), 0.0, 0.0] }
+    if verb == V_QUAD {
+        let mid = (p[0] * (1.0 - b) + p[1] * b) * (1.0 - a) + (p[1] * (1.0 - b) + p[2] * b) * a
+        return [axis_at(verb, p, 1.0, a), mid, axis_at(verb, p, 1.0, b), 0.0]
+    }
+    [axis_at(verb, p, 1.0, a), blossom(p, a, a, b), blossom(p, a, b, b), axis_at(verb, p, 1.0, b)]
+}
+priv fn blossom(p: [f64; 4], a: f64, b: f64, c: f64) -> f64 {
+    let (x, y, z) = (p[0] * (1.0 - a) + p[1] * a, p[1] * (1.0 - a) + p[2] * a, p[2] * (1.0 - a) + p[3] * a)
+    let (u, v) = (x * (1.0 - b) + y * b, y * (1.0 - b) + z * b)
+    u * (1.0 - c) + v * c
+}
+/// Where between `t0` and `t1` an axis that does not turn back there is `v`.
+priv fn solved(verb: u8, p: [f64; 4], w: f64, t0: f64, t1: f64, v: f64) -> f64 {
+    let (lo, hi) = (t0, t1)
+    let (a, b) = (axis_at(verb, p, w, t0), axis_at(verb, p, w, t1))
+    let up = b >= a
+    if (if up { v <= a } else { v >= a }) { return t0 }
+    if (if up { v >= b } else { v <= b }) { return t1 }
+    let t = t0 + (t1 - t0) * (v - a) / (b - a)
+    if verb == V_LINE { return t }
+    for _ in 0..60u32 {
+        let d = axis_at(verb, p, w, t) - v
+        if d == 0.0 { return t }
+        if (d > 0.0) == up { hi = t } else { lo = t }
+        let k = slope_axis(verb, p, w, t)
+        let next = if k != 0.0 { t - d / k } else { lo - 1.0 }
+        if !(next > lo && next < hi) { next = (lo + hi) * 0.5 }
+        if std.f64.abs(next - t) < 1.0e-15 { return next }
+        t = next
+    }
+    t
+}
+/// The place on a part that is closest to `q`, and how far that is.
+priv fn closest(c: Bow, p: Part, q: Spot) -> (f64, f64) {
+    if c.verb == V_LINE {
+        let (dx, dy) = (c.x[1] - c.x[0], c.y[1] - c.y[0])
+        let t = std.f64.clamp(((q.x - c.x[0]) * dx + (q.y - c.y[0]) * dy) / (dx * dx + dy * dy), p.t0, p.t1)
+        return (t, away(at(c, t), q))
+    }
+    let best = p.t0
+    let far = away(p.a, q)
+    if away(p.b, q) < far {
+        best = p.t1
+        far = away(p.b, q)
+    }
+    for start in [solved(c.verb, c.x, c.w, p.t0, p.t1, q.x), solved(c.verb, c.y, c.w, p.t0, p.t1, q.y)] {
+        let t = start
+        for _ in 0..8u32 {
+            let (o, d) = (at(c, t), slope(c, t))
+            let l = d.x * d.x + d.y * d.y
+            if away(o, q) < far {
+                far = away(o, q)
+                best = t
+            }
+            if l == 0.0 { break }
+            let next = std.f64.clamp(t + ((q.x - o.x) * d.x + (q.y - o.y) * d.y) / l, p.t0, p.t1)
+            if std.f64.abs(next - t) < 1.0e-14 { break }
+            t = next
+        }
+        let d = away(at(c, t), q)
+        if d < far {
+            far = d
+            best = t
+        }
+    }
+    (best, far)
+}
+
+// ---- where they meet
+
+priv fn cross_all(mut w: Works) -> bool {
+    let n = w.parts.len()
+    let order: Vec<u32> = []
+    for i in 0..n { order.push(i.to_u32()) }
+    let tops: Vec<f64> = []
+    for p in w.parts { tops.push(std.f64.min(p.a.y, p.b.y)) }
+    order.sort_by({ a, b => order_of(tops[a.to_u64()], tops[b.to_u64()]) })
+    // Those that reach further down than the one we are at.
+    let open: Vec<u32> = []
+    let work: u64 = 0
+    for i in order {
+        let p = w.parts[i.to_u64()]
+        let (l, r) = (std.f64.min(p.a.x, p.b.x) - w.near, std.f64.max(p.a.x, p.b.x) + w.near)
+        let top = tops[i.to_u64()] - w.near
+        let keep: u64 = 0
+        for k in 0..open.len() {
+            let j = open[k]
+            let q = w.parts[j.to_u64()]
+            if std.f64.max(q.a.y, q.b.y) < top { continue }
+            open[keep] = j
+            keep += 1
+            if std.f64.max(q.a.x, q.b.x) < l || std.f64.min(q.a.x, q.b.x) > r { continue }
+            work += 1
+            cross_parts(mut w, i, j)
+        }
+        open.truncate(keep)
+        open.push(i)
+        work += open.len() / 64
+        if work > MOST_WORK || w.cuts.len() > MOST_WORK { return false }
+    }
+    true
+}
+priv const MOST_WORK: u64 = 4000000
+
+@derive(Copy)
+priv struct Meeting { ti: f64, tj: f64, place: Spot }
+
+priv fn cross_parts(mut w: Works, i: u32, j: u32) {
+    let (p, q) = (w.parts[i.to_u64()], w.parts[j.to_u64()])
+    let (c, d) = (w.curves[p.curve.to_u64()], w.curves[q.curve.to_u64()])
+    // Ends that lie on the other.
+    let met: Vec<Meeting> = []
+    for (t, e) in [(p.t0, p.a), (p.t1, p.b)] {
+        let (u, far) = closest(d, q, e)
+        if far <= w.near { add_meeting(mut met, Meeting { ti: t, tj: u, place: e }, 0.0) }
+    }
+    for (u, e) in [(q.t0, q.a), (q.t1, q.b)] {
+        let (t, far) = closest(c, p, e)
+        if far <= w.near { add_meeting(mut met, Meeting { ti: t, tj: u, place: e }, w.near) }
+    }
+    if p.curve == q.curve && (p.t0 == q.t1 || p.t1 == q.t0) {
+        // Neighbours only share an end: along x or y neither turns back.
+        note(mut w, i, j, met)
+        return
+    }
+    if met.len() >= 2 && runs_along(w, c, d, q, met) {
+        note(mut w, i, j, met)
+        return
+    }
+    if c.verb == V_LINE && d.verb == V_LINE {
+        let (ax, ay, bx, by) = (c.x[1] - c.x[0], c.y[1] - c.y[0], d.x[1] - d.x[0], d.y[1] - d.y[0])
+        let k = ax * by - ay * bx
+        if k != 0.0 {
+            let (ox, oy) = (d.x[0] - c.x[0], d.y[0] - c.y[0])
+            let (t, u) = ((ox * by - oy * bx) / k, (ox * ay - oy * ax) / k)
+            if t >= 0.0 && t <= 1.0 && u >= 0.0 && u <= 1.0 { add_meeting(mut met, Meeting { ti: t, tj: u, place: at(c, t) }, w.near) }
+        }
+    } else { cross_curves(w, c, p, d, q, mut met) }
+    note(mut w, i, j, met)
+}
+/// Adds a meeting unless there is one within `near`.
+priv fn add_meeting(mut met: Vec<Meeting>, m: Meeting, near: f64) {
+    for o in met { if away(o.place, m.place) <= near { return } }
+    met.push(m)
+}
+priv fn note(mut w: Works, i: u32, j: u32, met: [Meeting]) {
+    let (p, q) = (w.parts[i.to_u64()], w.parts[j.to_u64()])
+    for m in met {
+        if m.ti > p.t0 && m.ti < p.t1 { w.cuts.push(Cut { part: i, t: m.ti }) }
+        if m.tj > q.t0 && m.tj < q.t1 { w.cuts.push(Cut { part: j, t: m.tj }) }
+    }
+}
+/// Whether the two are one curve between the first and the last place they meet.
+priv fn runs_along(w: Works, c: Bow, d: Bow, q: Part, met: [Meeting]) -> bool {
+    let (lo, hi) = (met[0].ti, met[0].ti)
+    for m in met {
+        lo = std.f64.min(lo, m.ti)
+        hi = std.f64.max(hi, m.ti)
+    }
+    if away(at(c, lo), at(c, hi)) <= w.near * 4.0 { return false }
+    for k in [0.5f64, 0.23, 0.77] {
+        if closest(d, q, at(c, lo + (hi - lo) * k)).1 > w.near { return false }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct Pair { a0: f64, a1: f64, b0: f64, b1: f64, p0: Spot, p1: Spot, q0: Spot, q1: Spot }
+priv fn boxes_meet(k: Pair, more: f64) -> bool {
+    std.f64.min(k.p0.x, k.p1.x) - more <= std.f64.max(k.q0.x, k.q1.x) && std.f64.min(k.q0.x, k.q1.x) - more <= std.f64.max(k.p0.x, k.p1.x)
+        && std.f64.min(k.p0.y, k.p1.y) - more <= std.f64.max(k.q0.y, k.q1.y) && std.f64.min(k.q0.y, k.q1.y) - more <= std.f64.max(k.p0.y, k.p1.y)
+}
+/// Halves both until they are as good as lines.
+priv fn cross_curves(w: Works, c: Bow, p: Part, d: Bow, q: Part, mut met: Vec<Meeting>) {
+    let todo: Vec<Pair> = [Pair { a0: p.t0, a1: p.t1, b0: q.t0, b1: q.t1, p0: p.a, p1: p.b, q0: q.a, q1: q.b }]
+    let steps: u32 = 0
+    let flat = w.near * 0.05
+    while !todo.is_empty() {
+        let k = std.Vec.pop(mut todo) catch { _ => return }
+        steps += 1
+        if steps > 6000 || met.len() > 16 { return }
+        if !boxes_meet(k, flat) { continue }
+        let (am, bm) = ((k.a0 + k.a1) * 0.5, (k.b0 + k.b1) * 0.5)
+        let (pm, qm) = (at(c, am), at(d, bm))
+        let bent_c = c.verb != V_LINE && bend_of(k.p0, k.p1, pm) > flat && k.a1 - k.a0 > 1.0e-10
+        let bent_d = d.verb != V_LINE && bend_of(k.q0, k.q1, qm) > flat && k.b1 - k.b0 > 1.0e-10
+        if bent_c || bent_d {
+            // The longer one first.
+            if bent_c && (!bent_d || away(k.p0, k.p1) >= away(k.q0, k.q1)) {
+                todo.push(Pair { a0: am, p0: pm, ..k })
+                todo.push(Pair { a1: am, p1: pm, ..k })
+            } else {
+                todo.push(Pair { b0: bm, q0: qm, ..k })
+                todo.push(Pair { b1: bm, q1: qm, ..k })
+            }
+            continue
+        }
+        let (ax, ay, bx, by) = (k.p1.x - k.p0.x, k.p1.y - k.p0.y, k.q1.x - k.q0.x, k.q1.y - k.q0.y)
+        let det = ax * by - ay * bx
+        if det == 0.0 { continue }
+        let (ox, oy) = (k.q0.x - k.p0.x, k.q0.y - k.p0.y)
+        let (s, u) = ((ox * by - oy * bx) / det, (ox * ay - oy * ax) / det)
+        // Where one piece ends and the next begins, neither may miss it.
+        if s < -0.02 || s > 1.02 || u < -0.02 || u > 1.02 { continue }
+        let (t, v) = (k.a0 + (k.a1 - k.a0) * s, k.b0 + (k.b1 - k.b0) * u)
+        for _ in 0..6u32 {
+            let (o, e, m, n) = (at(c, t), at(d, v), slope(c, t), slope(d, v))
+            let z = m.x * n.y - m.y * n.x
+            let (rx, ry) = (e.x - o.x, e.y - o.y)
+            if z == 0.0 || (rx == 0.0 && ry == 0.0) { break }
+            let (dt, dv) = ((rx * n.y - ry * n.x) / z, (rx * m.y - ry * m.x) / z)
+            // Near a common tangent it would jump away.
+            if std.f64.abs(dt) > k.a1 - k.a0 || std.f64.abs(dv) > k.b1 - k.b0 { break }
+            t += dt
+            v += dv
+        }
+        t = std.f64.clamp(t, p.t0, p.t1)
+        v = std.f64.clamp(v, q.t0, q.t1)
+        let place = at(c, t)
+        if away(place, at(d, v)) <= w.near { add_meeting(mut met, Meeting { ti: t, tj: v, place }, w.near) }
+    }
+}
+/// How far `m`, the middle of a curve from `a` to `b`, is from being the middle of the line.
+priv fn bend_of(a: Spot, b: Spot, m: Spot) -> f64 { away(m, Spot { x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 }) }
+
+// ---- nodes and pieces
+
+priv fn cell_of(w: Works, v: f64) -> i64 { std.f64.floor(v / (w.near * 2.0)).to_i64() }
+priv fn node_at(mut w: Works, p: Spot) -> u32 {
+    let (cx, cy) = (cell_of(w, p.x), cell_of(w, p.y))
+    for x in cx - 1..cx + 2 {
+        for y in cy - 1..cy + 2 {
+            if w.cells.get_view((x, y)) is .Some(list) {
+                for k in list.view_of() { if away(w.nodes[k.to_u64()], p) <= w.near * 2.0 { return k } }
+            }
+        }
+    }
+    let k = w.nodes.len().to_u32()
+    w.nodes.push(p)
+    let list: Vec<u32> = w.cells.remove((cx, cy)) ?? []
+    list.push(k)
+    w.cells.insert((cx, cy), list)
+    k
+}
+priv fn join_nodes(mut w: Works) {
+    // Ends of curves first: they stay where they are.
+    for i in 0..w.curves.len() {
+        let c = w.curves[i]
+        let _ = node_at(mut w, at(c, 0.0))
+        let _ = node_at(mut w, at(c, 1.0))
+    }
+    let cuts: Vec<Cut> = []
+    std.mem.swap(mut cuts, mut w.cuts)
+    cuts.sort_by({ a, b => if a.part != b.part { a.part.cmp(b.part) } else { order_of(a.t, b.t) } })
+    let k: u64 = 0
+    for i in 0..w.parts.len() {
+        let p = w.parts[i]
+        let c = w.curves[p.curve.to_u64()]
+        let winds: [i32; 2] = [if c.of == 0 { 1 } else { 0 }, if c.of == 1 { 1 } else { 0 }]
+        let (t, from) = (p.t0, node_at(mut w, p.a))
+        while true {
+            let cut = k < cuts.len() && cuts[k].part.to_u64() == i
+            let next = if cut { cuts[k].t } else { p.t1 }
+            let to = if cut { node_at(mut w, at(c, next)) } else { node_at(mut w, p.b) }
+            if cut { k += 1 }
+            if to != from {
+                w.pieces.push(Shard { curve: p.curve, t0: t, t1: next, from, to, winds, way: 0 })
+                t = next
+                from = to
+            }
+            if !cut { break }
+        }
+    }
+}
+/// Pieces with the same ends that lie on each other become one.
+priv fn merge_same(mut w: Works) {
+    let by: Map<(u32, u32), Vec<u32>> = Map.new()
+    let all: Vec<Shard> = []
+    std.mem.swap(mut all, mut w.pieces)
+    let out: Vec<Shard> = []
+    for p in all {
+        let key = if p.from < p.to { (p.from, p.to) } else { (p.to, p.from) }
+        let list: Vec<u32> = by.remove(key) ?? []
+        let c = w.curves[p.curve.to_u64()]
+        let m = at(c, (p.t0 + p.t1) * 0.5)
+        let found = false
+        for k in list {
+            let q = out[k.to_u64()]
+            let d = w.curves[q.curve.to_u64()]
+            let on = Part { curve: q.curve, t0: q.t0, t1: q.t1, a: at(d, q.t0), b: at(d, q.t1) }
+            if closest(d, on, m).1 > w.near * 3.0 { continue }
+            let s: i32 = if q.from == p.from { 1 } else { -1 }
+            out[k.to_u64()].winds = [q.winds[0] + s * p.winds[0], q.winds[1] + s * p.winds[1]]
+            found = true
+            break
+        }
+        if !found {
+            list.push(out.len().to_u32())
+            out.push(p)
+        }
+        by.insert(key, list)
+    }
+    for p in out { if p.winds != [0, 0] { w.pieces.push(p) } }
+}
+
+// ---- which side is inside
+
+/// Pieces by the bands of `y` they cross_parts, or of `x`.
+priv struct Bands { from: f64, size: f64, lists: Vec<Vec<u32>> }
+priv fn bands_of(w: Works, across: bool) -> Bands {
+    let (lo, hi) = (std.f64.MAX, -std.f64.MAX)
+    for n in w.nodes {
+        let v = if across { n.x } else { n.y }
+        lo = std.f64.min(lo, v)
+        hi = std.f64.max(hi, v)
+    }
+    let count = std.f64.sqrt(w.pieces.len().to_f64()).to_u64() * 2 + 1
+    let o = Bands { from: lo, size: std.f64.max((hi - lo) / count.to_f64(), 1.0e-300), lists: [] }
+    for _ in 0..count { o.lists.push([]) }
+    for i in 0..w.pieces.len() {
+        let (a, b) = (w.nodes[w.pieces[i].from.to_u64()], w.nodes[w.pieces[i].to.to_u64()])
+        let (v0, v1) = if across { (std.f64.min(a.x, b.x), std.f64.max(a.x, b.x)) } else { (std.f64.min(a.y, b.y), std.f64.max(a.y, b.y)) }
+        for k in band(o, v0)..band(o, v1) + 1 { o.lists[k].push(i.to_u32()) }
+    }
+    o
+}
+priv fn band(o: Bands, v: f64) -> u64 { std.f64.clamp((v - o.from) / o.size, 0.0, (o.lists.len() - 1).to_f64()).to_u64() }
+
+/// How often the paths wind around the place just before piece `i`, coming from the left or, when
+/// `across`, from above; and how close to `q` another piece is.
+priv fn before(w: Works, bands: Bands, i: u64, q: Spot, across: bool) -> ([i32; 2], f64) {
+    let sum: [i32; 2] = [0, 0]
+    let room = std.f64.MAX
+    let (v, place) = if across { (q.x, q.y) } else { (q.y, q.x) }
+    for k in bands.lists[band(bands, v)] {
+        if k.to_u64() == i { continue }
+        let p = w.pieces[k.to_u64()]
+        let (a, b) = (w.nodes[p.from.to_u64()], w.nodes[p.to.to_u64()])
+        let (v0, v1) = if across { (a.x, b.x) } else { (a.y, b.y) }
+        // Ends count for one of two neighbours.
+        if (v0 <= v) == (v1 <= v) { continue }
+        let c = w.curves[p.curve.to_u64()]
+        let other = if across { axis_at(c.verb, c.y, c.w, solved(c.verb, c.x, c.w, p.t0, p.t1, v)) } else { axis_at(c.verb, c.x, c.w, solved(c.verb, c.y, c.w, p.t0, p.t1, v)) }
+        room = std.f64.min(room, std.f64.abs(other - place))
+        if other < place {
+            let s: i32 = if (v1 > v0) != across { 1 } else { -1 }
+            sum = [sum[0] + s * p.winds[0], sum[1] + s * p.winds[1]]
+        }
+    }
+    (sum, room)
+}
+priv fn is_in(w: Works, n: [i32; 2]) -> bool {
+    let a = if w.even_odd[0] { n[0] % 2 != 0 } else { n[0] != 0 }
+    let b = if w.even_odd[1] { n[1] % 2 != 0 } else { n[1] != 0 }
+    if w.op == C_MINUS { a && !b } else if w.op == C_BOTH { a && b } else { a || b }
+}
+priv fn choose(mut w: Works) {
+    let (rows, columns) = (bands_of(w, false), bands_of(w, true))
+    for i in 0..w.pieces.len() {
+        let p = w.pieces[i]
+        let c = w.curves[p.curve.to_u64()]
+        let (a, b) = (w.nodes[p.from.to_u64()], w.nodes[p.to.to_u64()])
+        let across = std.f64.abs(b.x - a.x) > std.f64.abs(b.y - a.y)
+        let (sum, most) = ([0i32, 0], -1.0f64)
+        for k in [0.5f64, 0.31, 0.72, 0.12, 0.9, 0.04, 0.97] {
+            // Even steps along the longer side.
+            let q = if across {
+                let x = a.x + (b.x - a.x) * k
+                Spot { x, y: axis_at(c.verb, c.y, c.w, solved(c.verb, c.x, c.w, p.t0, p.t1, x)) }
+            } else {
+                let y = a.y + (b.y - a.y) * k
+                Spot { x: axis_at(c.verb, c.x, c.w, solved(c.verb, c.y, c.w, p.t0, p.t1, y)), y }
+            }
+            let (n, room) = if across { before(w, columns, i, q, true) } else { before(w, rows, i, q, false) }
+            if room > most {
+                sum = n
+                most = room
+            }
+            if room > w.near * 8.0 { break }
+        }
+        let s: i32 = if (if across { b.x > a.x } else { b.y > a.y }) != across { 1 } else { -1 }
+        let (first, second) = (is_in(w, sum), is_in(w, [sum[0] + s * p.winds[0], sum[1] + s * p.winds[1]]))
+        if first == second { continue }
+        // Clockwise: up with the inside on the right, to the right with the inside below.
+        let forward = if across { (b.x > a.x) == second } else { (b.y < a.y) == second }
+        w.pieces[i].way = if forward { 1 } else { -1 }
+    }
+}
+
+// ---- contours
+
+/// A stretch of a curve in the result; `t1 < t0` when it goes backwards.
+@derive(Copy)
+priv struct Run { curve: u32, t0: f64, t1: f64, from: u32, to: u32 }
+
+/// None when a contour cannot be closed.
+priv fn traced(mut w: Works) -> Option<Path> {
+    let out = Path.new()
+    // Pieces by the node they start at.
+    let first: Vec<u32> = Vec.filled(w.nodes.len(), NOBODY)
+    let next: Vec<u32> = Vec.filled(w.pieces.len(), NOBODY)
+    let i = w.pieces.len()
+    while i > 0 {
+        i -= 1
+        let p = w.pieces[i]
+        if p.way == 0 { continue }
+        let at = (if p.way > 0 { p.from } else { p.to }).to_u64()
+        next[i] = first[at]
+        first[at] = i.to_u32()
+    }
+    for start in 0..w.pieces.len() {
+        if w.pieces[start].way == 0 { continue }
+        let home = tail_of(w.pieces[start])
+        let runs: Vec<Run> = []
+        let k = start
+        while true {
+            let p = w.pieces[k]
+            let r = if p.way > 0 { Run { curve: p.curve, t0: p.t0, t1: p.t1, from: p.from, to: p.to } } else { Run { curve: p.curve, t0: p.t1, t1: p.t0, from: p.to, to: p.from } }
+            w.pieces[k].way = 0
+            extend(mut runs, r)
+            if r.to == home { break }
+            // Of several ways on, the same curve, or the one that turns right the most.
+            let (best, turn) = (NOBODY, -10.0f64)
+            let j = first[r.to.to_u64()]
+            while j != NOBODY {
+                let q = w.pieces[j.to_u64()]
+                if q.way != 0 {
+                    let on = q.curve == r.curve && (if q.way > 0 { q.t0 } else { q.t1 }) == r.t1
+                    let much = if on { 10.0 } else { turn_between(w, r, q) }
+                    if best == NOBODY || much > turn {
+                        best = j
+                        turn = much
+                    }
+                }
+                j = next[j.to_u64()]
+            }
+            if best == NOBODY { return .None }
+            k = best.to_u64()
+        }
+        // It may have begun in the middle of a curve.
+        if runs.len() > 1 {
+            let (a, z) = (runs[0], runs[runs.len() - 1])
+            if a.curve == z.curve && a.t0 == z.t1 && (a.t1 > a.t0) == (z.t1 > z.t0) {
+                runs[0] = Run { t0: z.t0, from: z.from, ..a }
+                runs.truncate(runs.len() - 1)
+            }
+        }
+        if runs.len() == 1 && w.curves[runs[0].curve.to_u64()].verb == V_LINE { continue }
+        put_contour(w, runs, mut out)
+    }
+    .Some(out)
+}
+priv const NOBODY: u32 = 0xffff_ffff
+priv fn tail_of(p: Shard) -> u32 { if p.way > 0 { p.from } else { p.to } }
+priv fn extend(mut runs: Vec<Run>, r: Run) {
+    if runs.len() > 0 {
+        let z = runs[runs.len() - 1]
+        if z.curve == r.curve && z.t1 == r.t0 && (z.t1 > z.t0) == (r.t1 > r.t0) {
+            runs[runs.len() - 1] = Run { t1: r.t1, to: r.to, ..z }
+            return
+        }
+    }
+    runs.push(r)
+}
+/// How far to the right it goes on, from straight back to the left to straight back to the right.
+priv fn turn_between(w: Works, r: Run, q: Shard) -> f64 {
+    let (c, d) = (w.curves[r.curve.to_u64()], w.curves[q.curve.to_u64()])
+    let (e0, e1) = if q.way > 0 { (q.t0, q.t1) } else { (q.t1, q.t0) }
+    let (a, o) = (at(c, r.t1 + (r.t0 - r.t1) * 0.05), at(c, r.t1))
+    let (o2, b) = (at(d, e0), at(d, e0 + (e1 - e0) * 0.05))
+    let (ux, uy, vx, vy) = (o.x - a.x, o.y - a.y, b.x - o2.x, b.y - o2.y)
+    std.f64.atan2(ux * vy - uy * vx, ux * vx + uy * vy)
+}
+priv fn put_contour(w: Works, runs: [Run], mut out: Path) {
+    move_pt(mut out, node_point(w, runs[0].from))
+    for i in 0..runs.len() {
+        let r = runs[i]
+        let c = w.curves[r.curve.to_u64()]
+        let back = r.t1 < r.t0
+        let k = if back { cut_out(c, r.t1, r.t0) } else { cut_out(c, r.t0, r.t1) }
+        if c.verb != V_LINE && ((r.t0 == 0.0 && r.t1 == 1.0) || (r.t0 == 1.0 && r.t1 == 0.0)) { k = c }
+        let n = verb_points(c.verb)
+        let q: [Point; 4] = [ORIGIN; 4]
+        for j in 0..n + 1 {
+            let from = if back { n - j } else { j }
+            q[j] = pt(k.x[from].to_f32(), k.y[from].to_f32())
+        }
+        let end = node_point(w, r.to)
+        if c.verb == V_LINE {
+            // Closing draws the last one.
+            if i + 1 < runs.len() { line_pt(mut out, end) }
+        } else if c.verb == V_QUAD {
+            quad_pt(mut out, q[1], end)
+        } else if c.verb == V_CONIC {
+            conic_pt(mut out, q[1], end, k.w.to_f32())
+        } else { cubic_pt(mut out, q[1], q[2], end) }
+    }
+    out.close()
+}
+priv fn node_point(w: Works, n: u32) -> Point { pt(w.nodes[n.to_u64()].x.to_f32(), w.nodes[n.to_u64()].y.to_f32()) }

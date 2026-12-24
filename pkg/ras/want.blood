@@ -3,69 +3,132 @@ namespace ras
 
 @derive(Copy, Eq, Show)
 pub enum Want {
-    /// For `Store.give_image`.
-    Image(gfx.Image)
+    /// For `Store.give_image`. Nothing larger than the image halved `first` times is read, and with
+    /// `smaller` what is smaller too.
+    Image { image: gfx.Image, first: u32, smaller: bool }
     /// For `Store.give_face`.
     Face(gfx.Face)
 }
 
-/// The images and faces of `p` that are not there yet, each once.
-pub fn Store.wanted(st: Store, p: gfx.Picture) -> Vec<Want> {
-    let w = Needs { out: [], images: Map.new(), faces: Map.new() }
-    needs_picture(mut w, p)
+/// The images and faces of `p` that are not there yet, each once, when it is drawn with the matrix `m` on
+/// `w` times `h` pixels. Images that end up outside are not wanted.
+pub fn Store.wanted(st: Store, p: gfx.Picture, m: gfx.Matrix, w: i32, h: i32) -> Vec<Want> {
+    let n = Needs { out: [], w, h }
+    needs_picture(mut n, p, .Some(m))
     let o: Vec<Want> = []
-    for k in w.out {
-        let have = match k { .Image(i) => st.names.contains(i.id), .Face(f) => st.by.contains(f.id) }
-        if !have { o.push(k) }
+    for k in n.out {
+        match k {
+            .Image { image, .. } => if !st.names.contains(image.id) {
+                let r = n.images.lookup(image.id) ?? Reads {}
+                o.push(.Image { image, first: r.first, smaller: r.smaller })
+            }
+            .Face(f) => if !st.by.contains(f.id) { o.push(k) }
+        }
     }
     o
-}
-/// Makes the smaller copies of the images that `p` reads with mipmaps.
-pub fn Store.make_ready(mut st: Store, p: gfx.Picture) {
-    let w = Needs { out: [], images: Map.new(), faces: Map.new() }
-    needs_picture(mut w, p)
-    for k in w.out { if k is .Image(i) { if w.images.lookup(i.id) == .Some(true) { st.make_mipmaps(known(st, i)) } } }
 }
 
 priv struct Needs {
     out: Vec<Want>
-    /// And whether it is read with mipmaps.
-    images: Map<u32, bool>
-    faces: Map<u32, bool>
+    images: Map<u32, Reads> = Map.new()
+    faces: Map<u32, bool> = Map.new()
+    /// The canvas.
+    w: i32
+    h: i32
 }
-priv fn needs_image(mut w: Needs, i: gfx.Image, sampling: i32) {
+/// Which sizes of an image are read.
+@derive(Copy)
+priv struct Reads {
+    first: u32 = 0
+    smaller: bool = false
+}
+/// `m` is from the image's pixels to the canvas; without it any size may be read.
+priv fn needs_image(mut n: Needs, i: gfx.Image, sampling: i32, m: Option<gfx.Matrix>) {
     if i.is_none() { return }
-    let was = w.images.lookup(i.id)
-    if was is .None { w.out.push(.Image(i)) }
-    let _ = w.images.insert(i.id, uses_mips(sampling) || was == .Some(true))
-}
-priv fn needs_picture(mut w: Needs, p: gfx.Picture) {
-    for o in p.images { needs_image(mut w, o.image, o.sampling) }
-    for r in p.runs {
-        if r.font.face.is_none() || w.faces.contains(r.font.face.id) { continue }
-        let _ = w.faces.insert(r.font.face.id, true)
-        w.out.push(.Face(r.font.face))
+    let r = Reads { smaller: uses_mips(sampling) }
+    if r.smaller && m is .Some(k) {
+        if k.invert() is .Some(inv) {
+            // A little more than is needed: layers may round their matrix
+            let level = level_of(inv)
+            let (low, high) = (fmax(level - 0.01, 0.0), level + 0.01)
+            let one = sampling == gfx.MIPMAP_NEAREST
+            r.first = imin(if one { round_int(low) } else { floor_int(low) }, 30).to_u32()
+            r.smaller = if one { round_int(high).to_u32() > r.first } else { level > 0.0 }
+            // Smaller than the smallest reads the whole image
+            if imax(i.w, i.h) >> r.first.to_i32() <= 1 { r = Reads { smaller: true } }
+        }
     }
-    for q in p.paints {
-        needs_shader(mut w, q.shader)
-        needs_filter(mut w, q.filter)
-    }
-    for l in p.layers { needs_filter(mut w, l.backdrop) }
-    for q in p.pictures { needs_picture(mut w, q) }
+    if n.images.lookup(i.id) is .Some(was) {
+        r = Reads { first: std.num.min(r.first, was.first), smaller: r.smaller || was.smaller || r.first != was.first }
+    } else { n.out.push(.Image { image: i, first: 0, smaller: false }) }
+    let _ = n.images.insert(i.id, r)
 }
-priv fn needs_shader(mut w: Needs, s: gfx.Shader) {
+/// Goes the way of `Canvas.draw_picture`. Without a matrix all of it is needed: patterns and filters have
+/// pixels of their own.
+priv fn needs_picture(mut n: Needs, p: gfx.Picture, m: Option<gfx.Matrix>) {
+    let all = gfx.Rect { l: -3.4e38, t: -3.4e38, r: 3.4e38, b: 3.4e38 }
+    let seen = all
+    if m is .Some(k) {
+        if !k.is_deep() && k.invert() is .Some(back) {
+            let r = back.map_rect(gfx.Rect { l: -4.0, t: -4.0, r: n.w.to_f32() + 4.0, b: n.h.to_f32() + 4.0 })
+            if r.is_finite() { seen = r }
+        }
+    }
+    let now = m
+    let saves: Vec<Option<gfx.Matrix>> = []
+    let i = p.next(0, seen)
+    while i < p.ops.len() {
+        let o = p.ops[i]
+        if paint_no(p, o) is .Some(k) {
+            // Effects read where they like
+            needs_shader(mut n, p.paints[k.to_u64()].shader, if p.paints[k.to_u64()].filter.is_none() { now } else { .None })
+            needs_filter(mut n, p.paints[k.to_u64()].filter)
+        }
+        match o {
+            .Save { .. } => saves.push(now)
+            .Layer { layer, .. } => {
+                saves.push(now)
+                needs_filter(mut n, p.layers[layer.to_u64()].backdrop)
+            }
+            .Restore => now = saves.pop() ?? now
+            .Concat(k) => if now is .Some(a) { now = .Some(a.concat(k)) }
+            .Concat9(k) => if now is .Some(a) {
+                let v = p.matrices[k.to_u64()]
+                now = .Some(a.concat(gfx.Matrix { sx: v[0], kx: v[1], tx: v[2], ky: v[3], sy: v[4], ty: v[5], p0: v[6], p1: v[7], p2: v[8] }))
+            }
+            .SetMatrix(k) => if m is .Some(a) { now = .Some(a.concat(k)) }
+            .Image { image, paint, .. } => {
+                let q = p.images[image.to_u64()]
+                // The others read the image itself
+                let plain = q.nine == [0; 4] && !q.strict && p.paints[paint.to_u64()].filter.is_none()
+                needs_image(mut n, q.image, if q.strict || q.nine != [0; 4] { gfx.LINEAR } else { q.sampling }, if plain && now is .Some(a) && fillable(q.src) { .Some(a.concat(rect_to_rect(q.src, q.dst))) } else { .None })
+            }
+            .Glyphs { run, .. } => {
+                let f = p.runs[run.to_u64()].font.face
+                if !f.is_none() && !n.faces.contains(f.id) {
+                    let _ = n.faces.insert(f.id, true)
+                    n.out.push(.Face(f))
+                }
+            }
+            .Picture(k) => needs_picture(mut n, p.pictures[k.to_u64()], now)
+            _ => {}
+        }
+        i = p.next(i + 1, seen)
+    }
+}
+priv fn needs_shader(mut n: Needs, s: gfx.Shader, now: Option<gfx.Matrix>) {
     match s {
-        .Image { image, sampling, .. } => needs_image(mut w, image, sampling)
-        .Picture { picture, .. } => needs_picture(mut w, picture.view())
+        .Image { image, sampling, m, .. } => needs_image(mut n, image, sampling, if now is .Some(a) { .Some(a.concat(m)) } else { .None })
+        .Picture { picture, .. } => needs_picture(mut n, picture.view(), .None)
         _ => {}
     }
 }
-priv fn needs_filter(mut w: Needs, f: gfx.Filter) {
+priv fn needs_filter(mut n: Needs, f: gfx.Filter) {
     for k in f.steps {
         match k.kind {
-            .Image { image, sampling, .. } => needs_image(mut w, image, sampling)
-            .Picture { picture, .. } => needs_picture(mut w, picture.view())
-            .Shader(s) => needs_shader(mut w, s)
+            .Image { image, sampling, .. } => needs_image(mut n, image, sampling, .None)
+            .Picture { picture, .. } => needs_picture(mut n, picture.view(), .None)
+            .Shader(s) => needs_shader(mut n, s, .None)
             _ => {}
         }
     }

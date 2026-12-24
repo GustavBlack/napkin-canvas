@@ -98,6 +98,7 @@ inline-math block-math auto-add
 intersection around between overlap-join row-over-column column-over-row avoid avoid-column avoid-page avoid-region recto verso always
 geometricprecision datetime-local textfield searchfield menulist menulist-button listbox progress-bar push-button square-button slider-horizontal base-select antialiased subpixel-antialiased scroll-state anchored block-size min-block-size max-block-size max-inline-size min-inline-size crispedges align clear wrap start text x-start x-end y-start y-end auto-flow border padding content separate ellipsis important infinite bgcolor face cellpadding cellspacing valign hspace vspace nowrap noshade rows cols bordercolor compact marginwidth marginheight leftmargin topmargin frameborder value reversed checkbox radio submit reset range file summary tel email number password date month week time
 scroll-marker scroll-marker-group scroll-button target-current links tabs up down show hide
+function dashed-function returns result
 """.split()
 
 TAGS = """

@@ -1,0 +1,116 @@
+/// The pixels of photos between pictures: all together they take so much memory and no more, and what was
+/// not drawn for some seconds goes. While a picture is drawn its photos are lent to whoever draws it.
+namespace render
+
+/// Bytes that are kept.
+const ALBUM_ROOM: u64 = 256 << 20
+/// Nanoseconds after which a photo nobody draws is let go.
+const ALBUM_REST: u64 = 5_000_000_000
+/// Pixels from which on a JPEG is unpacked at a part of its size when no more is needed. Below it unpacking
+/// it whole and halving that is faster, and looks like Skia's.
+priv const LARGE_PHOTO: u64 = 25_000_000
+
+struct Page {
+    /// With a reference of its own.
+    photo: pix.Photo
+    /// How many times the largest of `sizes` is halved.
+    first: u32
+    sizes: Vec<ras.Mip>
+    bytes: u64
+    used: u64
+}
+struct Album {
+    pages: Vec<Page> = []
+    bytes: u64 = 0
+}
+/// What is there of `p`, when it is no smaller than halved `first` times.
+fn Album.take(mut a: Album, p: pix.Photo, first: u32) -> Option<(u32, Vec<ras.Mip>)> {
+    for k in 0..a.pages.len() {
+        if a.pages[k].photo == p && a.pages[k].first <= first {
+            let .Some(page) = a.pages.try_remove(k) else { return .None }
+            a.bytes -= page.bytes
+            page.photo.free()
+            return .Some((page.first, move page.sizes))
+        }
+    }
+    .None
+}
+/// Of one photo only the largest stays.
+fn Album.give(mut a: Album, p: pix.Photo, first: u32, move sizes: Vec<ras.Mip>, now: u64) {
+    let bytes: u64 = 0
+    for m in sizes { bytes += m.px.len() * 4 }
+    if bytes == 0 || bytes > ALBUM_ROOM { return }
+    for k in 0..a.pages.len() {
+        if a.pages[k].photo != p { continue }
+        if a.pages[k].first <= first {
+            a.pages[k].used = now
+            return
+        }
+        a.drop_page(k)
+        break
+    }
+    while a.bytes + bytes > ALBUM_ROOM && !a.pages.is_empty() {
+        let k: u64 = 0
+        for i in 0..a.pages.len() { if a.pages[i].used < a.pages[k].used { k = i } }
+        a.drop_page(k)
+    }
+    p.retain()
+    a.pages.push(Page { photo: p, first, sizes: move sizes, bytes, used: now })
+    a.bytes += bytes
+}
+fn Album.drop_page(mut a: Album, k: u64) {
+    if a.pages.try_remove(k) is .Some(page) {
+        a.bytes -= page.bytes
+        page.photo.free()
+    }
+}
+fn Album.tidy(mut a: Album, now: u64) {
+    let k: u64 = 0
+    while k < a.pages.len() { if a.pages[k].used + ALBUM_REST < now { a.drop_page(k) } else { k += 1 } }
+}
+
+/// Gives back the memory of photos nobody has drawn for some seconds, Skia's too. Turn it now and then.
+pub struct PhotoRest {
+    priv bytes: u64 = 0
+    priv since: u64 = 0
+    priv done: bool = true
+}
+pub fn PhotoRest.new() -> PhotoRest { PhotoRest {} }
+pub fn PhotoRest.turn(mut r: PhotoRest) needs { sk.Lib } {
+    let now = std.perf.now_ns()
+    let bytes = sk.unpacked() + photo_bytes()
+    if bytes != r.bytes {
+        r = PhotoRest { bytes, since: now, done: false }
+        return
+    }
+    if r.done || now < r.since + ALBUM_REST { return }
+    rest_photos()
+    if photo_bytes() > 0 {
+        // Some were drawn a moment later
+        r.bytes = sk.unpacked() + photo_bytes()
+        return
+    }
+    sk.purge_pixels()
+    r = PhotoRest { bytes: sk.unpacked(), since: now, done: true }
+}
+
+/// `p` halved `first` times, from its file. `w` and `h` are its own size.
+fn unpacked_photo(p: pix.Photo, w: i32, h: i32, first: u32) -> Option<ras.Mip> {
+    let part: u32 = if w.to_u64() * h.to_u64() > LARGE_PHOTO && p.is_scalable() { std.num.min(first, 3) } else { 0 }
+    let .Some(px) = p.pixels(8 >> part) else { return .None }
+    let (pw, ph) = (px.w.to_u64(), px.h.to_u64())
+    let m = ras.size_of(w, h, part)
+    let (mw, mh) = (m.w.to_u64(), m.h.to_u64())
+    if pw < mw || ph < mh { return .None }
+    if part < first && px.opaque && pw == mw {
+        // Without all of it as words, which are as many bytes again
+        if ras.half_of(px.rgba, m.w, m.h) is .Some(half) { return .Some(ras.smaller(move half, first - part - 1)) }
+    }
+    m.px = px.into_words()
+    if pw > mw {
+        // An odd last column has a pixel of its own in a JPEG
+        for y in 1..mh { for x in 0..mw { m.px[y * mw + x] = m.px[y * pw + x] } }
+    }
+    m.px.truncate(mw * mh)
+    .Some(ras.smaller(move m, first - part))
+}

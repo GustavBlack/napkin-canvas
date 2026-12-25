@@ -15,7 +15,7 @@ Written in Blood, in `pkg/`: the HTML parser, CSS, fonts, text, page layout, SVG
 
 Three things come from outside:
 
-- **The system** (`pkg/sk`): numbers that threads share, memory given back and, on macOS, where words are hyphenated. A few lines of C (`pkg/sk/native/shared.c`) and calls of CoreFoundation.
+- **The system** (`pkg/sk`): numbers that threads share, memory given back and, on macOS, where words are hyphenated. A few lines of C (`pkg/sk/native/shared.c`), because Blood has no variables that belong to the whole process, and calls of CoreFoundation.
 - **AppKit and Metal** (`pkg/mac`): the window, input events, input methods, menus, dialogs, the clipboard, and Metal in small calls. All of it is Blood that sends messages through the Objective-C runtime.
 - **Packages that come with Blood**: `brotli`, `image`, and `watch` with `walk` for changes in folders.
 
@@ -81,6 +81,8 @@ MathML is a layout of its own, `Disp.Math`. `css/math.blood` turns elements and 
 ## Memory
 
 Blood frees its own values. Images are shared between threads and counted, so whoever owns one calls `free` on it, and the documentation comment of a function that returns one says who that is. `sk.live_pool()` counts what is alive; the tests use it to check that a frame leaves nothing behind.
+
+The allocators of macOS and Linux keep large blocks that were freed, macOS every size of them. So a canvas gives its pages back when it is freed (`shot.end_canvas`), and on Linux `sk.large_blocks_go_back` tells the allocator to. On a Mac, twenty slides in eight sizes, eight at a time, take 239 MB at most and 205 MB afterwards; the same work with Skia took 356 and 326.
 
 ## The server
 

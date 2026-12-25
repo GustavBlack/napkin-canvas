@@ -2,7 +2,8 @@
 
 Napkin Canvas draws pages with an engine of its own. Chrome is what it is measured against: of the 18,184 static tests
 for CSS, SVG and HTML in [Web Platform Tests](https://web-platform-tests.org) that we count, it passes 17,880. (They were chosen because Chrome passes them;
-on the Linux machine that judges, Chrome 159 fails some of the remaining ones too.) This page lists what a person can still notice, the likeliest first.
+on the Linux machine that judges, Chrome 159 fails some of the remaining ones too.) Of 60 whole designs that were made without a look at the engine, all 60 came out right at the first try on a Mac, and
+59 on Linux: every box within half a pixel, every line of text in its place. This page lists what a person can still notice, the likeliest first.
 
 ## Compared with Chrome
 
@@ -28,6 +29,7 @@ on the Linux machine that judges, Chrome 159 fails some of the remaining ones to
   Helvetica Neue or Apple's emoji look different from the same page on a Mac, and lines may break elsewhere. Put the fonts of a design into its folder.
 - On Linux words are not hyphenated by `hyphens: auto`; on a Mac they are. Chrome does the same until it has downloaded its dictionaries.
 - On Linux the system fonts IPAGothic and WenQuanYi Zen Hei look a little sharper at small sizes than in Chrome.
+- On a Mac the letters of a few rare fonts are a pixel higher or lower than in Chrome at some sizes: 253 of the 22,848 fonts and sizes compared.
 - TeX is not read. Formulas are MathML, or what KaTeX makes of TeX. Brackets grow only in fonts that have a `MATH` table.
 
 **Shapes and layout, all rare**
@@ -56,4 +58,6 @@ Boards, notes, claims, commands, tool names and the HTTP API are the same, and `
   a 32 px heading), so such text can take more room.
 - **`lossless` PDFs keep every pixel.** Photos in PNG or WebP used to become JPEG there too, so such a deck now makes a larger file. `original` and `share`
   make smaller ones.
+- **The program is smaller and takes less memory for pictures.** On a Mac it is 14 MB. Drawing twenty slides in eight sizes takes 239 MB at most; the
+  same program with Skia, the library the first version draws with, took 356.
 - **`overflows` can name other elements**, because the boxes are now where Chrome has them.

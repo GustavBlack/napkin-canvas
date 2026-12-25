@@ -62,8 +62,8 @@ Several agents can share one board. Each has a named cursor, and a claim on a sl
 
 ## Fast, because agents make a lot
 
-Agents produce many artboards and look at their work after every change, so the canvas has to stay quick with a full board. Most agent canvases run on a browser engine (Paper Desktop is Electron, so Chromium), and every artboard is a live browser document. Napkin Canvas has an HTML and CSS engine of its own, written in [Blood](https://blood-lang.org), and draws on the graphics card with Metal. It is one 26 MB binary with no Chromium and no V8 in the process.
-<!-- TODO(mac): size of the binary; every number of the table below, and the 12 ms under it. -->
+Agents produce many artboards and look at their work after every change, so the canvas has to stay quick with a full board. Most agent canvases run on a browser engine (Paper Desktop is Electron, so Chromium), and every artboard is a live browser document. Napkin Canvas has an HTML and CSS engine of its own, written in [Blood](https://blood-lang.org), and draws on the graphics card with Metal. It is one 14 MB binary with no Chromium and no V8 in the process.
+<!-- TODO(mac): every number of the table below, and the 12 ms under it. -->
 
 | On the same slides | Napkin Canvas | Chromium |
 |---|---:|---:|
@@ -543,7 +543,7 @@ docker compose up -d --build
 ## Limits
 
 - **No JavaScript.** Artboards are rendered, never executed. Charts and anything else a script would draw have to be inline SVG or an image.
-- **It is not a browser.** The engine is our own and young. It is judged against Chrome with the reference tests of [Web Platform Tests](https://web-platform-tests.org): of the 18,184 static tests for CSS, SVG and HTML rendering that we count (chosen because Chrome passes them), it passes 17,880 (98%). Some of the failing ones need scripts, which never run here, and some fail in Chrome too on the machine that judges. [docs/DIFFERENCES.md](docs/DIFFERENCES.md) lists what a person can still notice. What designs are made of is in there: flexbox, grid with subgrid, tables, floats, `position: sticky`, container queries, custom properties, gradients, shadows, masks, filters, blending, 2D and 3D transforms, counters, columns, vertical writing, anchor positioning, CSS on SVG, formulas in MathML and pages in `<iframe>`s. Running animations are not: a page is drawn as it looks once its animations have finished. If a design has to match Chrome pixel for pixel, check it in Chrome.
+- **It is not a browser.** The engine is our own and young. It is judged against Chrome with the reference tests of [Web Platform Tests](https://web-platform-tests.org): of the 18,184 static tests for CSS, SVG and HTML rendering that we count (chosen because Chrome passes them), it passes 17,880 (98%). Some of the failing ones need scripts, which never run here, and some fail in Chrome too on the machine that judges. Of 60 whole designs made without a look at the engine, all 60 came out right at the first try on a Mac, and 59 on Linux. [docs/DIFFERENCES.md](docs/DIFFERENCES.md) lists what a person can still notice. What designs are made of is in there: flexbox, grid with subgrid, tables, floats, `position: sticky`, container queries, custom properties, gradients, shadows, masks, filters, blending, 2D and 3D transforms, counters, columns, vertical writing, anchor positioning, CSS on SVG, formulas in MathML and pages in `<iframe>`s. Running animations are not: a page is drawn as it looks once its animations have finished. If a design has to match Chrome pixel for pixel, check it in Chrome.
 - **The native app is macOS on Apple Silicon only.** Linux and Windows get the headless commands and the Web UI.
 - **No installer yet.** You build it from source, and it assumes you already run a coding agent.
 - **Version 0.1.** The HTTP API, the MCP tool names and `board.json` can still change.
@@ -589,7 +589,7 @@ scripts/build.sh
 | 8 | Peak RSS | `getrusage` (MB) |
 
 <!-- TODO(mac): this paragraph, the whole table and the two paragraphs after it (memory a slide, photos). -->
-Measured on an Apple M2 Pro (32 GB, macOS 26.5.1), release build (one `35 MB` binary), a four-slide example deck (the markup and styles of `examples/demo-deck`, with different text) against **Chromium 159** driven by Playwright on identical generated slides. One run, with both engines drawing on the GPU through Metal:
+Measured on an Apple M2 Pro (32 GB, macOS 26.5.1), release build, a four-slide example deck (the markup and styles of `examples/demo-deck`, with different text) against **Chromium 159** driven by Playwright on identical generated slides. One run, with both engines drawing on the GPU through Metal:
 
 | Metric | Napkin Canvas | Chromium DOM | Difference |
 |---|---:|---:|---:|

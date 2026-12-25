@@ -163,6 +163,7 @@ socket are not a real mouse: say so when you report what you tested.
 - **Names of source files.** `blood build` leaves out `*_test.blood`, `*_tests.blood`, `*_spec.blood` and `tests.blood`, though `blood check` reads
   them. Only tests belong there.
 - **`priv fn Type.method` is private to its file, `priv fn free_function` to its package.** Leave `priv` off a method that a sibling file calls.
+- **A canvas of `ras` is freed with `shot.end_canvas`.** Dropped any other way, its pixels stay with the process on macOS.
 - **The logo is drawn twice.** `draw_logo` in `pkg/render/hud.blood` and
   `packaging/macos/icon.svg` are the same drawing. Change both.
 - **The examples are fixtures.** `napkin patch` and the app edit files in place, so running the

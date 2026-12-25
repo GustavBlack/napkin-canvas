@@ -23,17 +23,22 @@ pub struct Saver {
     priv jobs: std.sync.Channel<SaveJob>
     /// Why the board is not on disk right now; `None` once the last save went through.
     priv refused: std.sync.Mutex<Option<str>>
+    priv landed: std.sync.Mutex<Landed>
     priv done: std.sync.Latch
 }
 
 pub fn Saver.new() -> Saver {
-    Saver { jobs: std.sync.Channel.unbounded<SaveJob>(), refused: std.sync.Mutex.new<Option<str>>(.None), done: std.sync.Latch.new(1) }
+    Saver {
+        jobs: std.sync.Channel.unbounded<SaveJob>(), refused: std.sync.Mutex.new<Option<str>>(.None),
+        landed: std.sync.Mutex.new<Landed>(Landed {}), done: std.sync.Latch.new(1),
+    }
 }
 
 pub fn Saver.release(move s: Saver) {
-    let Saver { jobs, refused, done: _ } = move s
+    let Saver { jobs, refused, landed, done: _ } = move s
     std.sync.Channel.release(move jobs)
     let _ = std.sync.Mutex.into_inner(move refused)
+    let _ = std.sync.Mutex.into_inner(move landed)
 }
 
 /// Queues `local` to be saved; false when the saver has stopped.
@@ -49,6 +54,9 @@ pub fn Saver.wrote(s: Saver, path: str, revision: str) -> bool {
 /// Why the last save was refused, until one goes through.
 pub fn Saver.error(s: Saver) -> Option<str> { std.sync.Mutex.with(s.refused) { mut why => why.clone() } }
 
+/// Which saves are on disk.
+pub fn Saver.landed(s: Saver) -> Landed { std.sync.Mutex.with(s.landed) { mut l => l } }
+
 /// Takes no more edits and waits until those queued are on disk, for `limit` at most. False when they
 /// were still being written then.
 pub fn Saver.finish(s: Saver, limit: std.time.Duration) -> bool {
@@ -56,8 +64,8 @@ pub fn Saver.finish(s: Saver, limit: std.time.Duration) -> bool {
     s.done.wait_timeout(limit)
 }
 
-/// Saves what is queued until `finish`. `notify` is called when saving begins to fail and when it
-/// works again.
+/// Saves what is queued until `finish`. `notify` is called when a save went through and when saving
+/// begins to fail.
 pub fn Saver.run(s: Saver, state: server.AppState, project: str, workspace: str, home: str, notify: || -> ())
     needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
 {
@@ -66,6 +74,7 @@ pub fn Saver.run(s: Saver, state: server.AppState, project: str, workspace: str,
         // A refused save is kept and tried again, so an edit made while the disk refused us is
         // there when access comes back.
         let unsaved: Option<BoardSave> = .None
+        let taken: u64 = 0
         let open = true
         while open {
             let written: Vec<(str, str)> = []
@@ -78,31 +87,44 @@ pub fn Saver.run(s: Saver, state: server.AppState, project: str, workspace: str,
                     .Board(save) => {
                         let base = if unsaved is .Some(older) { older.base.clone() } else { save.base.clone() }
                         unsaved = .Some(BoardSave { base, local: save.local.clone() })
+                        taken += 1
                     }
                     .ArtboardWritten { path, revision } => written.push((path.clone(), revision.clone()))
                 }
                 next = s.jobs.recv_timeout(0)
             }
             if unsaved is .Some(save) {
-                let failure = (try persist_board(state, project, save.base, save.local)).err()
-                let why: Option<str> = if failure is .Some(e) { .Some("$e") } else { .None }
-                if why.is_none() { unsaved = .None }
+                let why: Option<str> = .None
+                match (try persist_board(state, project, save.base, save.local)) {
+                    .Ok(seq) => {
+                        unsaved = .None
+                        std.sync.Mutex.with(s.landed) { mut l => l = Landed { saves: taken, seq } }
+                    }
+                    .Err(e) => why = .Some("$e")
+                }
                 let changed = std.sync.Mutex.with(s.refused) { mut before =>
                     let differs = before != why
                     before = why.clone()
                     differs
                 }
-                if changed { notify() }
+                if changed || why.is_none() { notify() }
             }
             for (path, revision) in written { announce_write(state, project, workspace, home, path, revision) }
         }
     }
 }
 
-priv fn persist_board(state: server.AppState, project: str, base: model.Board, local: model.Board)
+/// Returns the number of an event: every board announced after it holds this save.
+priv fn persist_board(state: server.AppState, project: str, base: model.Board, local: model.Board) -> u64
     needs { std.sys.Clock, std.sys.Fs, model.StoreListener } fails { model.ModelError }
 {
-    state.store.transact(project, { mut disk => disk = merge_board(base, local, disk) })?
+    let hub = state.hub(project)
+    defer server.ProjectHub.release(move hub)
+    state.store.transact(project, { mut disk =>
+        disk = merge_board(base, local, disk)
+        // The store is locked, so the next board announced is this one.
+        hub.seq()
+    })?
 }
 
 priv fn announce_write(state: server.AppState, project: str, workspace: str, home: str, path: str, revision: str)

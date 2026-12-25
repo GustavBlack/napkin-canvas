@@ -6,8 +6,7 @@ Your agents write slides, landing pages, screens and brand boards as plain HTML 
 
 https://github.com/user-attachments/assets/ee520c3b-8c3b-4321-8a9a-51d27f8f57fb
 
-<sub>55 s, 1080p, with sound ([the file](docs/napkin-canvas.mp4)). The window in the film is one recording of the app with Claude Opus 5.6 as the agent: it joins a new board and writes the six files in [`examples/tideline`](examples/tideline) (shown at about 4× speed), then answers a note pinned to a headline (its 3.5 s wait is shown at 1.5×). The four comparisons are from [Benchmarks](#benchmarks): they are measured against Chromium, the engine Paper Desktop runs on, not against Paper itself.</sub>
-<!-- TODO(mac): the film shows the app and the numbers of an earlier build. -->
+<sub>55 s, 1080p, with sound ([the file](docs/napkin-canvas.mp4)). The window in the film is one recording of the app with Claude Opus 5.6 as the agent: it joins a new board and writes the six files in [`examples/tideline`](examples/tideline) (shown at about 4× speed), then answers a note pinned to a headline (its 3.5 s wait is shown at 1.5×). It shows an earlier build: its four comparisons are not today's numbers, which are in [Benchmarks](#benchmarks). They were measured against Chromium, the engine Paper Desktop runs on, not against Paper itself.</sub>
 
 **If you are an agent:** [For agents](#for-agents) is the short path to using this. To change the code, read [AGENTS.md](AGENTS.md).
 
@@ -31,7 +30,7 @@ Every picture here is a plain `.html` file in this repository, drawn by Napkin C
 The same set on the board, with the agent's cursor on the card it is checking:
 
 ![The Tideline set on the board](docs/tideline-board.png)
-<!-- TODO(mac): take docs/tideline-board.png and docs/home-screen.png again, and docs/samples/ with `napkin shot`. -->
+<!-- TODO(mac): take docs/tideline-board.png and docs/home-screen.png again. -->
 
 **[`examples/demo-deck`](examples/demo-deck)**: four slides about Napkin Canvas, sharing one `tokens.css`.
 
@@ -63,19 +62,18 @@ Several agents can share one board. Each has a named cursor, and a claim on a sl
 ## Fast, because agents make a lot
 
 Agents produce many artboards and look at their work after every change, so the canvas has to stay quick with a full board. Most agent canvases run on a browser engine (Paper Desktop is Electron, so Chromium), and every artboard is a live browser document. Napkin Canvas has an HTML and CSS engine of its own, written in [Blood](https://blood-lang.org), and draws on the graphics card with Metal. It is one 14 MB binary with no Chromium and no V8 in the process.
-<!-- TODO(mac): every number of the table below, and the 12 ms under it. -->
 
 | On the same slides | Napkin Canvas | Chromium |
 |---|---:|---:|
-| Pan and zoom, 20 slides | **2.1 ms a frame** | 5.4 ms |
-| Pan and zoom, 200 slides | **2.2 ms a frame** | 9.9 ms |
-| Screenshot, cold start | **97 ms** | 880 ms |
-| Screenshot, warm | **12 ms** | 98 ms |
-| Repaint after an edit | **1.4 ms** | 17.6 ms |
-| 20-slide vector PDF | **0.33 s** | 4.3 s |
-| Memory, 200 slides | **344 MB** | 1,149 MB |
+| Pan and zoom, 20 slides | **1.9 ms a frame** | 7.0 ms |
+| Pan and zoom, 200 slides | **2.5 ms a frame** | 8.6 ms |
+| Screenshot, cold start | **118 ms** | 1,003 ms |
+| Screenshot, warm | **11 ms** | 89 ms |
+| Repaint after an edit | **0.5 ms** | 17.6 ms |
+| 20-slide vector PDF | **0.12 s** | 5.1 s |
+| Memory, 200 slides | **241 MB** | 1,307 MB |
 
-A frame costs the same with 200 slides on the board as with 20, and an agent that looks at its work after every change waits 12 ms, not a browser launch. [Benchmarks](#benchmarks) has the method and the full table.
+Ten times as many slides on the board make a frame a third slower, not ten times, and an agent that looks at its work after every change waits about 11 ms, not a browser launch. [Benchmarks](#benchmarks) has the method and the full table.
 
 ## What is inside
 
@@ -109,14 +107,13 @@ A frame costs the same with 200 slides on the board as with 20, and an agent tha
 ## Quickstart
 
 Requirements: macOS on Apple Silicon (the window uses Metal), the Xcode command line tools, and [Blood](https://blood-lang.org) **0.0.19**. Every headless command (`serve`, `mcp`, `shot`, `pdf`, `inspect`, `patch`, `api`, `bench`) also runs on Linux.
-<!-- TODO(mac): how long the first build takes ("about a minute" below). -->
 
 ```bash
 # Get Blood, once.
 curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
 sh install.sh --version 0.0.19
 
-# Build (about a minute).
+# Build (less than a minute).
 scripts/build.sh
 export PATH="$PWD/target/release:$PATH"
 
@@ -216,7 +213,7 @@ Every way to export a PDF uses the same exporter: `napkin pdf --compression MODE
 - **Text copies as it was written.** The exporter knows the characters behind every glyph, so ligatures, contextual punctuation (`10-20` in Inter), Arabic, Chinese and emoji come out of the PDF as they went in.
 - **Fonts are embedded as subsets.** Only the glyphs the deck uses go into the file.
 - **Links work:** `http(s)`, `mailto` and `tel`.
-- **Files are small.** The four slides of `examples/demo-deck` take 65 KB<!-- TODO(mac): 65 KB measured on Linux -->. Nothing is written twice: a photo or a logo on every page is in the file once.
+- **Files are small.** The four slides of `examples/demo-deck` take 124 KB on a Mac, whose system font is in the file, and 65 KB on Linux. Nothing is written twice: a photo or a logo on every page is in the file once.
 - **JPEG files are not touched.** `original` and `lossless` put the file itself into the PDF, at its full size and quality, also when its EXIF data says to turn it. The exception is a JPEG in CMYK or with a colour profile PDF cannot hold: that one is stored as the pixels you see, like a picture in any other format.
 - **Large decks work.** `original` goes to disk page by page, and files past 2 GB are valid.
 
@@ -380,7 +377,7 @@ The canvas watches the workspace. When an agent writes `03-agents.html` or `toke
 
 ### 2. See the result: headless screenshots in milliseconds
 
-`artboard_shot` (or `napkin shot`) renders the artboard natively, with no browser to launch: about 20 ms<!-- TODO(mac): the same number as in the first table, in SKILL.md and in pkg/mcp/tools.blood --> for a full 1920×1080 slide including PNG encoding, and less for an element crop or a 0.5× preview. Agents should look after every visual change before saying they are done. `selection_get` with `shot: true` returns a PNG of whatever the person has selected.
+`artboard_shot` (or `napkin shot`) renders the artboard natively, with no browser to launch: about 11 ms for a full 1920×1080 slide including PNG encoding, and less for an element crop or a 0.5× preview. Agents should look after every visual change before saying they are done. `selection_get` with `shot: true` returns a PNG of whatever the person has selected.
 
 ### 3. Coordinate
 
@@ -582,36 +579,37 @@ scripts/build.sh
 | 1 | Cold load per slide | parse, styles, layout and text, mean / p50 / p95; the first slide (which also reads the fonts) is reported separately |
 | 2 | Display-list compile | recording per slide |
 | 3 | Hot reload | surgical text patch → re-parse + re-layout → new recording (watcher debounce excluded) |
-| 4 | Pan/zoom frame time | `draw_canvas_scene` on an offscreen Apple Silicon Metal GPU surface (1440×900, per-frame `flush_submit_and_sync_cpu`) |
+| 4 | Pan/zoom frame time | the board drawn into an offscreen Metal texture (1440×900), waiting for the GPU to finish each frame |
 | 5 | Hit-test | 1,000 seeded random queries, µs per query |
 | 6 | Headless PNG | 1920×1080 at 1× and 0.5×, mean ms and size |
 | 7 | Vector PDF | all N slides: total ms, ms/page, size |
 | 8 | Peak RSS | `getrusage` (MB) |
 
-<!-- TODO(mac): this paragraph, the whole table and the two paragraphs after it (memory a slide, photos). -->
-Measured on an Apple M2 Pro (32 GB, macOS 26.5.1), release build, a four-slide example deck (the markup and styles of `examples/demo-deck`, with different text) against **Chromium 159** driven by Playwright on identical generated slides. One run, with both engines drawing on the GPU through Metal:
+Measured on an Apple M2 Pro (32 GB, macOS 26.5.1), release build, `examples/demo-deck` repeated to 20 to 200 slides, against **Chromium 159** (the installed Chrome, headless) driven by Playwright on identical generated slides. One run, with both engines drawing on the GPU through Metal, while other programs kept the machine busy (a load of 20 on 10 cores), so single milliseconds are not to be taken too exactly:
 
 | Metric | Napkin Canvas | Chromium DOM | Difference |
 |---|---:|---:|---:|
-| Pan/zoom 20 slides (mean · p99) | **2.13 ms · 7.08 ms** | 5.36 ms · 21.6 ms | **2.5× faster** |
-| Pan/zoom 50 slides (mean · p99) | **2.12 ms · 5.38 ms** | 8.16 ms · 24.8 ms | **3.8× faster** |
-| Pan/zoom 100 slides (mean · p99) | **2.17 ms · 4.57 ms** | 7.99 ms · 22.7 ms | **3.7× faster** |
-| Pan/zoom 200 slides (mean · p99) | **2.20 ms · 4.48 ms** | 9.88 ms · 60.1 ms | **4.5× faster** |
-| Cold 1920×1080 PNG (process median) | **97.2 ms** | 880 ms | **9.1× faster** |
-| Warm 1920×1080 PNG (render+encode mean) | **12.2 ms** | 98.3 ms | **8.1× faster** |
-| Single-slide hot reload (median) | **1.42 ms** | 17.6 ms | **12.4× faster** |
-| 20-slide vector PDF (process median) | **334 ms** | 4,283 ms | **12.8× faster** |
-| 20-slide vector PDF size | **973 KB** | 6,200 KB | **6.4× smaller** |
-| Cold load / slide (p50) | **1.16 ms** | — | — |
-| Native DOM hit-test (p50) | **19.0 µs** | — | — |
-| Peak memory — 20 slides | **106 MB** | 742 MB | **7.0× less RAM** |
-| Peak memory — 50 slides | **158 MB** | 795 MB | **5.0× less RAM** |
-| Peak memory — 100 slides | **212 MB** | 953 MB | **4.5× less RAM** |
-| Peak memory — 200 slides | **344 MB** | 1,149 MB | **3.3× less RAM** |
+| Pan/zoom 20 slides (mean · p99) | **1.88 ms · 7.79 ms** | 7.01 ms · 18.2 ms | **3.7× faster** |
+| Pan/zoom 50 slides (mean · p99) | **1.72 ms · 6.21 ms** | 5.90 ms · 17.4 ms | **3.4× faster** |
+| Pan/zoom 100 slides (mean · p99) | **1.99 ms · 6.15 ms** | 6.79 ms · 19.2 ms | **3.4× faster** |
+| Pan/zoom 200 slides (mean · p99) | **2.47 ms · 8.28 ms** | 8.64 ms · 46.5 ms | **3.5× faster** |
+| Cold 1920×1080 PNG (process median) | **118 ms** | 1,003 ms | **8.5× faster** |
+| Warm 1920×1080 PNG (render+encode mean) | **11.2 ms** | 89.2 ms | **8.0× faster** |
+| Single-slide hot reload (median) | **0.54 ms** | 17.6 ms | **32.7× faster** |
+| 20-slide vector PDF (process median) | **122 ms** | 5,062 ms | **41.6× faster** |
+| 20-slide vector PDF size | **174 KB** | 6,107 KB | **35.0× smaller** |
+| Cold load / slide (p50) | **0.42 ms** | — | — |
+| Native DOM hit-test (p50) | **7.2 µs** | — | — |
+| Peak memory — 20 slides | **80 MB** | 845 MB | **10.6× less RAM** |
+| Peak memory — 50 slides | **115 MB** | 920 MB | **8.0× less RAM** |
+| Peak memory — 100 slides | **158 MB** | 1,035 MB | **6.5× less RAM** |
+| Peak memory — 200 slides | **241 MB** | 1,307 MB | **5.4× less RAM** |
 
-Two things to know before quoting these. Chromium's pan/zoom figure is the time between animation frames, which does not show tiles that are still blurry mid-zoom; Napkin Canvas is timed with a full GPU flush on every frame; sharper textures are painted on worker threads, and the frame that receives one pays for its upload. And the memory rows come from a later run than the timing rows: each slide costs Napkin Canvas about 1.3 MB against Chromium's 2.3 MB, because sharp pixels are kept for what is on screen and every other slide keeps a quarter-size thumbnail.
+Two things to know before quoting these. Chromium's pan/zoom figure is the time between animation frames, which does not show tiles that are still blurry mid-zoom; Napkin Canvas waits for the GPU to finish every frame. And the memory is that of `napkin bench`, which has no window, beside the sum of all of Chromium's processes, which counts what they share more than once. Each further slide costs Napkin Canvas about 0.9 MB against Chromium's 2.6 MB, because sharp pixels are kept for what is on screen and every other slide keeps a small thumbnail.
 
-Photographs cost more. A photo stays the file it is and is unpacked when it is drawn; 256 MB of unpacked photos are kept, 512 MB while one page needs more. In the app, a deck of 23 slides with a different 4K photo on each takes about 530 MB when it opens and 850 MB after zooming in and panning across it. The part beyond the unpacked photos is mostly the sharp textures of what was looked at.
+In the app a frame of a zoom takes 0.6 ms of work and 3.4 ms at most, so it keeps up with a 120 Hz screen. An open window at rest takes about 270 MB and 0.07% of one core.
+
+Photographs cost more. A photo stays the file it is and is unpacked when it is drawn; up to 256 MB of unpacked photos are kept between pictures, and one that was not drawn for five seconds goes.
 
 Run benchmarks only on release builds: the numbers of a development build are not representative.
 

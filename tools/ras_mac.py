@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""ras_mac.py [MINUTES]: may `ras` draw by default on a Mac? Run it as `python3 -I tools/ras_mac.py` in the repository.
+"""ras_mac.py [MINUTES]: does `ras` draw on a Mac as Skia does? It has been the default there since it passed this. Run it as `python3 -I tools/ras_mac.py` in the repository.
 
 What only a Mac can tell: emoji, letters and pages against Skia with CoreText, speed, memory, the package tests with NAPKIN_RASTER=blood, and WPT where
-it is, and the window: that opens four times, three minutes in all, quietly where NAPKIN_QA_QUIET says how (tools/quiet_window.py). It runs only where
-that is set, on GitHub or with WINDOW=1; PART=window, server, emoji or speed does nothing else. All of it stays under 3 GB (the compiler under 5) and MINUTES (15 at first) and leaves nothing running. A line PASS or FAIL for each
+it is, and the window: that opens four times and then sixteen times for some seconds, five minutes in all, quietly where NAPKIN_QA_QUIET says how (tools/quiet_window.py). It runs only where
+that is set, on GitHub or with WINDOW=1; PART=window, waits, server, emoji or speed does nothing else. All of it stays under 3 GB (the compiler under 5) and MINUTES (15 at first) and leaves nothing running. A line PASS or FAIL for each
 part, at the end VERDICT: PASS only if none failed. Raw numbers, pictures of the worst and crash reports are in $OUT, else .scratch/mac-check.
 Works the same on GitHub's Mac: main/ghmac 12 'python3 -I tools/ras_mac.py 11'. What is not there (WPT, the test pages) is named as SKIP."""
 import concurrent.futures as cf, ctypes, glob, gzip, json, operator, os, random, re, shutil, signal, socket, statistics, struct, subprocess, sys, threading, time, zlib
@@ -144,41 +144,66 @@ class Window:
         raise Gone('waited %d s for %s' % (most, what))
     def calm(w): w.till(lambda s: s.get('screen') == 'board' and s['frame']['pending'] == 0 and not s['frame']['submitted'] and not s.get('toast'), 25, 'the pictures of its artboards'); time.sleep(1); return w.ask(op='state')
     def picture(w, s, to): subprocess.run(['screencapture', '-x', '-o', '-l', str(s['window_id']), to], capture_output=True, timeout=30); return to
-def visit(d, r, turn, until):
-    """Pictures of three places, milliseconds of 600 frames, the longest wait for an artboard's picture, MB at rest."""
+def home(w, shots, at):
+    w.ask(op='shortcut', key='o', primary=True); s = w.till(lambda s: s.get('screen') == 'home' and s['boards'] and all(b['picture'] == 'ready' for b in s['boards']), 20, 'the home screen with its previews'); time.sleep(1); shots['home'] = w.picture(w.ask(op='state'), at + 'home.png')
+    w.ask(op='click_hud', id='home:back'); w.till(lambda s: s.get('screen') == 'board', 10, 'the way back to the board')
+def visit(d, r, turn, until, short=False):
+    """Pictures of three places, milliseconds of 600 frames, the longest wait for an artboard's picture, MB at rest. `short`: how long each picture took."""
     w = Window(d, r, until); at = OUT + '/window-%s-%d-' % (r, turn); shots = {}
     try:
         w.calm()
         # Home first: a minute after opening, the board there says so in words
-        w.ask(op='shortcut', key='o', primary=True); s = w.till(lambda s: s.get('screen') == 'home' and s['boards'] and all(b['picture'] == 'ready' for b in s['boards']), 20, 'the home screen with its previews'); time.sleep(1); shots['home'] = w.picture(w.ask(op='state'), at + 'home.png')
-        w.ask(op='click_hud', id='home:back'); w.till(lambda s: s.get('screen') == 'board', 10, 'the way back to the board')
-        w.ask(op='shortcut', key='1', shift=True); shots['whole'] = w.picture(w.calm(), at + 'whole.png')
+        if not short: home(w, shots, at)
+        w.ask(op='shortcut', key='1', shift=True); s = w.calm(); shots['whole'] = None if short else w.picture(s, at + 'whole.png')
         for _ in range(60):
             s = w.ask(op='state'); c = next(c for c in s['cards'] if (c.get('html_path') or '').endswith('05-window.html'))['screen']
             if c['w'] >= 1.6 * s['viewport'][0]: break
             w.ask(op='wheel', x=c['x'] + c['w'] * .45, y=c['y'] + c['h'] * .5, dy=30, zoom=True)
         else: raise Gone('the wheel does not zoom')
-        shots['near'] = w.picture(w.calm(), at + 'near.png'); w.ask(op='shortcut', key='1', shift=True); w.calm(); took = []
+        s = w.calm()
+        if short: return s['frame']['waits']
+        shots['near'] = w.picture(s, at + 'near.png'); w.ask(op='shortcut', key='1', shift=True); w.calm(); took = []
         for i in range(600): f = w.ask(op='wheel', x=700, y=400, dx=0, dy=40 if i // 10 % 2 else -40, zoom=i % 40 < 20)['frame']; took.append(f['syncMs'] + f['texturesMs'] + f['drawMs'])
         w.ask(op='shortcut', key='1', shift=True); w.calm(); time.sleep(12); took.sort(); return shots, statistics.median(took), took[593], w.wait, own(w.p.pid)[0], w.cpu
     finally: w.close()
+def make_board(d):
+    # One board for all, made by the server at the place where the window finds it
+    shutil.copytree('examples/demo-deck', d + '/deck'); open(d + '/deck/05-window.html', 'w').write(PAGE); open(d + '/deck/card.svg', 'w').write(SVG); photo(d + '/deck/photo.jpg'); e = {**os.environ, 'HOME': d, 'NAPKIN_HOME': d + '/.napkin', 'NAPKIN_RASTER': 'skia'}
+    p = subprocess.Popen([N, 'serve', d + '/deck', '--port', '4571'], env=e, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    def call(op, **a): return subprocess.run([N, 'api', op, json.dumps(a), '--url', 'http://127.0.0.1:4571'], env=e, capture_output=True, text=True, timeout=30)
+    try:
+        for _ in range(100):
+            if call('artboard.list').returncode == 0: break
+            time.sleep(.1)
+        for a in (dict(kind='image', image='card.svg', title='An SVG card', w=680, h=420), dict(kind='image', image='photo.jpg', title='A photo', w=800, h=500), dict(kind='note', text='\U0001F680 Notes have emoji \U0001F389 and letters of the board')):
+            x = call('card.add', **a)
+            if x.returncode: raise Gone('card.add: ' + (x.stdout + x.stderr)[:200])
+    finally: p.terminate(); p.wait(10)
+    shutil.move(d + '/deck', d + '/board')
+WINDOWS = 8
+def waits(most=420):
+    """The longest wait alone, by the middle of eight windows of each, in turns: it is one single maximum in a window, and the same Skia had 50 and 79 ms."""
+    if MAC and not os.environ.get('NAPKIN_QA_QUIET') and not os.environ.get('GITHUB_ACTIONS'): return skipped.append('the waits: sixteen windows, only with NAPKIN_QA_QUIET')
+    until = min(END - 5, time.time() + most); d = '/tmp/rw-%d' % os.getpid(); got = {'skia': [], 'blood': []}
+    try:
+        make_board(d)
+        for k in range(2 * WINDOWS): r = 'blood' if k % 4 in (1, 2) else 'skia'; got[r].append(visit(d, r, k, until, True))
+    except (Gone, OSError, KeyError, ValueError, StopIteration, subprocess.SubprocessError) as x: part(False, 'waits', '%s %s' % (type(x).__name__, x)); return
+    finally: shutil.rmtree(d, ignore_errors=True)
+    json.dump(got, open(OUT + '/waits.json', 'w')); full = lambda x: x['queueMs'] + x['paintMs'] + x['moveMs'] + x['frameMs']; long = {r: sorted(max(map(full, v)) for v in got[r]) for r in got}
+    for r in got:
+        say('longest wait in each window with %s, ms: %s' % ('Skia' if r == 'skia' else 'ras', ' '.join('%.0f' % x for x in long[r])))
+    each = {}
+    for r in got:
+        for v in got[r]:
+            for x in v: each.setdefault((x['id'][-24:], x['w'], x['h']), {}).setdefault(r, []).append(x)
+    for k, v in sorted(each.items(), key=lambda q: -max(statistics.median(map(full, l)) for l in q[1].values())): say('  %-24s %4d x %4d ' % k, '  '.join('%s %d times: queue %.1f paint %.1f move %.1f frame %.1f' % ('Skia' if r == 'skia' else 'ras', len(v[r]), *(statistics.median(x[n] for x in v[r]) for n in ('queueMs', 'paintMs', 'moveMs', 'frameMs'))) for r in ('skia', 'blood') if r in v))
+    a, b = (statistics.median(long[r]) for r in ('skia', 'blood')); part(b <= 1.1 * a, 'waits', 'longest wait for a picture, middle of %d windows: Skia %.0f ms (%.0f to %.0f), ras %.0f (%.0f to %.0f): %.2f times (1.1 at most)' % (WINDOWS, a, long['skia'][0], long['skia'][-1], b, long['blood'][0], long['blood'][-1], b / a))
 def window(most=360):
     if not (os.environ.get('FAKE_WINDOW') or MAC and ('NAPKIN_QA_QUIET' in os.environ or os.environ.get('GITHUB_ACTIONS') or os.environ.get('WINDOW'))): return skipped.append('the window (WINDOW=1 opens it, in front unless NAPKIN_QA_QUIET says how)')
     until = min(END - 5, time.time() + most); d = '/tmp/rw-%d' % os.getpid(); got = {'skia': [], 'blood': []}; r = 'the board'
     try:
-        # One board for all, made by the server at the place where the window finds it
-        shutil.copytree('examples/demo-deck', d + '/deck'); open(d + '/deck/05-window.html', 'w').write(PAGE); open(d + '/deck/card.svg', 'w').write(SVG); photo(d + '/deck/photo.jpg'); e = {**os.environ, 'HOME': d, 'NAPKIN_HOME': d + '/.napkin', 'NAPKIN_RASTER': 'skia'}
-        p = subprocess.Popen([N, 'serve', d + '/deck', '--port', '4571'], env=e, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        def call(op, **a): return subprocess.run([N, 'api', op, json.dumps(a), '--url', 'http://127.0.0.1:4571'], env=e, capture_output=True, text=True, timeout=30)
-        try:
-            for _ in range(100):
-                if call('artboard.list').returncode == 0: break
-                time.sleep(.1)
-            for a in (dict(kind='image', image='card.svg', title='An SVG card', w=680, h=420), dict(kind='image', image='photo.jpg', title='A photo', w=800, h=500), dict(kind='note', text='\U0001F680 Notes have emoji \U0001F389 and letters of the board')):
-                x = call('card.add', **a)
-                if x.returncode: raise Gone('card.add: ' + (x.stdout + x.stderr)[:200])
-        finally: p.terminate(); p.wait(10)
-        shutil.move(d + '/deck', d + '/board'); long = 0
+        make_board(d); long = 0
         for r in ('skia', 'blood', 'blood', 'skia'):
             if long and until - time.time() < long + 5 and got['blood']: say('window: no time for another round'); break
             s = time.time(); got[r].append(visit(d, r, len(got[r]) + 1, until)); long = max(long, time.time() - s); say('window with %s: middle frame %.2f ms, p99 %.2f; longest wait for a picture %.0f ms; at rest %d MB [%.0f s]' % ({'blood': 'ras'}.get(r, 'Skia'), *got[r][-1][1:5], time.time() - s))
@@ -197,7 +222,9 @@ def window(most=360):
             part(o is not None and o[0] <= .25, 'window picture', '%s, %d x %d: %s' % (k, *x[:2], 'another size with ras' if not o else '%.3f%% of the pixels off by more than 32 (at most 0.25), %.3f%% by more than 8, most %d; two windows with Skia: %s' % (*o, '%.3f%%, %.3f%%, %d' % same if same else 'not compared')))
     def judge(i, name, unit, spare):
         x, y = min(v[i] for v in a), min(v[i] for v in b); part(x > 0 and y > 0 and y <= 1.1 * x + spare, 'window ' + name, 'Skia %.4g %s, ras %.4g: %s (1.1 at most)' % (x, unit, y, '%.2f times' % (y / x) if x > 0 else 'not measured'))
-    judge(1, 'frames, middle', 'ms', .1); judge(2, 'frames, p99', 'ms', .2); judge(3, 'longest wait for a picture', 'ms', 0); judge(4, 'memory at rest', 'MB', 0)
+    # The slowest frames vary from window to window: over eight of each p99 was 1.35 to 1.76 ms with Skia, 1.13 to 1.63 with ras, and no picture came or was asked for in any of them
+    judge(1, 'frames, middle', 'ms', .1); judge(2, 'frames, p99', 'ms', .5); judge(4, 'memory at rest', 'MB', 0)
+    if not os.environ.get('FAKE_WINDOW'): waits()
 # Emoji, digits and signs as pages have them
 def emoji():
     r = run([R, 'emoji-sizes', OUT], 90, OUT + '/emoji-sizes.txt'); l = [(float(a), k, int(b), int(c), int(d), int(e)) for a, k, b, c, d, e in re.findall(r'^([\d.]+)\t(\w+)\tdigits and signs: (\d+) over 8, most (\d+)\tpictures: (\d+) over 8, most (\d+)', r[1], re.M)]
@@ -244,13 +271,13 @@ def program(shots=True):
 def bench():
     parts = 'rrects blobs noise photo photo-near grad-linear shadows text text-new text-big'.split(); print(run([R, 'bench', *parts], 60, OUT + '/parts.txt')[1].strip())
 
-# One part alone: window, server, emoji or speed
+# One part alone: window, waits, server, emoji or speed
 PART = os.environ.get('PART')
-if PART in ('window', 'server'):
+if PART in ('window', 'server', 'waits'):
     if PART == 'server': program(False); verdict()
     if os.environ.get('FAKE_WINDOW'): N = os.environ['FAKE_WINDOW']; ok = True
     else: ok, text = build('pkg/napkin', N)
-    window() if ok else part(False, 'napkin', text); verdict()
+    (waits if PART == 'waits' else window)() if ok else part(False, 'napkin', text); verdict()
 
 ok, text = build('pkg/rascmp', R)
 if not ok: print(text); print('VERDICT: FAIL, rascmp does not build'); sys.exit(1)

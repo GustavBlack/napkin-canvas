@@ -548,7 +548,7 @@ docker compose up -d --build
 
 ## Architecture
 
-Everything is written in Blood, in `pkg/`, except two thin wrappers: `sk` over Skia, which holds images and on macOS still draws screenshots and previews, and `mac` over AppKit and Metal.
+Everything is written in Blood, in `pkg/`, except two thin wrappers: `sk` over Skia, which holds images, and `mac` over AppKit and Metal.
 
 | Packages | Responsibility |
 |---|---|

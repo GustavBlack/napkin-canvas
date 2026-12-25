@@ -15,7 +15,7 @@ Written in Blood, in `pkg/`: the HTML parser, CSS, text layout, page layout, SVG
 
 Two things are used through a thin C interface:
 
-- **Skia** (`pkg/sk`): holds images, and on macOS draws screenshots and previews. Fonts (`ot`), picture files (`pix`), the window (`gpu`), PDFs (`pdfw`) and all drawing elsewhere (`ras`) do without it. The wrapper is one C++ file, `pkg/sk/native/nk_skia.cpp`, over prebuilt static libraries that `pkg/sk/native/build.sh` downloads and checks.
+- **Skia** (`pkg/sk`): holds images. Fonts (`ot`), picture files (`pix`), the window (`gpu`), PDFs (`pdfw`), and screenshots and previews (`ras`) do without it. The wrapper is one C++ file, `pkg/sk/native/nk_skia.cpp`, over prebuilt static libraries that `pkg/sk/native/build.sh` downloads and checks.
 - **AppKit and Metal** (`pkg/mac`): the window, input events, input methods, menus, dialogs, the clipboard, and Metal in small calls. All of it is Blood that sends messages through the Objective-C runtime.
 
 HTTPS requests that the program itself makes (Google Fonts, a remote server) go through the system's `curl`.
@@ -39,7 +39,7 @@ From the bottom up. A package may use only those above it in this table.
 | `gfx` | What drawings are made of, as plain values: shapes, paths, colours, paints, shaders, filters, and recordings of whole drawings (`Canvas`, `Picture`). No foreign code |
 | `pix` | Picture files: PNG, JPEG, WebP, GIF, BMP and ICO to pixels, and pixels to PNG and JPEG. No foreign code |
 | `ot` | Font files: faces, metrics, outlines, variable fonts, shaping. No foreign code |
-| `ras` | Turns `gfx` drawings into pixels on the CPU. Draws screenshots and previews everywhere but on macOS, where Skia still does; `NAPKIN_RASTER=skia` or `blood` chooses |
+| `ras` | Turns `gfx` drawings into pixels on the CPU. Draws screenshots and previews; with `NAPKIN_RASTER=skia` Skia does |
 | `gpu` | Plays `gfx` drawings on the graphics card with Metal, for the window: shapes with exact edges, letters from textures, paths from masks. What it has no way to draw, the CPU draws once. When it fails three times in a row, or cannot be used on a device, the CPU draws the whole window with `ras` until the program ends. `NAPKIN_GPU` chooses: `skia`, `cpu`, or `refuse`, which has `gpu` fail every time to try that out |
 | `pdfw` | Writes PDF: pages, paths, gradients, masks, images and font subsets, straight from memory to the file. Uses `gfx`, `ot` and `ras`, no foreign code |
 | `pdf` | Makes a PDF smaller (`lossless`, `share`). It also repairs the ones Skia writes, which only `NAPKIN_PDF=skia` asks for |

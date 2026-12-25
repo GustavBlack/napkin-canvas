@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ras_mac.py [MINUTES]: may `ras` draw by default on a Mac? Run it as `python3 -I tools/ras_mac.py` in the repository.
+"""ras_mac.py [MINUTES]: does `ras` draw on a Mac as Skia does? It has been the default there since it passed this. Run it as `python3 -I tools/ras_mac.py` in the repository.
 
 What only a Mac can tell: emoji, letters and pages against Skia with CoreText, speed, memory, the package tests with NAPKIN_RASTER=blood, and WPT where
 it is, and the window: that opens four times and then sixteen times for some seconds, five minutes in all, quietly where NAPKIN_QA_QUIET says how (tools/quiet_window.py). It runs only where

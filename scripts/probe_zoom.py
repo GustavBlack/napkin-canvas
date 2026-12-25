@@ -18,8 +18,10 @@ import argparse
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -35,8 +37,11 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=4399, help="port for the app's embedded server")
     ap.add_argument("--json", help="write every frame to this file")
     args = ap.parse_args()
+    # Whoever stops it finds no window left
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
 
-    work = Path(tempfile.mkdtemp(prefix="canvas-probe-"))
+    # The name of a socket has room for 104 bytes on a Mac, and its temporary folders are deep down.
+    work = Path(tempfile.mkdtemp(prefix="canvas-probe-", dir="/tmp"))
     sock_path = str(work / "qa.sock")
     app = subprocess.Popen(
         [args.canvas, "open", os.path.expanduser(args.deck), "--port", str(args.port), "--data-dir", str(work / "data")],

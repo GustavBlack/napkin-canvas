@@ -4,6 +4,8 @@
 #include <stdlib.h>
 #include <string.h>
 #if defined(__APPLE__)
+#include <crt_externs.h>
+#include <mach-o/dyld.h>
 #include <mach/vm_statistics.h>
 #include <malloc/malloc.h>
 #include <sys/mman.h>
@@ -24,6 +26,25 @@ void nk_large_blocks_go_back(void) {
     if (getenv("MALLOC_MMAP_THRESHOLD_") || getenv("MALLOC_TRIM_THRESHOLD_") || (asked && strstr(asked, "_threshold"))) return;
     mallopt(M_MMAP_THRESHOLD, 4 << 20);
     mallopt(M_TRIM_THRESHOLD, 4 << 20);
+#endif
+}
+
+// macOS's malloc keeps what was freed: a server that had taken 1,200 screenshots of heavy pages held 450 MB, of which it used 60.
+// Told to spare memory it holds 72 at most, and shots take as long. It reads that once, before `main`, so the program starts
+// itself again in the same process. Whoever sets the variable decides, 0 turns it off. Call it before threads and files.
+void nk_start_sparing(void) {
+#if defined(__APPLE__)
+    const char* name = "MallocSpaceEfficient";
+    char path[4096];
+    uint32_t room = sizeof path;
+    if (getenv(name)) {
+        // Not for the programs this one starts
+        unsetenv(name);
+        return;
+    }
+    if (_NSGetExecutablePath(path, &room) != 0 || setenv(name, "1", 1) != 0) return;
+    execv(path, *_NSGetArgv());
+    unsetenv(name);
 #endif
 }
 

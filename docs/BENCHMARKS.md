@@ -75,7 +75,7 @@ The Rust program was built from commit `84533d5`, one before `rust-last`. The tw
 - **Where the Rust version is better:** it is a little faster when only a text changes in a page that is open (0.12 ms, not 0.13 ms), and its screenshot files are about 1% smaller.
 - **Two rounds are few.** At 100 slides the p99 values of the two programs overlap. In one of the two rounds with 100 slides the screenshots of the Blood version took 12.8 ms, longer than those of the Rust version (11.6 ms). The rows above that name no number of slides come from the rounds with 20.
 - **The Blood version draws more of CSS.** On Linux it passes 17,880 of the 18,184 tests we count from [Web Platform Tests](https://web-platform-tests.org), and the Rust version 11,059. The slides measured here were made in the time of the Rust version, and both draw them almost alike.
-- **The amount of code cannot be compared directly.** The Rust version has 46,374 lines in `crates/`, the Blood version 163,603 in `pkg/`, both without tests, generated tables and the page for the browser. The Rust version took its engine and its drawing from Blitz and Skia, and their code is not counted.
+- **The amount of code cannot be compared directly.** The Rust version has 46,374 lines in `crates/`, the Blood version 164,031 in `pkg/`, both without tests, generated tables and the page for the browser. The Rust version took its engine and its drawing from Blitz and Skia, and their code is not counted.
 
 ## In the app
 

@@ -36,6 +36,12 @@ A second example, [`examples/demo-deck`](examples/demo-deck), has four slides ab
   <img src="docs/samples/deck-04-features.png" width="24%" alt="Demo deck: what you can do">
 </p>
 
+## Why it exists
+
+I used [Paper](https://paper.design), a design tool a bit like Figma that agents can use through MCP, on its plan for $20 a month. Mostly it was for presentations: an agent makes the slides, and I change some words. For me, with 20 to 50 slides in 4K, it became slow and froze. I got tired of that and wrote my own canvas in Rust, without Chromium.
+
+Then I found that it did not draw everything in HTML and CSS: of the 18,184 [browser tests](https://web-platform-tests.org) that we count, the Rust version passes 61%. When the programming language [Blood](https://blood-lang.org) appeared, the whole program was written again in it, this time with an engine of its own. The Blood version passes 98% of the same tests, and it is the one you find here.
+
 ## Who it is for
 
 It is for people who already use a coding agent (Claude Code, Codex, OpenCode, Cursor or another one) and want to see and direct its designs. You know what looks right when you see it, but you do not want to draw it yourself.
@@ -181,7 +187,9 @@ Read these numbers with care:
 
 Napkin Canvas is written in [Blood](https://blood-lang.org), from the HTML parser to the PDF writer. There is no browser engine in it and no JavaScript engine. The app is one file of 14 MB.
 
-The first version was written in Rust. It used Blitz to read and lay out HTML and CSS, and Skia to draw. In December 2026 the whole program was rewritten in Blood, and a library of our own took the place of each of these. The last Rust version is under the tag `rust-last`. The libraries are folders in [`pkg/`](pkg):
+The program has about 164,000 lines in 30 packages, and 956 tests. Agents wrote it under my direction. From the first commit of the rewrite (`7a78315`, 23 December 2026) to the finished code (`647dc91`) it took 36 hours and 42 minutes, and fixes have followed since.
+
+The Rust version, under the tag `rust-last`, used libraries by others for the work in this table, above all Blitz for HTML and CSS and Skia for drawing. Now our own folders in [`pkg/`](pkg) do it:
 
 | Folder | What it does | Lines | In the Rust version |
 |---|---|---:|---|
@@ -192,7 +200,7 @@ The first version was written in Rust. It used Blitz to read and lay out HTML an
 | `pix` | reads PNG, JPEG, WebP, GIF, BMP and ICO, writes PNG and JPEG | 2,900 | the Rust crate `image`, and Skia |
 | `mac` | window, keyboard, trackpad, menus, clipboard, and the calls to Metal | 3,600 | winit, objc2, arboard and rfd |
 
-The whole program has about 164,000 lines. Tests and generated tables are not counted in any of these numbers.
+Tests and generated tables are not counted in any of the line numbers.
 
 What is not our own work:
 

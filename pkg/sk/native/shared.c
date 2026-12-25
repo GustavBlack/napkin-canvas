@@ -4,7 +4,9 @@
 #include <stdlib.h>
 #include <string.h>
 #if defined(__APPLE__)
-#include <malloc/malloc.h>
+#include <mach/vm_statistics.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #elif defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -23,6 +25,21 @@ void nk_large_blocks_go_back(void) {
     mallopt(M_TRIM_THRESHOLD, 4 << 20);
 #endif
 }
+
+// macOS keeps every size of large block that was ever freed, with its pages, and malloc_zone_pressure_relief leaves them there:
+// twenty slides in eight sizes, eight at a time, held 538 MB. A block about to be freed gets fresh pages, which take no memory
+// until they are written. The block stays malloc's. Small ones are not worth the call.
+void nk_empty_pages(void* block, size_t bytes) {
+#if defined(__APPLE__)
+    if (bytes < 1 << 20) return;
+    uintptr_t page = (uintptr_t)getpagesize(), from = ((uintptr_t)block + page - 1) / page * page, to = ((uintptr_t)block + bytes) / page * page;
+    if (to > from) mmap((void*)from, to - from, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_ANON | MAP_PRIVATE, VM_MAKE_TAG(VM_MEMORY_MALLOC_LARGE), 0);
+#else
+    (void)block, (void)bytes;
+#endif
+}
+
+void nk_empty_words(uint32_t* block, size_t words) { nk_empty_pages(block, words * 4); }
 
 // Sets a number that is still 0; returns what it is then.
 uint64_t nk_shared(int32_t slot, uint64_t value) {

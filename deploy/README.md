@@ -91,8 +91,8 @@ Automatic Let's Encrypt TLS on a public domain with SSE streaming (`flush_interv
 
 2. **Install Blood** (the version named in `workspace.blood`):
    ```bash
-   curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-   sh install.sh --version 0.0.19
+   curl -fsSL -o blood-install.sh https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+   sh blood-install.sh --version 0.0.19
    export PATH="$HOME/.blood/bin:$PATH"
    ```
 

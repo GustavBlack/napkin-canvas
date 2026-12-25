@@ -222,7 +222,8 @@ def window(most=360):
             part(o is not None and o[0] <= .25, 'window picture', '%s, %d x %d: %s' % (k, *x[:2], 'another size with ras' if not o else '%.3f%% of the pixels off by more than 32 (at most 0.25), %.3f%% by more than 8, most %d; two windows with Skia: %s' % (*o, '%.3f%%, %.3f%%, %d' % same if same else 'not compared')))
     def judge(i, name, unit, spare):
         x, y = min(v[i] for v in a), min(v[i] for v in b); part(x > 0 and y > 0 and y <= 1.1 * x + spare, 'window ' + name, 'Skia %.4g %s, ras %.4g: %s (1.1 at most)' % (x, unit, y, '%.2f times' % (y / x) if x > 0 else 'not measured'))
-    judge(1, 'frames, middle', 'ms', .1); judge(2, 'frames, p99', 'ms', .2); judge(4, 'memory at rest', 'MB', 0)
+    # The slowest frames vary from window to window: over eight of each p99 was 1.35 to 1.76 ms with Skia, 1.13 to 1.63 with ras, and no picture came or was asked for in any of them
+    judge(1, 'frames, middle', 'ms', .1); judge(2, 'frames, p99', 'ms', .5); judge(4, 'memory at rest', 'MB', 0)
     if not os.environ.get('FAKE_WINDOW'): waits()
 # Emoji, digits and signs as pages have them
 def emoji():

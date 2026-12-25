@@ -47,5 +47,7 @@ uint64_t nk_shared(int32_t slot, uint64_t value) {
     if (value && atomic_compare_exchange_strong(&numbers[slot & 7], &none, value)) return value;
     return atomic_load(&numbers[slot & 7]);
 }
+// Names for images that Skia never sees. It counts its own from 1 on.
+uint32_t nk_new_name(void) { static _Atomic uint32_t last; return 0x80000000u | (atomic_fetch_add(&last, 1) & 0x7fffffffu); }
 // 1 for the first who asks, 0 for all others.
 int32_t nk_claim(int32_t slot) { return !atomic_exchange(&taken[slot & 3], 1); }

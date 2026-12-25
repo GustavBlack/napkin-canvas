@@ -467,8 +467,13 @@ pub struct RasterDone {
     pub picture_id: u64
     pub kind: RasterKind
     pub image: Option<Painted>
-    /// When it was asked for.
+    /// When it was asked for, a worker took it, it was painted, and it lay where `device` can draw it.
     pub asked_ns: u64 = 0
+    pub taken_ns: u64 = 0
+    pub painted_ns: u64 = 0
+    pub ready_ns: u64 = 0
+    pub w: i32 = 0
+    pub h: i32 = 0
 }
 
 /// Paints `source` of a CSS px `picture` into a `size` px image on `ARTBOARD_BACKDROP`. The caller
@@ -478,8 +483,7 @@ pub fn rasterize_region(picture: sk.Recorded, source: sk.Rect, size: (i32, i32))
     if w <= 0 || h <= 0 || !(source.w > 0.0 && source.h > 0.0) { return .None }
     note_work()
     if own_raster() && !picture.is_none() {
-        let m = gfx.Matrix.scale(w.to_f32() / source.w, h.to_f32() / source.h).pre_translate(-source.x, -source.y)
-        let image = own_image(picture, m, w, h, ARTBOARD_BACKDROP)
+        let image = own_image(picture, region_matrix(source, w, h), w, h, ARTBOARD_BACKDROP)
         return if image.is_none() { .None } else { .Some(image) }
     }
     let s = raster_surface(w, h) catch { _ => return .None }
@@ -492,6 +496,21 @@ pub fn rasterize_region(picture: sk.Recorded, source: sk.Rect, size: (i32, i32))
     s.free()
     if image.is_none() { .None } else { .Some(image) }
 }
+
+/// `rasterize_region`, then `Painted.of`; and when it was painted.
+pub fn paint_region(picture: sk.Recorded, source: sk.Rect, size: (i32, i32), device: u64, queue: u64, mipmapped: bool) -> (Option<Painted>, u64) needs { mac.Metal, sk.Lib } {
+    let (w, h) = size
+    let most = if device == 0 { 0 } else { mac.metal.max_size(device).to_i32() }
+    if own_raster() && !picture.is_none() && w > 0 && h > 0 && w <= most && h <= most && source.w > 0.0 && source.h > 0.0 {
+        note_work()
+        let (made, at) = own_texture(picture, region_matrix(source, w, h), w, h, ARTBOARD_BACKDROP, device, queue, mipmapped)
+        if made is .Some(m) { return (.Some(.Texture(m)), at) }
+    }
+    let image = rasterize_region(picture, source, size)
+    let at = std.perf.now_ns()
+    (if image is .Some(i) { .Some(Painted.of(i, device, queue, mipmapped)) } else { .None }, at)
+}
+priv fn region_matrix(source: sk.Rect, w: i32, h: i32) -> gfx.Matrix { gfx.Matrix.scale(w.to_f32() / source.w, h.to_f32() / source.h).pre_translate(-source.x, -source.y) }
 
 /// Both ends of the raster workers. The thread that draws frames submits and collects; `work` runs
 /// on forked tasks, so that thread never paints.
@@ -516,8 +535,9 @@ pub fn RasterPool.work(p: RasterPool, notify: || -> ()) needs { mac.Metal, sk.Li
     loop {
         let job = p.jobs.recv() catch { _ => return }
         if job.device != 0 && queue == 0 { queue = mac.metal.new_queue(job.device) }
-        let image: Option<Painted> = if rasterize_region(job.picture, job.source, job.size) is .Some(i) { .Some(Painted.of(i, job.device, queue, job.kind is .Texture(_))) } else { .None }
-        let done = RasterDone { picture_id: job.picture.id(), image, id: job.id, kind: job.kind, asked_ns: job.asked_ns }
+        let taken_ns = std.perf.now_ns()
+        let (image, painted_ns) = paint_region(job.picture, job.source, job.size, job.device, queue, job.kind is .Texture(_))
+        let done = RasterDone { picture_id: job.picture.id(), image, id: job.id, kind: job.kind, asked_ns: job.asked_ns, taken_ns, painted_ns, ready_ns: std.perf.now_ns(), w: job.size.0, h: job.size.1 }
         job.picture.free()
         if p.done.send(move done) is .Err(_) { return }
         notify()

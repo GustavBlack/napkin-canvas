@@ -623,6 +623,7 @@ NK SkImage* nk_image_rgba(int32_t w, int32_t h, int32_t premul, const uint8_t* p
                                   SkColorSpace::MakeSRGB());
     return SkImages::RasterFromData(info, take(px, n), w * 4).release();
 }
+NK SkImage* nk_image_words(int32_t w, int32_t h, const uint32_t* px, size_t n) { return nk_image_rgba(w, h, 1, reinterpret_cast<const uint8_t*>(px), n * 4); }
 // Bytes of unpacked pictures that are kept, and as many as may be when one page needs more than that.
 constexpr size_t UNPACKED = 256 << 20, UNPACKED_MOST = 512 << 20;
 // A picture in the file it came in, unpacked when it is drawn: only a few stay unpacked at a time.

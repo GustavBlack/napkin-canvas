@@ -14,6 +14,7 @@ call() { curl -fsS -m "$most" -X POST -H 'Content-Type: application/json' -d "$2
 cp -R examples/demo-deck "$dir/deck"
 export NAPKIN_HOME="$dir/home" BLOOD_THREADS=1
 for round in 1 2 3; do
+	rm -f "$dir/log" # that of the round before says "http://" already
 	"$napkin" serve "$dir/deck" --port "$port" >"$dir/log" 2>&1 &
 	pid=$!
 	for _ in $(seq 100); do

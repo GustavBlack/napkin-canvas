@@ -2,9 +2,9 @@
 
 Napkin Canvas is a Mac app that shows you the designs your coding agent makes. The agent writes slides, web pages and app screens as plain HTML files into a folder. The app lays all of them out on one large board and draws a file again each time it is saved. You look, point at what should change, and the agent changes it.
 
-https://github.com/user-attachments/assets/ee520c3b-8c3b-4321-8a9a-51d27f8f57fb
+[![The word BLOOD breaks out of rusted iron: a still from the film](docs/napkin-canvas-film.jpg)](docs/napkin-canvas.mp4)
 
-<sub>One recording of the app, with Claude Opus 5.6 as the agent. Parts of it are sped up. [The video file](docs/napkin-canvas.mp4).</sub>
+<sub>The film: why this project exists and what it does, in two minutes, with sound ([video file](docs/napkin-canvas.mp4)). The speeds and sizes in it are measured against Chromium and against our own Rust version, not against Paper ([benchmarks](docs/BENCHMARKS.md)). Where you see the app, it is a recording, and some of it is sped up.</sub>
 
 **If you are an agent:** [For agents](#for-agents) is the short way to start. To change the code of this project, read [AGENTS.md](AGENTS.md).
 

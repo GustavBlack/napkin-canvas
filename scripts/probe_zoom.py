@@ -36,7 +36,8 @@ def main() -> None:
     ap.add_argument("--json", help="write every frame to this file")
     args = ap.parse_args()
 
-    work = Path(tempfile.mkdtemp(prefix="canvas-probe-"))
+    # The name of a socket has room for 104 bytes on a Mac, and its temporary folders are deep down.
+    work = Path(tempfile.mkdtemp(prefix="canvas-probe-", dir="/tmp"))
     sock_path = str(work / "qa.sock")
     app = subprocess.Popen(
         [args.canvas, "open", os.path.expanduser(args.deck), "--port", str(args.port), "--data-dir", str(work / "data")],

@@ -49,7 +49,9 @@ at the first try and the last one after a repair, so that all 60 are right now, 
 
 ## Compared with the first version
 
-Boards, notes, claims, commands, tool names and the HTTP API are the same, and `board.json` is read and written byte for byte as before.
+The first version was written in Rust, with Blitz for HTML and CSS and Skia for drawing. It is under the tag `rust-last`. Boards, notes, claims, commands, tool names and the HTTP API are the same, and `board.json` is read and written byte for byte as before.
+
+**Not tried by hand yet** in this version: the green button of the window (full screen), and sleep and wake of the Mac. The window was tested on one Mac, an M2 Pro.
 
 - **Pages look more like Chrome, so some look different than they did.** The earlier engine passed 11,059 of the tests above. Among what it left out
   and is drawn now: `position: sticky`, subgrid, columns, vertical writing, counters, 3D transforms and CSS on SVG. Work-arounds
@@ -58,6 +60,7 @@ Boards, notes, claims, commands, tool names and the HTTP API are the same, and `
   a 32 px heading), so such text can take more room.
 - **`lossless` PDFs keep every pixel.** Photos in PNG or WebP used to become JPEG there too, so such a deck now makes a larger file. `original` and `share`
   make smaller ones.
-- **The program is smaller and takes less memory for pictures.** On a Mac it is 14 MB. Drawing twenty slides in eight sizes takes 239 MB at most; the
-  same program with Skia, the library the first version draws with, took 356.
+- **The program is smaller and takes less memory for pictures.** On a Mac it is 14 MB, and it was 38 MB. Drawing twenty slides in eight sizes takes 239 MB at most; the
+  same program with Skia, the library the first version draws with, took 356. [Benchmarks](BENCHMARKS.md#compared-with-the-rust-version) has both
+  versions side by side.
 - **`overflows` can name other elements**, because the boxes are now where Chrome has them.

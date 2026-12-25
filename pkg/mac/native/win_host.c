@@ -7,6 +7,10 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <dwmapi.h>
+#include <imm.h>
+#include <commdlg.h>
+#include <shellapi.h>
+#include <shobjidl.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +19,10 @@
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "imm32.lib")
+#pragma comment(lib, "comdlg32.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "ole32.lib")
 
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
@@ -43,16 +51,20 @@ enum NkWinEventKind {
     NK_EV_KEY = 12,
     NK_EV_MODIFIERS = 13,
     NK_EV_THEME = 14,
+    NK_EV_IME_PREEDIT = 15,
+    NK_EV_IME_COMMIT = 16,
+    NK_EV_DIALOG_CLOSED = 17,
+    NK_EV_OPEN_FILE = 18,
 };
 
 typedef struct NkWinEvent {
     uint32_t kind;
-    uint32_t u1;      // width / button / vk / focused / dark
-    uint32_t u2;      // height / pressed / scancode
-    uint32_t u3;      // clicks / repeat / modifiers_bits
-    double f1;        // x / scale / dx
-    double f2;        // y / dy
-    uint8_t text[32]; // UTF-8 key text (NUL-terminated)
+    uint32_t u1;       // width / button / vk / focused / dark / token_lo
+    uint32_t u2;       // height / pressed / scancode / token_hi
+    uint32_t u3;       // clicks / repeat / modifiers_bits / has_path
+    double f1;         // x / scale / dx
+    double f2;         // y / dy
+    uint8_t text[512]; // UTF-8 key text, IME string, or file/folder path (NUL-terminated)
 } NkWinEvent;
 
 #define NK_QUEUE_CAP 512
@@ -71,6 +83,8 @@ static uint32_t g_last_mods = 0;
 static uint32_t g_last_w = 0;
 static uint32_t g_last_h = 0;
 static double g_last_scale = 1.0;
+static uint64_t g_dialog_token = 0;
+static int g_ime_allowed = 0;
 
 // Retained top-down 32-bit BGRA DIB backbuffer for flicker-free presentation and WM_PAINT.
 static HDC g_memdc = NULL;
@@ -339,6 +353,89 @@ static LRESULT CALLBACK nk_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_RBUTTONUP: push_button(hwnd, 1, 0, 1, lp); return 0;
     case WM_MBUTTONDOWN: push_button(hwnd, 2, 1, 1, lp); return 0;
     case WM_MBUTTONUP: push_button(hwnd, 2, 0, 1, lp); return 0;
+    case WM_XBUTTONDOWN: {
+        uint32_t btn = (GET_XBUTTON_WPARAM(wp) == XBUTTON1) ? 3 : 4;
+        push_button(hwnd, btn, 1, 1, lp);
+        return TRUE;
+    }
+    case WM_XBUTTONUP: {
+        uint32_t btn = (GET_XBUTTON_WPARAM(wp) == XBUTTON1) ? 3 : 4;
+        push_button(hwnd, btn, 0, 1, lp);
+        return TRUE;
+    }
+    case WM_IME_COMPOSITION: {
+        if (!g_ime_allowed) return DefWindowProcW(hwnd, msg, wp, lp);
+        HIMC himc = ImmGetContext(hwnd);
+        if (himc) {
+            if (lp & GCS_COMPSTR) {
+                LONG bytes = ImmGetCompositionStringW(himc, GCS_COMPSTR, NULL, 0);
+                NkWinEvent ev;
+                memset(&ev, 0, sizeof ev);
+                ev.kind = NK_EV_IME_PREEDIT;
+                if (bytes > 0) {
+                    wchar_t *wbuf = (wchar_t *)malloc((size_t)bytes + 2);
+                    if (wbuf) {
+                        ImmGetCompositionStringW(himc, GCS_COMPSTR, wbuf, (DWORD)bytes);
+                        int wchars = (int)(bytes / sizeof(wchar_t));
+                        int u8 = WideCharToMultiByte(CP_UTF8, 0, wbuf, wchars, (char *)ev.text, (int)sizeof(ev.text) - 1, NULL, NULL);
+                        if (u8 > 0) ev.text[u8] = 0;
+                        free(wbuf);
+                    }
+                }
+                q_push(&ev);
+            }
+            if (lp & GCS_RESULTSTR) {
+                LONG bytes = ImmGetCompositionStringW(himc, GCS_RESULTSTR, NULL, 0);
+                if (bytes > 0) {
+                    wchar_t *wbuf = (wchar_t *)malloc((size_t)bytes + 2);
+                    if (wbuf) {
+                        ImmGetCompositionStringW(himc, GCS_RESULTSTR, wbuf, (DWORD)bytes);
+                        int wchars = (int)(bytes / sizeof(wchar_t));
+                        NkWinEvent ev;
+                        memset(&ev, 0, sizeof ev);
+                        ev.kind = NK_EV_IME_COMMIT;
+                        int u8 = WideCharToMultiByte(CP_UTF8, 0, wbuf, wchars, (char *)ev.text, (int)sizeof(ev.text) - 1, NULL, NULL);
+                        if (u8 > 0) {
+                            ev.text[u8] = 0;
+                            q_push(&ev);
+                        }
+                        free(wbuf);
+                    }
+                }
+            }
+            ImmReleaseContext(hwnd, himc);
+        }
+        return 0;
+    }
+    case WM_IME_ENDCOMPOSITION: {
+        if (g_ime_allowed) {
+            NkWinEvent ev;
+            memset(&ev, 0, sizeof ev);
+            ev.kind = NK_EV_IME_PREEDIT;
+            q_push(&ev);
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    case WM_DROPFILES: {
+        HDROP hdrop = (HDROP)wp;
+        UINT count = DragQueryFileW(hdrop, 0xFFFFFFFF, NULL, 0);
+        for (UINT i = 0; i < count; i++) {
+            wchar_t wpath[MAX_PATH];
+            UINT len = DragQueryFileW(hdrop, i, wpath, MAX_PATH);
+            if (len > 0) {
+                NkWinEvent ev;
+                memset(&ev, 0, sizeof ev);
+                ev.kind = NK_EV_OPEN_FILE;
+                int u8 = WideCharToMultiByte(CP_UTF8, 0, wpath, (int)len, (char *)ev.text, (int)sizeof(ev.text) - 1, NULL, NULL);
+                if (u8 > 0) {
+                    ev.text[u8] = 0;
+                    q_push(&ev);
+                }
+            }
+        }
+        DragFinish(hdrop);
+        return 0;
+    }
     case WM_MOUSEWHEEL:
     case WM_MOUSEHWHEEL: {
         maybe_push_mods();
@@ -487,6 +584,9 @@ int nk_win_open(const char *title_utf8, int width_pt, int height_pt, int resizab
         SetLayeredWindowAttributes(g_hwnd, 0, 0, LWA_ALPHA);
     }
     apply_dark_titlebar(g_hwnd);
+    DragAcceptFiles(g_hwnd, TRUE);
+    ImmAssociateContextEx(g_hwnd, NULL, 0);
+    g_ime_allowed = 0;
 
     RECT client;
     GetClientRect(g_hwnd, &client);
@@ -713,5 +813,129 @@ int nk_win_clipboard_get(char *out_buf, int cap) {
     CloseClipboard();
     if (n <= 0) return -1;
     return n - 1;
+}
+
+void nk_win_set_ime_allowed(int allowed) {
+    if (!g_hwnd) return;
+    int on = allowed ? 1 : 0;
+    if (on == g_ime_allowed) return;
+    g_ime_allowed = on;
+    if (!on) {
+        HIMC himc = ImmGetContext(g_hwnd);
+        if (himc) {
+            ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+            ImmReleaseContext(g_hwnd, himc);
+        }
+        ImmAssociateContextEx(g_hwnd, NULL, 0);
+    } else {
+        ImmAssociateContextEx(g_hwnd, NULL, IACE_DEFAULT);
+    }
+}
+
+void nk_win_set_ime_cursor_area(double x, double y, double w, double h) {
+    if (!g_hwnd || !g_ime_allowed) return;
+    HIMC himc = ImmGetContext(g_hwnd);
+    if (!himc) return;
+    double scale = hwnd_scale(g_hwnd);
+    COMPOSITIONFORM cf;
+    memset(&cf, 0, sizeof cf);
+    cf.dwStyle = CFS_POINT;
+    cf.ptCurrentPos.x = (LONG)(x * scale);
+    cf.ptCurrentPos.y = (LONG)((y + h) * scale);
+    ImmSetCompositionWindow(himc, &cf);
+    ImmReleaseContext(g_hwnd, himc);
+}
+
+uint64_t nk_win_pick_folder(const char *title_utf8, const char *start_dir_utf8) {
+    if (!g_hwnd) return 0;
+    uint64_t token = ++g_dialog_token;
+    NkWinEvent ev;
+    memset(&ev, 0, sizeof ev);
+    ev.kind = NK_EV_DIALOG_CLOSED;
+    ev.u1 = (uint32_t)(token & 0xFFFFFFFFULL);
+    ev.u2 = (uint32_t)(token >> 32);
+
+    HRESULT hr_init = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    IFileOpenDialog *dlg = NULL;
+    if (SUCCEEDED(CoCreateInstance(&CLSID_FileOpenDialog, NULL, CLSCTX_ALL, &IID_IFileOpenDialog, (void **)&dlg)) && dlg) {
+        DWORD opts = 0;
+        if (SUCCEEDED(dlg->lpVtbl->GetOptions(dlg, &opts))) {
+            dlg->lpVtbl->SetOptions(dlg, opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR);
+        }
+        if (title_utf8 && *title_utf8) {
+            wchar_t wt[256];
+            if (MultiByteToWideChar(CP_UTF8, 0, title_utf8, -1, wt, 256) > 0) {
+                dlg->lpVtbl->SetTitle(dlg, wt);
+            }
+        }
+        if (start_dir_utf8 && *start_dir_utf8) {
+            wchar_t ws[MAX_PATH];
+            if (MultiByteToWideChar(CP_UTF8, 0, start_dir_utf8, -1, ws, MAX_PATH) > 0) {
+                IShellItem *folder = NULL;
+                if (SUCCEEDED(SHCreateItemFromParsingName(ws, NULL, &IID_IShellItem, (void **)&folder)) && folder) {
+                    dlg->lpVtbl->SetFolder(dlg, folder);
+                    folder->lpVtbl->Release(folder);
+                }
+            }
+        }
+        if (SUCCEEDED(dlg->lpVtbl->Show(dlg, g_hwnd))) {
+            IShellItem *item = NULL;
+            if (SUCCEEDED(dlg->lpVtbl->GetResult(dlg, &item)) && item) {
+                PWSTR wpath = NULL;
+                if (SUCCEEDED(item->lpVtbl->GetDisplayName(item, SIGDN_FILESYSPATH, &wpath)) && wpath) {
+                    int u8 = WideCharToMultiByte(CP_UTF8, 0, wpath, -1, (char *)ev.text, (int)sizeof(ev.text), NULL, NULL);
+                    if (u8 > 1) ev.u3 = 1;
+                    CoTaskMemFree(wpath);
+                }
+                item->lpVtbl->Release(item);
+            }
+        }
+        dlg->lpVtbl->Release(dlg);
+    }
+    if (SUCCEEDED(hr_init)) CoUninitialize();
+    q_push(&ev);
+    return token;
+}
+
+uint64_t nk_win_save_file(const char *title_utf8, const char *start_dir_utf8, const char *name_utf8) {
+    if (!g_hwnd) return 0;
+    uint64_t token = ++g_dialog_token;
+    NkWinEvent ev;
+    memset(&ev, 0, sizeof ev);
+    ev.kind = NK_EV_DIALOG_CLOSED;
+    ev.u1 = (uint32_t)(token & 0xFFFFFFFFULL);
+    ev.u2 = (uint32_t)(token >> 32);
+
+    wchar_t file_buf[MAX_PATH];
+    memset(file_buf, 0, sizeof file_buf);
+    if (name_utf8 && *name_utf8) {
+        MultiByteToWideChar(CP_UTF8, 0, name_utf8, -1, file_buf, MAX_PATH);
+    }
+    wchar_t title_buf[256];
+    title_buf[0] = 0;
+    if (title_utf8 && *title_utf8) {
+        MultiByteToWideChar(CP_UTF8, 0, title_utf8, -1, title_buf, 256);
+    }
+    wchar_t dir_buf[MAX_PATH];
+    dir_buf[0] = 0;
+    if (start_dir_utf8 && *start_dir_utf8) {
+        MultiByteToWideChar(CP_UTF8, 0, start_dir_utf8, -1, dir_buf, MAX_PATH);
+    }
+
+    OPENFILENAMEW ofn;
+    memset(&ofn, 0, sizeof ofn);
+    ofn.lStructSize = sizeof ofn;
+    ofn.hwndOwner = g_hwnd;
+    ofn.lpstrFile = file_buf;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrTitle = title_buf[0] ? title_buf : NULL;
+    ofn.lpstrInitialDir = dir_buf[0] ? dir_buf : NULL;
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (GetSaveFileNameW(&ofn)) {
+        int u8 = WideCharToMultiByte(CP_UTF8, 0, file_buf, -1, (char *)ev.text, (int)sizeof(ev.text), NULL, NULL);
+        if (u8 > 1) ev.u3 = 1;
+    }
+    q_push(&ev);
+    return token;
 }
 #endif

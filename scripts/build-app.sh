@@ -7,7 +7,7 @@
 #   -o DIR      where to put the app (default: target)
 #   -b BINARY   wrap this napkin binary instead of building one
 #
-# The app is signed for this Mac only ("ad hoc"), not notarized.
+# The app is signed without a developer account ("ad hoc") and not notarized.
 set -eu
 
 name="Napkin Canvas"
@@ -41,14 +41,32 @@ if [ -z "$binary" ]; then
 	binary=$PWD/target/release/napkin
 fi
 version=$("$binary" --version | awk '{ print $2 }')
+macos=$(vtool -show-build "$binary" | awk '$1 == "minos" { print $2 }')
+[ -n "$macos" ] || {
+	echo "error: $binary does not say which macOS it needs" >&2
+	exit 1
+}
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 app="$work/$name.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$work/AppIcon.iconset"
 cp "$binary" "$app/Contents/MacOS/napkin"
-sed "s/@VERSION@/$version/g" packaging/macos/Info.plist >"$app/Contents/Info.plist"
+sed "s/@VERSION@/$version/g; s/@MACOS@/$macos/g" packaging/macos/Info.plist >"$app/Contents/Info.plist"
 plutil -lint -s "$app/Contents/Info.plist"
+
+# Whoever passes on the program has to pass these texts on with it. They keep their folders, so that
+# the links in the notices work.
+licences="$app/Contents/Resources/licences"
+for text in LICENSE THIRD-PARTY-NOTICES.md pkg/*/LICENSE-THIRD-PARTY; do
+	mkdir -p "$licences/$(dirname "$text")"
+	cp "$text" "$licences/$text"
+done
+toolchain=$(sed -n 's/.*toolchain: "\(.*\)"/\1/p' workspace.blood)
+mkdir "$licences/blood"
+for text in LICENSE THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt; do
+	cp "${BLOOD_HOME:-$HOME/.blood}/toolchains/v$toolchain/$text" "$licences/blood/$text"
+done
 
 for size in 16 32 128 256 512; do
 	for scale in 1 2; do

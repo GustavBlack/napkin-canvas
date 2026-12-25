@@ -11,6 +11,7 @@ licence texts are in the files named here. Whoever passes on a built `napkin` ha
 | [ICU](https://github.com/unicode-org/icu) 78, with the rules and word lists Chromium builds it with | Where lines and words break: rules, the word lists for Thai, Khmer, Lao and Burmese, and the weights for Japanese phrases (the model is [BudouX](https://github.com/google/budoux)) | Unicode License v3, ICU License; the Lao and Burmese lists have their own | [`breaks`](pkg/breaks/LICENSE-THIRD-PARTY) |
 | [Unicode Character Database](https://www.unicode.org/ucd/) | Properties of characters in `breaks`, `css`, `fonts`, `model`, `ot` and `txt` | Unicode License v3 | [`breaks`](pkg/breaks/LICENSE-THIRD-PARTY) |
 | [libjpeg-turbo](https://libjpeg-turbo.org) | What is done with damaged JPEG files, arithmetic decoding, the JPEG writer. This software is based in part on the work of the Independent JPEG Group | BSD 3-Clause, IJG | [`pix`](pkg/pix/LICENSE-THIRD-PARTY) |
+| [fdeflate](https://github.com/image-rs/fdeflate) 0.3.7 | The fixed code lengths of the PNG writer | MIT | [`render`](pkg/render/LICENSE-THIRD-PARTY) |
 | [HTML](https://html.spec.whatwg.org) and [Encoding](https://encoding.spec.whatwg.org) standards of the WHATWG | The named characters and the tables of old character sets | BSD 3-Clause | [`dom`](pkg/dom/LICENSE-THIRD-PARTY), [`doc`](pkg/doc/LICENSE-THIRD-PARTY) |
 | [MathML Core](https://w3c.github.io/mathml-core/) of the W3C | The dictionary of operators | W3C Software and Document License | [`layout`](pkg/layout/LICENSE-THIRD-PARTY) |
 | [Blood](https://github.com/anomalyco/blood) | Its standard library and the packages `brotli`, `image`, `walk` and `watch`, compiled into the program | MIT | Blood's own [notices](https://github.com/anomalyco/blood/blob/HEAD/THIRD-PARTY-NOTICES.md) |
@@ -21,6 +22,6 @@ licence texts are in the files named here. Whoever passes on a built `napkin` ha
 |---|---|---|---|
 | [Familjen Grotesk](https://github.com/Familjen-Sthlm/Familjen-Grotesk) | The font of `examples/tideline` | SIL Open Font License 1.1 | [`OFL.txt`](examples/tideline/fonts/OFL.txt) |
 | [html5lib-tests](https://github.com/html5lib/html5lib-tests) | Tests of the HTML parser | MIT | [`LICENSE`](pkg/dom/testdata/html5lib/LICENSE) |
-| [Tailwind CSS](https://tailwindcss.com) | The style sheets of one test page | MIT | [`css`](pkg/css/LICENSE-THIRD-PARTY) |
+| [Tailwind CSS](https://tailwindcss.com) | The style sheets of two test pages | MIT | [`css`](pkg/css/LICENSE-THIRD-PARTY) |
 
 All other fonts in the repository are small test fonts made here, by the scripts in `pkg/layout/tools`, `pkg/ot/tools` and `pkg/txt/tools`.

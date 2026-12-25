@@ -602,7 +602,10 @@ int nk_win_open(const char *title_utf8, int width_pt, int height_pt, int resizab
     return 1;
 }
 
+extern void nk_d3d_win_shutdown(void);
+
 void nk_win_close(void) {
+    nk_d3d_win_shutdown();
     if (g_hwnd) {
         DestroyWindow(g_hwnd);
         g_hwnd = NULL;

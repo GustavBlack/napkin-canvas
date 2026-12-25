@@ -2,6 +2,8 @@
 
 One program, `napkin`, does everything: it is the Mac app, the server, the bridge for agents and a set of commands for files. `napkin <command> --help` lists every option.
 
+On a Mac [the installer](../README.md#get-it-running) links it into `~/.local/bin`. If you took the app from the zip, make the link yourself: `mkdir -p ~/.local/bin && ln -s "/Applications/Napkin Canvas.app/Contents/MacOS/napkin" ~/.local/bin/napkin`. On Linux you [build it](../README.md#building-it-yourself).
+
 - [Commands](#commands)
 - [Examples](#examples)
 - [PDF export](#pdf-export)

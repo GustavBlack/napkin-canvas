@@ -110,7 +110,7 @@ When working on a shared board with a person or other agents:
 
 ## CLI Fallback (No MCP Required)
 
-Every core operation works directly from the shell via the `napkin` binary:
+Every core operation works directly from the shell via the `napkin` binary. If the shell does not find it, it is inside the Mac app: `"/Applications/Napkin Canvas.app/Contents/MacOS/napkin"`.
 
 ```bash
 napkin open DIR                                          # Native app + embedded HTTP/SSE server (no DIR: home screen)

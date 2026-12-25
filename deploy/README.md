@@ -149,7 +149,7 @@ Open your server URL (`https://canvas.example.com` or `https://<machine>.<tailne
 
 Remote agents connect over HTTPS using `NAPKIN_URL` and `NAPKIN_TOKEN`. **No SSH or shared filesystem is required** — agents can read, create, and edit remote artboards and assets directly via `file_read`, `file_write`, `artboard_create`, `artboard_patch`, `artboard_shot`, and `export_pdf`.
 
-Make sure the `napkin` CLI binary is installed locally on the machine running your agent (`scripts/build.sh`, then copy `target/release/napkin` to a folder on your `PATH`).
+Make sure the `napkin` CLI binary is installed locally on the machine running your agent (on a Mac with [the installer](../README.md#get-it-running); on Linux `scripts/build.sh`, then copy `target/release/napkin` to a folder on your `PATH`).
 
 ### Claude Code
 

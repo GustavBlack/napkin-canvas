@@ -259,7 +259,7 @@ The Rust version is a little faster at changing a text in an open page. It also 
 - **It is not Chrome.** The engine is our own and young. It passes 17,880 of the 18,184 tests (98%) that we count from [Web Platform Tests](https://web-platform-tests.org). [What looks different](docs/DIFFERENCES.md) lists what you can still notice. If a design has to match Chrome exactly, check it in Chrome.
 - **The app is for Macs with Apple Silicon and macOS 15 or later only.** Linux has the commands and the server. Other systems can use the board in a browser.
 - **Apple has not checked the app.** There is no Apple developer account behind it, so it is not notarized. macOS refuses a copy from a browser until you [allow it](#with-the-zip).
-- **It is young.** This is version 0.1. The HTTP API, the tool names and `board.json` can still change. The green window button (full screen) and sleep and wake have not been tried by hand since the rewrite in Blood.
+- **It is young.** This is version 0.2. The HTTP API, the tool names and `board.json` can still change. The green window button (full screen) and sleep and wake have not been tried by hand since the rewrite in Blood.
 - **You need your own coding agent.** The app does not contain one.
 
 ## More to read

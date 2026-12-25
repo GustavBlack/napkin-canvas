@@ -92,7 +92,7 @@ Double-click an artboard, or select it and press `Enter`. You are now inside it,
 | `M` | Pin an `@agent` note to the element. Agents get it when you click away, and the first to take it keeps it |
 | `Esc` | One step out: from the text to the element, to the artboard, to the board |
 
-Every edit changes only its own bytes in the `.html` file: the text, the `style` attribute, or the element. All other markup, the order of attributes and the indentation stay as they were. Undo brings back the exact bytes.
+Every edit changes only its own bytes in the `.html` file: the text, the `style` attribute, or the element. All other markup, the order of attributes and the indentation stay as they were. Undo brings back the exact bytes of your own edit; what an agent wrote since stays.
 
 ## When a save fails
 

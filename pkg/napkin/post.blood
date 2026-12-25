@@ -1,0 +1,313 @@
+/// One POST. This machine is spoken to on a plain socket; any other goes through the system `curl`,
+/// for TLS and the proxies of the environment.
+namespace napkin
+
+const CONNECT_SECONDS: u64 = 5
+const NS: u64 = 1_000_000_000
+
+struct Post {
+    url: ApiUrl
+    headers: Vec<(str, str)>
+    body: str
+    seconds: u64
+}
+
+struct Answer {
+    status: u16
+    body: Vec<u8>
+}
+
+enum PostError {
+    /// The server was never reached.
+    Connect
+    Timeout
+    Broken(str)
+}
+
+fn post(call: Post) -> Answer
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Process }
+    fails { PostError }
+{
+    if call.url.scheme != "http" && call.url.scheme != "https" { fail PostError.Broken("builder error") }
+    for header in call.headers {
+        for i in 0..header.1.len() {
+            let b = header.1.byte(i)
+            if (b < 32 && b != '\t') || b == 127 { fail PostError.Broken("builder error") }
+        }
+    }
+    if call.url.scheme == "http" && call.url.is_loopback() { post_here(call)? } else { post_with_curl(call)? }
+}
+
+fn post_here(call: Post) -> Answer
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    fails { PostError }
+{
+    let deadline = std.sys.Clock.now() + call.seconds * NS
+    let host = call.url.host.replace("[", "").replace("]", "")
+    let port: u16 = if call.url.port == 0 { 80 } else { call.url.port }
+    let places: Vec<std.sys.SocketAddr> = []
+    if (try std.sys.SocketAddr.parse_ip(host, port)).ok() is .Some(place) {
+        places.push(place)
+    } else {
+        for found in (try std.sys.Dns.resolve(host)).ok() ?? [] {
+            if (try std.sys.SocketAddr.parse_ip(found, port)).ok() is .Some(place) { places.push(place) }
+        }
+    }
+    let wait = std.os.Timespec { sec: CONNECT_SECONDS.to_i64(), nsec: 0 }
+    for place in places {
+        if (try std.sys.Net.connect(place, .Some(wait))).ok() is .Some(fd) {
+            defer std.sys.Net.close_quiet(move fd)
+            return exchange(fd, call, deadline)?
+        }
+    }
+    fail PostError.Connect
+}
+
+/// Waits until `fd` is ready.
+fn ready(fd: std.os.Fd, writable: bool, deadline: u64) needs { std.sys.Poll, std.sys.Clock } fails { PostError, std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    let flag: std.sys.InterestFlag = if writable { .Writable } else { .Readable }
+    std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(flag))?
+    let events: Vec<std.sys.PollEvent> = []
+    loop (_n: u64 = 0) {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail PostError.Timeout }
+        if std.sys.Poll.wait(mut poller, mut events, .Some(deadline - now))? > 0 { break }
+        continue(0)
+    }
+}
+
+fn exchange(fd: std.os.Fd, call: Post, deadline: u64) -> Answer
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { PostError }
+{
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(call.body.len() + 512)
+    out.push_str("POST ${call.url.path}${call.url.query} HTTP/1.1\r\nhost: ${call.url.authority()}\r\naccept: */*\r\nconnection: close\r\n")
+    let authorized = false
+    for header in call.headers {
+        if header.0 == "authorization" { authorized = true }
+        out.push_str("${header.0}: ${header.1}\r\n")
+    }
+    if !authorized && !call.url.user.is_empty() {
+        let pair = if call.url.user.contains(":") { call.url.user.clone() } else { "${call.url.user}:" }
+        out.push_str("authorization: Basic ${base64(pair)}\r\n")
+    }
+    out.push_str("content-length: ${call.body.len()}\r\n\r\n")
+    out.push_str(call.body)
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        let sent: u64 = 0
+        while sent < out.len() {
+            try {
+                sent += std.sys.Net.send_from(fd, out, sent)?
+            } catch {
+                std.sys.IoError { kind, path } => {
+                    // A server may answer and close before reading everything.
+                    if !(kind is .WouldBlock) { break }
+                    let _ = path
+                    ready(fd, true, deadline)?
+                }
+            }
+        }
+        let got: std.bytes.Bytes = std.bytes.Bytes.new()
+        loop (_n: u64 = 0) {
+            let ended = false
+            try {
+                ended = std.sys.Net.recv(fd, mut got)? == 0
+            } catch {
+                std.sys.IoError { kind, path } => {
+                    if !(kind is .WouldBlock) { fail std.sys.IoError { kind, path } }
+                    ready(fd, false, deadline)?
+                    continue(0)
+                }
+            }
+            if read_answer(got.view_of(), ended)? is .Some(answer) { return answer.clone() }
+            if ended { fail PostError.Broken("error sending request") }
+            continue(0)
+        }
+    } catch {
+        std.sys.IoError { .. } => fail PostError.Broken("error sending request")
+        e => fail e
+    }
+}
+
+fn base64(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let out: Vec<u8> = []
+    for _ in 0..std.enc.base64_encoded_len(bytes.len(), .Standard) { out.push(0) }
+    let _ = std.enc.base64_encode_into(bytes, .Standard, mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+fn index_of(data: [u8], from: u64, what: str) -> Option<u64> {
+    let i = from
+    while i + what.len() <= data.len() {
+        let same = for j in 0..what.len() {
+            if data[i + j] != what.byte(j) { break false }
+        } else { true }
+        if same { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// The answer in `data` once all of it is there. `ended` says that no more will come.
+fn read_answer(data: [u8], ended: bool) -> Option<Answer> fails { PostError } {
+    let at: u64 = 0
+    let status: u64 = 0
+    let head = ""
+    // Interim answers (1xx) come before the real one.
+    while status < 200 {
+        let end = index_of(data, at, "\r\n\r\n") ?? return .None
+        head = std.text.from_utf8_lossy(data[at..end])
+        if !head.starts_with("HTTP/1.") || head.len() < 12 { fail PostError.Broken("error sending request") }
+        status = (try std.num.parse_u64(head[9..12].clone())).ok() ?? fail PostError.Broken("error sending request")
+        at = end + 4
+    }
+    let length: Option<u64> = .None
+    let chunked = false
+    for line in head.split("\r\n") {
+        let colon = (try line.find(":")).ok() ?? continue
+        let name = std.text.ascii_lower_str(line[0..colon].clone())
+        let value = line[colon + 1..].trim()
+        if name == "content-length" { length = (try std.num.parse_u64(value)).ok() }
+        if name == "transfer-encoding" && std.text.ascii_lower_str(value).contains("chunked") { chunked = true }
+    }
+    let body: Vec<u8> = []
+    if status != 204 && status != 304 {
+        if chunked {
+            loop (_n: u64 = 0) {
+                let end = index_of(data, at, "\r\n") ?? return .None
+                let size = hex_size(data[at..end]) ?? fail PostError.Broken("error decoding response body")
+                at = end + 2
+                if size == 0 { break }
+                if data.len() < at + size + 2 { return .None }
+                for b in data[at..at + size] { body.push(b) }
+                at += size + 2
+                continue(0)
+            }
+        } else if length is .Some(n) {
+            if data.len() - at < n { return .None }
+            for b in data[at..at + n] { body.push(b) }
+        } else {
+            if !ended { return .None }
+            for b in data[at..] { body.push(b) }
+        }
+    }
+    .Some(Answer { status: status.to_u16(), body: move body })
+}
+
+/// The size in front of a chunk.
+fn hex_size(line: [u8]) -> Option<u64> {
+    let size: u64 = 0
+    let digits: u64 = 0
+    for b in line {
+        let digit: u8 = if b >= '0' && b <= '9' {
+            b - '0'
+        } else if b >= 'a' && b <= 'f' {
+            b - 'a' + 10
+        } else if b >= 'A' && b <= 'F' {
+            b - 'A' + 10
+        } else {
+            break
+        }
+        size = size * 16 + digit.to_u64()
+        digits += 1
+        if digits > 12 { return .None }
+    }
+    if digits == 0 { .None } else { .Some(size) }
+}
+
+fn curl_line(mut out: std.bytes.Bytes, name: str, value: str) {
+    let safe = value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    out.push_str("$name = \"$safe\"\n")
+}
+
+fn post_with_curl(call: Post) -> Answer needs { std.sys.Process } fails { PostError } {
+    // On stdin, so that the token is in no list of processes.
+    let config: std.bytes.Bytes = std.bytes.Bytes.with_capacity(call.body.len() + 512)
+    curl_line(mut config, "url", call.url.shown())
+    for header in call.headers { curl_line(mut config, "header", "${header.0}: ${header.1}") }
+    curl_line(mut config, "header", "Expect:")
+    curl_line(mut config, "header", "User-Agent:")
+    curl_line(mut config, "data-binary", call.body)
+    curl_line(mut config, "connect-timeout", "$CONNECT_SECONDS")
+    curl_line(mut config, "max-time", "${call.seconds}")
+    curl_line(mut config, "write-out", "\n%{http_code}")
+    let cmd = std.sys.command("curl")
+    for arg in ["-q", "-sS", "-K", "-"] { std.sys.arg(mut cmd, arg) }
+    let output = try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        // A config curl refuses closes the pipe early; its own message is the one to report.
+        child.write_all(config.view_of()) ?? ()
+        child.close_stdin()
+        child.close()?
+    } catch { std.sys.IoError { .. } => fail PostError.Broken("cannot run curl") }
+    let code: u8 = if output.status is .Code { code } { code } else { 255 }
+    if code == 28 { fail PostError.Timeout }
+    // No name, no proxy, no connection or no trusted TLS session.
+    if code == 5 || code == 6 || code == 7 || code == 35 || code == 51 || code == 58 || code == 60 || code == 77 { fail PostError.Connect }
+    if code != 0 { fail PostError.Broken("error sending request") }
+    let data = std.bytes.of_str(output.stdout)
+    let at = data.len()
+    while at > 0 && data[at - 1] != '\n' { at -= 1 }
+    let status = (try std.num.parse_u64(std.text.from_utf8_lossy(data[at..]))).ok() ?? 0
+    if at == 0 || status < 100 || status > 999 { fail PostError.Broken("error sending request") }
+    Answer { status: status.to_u16(), body: data.slice(0, at - 1) }
+}
+
+/// The standard words for a status.
+fn status_words(status: u16) -> str {
+    match status {
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        402 => "Payment Required"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        406 => "Not Acceptable"
+        407 => "Proxy Authentication Required"
+        408 => "Request Timeout"
+        409 => "Conflict"
+        410 => "Gone"
+        411 => "Length Required"
+        412 => "Precondition Failed"
+        413 => "Payload Too Large"
+        414 => "URI Too Long"
+        415 => "Unsupported Media Type"
+        416 => "Range Not Satisfiable"
+        417 => "Expectation Failed"
+        418 => "I'm a teapot"
+        421 => "Misdirected Request"
+        422 => "Unprocessable Entity"
+        423 => "Locked"
+        424 => "Failed Dependency"
+        425 => "Too Early"
+        426 => "Upgrade Required"
+        428 => "Precondition Required"
+        429 => "Too Many Requests"
+        431 => "Request Header Fields Too Large"
+        451 => "Unavailable For Legal Reasons"
+        500 => "Internal Server Error"
+        501 => "Not Implemented"
+        502 => "Bad Gateway"
+        503 => "Service Unavailable"
+        504 => "Gateway Timeout"
+        505 => "HTTP Version Not Supported"
+        506 => "Variant Also Negotiates"
+        507 => "Insufficient Storage"
+        508 => "Loop Detected"
+        510 => "Not Extended"
+        511 => "Network Authentication Required"
+        300 => "Multiple Choices"
+        301 => "Moved Permanently"
+        302 => "Found"
+        303 => "See Other"
+        304 => "Not Modified"
+        305 => "Use Proxy"
+        307 => "Temporary Redirect"
+        308 => "Permanent Redirect"
+        _ => "request failed"
+    }
+}

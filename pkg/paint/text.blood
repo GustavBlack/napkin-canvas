@@ -1,0 +1,524 @@
+/// Lines of text: inline boxes, glyphs, shadows, strokes and decorations.
+namespace paint
+
+/// The lines of a box, or a part of them.
+priv fn draw_lines(cx: Cx, mut c: gfx.Canvas, mut fonts: txt.Fonts, part: LinePart) needs { sk.Lib } {
+    let (id, more) = (part.id, part.more)
+    let b = box_of(cx, id)
+    let para = cx.l.text[b.text.to_u64()]
+    let (ox, oy) = text_origin(b)
+    let lines: Vec<Applied> = []
+    if more == layout.NONE || !cuts_decorations(cx, more) { block_decorations(cx, id, mut lines) }
+    let nf = para.fragments.len()
+    if nf == 0 {
+        if more != layout.NONE { return }
+        let i = part.from.to_u64()
+        let to = std.num.min(part.to.to_u64(), para.runs.len())
+        while i < to {
+            let end = std.num.min(same_text(para, i, []), to)
+            draw_text(cx, mut c, para, i, end, lines, b.turn, ox + to_whole_top(cx, para, i, b.turn, ox), oy)
+            i = end
+        }
+        return
+    }
+
+    let owners: Vec<u32> = Vec.with_capacity(para.runs.len())
+    for r in para.runs { owners.push(owner_of(para, r)) }
+    let done: Vec<bool> = Vec.with_capacity(nf)
+    for f in para.fragments { done.push(f.line < part.top || f.line == part.top && f.id < part.after || f.line > part.bottom || f.line == part.bottom && f.id > part.until) }
+    let i: u64 = 0
+    for line in 0..para.lines.len().to_u32() {
+        while i < para.runs.len() && para.runs[i].line == line {
+            let end = same_text(para, i, owners)
+            for edge in [part.from.to_u64(), part.to.to_u64()] { if i < edge { end = std.num.min(end, edge) } }
+            let own = owners[i]
+            if i >= part.from.to_u64() && i < part.to.to_u64() && apart_of(cx.l, cx.plan, own) == more {
+                // The boxes around it, outermost first; an ellipsis stands over all there are.
+                let dots = is_dots(para.runs[i])
+                for _ in 0..nf {
+                    let next = nf
+                    for k in 0..nf {
+                        let f = para.fragments[k]
+                        if done[k] || f.line != line || !dots && !is_around(cx.l, f.id, own) { continue }
+                        if next == nf || f.id < para.fragments[next].id { next = k }
+                    }
+                    if next == nf { break }
+                    done[next] = true
+                    if apart_of(cx.l, cx.plan, para.fragments[next].id) == more {
+                        decorate_piece(cx, mut c, mut fonts, para.fragments[next], b.turn, ox, oy, para)
+                    }
+                }
+                let all: Vec<Applied> = []
+                if !dots && !in_annotation(cx, own) {
+                    all = lines.clone()
+                    for f in para.fragments {
+                        if f.line == line && f.id != own && box_of(cx, f.id).pseudo == .FirstLine { add_decoration(cx, f.id, id, mut all) }
+                    }
+                }
+                if !dots { inline_decorations(cx, own, id, mut all) }
+                draw_text(cx, mut c, para, i, end, all, b.turn, ox + to_whole_top(cx, para, i, b.turn, ox), oy)
+            }
+            i = end
+        }
+        let rest: Vec<u64> = []
+        for k in 0..nf { if para.fragments[k].line == line && !done[k] && apart_of(cx.l, cx.plan, para.fragments[k].id) == more { rest.push(k) } }
+        rest.sort_by { a, b => para.fragments[a].id.cmp(para.fragments[b].id) }
+        for k in rest { decorate_piece(cx, mut c, mut fonts, para.fragments[k], b.turn, ox, oy, para) }
+    }
+}
+
+/// Whether it is an ellipsis: that has neither an element nor a text, as list markers do.
+priv fn is_dots(r: txt.Run) -> bool { r.id == css.NONE && r.text == r.text_end }
+
+priv fn cuts_decorations(cx: Cx, id: u32) -> bool {
+    let p = css_of(cx, id).position
+    p == .Absolute || p == .Fixed
+}
+
+/// Whether inline box `outer` is `id` or around it.
+priv fn is_around(l: layout.Layout, outer: u32, id: u32) -> bool {
+    if l.boxes[outer.to_u64()].pseudo == .FirstLine { return true }
+    let at = id
+    while at != layout.NONE && at >= outer {
+        if at == outer { return true }
+        at = l.boxes[at.to_u64()].parent
+    }
+    false
+}
+
+/// The end of the runs that show one stretch of text: same node, style, box and line, only another
+/// face or direction.
+priv fn same_text(p: txt.Paragraph, from: u64, owners: Vec<u32>) -> u64 {
+    let a = p.runs[from]
+    let i = from + 1
+    while i < p.runs.len() {
+        let r = p.runs[i]
+        if r.line != a.line || r.style != a.style || r.id != a.id { break }
+        if !owners.is_empty() && owners[i] != owners[from] { break }
+        i += 1
+    }
+    i
+}
+
+/// A decoration, the element that declares it, and the box whose lines it is drawn in.
+@derive(Copy)
+priv struct Applied {
+    d: css.Decoration
+    style: u32
+    box: u32
+    host: u32
+}
+
+priv fn add_decoration(cx: Cx, id: u32, host: u32, mut out: Vec<Applied>) {
+    let b = box_of(cx, id)
+    if b.anonymous { return }
+    let d = cx.s.all[b.style.to_u64()].decoration
+    d.color = d.ink(cx.s.all[b.style.to_u64()].text)
+    if d.underline || d.overline || d.line_through { out.push(Applied { d, style: b.style, box: id, host }) }
+}
+
+/// Decorations that reach the lines of a box from itself and the blocks around it, outermost first.
+priv fn block_decorations(cx: Cx, id: u32, mut out: Vec<Applied>) {
+    if box_of(cx, id).kind == .Marker { return }
+    let at = id
+    let found: Vec<Applied> = []
+    // Whether this block interrupts the inline box it is at.
+    let out_of_line = false
+    while at != layout.NONE {
+        let b = box_of(cx, at)
+        let k = found.len()
+        add_decoration(cx, at, id, mut found)
+        // What comes from a block is as thick and as low as the font of these lines asks.
+        if k < found.len() && (b.kind != .Inline || out_of_line) { found[k].style = box_of(cx, id).style }
+        if b.kind != .Inline {
+            if !b.anonymous {
+                let st = css_of(cx, at)
+                if st.position == .Absolute || st.position == .Fixed || is_float(cx.s, cx.l, b) { break }
+            }
+            if b.parent != layout.NONE {
+                let up = box_of(cx, b.parent).kind
+                // What is only laid out as a block of its own, like a button that is `inline`, does not stop them.
+                if (up == .Inline || up == .Lines) && !(css_of(cx, at).was_inline && !b.anonymous) { break }
+            }
+        }
+        // A block in a link is underlined as the link is.
+        if b.kind != .Inline && b.within != layout.NONE {
+            at = b.within
+            out_of_line = true
+        } else {
+            at = b.parent
+        }
+    }
+    let i = found.len()
+    while i > 0 {
+        i -= 1
+        out.push(found[i])
+    }
+}
+
+priv fn inline_decorations(cx: Cx, id: u32, host: u32, mut out: Vec<Applied>) {
+    if id == layout.NONE { return }
+    let b = box_of(cx, id)
+    if b.kind != .Inline { return }
+    if !(cx.s.all[b.style.to_u64()].ruby is .Text) { inline_decorations(cx, b.parent, host, mut out) }
+    add_decoration(cx, id, host, mut out)
+}
+/// Whether an inline box is in the annotation of a ruby, which the decorations around the ruby do not reach.
+priv fn in_annotation(cx: Cx, id: u32) -> bool {
+    let at = id
+    while at != layout.NONE {
+        let b = box_of(cx, at)
+        if b.kind != .Inline { return false }
+        if cx.s.all[b.style.to_u64()].ruby is .Text { return true }
+        at = b.parent
+    }
+    false
+}
+
+priv fn paint_font(cx: Cx, r: txt.Run) -> sk.Font { r.font(cx.s.all[r.style.to_u64()].antialiased, cx.o.pdf) }
+
+/// A run of a shadow. Upright letters have theirs where the page says, others where their line does, as
+/// in Chrome.
+priv fn cast_run(cx: Cx, mut c: gfx.Canvas, p: txt.Paragraph, r: txt.Run, x: f32, y: f32, shadow: Option<css.TextShadow>, paint: gfx.Paint) needs { sk.Lib } {
+    if r.upright && shadow is .Some(sh) {
+        draw_run(cx, mut c, p, r, x - sh.dx + sh.dy, y - sh.dy - sh.dx, paint, true)
+        return
+    }
+    // What letters stand in starts on a whole CSS px whatever the page is scaled or turned by, but for vertical
+    // lines and the signs of formulas, and shadows their distance off. The baselines in it are then in whole px of the picture: raised by
+    // half a px letters are not where their own place alone would be rounded to.
+    let off = if shadow is .Some(sh) { sh.dy } else { 0.0 }
+    let down: f32 = 0.0
+    if !r.sign && cx.s.all[r.style.to_u64()].text.mode == .Horizontal {
+        let base = y - off + stands_in(cx, p, r)
+        down = top_of(base) - base
+    }
+    draw_run(cx, mut c, p, r, x, y + down, paint, shadow.is_some())
+}
+
+priv fn draw_run(cx: Cx, mut c: gfx.Canvas, p: txt.Paragraph, r: txt.Run, x: f32, y: f32, paint: gfx.Paint, flat: bool) needs { sk.Lib } {
+    if r.count == 0 { return }
+    let a = r.glyphs.to_u64()
+    let z = a + r.count.to_u64()
+    if r.upright {
+        let xy: Vec<f32> = Vec.with_capacity((z - a) * 2)
+        for g in a..z {
+            xy.push((0.0 - p.xy[g * 2 + 1]) / r.squeeze)
+            xy.push(p.xy[g * 2])
+        }
+        let _ = c.save()
+        go_turned(mut c, 3)
+        if r.squeeze != 1.0 { c.scale(r.squeeze, 1.0) }
+        draw_letters(cx, mut c, p, r, xy, (0.0 - y - r.y) / r.squeeze, x + r.x, paint, flat)
+        c.restore()
+        return
+    }
+    draw_letters(cx, mut c, p, r, p.xy[a * 2..z * 2], x + r.x, y + r.y, paint, flat)
+}
+priv fn draw_letters(cx: Cx, mut c: gfx.Canvas, p: txt.Paragraph, r: txt.Run, xy: [f32], x: f32, y: f32, paint: gfx.Paint, flat: bool) needs { sk.Lib } {
+    let a = r.glyphs.to_u64()
+    let z = a + r.count.to_u64()
+    let done = if p.colored.is_empty() { [] } else { p.draw_colored(r, xy, mut c, x, y, paint, flat) }
+    if done.is_empty() {
+        if cx.o.pdf { c.glyph_text(p.text[r.text.to_u64()..r.text_end.to_u64()], p.bytes[a..z]) }
+        c.draw_glyphs(p.ids[a..z], xy, x, y, paint_font(cx, r).to_gfx(), paint)
+        return
+    }
+    let k: u64 = 0
+    let g = a
+    while g < z {
+        let colored = k < done.len() && done[k].to_u64() == g
+        let end = g
+        while end < z && (k < done.len() && done[k].to_u64() == end) == colored {
+            if colored { k += 1 }
+            end += 1
+        }
+        // What has colours is only there to be copied.
+        if cx.o.pdf && !flat { note_part(mut c, p, r, g, end) }
+        if !colored || (cx.o.pdf && !flat && paint.style != gfx.STROKE) {
+            c.draw_glyphs(p.ids[g..end], xy[(g - a) * 2..(end - a) * 2], x, y, paint_font(cx, r).to_gfx(), if colored { gfx.Paint.fill(gfx.TRANSPARENT) } else { paint.clone() })
+        }
+        g = end
+    }
+}
+/// Says what the glyphs `from..to` of `r` stand for, which is to be drawn next.
+priv fn note_part(mut c: gfx.Canvas, p: txt.Paragraph, r: txt.Run, from: u64, to: u64) {
+    let low = p.bytes[from]
+    let high = low
+    for i in from..to {
+        low = std.num.min(low, p.bytes[i])
+        high = std.num.max(high, p.bytes[i])
+    }
+    // Up to where the next of the run begins.
+    let end = r.text_end - r.text
+    for i in r.glyphs.to_u64()..r.glyphs.to_u64() + r.count.to_u64() { if p.bytes[i] > high && p.bytes[i] < end { end = p.bytes[i] } }
+    let at: Vec<u32> = []
+    for i in from..to { at.push(p.bytes[i] - low) }
+    c.glyph_text(p.text[(r.text + low).to_u64()..(r.text + end).to_u64()], at)
+}
+
+/// How far along its line a stretch of turned text goes. What it stands in starts on a whole px of the page:
+/// the nearest inline box around it that is more than its text, or else its line.
+priv fn to_whole_top(cx: Cx, p: txt.Paragraph, from: u64, turn: u8, ox: f32) -> f32 {
+    if turn == 0 { return 0.0 }
+    let line = p.runs[from].line
+    let (lo, hi) = (std.f32.INFINITY, 0.0 - std.f32.INFINITY)
+    if box_around(cx, p, p.runs[from]) is .Some(f) {
+        lo = f.x
+        hi = f.x + f.w
+    } else {
+        for r in p.runs { if r.line == line {
+            lo = std.f32.min(lo, r.x)
+            hi = std.f32.max(hi, r.x + r.width)
+        } }
+        for f in p.fragments { if f.line == line {
+            lo = std.f32.min(lo, f.x)
+            hi = std.f32.max(hi, f.x + f.w)
+        } }
+    }
+    let top = if turn == 3 { 0.0 - ox - hi } else { ox + lo }
+    if turn == 3 { top - top_of(top) } else { top_of(top) - top }
+}
+
+/// A stretch of text with its shadows, stroke and decorations.
+priv fn draw_text(cx: Cx, mut c: gfx.Canvas, p: txt.Paragraph, from: u64, to: u64, lines: Vec<Applied>, turn: u8, ox: f32, oy: f32) needs { sk.Lib } {
+    let ts = cx.s.all[p.runs[from].style.to_u64()].text
+    if ts.visibility != .Visible { return }
+    if turn != 0 {
+        let _ = c.save()
+        go_turned(mut c, turn)
+    }
+    // Outlines have no shadow, and one that comes first is under that of the letters where there is no
+    // line to draw, as in Chrome.
+    let outline = gfx.Paint.stroke(sk_color(ts.stroke_color), ts.stroke_width)
+    let outlined = ts.stroke_width > 0.0 && ts.stroke_color.a > 0.0
+    if outlined && ts.stroke_first && lines.is_empty() { for k in from..to { cast_run(cx, mut c, p, p.runs[k], ox, oy, .None, outline) } }
+    let i = ts.shadows.len()
+    while i > 0 {
+        i -= 1
+        let sh = ts.shadows[i]
+        if !(sh.color.a > 0.0) { continue }
+        text_pass(cx, mut c, p, from, to, lines, ox + sh.dx, oy + sh.dy, .Some(sh), .None)
+    }
+    text_pass(cx, mut c, p, from, to, lines, ox, oy, .None, if outlined && !(ts.stroke_first && lines.is_empty()) { .Some(outline) } else { .None })
+    if turn != 0 { c.restore() }
+}
+
+priv fn text_pass(cx: Cx, mut c: gfx.Canvas, p: txt.Paragraph, from: u64, to: u64, lines: Vec<Applied>, ox: f32, oy: f32, shadow: Option<css.TextShadow>, outline: Option<gfx.Paint>) needs { sk.Lib } {
+    let ts = cx.s.all[p.runs[from].style.to_u64()].text
+    let fill = gfx.Paint.fill(sk_color(ts.fill))
+    if shadow is .Some(sh) {
+        fill = gfx.Paint { blur: sh.blur / 2.0, ..gfx.Paint.fill(sk_color(sh.color)) }
+    }
+    // Lines in no colour still count in a mask, and have a shadow.
+    for a in lines { if shadow.is_some() || a.d.color.a > 0.0 { under_text(cx, mut c, p, from, to, a, ox, oy, shadow) } }
+    if outline is .Some(stroke) && ts.stroke_first {
+        for i in from..to { cast_run(cx, mut c, p, p.runs[i], ox, oy, shadow, stroke) }
+    }
+    if fill.color.a > 0.0 {
+        for i in from..to { cast_run(cx, mut c, p, p.runs[i], ox, oy, shadow, fill) }
+    }
+    if outline is .Some(stroke) && !ts.stroke_first {
+        for i in from..to { cast_run(cx, mut c, p, p.runs[i], ox, oy, shadow, stroke) }
+    }
+    if !p.marks.is_empty() {
+        let paint = if shadow.is_some() { fill.clone() } else { gfx.Paint.fill(sk_color(ts.emphasis_color ?? ts.color)) }
+        for m in p.marks { if m.stops.to_u64() >= from && m.stops.to_u64() < to && paint.color.a > 0.0 { draw_run(cx, mut c, p, m, ox, oy, paint, shadow.is_some()) } }
+    }
+    for a in lines {
+        if a.d.line_through && (shadow.is_some() || a.d.color.a > 0.0) { decoration_line(cx, mut c, p, from, to, a, .Through, ox, oy, shadow) }
+    }
+}
+
+priv fn under_text(cx: Cx, mut c: gfx.Canvas, p: txt.Paragraph, from: u64, to: u64, a: Applied, ox: f32, oy: f32, shadow: Option<css.TextShadow>) needs { sk.Lib } {
+    let swap = (a.d.underline || a.d.overline) && over_and_under(cx.s.all[a.style.to_u64()].text)
+    if if swap { a.d.overline } else { a.d.underline } { decoration_line(cx, mut c, p, from, to, a, .Under, ox, oy, shadow) }
+    if if swap { a.d.underline } else { a.d.overline } { decoration_line(cx, mut c, p, from, to, a, .Over, ox, oy, shadow) }
+}
+
+/// All text under a box: in one paint, or with `paint` left out in black and with its decorations.
+priv fn text_shapes(cx: Cx, mut c: gfx.Canvas, id: u32, paint: Option<gfx.Paint>) needs { sk.Lib } {
+    let b = box_of(cx, id)
+    let host = if b.kind == .Inline { lines_of(cx.l, id) } else if b.text == layout.NONE { layout.NONE } else { id }
+    if host != layout.NONE {
+        let h = box_of(cx, host)
+        let (ox, oy) = text_origin(h)
+        let para = cx.l.text[h.text.to_u64()]
+        let owners: Vec<u32> = []
+        for r in para.runs { owners.push(owner_of(para, r)) }
+        let lines: Vec<Applied> = []
+        if paint.is_none() { block_decorations(cx, host, mut lines) }
+        let at = c.save()
+        go_turned(mut c, h.turn)
+        let i: u64 = 0
+        while i < para.runs.len() {
+            let end = same_text(para, i, owners)
+            let own = owners[i]
+            let here = host == id || cx.line == layout.NONE || para.runs[i].line == cx.line
+            if here && (host == id || (own != layout.NONE && is_around(cx.l, id, own))) {
+                if paint is .Some(p) {
+                    for k in i..end { shape_run(cx, mut c, para, para.runs[k], ox, oy, p) }
+                    for m in para.marks { if m.stops.to_u64() >= i && m.stops.to_u64() < end { shape_run(cx, mut c, para, m, ox, oy, p) } }
+                } else if cx.s.all[para.runs[i].style.to_u64()].text.visibility == .Visible {
+                    let all: Vec<Applied> = if in_annotation(cx, own) { [] } else { lines.clone() }
+                    inline_decorations(cx, own, host, mut all)
+                    let wide = cx.s.all[para.runs[i].style.to_u64()].text.stroke_width
+                    text_pass(cx, mut c, para, i, end, all, ox, oy, .Some(MASK_INK), if wide > 0.0 { .Some(gfx.Paint.stroke(sk_color(MASK_INK.color), wide)) } else { .None })
+                }
+            }
+            i = end
+        }
+        c.restore_to(at)
+    }
+    shapes_below(cx, mut c, id, paint)
+}
+priv const MASK_INK: css.TextShadow = css.TextShadow { dx: 0.0, dy: 0.0, blur: 0.0, color: css.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 } }
+
+priv fn shapes_below(cx: Cx, mut c: gfx.Canvas, id: u32, paint: Option<gfx.Paint>) needs { sk.Lib } {
+    for k in box_of(cx, id).children {
+        if box_of(cx, k).kind == .Inline {
+            shapes_below(cx, mut c, k, paint)
+        } else if is_moved_box(cx.s, cx.l, k) {
+            let _ = c.save()
+            if go_to(mut c, own_solid(cx.s, cx.l, k) ?? SOLID) { text_shapes(cx, mut c, k, paint) }
+            c.restore()
+        } else {
+            text_shapes(cx, mut c, k, paint)
+        }
+    }
+}
+priv fn shape_run(cx: Cx, mut c: gfx.Canvas, p: txt.Paragraph, r: txt.Run, ox: f32, oy: f32, paint: gfx.Paint) needs { sk.Lib } {
+    let ts = cx.s.all[r.style.to_u64()].text
+    if ts.visibility != .Visible { return }
+    draw_run(cx, mut c, p, r, ox, oy, paint, true)
+    if ts.stroke_width > 0.0 { draw_run(cx, mut c, p, r, ox, oy, gfx.Paint { style: gfx.STROKE, width: ts.stroke_width, ..paint.clone() }, true) }
+}
+
+/// Whether text under a box has marks or lines through, over or under it, or is turned: what it is filled with
+/// is not.
+priv fn has_lines(cx: Cx, id: u32) -> bool {
+    if box_of(cx, id).turn != 0 || has_marks(cx, id) { return true }
+    let all: Vec<Applied> = []
+    if box_of(cx, id).kind == .Inline { inline_decorations(cx, id, layout.NONE, mut all) } else { block_decorations(cx, id, mut all) }
+    !all.is_empty() || lines_below(cx, id)
+}
+priv fn has_marks(cx: Cx, id: u32) -> bool {
+    let at = box_of(cx, id).text
+    at != layout.NONE && !cx.l.text[at.to_u64()].marks.is_empty()
+}
+priv fn lines_below(cx: Cx, id: u32) -> bool {
+    for k in box_of(cx, id).children {
+        let all: Vec<Applied> = []
+        add_decoration(cx, k, layout.NONE, mut all)
+        if !all.is_empty() || box_of(cx, k).turn != 0 || has_marks(cx, k) || lines_below(cx, k) { return true }
+    }
+    false
+}
+
+/// Areas that are not a shape but what is drawn there.
+priv fn is_drawn_area(a: css.Area) -> bool { a == .Text || a == .BorderArea || a == .BorderText }
+
+/// Backgrounds of an element some of whose layers show through its text or under its border only.
+priv fn cut_background(cx: Cx, mut c: gfx.Canvas, mut fonts: txt.Fonts, id: u32, st: css.Style, place: Frame, cut: Frame) needs { sk.Lib } {
+    let lined = has_lines(cx, id)
+    let clip = frame_rect(cut)
+    let whole = area_shape(cut, .Border)
+    let blended = false
+    for l in st.backgrounds {
+        if l.blend != .Normal { blended = true }
+    }
+    if blended { c.save_layer_in(clip.x, clip.y, clip.w, clip.h, gfx.Paint.alpha(1.0), gfx.NO_FILTER) }
+    if st.background.a > 0.0 {
+        let paint = gfx.Paint.fill(sk_color(st.background))
+        if !is_drawn_area(st.background_clip) {
+            fill_shape(mut c, area_shape(cut, st.background_clip), paint)
+        } else if st.background_clip == .Text && !lined {
+            let _ = c.save()
+            clip_shape(mut c, whole)
+            text_shapes(cx, mut c, id, .Some(paint))
+            c.restore()
+        } else {
+            let depth = open_area(mut c, st, st.background_clip, cut, gfx.SRC_OVER)
+            fill_shape(mut c, if st.edge_shapes.is_empty() { whole } else { rounded(inflate(clip, 1.0), NO_RADII) }, paint)
+            close_area(cx, mut c, id, st, st.background_clip, cut, depth)
+        }
+    }
+    let i = st.backgrounds.len()
+    while i > 0 {
+        i -= 1
+        let l = st.backgrounds[i]
+        if l.image is .None { continue }
+        let origin = layer_origin(cx, id, l, place)
+        if !is_drawn_area(l.clip) {
+            draw_layer(cx, mut c, mut fonts, st, l, origin, area_shape(cut, l.clip), blend_of(l.blend))
+            continue
+        }
+        // In a PDF the glyphs are filled with a gradient over the whole box, and stay text. Pixels are cut
+        // out with black letters, as in Chrome: the edges of glyphs depend on their colour.
+        if cx.o.pdf && l.image is .Gradient(g) {
+            if l.clip == .Text && !lined && place_tiles(cx, st.zoom, st.upright, l, origin, clip) is .Some(t) {
+                if t.nx == 1 && t.ny == 1 && covers(t, clip) {
+                    let _ = c.save()
+                    clip_shape(mut c, whole)
+                    text_shapes(cx, mut c, id, .Some(ink_paint(gradient_ink(cx.s, g, t.x, t.y, t.w, t.h), blend_of(l.blend))))
+                    c.restore()
+                    continue
+                }
+            }
+        }
+        let depth = open_area(mut c, st, l.clip, cut, blend_of(l.blend))
+        draw_layer(cx, mut c, mut fonts, st, l, origin, if l.clip == .BorderArea && !st.edge_shapes.is_empty() { rounded(inflate(clip, 1.0), NO_RADII) } else { whole }, if depth.1 { gfx.SRC_OVER } else { blend_of(l.blend) })
+        close_area(cx, mut c, id, st, l.clip, cut, depth)
+    }
+    if blended { c.restore() }
+}
+
+/// All sides solid: the border is a ring.
+priv fn has_plain_border(st: css.Style, f: Frame) -> bool {
+    for i in 0..4 {
+        if f.border[i] > 0.0 && st.border[i].style != .Solid { return false }
+    }
+    true
+}
+
+/// Whatever is drawn until `close_area` shows in that area only. Returns the depth to go back to, and
+/// whether there is a layer, which takes the blend mode.
+priv fn open_area(mut c: gfx.Canvas, st: css.Style, a: css.Area, f: Frame, blend: i32) -> (i32, bool) needs { sk.Lib } {
+    let depth = c.save()
+    if a == .BorderArea && !st.edge_shapes.is_empty() {
+        c.clip_path(border_region(st, f))
+        return (depth, false)
+    }
+    if a == .BorderArea && has_plain_border(st, f) {
+        clip_shape(mut c, area_shape(f, .Border))
+        clip_out(mut c, area_shape(f, .Padding))
+        return (depth, false)
+    }
+    let r = frame_rect(f)
+    c.save_layer_in(r.x, r.y, r.w, r.h, gfx.Paint { blend, ..gfx.Paint.alpha(1.0) }, gfx.NO_FILTER)
+    (depth, true)
+}
+priv fn close_area(cx: Cx, mut c: gfx.Canvas, id: u32, st: css.Style, a: css.Area, f: Frame, depth: (i32, bool)) needs { sk.Lib } {
+    if depth.1 {
+        let r = frame_rect(f)
+        c.save_layer_in(r.x, r.y, r.w, r.h, gfx.Paint { blend: gfx.DST_IN, ..gfx.Paint.alpha(1.0) }, gfx.NO_FILTER)
+        if a != .BorderArea { text_shapes(cx, mut c, id, .None) }
+        if a != .Text {
+            let e = st.border
+            for i in 0..4 {
+                e[i].color = MASK_INK.color
+                // Light and dark shades are no part of the area.
+                e[i].style = match e[i].style {
+                    .Groove | .Ridge | .Inset | .Outset => .Solid
+                    _ => e[i].style
+                }
+            }
+            draw_sides(mut c, e, f)
+        }
+    }
+    c.restore_to(depth.0)
+}
+
+priv fn covers(t: Tiles, clip: layout.Rect) -> bool {
+    t.x <= clip.x + 0.01 && t.y <= clip.y + 0.01 && t.x + t.w >= clip.x + clip.w - 0.01 && t.y + t.h >= clip.y + clip.h - 0.01
+}

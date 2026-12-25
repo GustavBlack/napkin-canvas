@@ -1,0 +1,826 @@
+/// The outline of a stroke: SkPathStroker. The outer side is built in one path and the inner side in
+/// another, which is turned round and added when the contour ends. Curves become quads that stay
+/// within a quarter of a device pixel.
+namespace gfx
+
+pub struct Stroker {
+    r: f32 = 0.0
+    inv_miter: f32 = 0.0
+    /// Device pixels per unit, and a quarter pixel in units.
+    scale: f32 = 1.0
+    tol: f32 = 0.25
+    tol2: f32 = 0.0625
+    cap: i32 = 0
+    join: i32 = 0
+    no_center: bool = false
+    first_normal: Point = ORIGIN
+    first_unit: Point = ORIGIN
+    prev_normal: Point = ORIGIN
+    prev_unit: Point = ORIGIN
+    first: Point = ORIGIN
+    prev: Point = ORIGIN
+    first_outer: Point = ORIGIN
+    contour_from: u64 = 0
+    segments: i32 = -1
+    prev_line: bool = false
+    joined: bool = false
+    /// 1 while making the outer side of a curve, -1 for the inner.
+    side: f32 = 1.0
+    depth: i32 = 0
+    /// Pieces of curves tried for this outline. A curve that is far off can take millions; after `MOST_TRIES` lines will do.
+    tries: u64 = 0
+    tangents_met: bool = false
+    /// `drawn_after` answered for every verb before this one.
+    known_to: u64 = 0
+    known: bool = false
+    outer: Path
+    inner: Path
+    cusps: Path
+}
+const MOST_TRIES: u64 = 2000000
+pub fn new_stroker() -> Stroker { Stroker { outer: Path.new(), inner: Path.new(), cusps: Path.new() } }
+
+/// SkPath::Iter: the segments, with a line before a close that needs one.
+@derive(Copy)
+priv struct Walk {
+    v: u64 = 0
+    p: u64 = 0
+    w: u64 = 0
+    last: Point = ORIGIN
+    start: Point = ORIGIN
+    pts: [Point; 4] = [ORIGIN; 4]
+    weight: f32 = 1.0
+}
+priv fn next_seg(mut k: Walk, p: Path) -> u8 {
+    if k.v >= p.verbs.len() { return V_DONE }
+    let v = p.verbs[k.v]
+    k.v += 1
+    if v == V_MOVE {
+        if k.v == p.verbs.len() { return V_DONE }
+        k.start = p.pts[k.p]
+        k.last = k.start
+        k.pts[0] = k.start
+        k.p += 1
+        return v
+    }
+    if v == V_CLOSE {
+        let nan = k.last.x != k.last.x || k.last.y != k.last.y || k.start.x != k.start.x || k.start.y != k.start.y
+        if k.last != k.start && !nan {
+            k.pts[0] = k.last
+            k.pts[1] = k.start
+            k.last = k.start
+            k.v -= 1
+            return V_LINE
+        }
+        k.last = k.start
+        return v
+    }
+    let n = verb_points(v)
+    k.pts[0] = k.last
+    for i in 0..n { k.pts[i + 1] = p.pts[k.p + i] }
+    k.last = k.pts[n]
+    k.p += n
+    if v == V_CONIC {
+        k.weight = p.weights[k.w]
+        k.w += 1
+    }
+    v
+}
+
+priv fn quarter_ccw(p: Point) -> Point { pt(p.y, -p.x) }
+priv fn quarter_cw(p: Point) -> Point { pt(-p.y, p.x) }
+priv fn no_direction(v: Point) -> bool { !(pfinite(v) && (v.x != 0.0 || v.y != 0.0)) }
+priv fn set_last(mut p: Path, a: Point) {
+    let n = p.pts.len()
+    if n == 0 { move_pt(mut p, a) } else { p.pts[n - 1] = a }
+}
+
+// Caps and joins
+
+priv fn put_cap(mut o: Path, cap: i32, pivot: Point, normal: Point, stop: Point, extend: bool) {
+    if cap == CAP_BUTT { return line_pt(mut o, stop) }
+    let par = quarter_cw(normal)
+    if cap == CAP_ROUND {
+        let c = padd(pivot, par)
+        conic_pt(mut o, padd(c, normal), c, ROOT2_OVER_2)
+        return conic_pt(mut o, psub(c, normal), stop, ROOT2_OVER_2)
+    }
+    let a = padd(padd(pivot, normal), par)
+    let b = padd(psub(pivot, normal), par)
+    if extend {
+        set_last(mut o, a)
+        return line_pt(mut o, b)
+    }
+    line_pt(mut o, a)
+    line_pt(mut o, b)
+    line_pt(mut o, stop)
+}
+priv fn inner_join(mut i: Path, pivot: Point, after: Point) {
+    line_pt(mut i, pivot)
+    line_pt(mut i, psub(pivot, after))
+}
+/// `outer` is the side the corner bulges to; `cw` says whether the turn is clockwise.
+priv fn put_join(mut outer: Path, mut inner: Path, join: i32, before0: Point, pivot: Point, after0: Point, radius: f32, inv_miter: f32, prev_line: bool, line0: bool, cw: bool) {
+    let before = if cw { before0 } else { pneg(before0) }
+    let after = if cw { after0 } else { pneg(after0) }
+    if join == JOIN_BEVEL {
+        let a = if cw { pmul(after0, radius) } else { pneg(pmul(after0, radius)) }
+        line_pt(mut outer, padd(pivot, a))
+        return inner_join(mut inner, pivot, a)
+    }
+    let d = dot(before0, after0)
+    if d >= 0.0 && near_zero(1.0 - d) { return }
+    if join == JOIN_ROUND {
+        let (c, n) = unit_arc(before, after, !cw, Matrix.scale(radius, radius).post_translate(pivot.x, pivot.y))
+        if n == 0 { return }
+        for i in 0..n { conic_pt(mut outer, c[i].p[1], c[i].p[2], c[i].w) }
+        return inner_join(mut inner, pivot, pmul(after, radius))
+    }
+    let line = line0
+    let mid = ORIGIN
+    let sharp = false
+    if d == 0.0 && inv_miter <= ROOT2_OVER_2 {
+        mid = pmul(padd(before, after), radius)
+        sharp = true
+    } else {
+        let half = std.f32.sqrt((1.0 + d) / 2.0)
+        if !(half < inv_miter) {
+            if d < 0.0 {
+                mid = pt(after.y - before.y, before.x - after.x)
+                if !cw { mid = pneg(mid) }
+            } else { mid = padd(before, after) }
+            mid = with_len(mid, radius / half).0
+            sharp = true
+        }
+    }
+    if sharp { if prev_line { set_last(mut outer, padd(pivot, mid)) } else { line_pt(mut outer, padd(pivot, mid)) } } else { line = false }
+    let a = pmul(after, radius)
+    if !line { line_pt(mut outer, padd(pivot, a)) }
+    inner_join(mut inner, pivot, a)
+}
+priv fn join_to(mut s: Stroker, unit: Point, line: bool) {
+    let b = s.prev_unit
+    let d = dot(b, unit)
+    // The two ends of a hairpin are joined on the side they came from
+    let flat = s.join == JOIN_MITER && d < 0.0 && near_zero(1.0 + d)
+    let turn = b.x * unit.y > b.y * unit.x
+    if flat {
+        let a = pmul(unit, s.r)
+        line_pt(mut s.outer, padd(s.prev, a))
+        return inner_join(mut s.inner, s.prev, a)
+    }
+    if turn {
+        put_join(mut s.outer, mut s.inner, s.join, b, s.prev, unit, s.r, s.inv_miter, s.prev_line, line, true)
+    } else {
+        put_join(mut s.inner, mut s.outer, s.join, b, s.prev, unit, s.r, s.inv_miter, s.prev_line, line, false)
+    }
+}
+
+// Contours
+
+/// The offset normal and its unit vector for a direction.
+priv fn normals(v: Point, r: f32) -> Option<(Point, Point)> {
+    let (u, ok) = with_len(v, 1.0)
+    if !ok { return .None }
+    let n = quarter_ccw(u)
+    .Some((pmul(n, r), n))
+}
+/// Joins on to a segment heading for `to`; its normals, or nothing when it has no direction.
+priv fn pre_join(mut s: Stroker, to: Point, line: bool) -> Option<(Point, Point)> {
+    let n = (pt(s.r, 0.0), pt(1.0, 0.0))
+    if normals(pt((to.x - s.prev.x) * s.scale, (to.y - s.prev.y) * s.scale), s.r) is .Some(q) { n = q } else if s.cap == CAP_BUTT { return .None }
+    if s.segments == 0 {
+        s.first_normal = n.0
+        s.first_unit = n.1
+        s.first_outer = padd(s.prev, n.0)
+        move_pt(mut s.outer, s.first_outer)
+        move_pt(mut s.inner, psub(s.prev, n.0))
+    } else { join_to(mut s, n.1, line) }
+    s.prev_line = line
+    .Some(n)
+}
+priv fn post_join(mut s: Stroker, to: Point, normal: Point, unit: Point) {
+    s.joined = true
+    s.prev = to
+    s.prev_unit = unit
+    s.prev_normal = normal
+    s.segments += 1
+}
+/// Adds the last contour of `q` backwards to where `p` ends.
+priv fn back_along(mut p: Path, q: Path) {
+    let at = q.pts.len()
+    if at == 0 { return }
+    at -= 1
+    let w = q.weights.len()
+    let k = q.verbs.len()
+    while k > 0 {
+        k -= 1
+        let v = q.verbs[k]
+        if v == V_MOVE { return }
+        at -= verb_points(v)
+        if v == V_LINE { line_pt(mut p, q.pts[at]) } else if v == V_QUAD { quad_pt(mut p, q.pts[at + 1], q.pts[at]) } else if v == V_CONIC {
+            w -= 1
+            conic_pt(mut p, q.pts[at + 1], q.pts[at], q.weights[w])
+        } else if v == V_CUBIC { cubic_pt(mut p, q.pts[at + 2], q.pts[at + 1], q.pts[at]) }
+    }
+}
+/// Adds every contour of `q` turned round.
+priv fn add_backwards(mut p: Path, q: Path) {
+    let at = q.pts.len()
+    let w = q.weights.len()
+    let k = q.verbs.len()
+    let start = true
+    let shut = false
+    while k > 0 {
+        k -= 1
+        let v = q.verbs[k]
+        if start {
+            at -= 1
+            move_pt(mut p, q.pts[at])
+            start = false
+        }
+        if v == V_MOVE {
+            if shut {
+                p.close()
+                shut = false
+            }
+            start = true
+            continue
+        }
+        at -= verb_points(v)
+        if v == V_LINE { line_pt(mut p, q.pts[at]) } else if v == V_QUAD { quad_pt(mut p, q.pts[at + 1], q.pts[at]) } else if v == V_CONIC {
+            w -= 1
+            conic_pt(mut p, q.pts[at + 1], q.pts[at], q.weights[w])
+        } else if v == V_CUBIC { cubic_pt(mut p, q.pts[at + 2], q.pts[at + 1], q.pts[at]) } else { shut = true }
+    }
+}
+priv fn end_contour(mut s: Stroker, close: bool, line: bool) {
+    if s.segments > 0 {
+        let n = s.inner.pts.len()
+        if close {
+            join_to(mut s, s.first_unit, line)
+            s.outer.close()
+            n = s.inner.pts.len()
+            if s.no_center {
+                if bounds_or_empty(s.inner.pts).contains(bounds_or_empty(s.outer.pts)) { std.mem.swap(mut s.outer, mut s.inner) }
+            } else if n > 0 {
+                move_pt(mut s.outer, s.inner.pts[n - 1])
+                back_along(mut s.outer, s.inner)
+                s.outer.close()
+            }
+        } else if n > 0 {
+            put_cap(mut s.outer, s.cap, s.prev, s.prev_normal, s.inner.pts[n - 1], line)
+            back_along(mut s.outer, s.inner)
+            put_cap(mut s.outer, s.cap, s.first, pneg(s.first_normal), s.first_outer, s.prev_line)
+            s.outer.close()
+        }
+        if s.cusps.verbs.len() > 0 {
+            s.outer.add(s.cusps, IDENTITY)
+            s.cusps.clear()
+        }
+    }
+    s.inner.clear()
+    s.segments = -1
+    s.contour_from = s.outer.pts.len()
+}
+pub fn same_points(p: [Point]) -> bool {
+    for q in p { if q != p[0] { return false } }
+    true
+}
+
+/// Whether something with a direction follows before the contour ends.
+priv fn drawn_after(mut s: Stroker, p: Path, at: Walk) -> bool {
+    if at.v < s.known_to { return s.known }
+    let k = at
+    let r = false
+    while true {
+        let v = next_seg(mut k, p)
+        if v == V_DONE || v == V_MOVE || v == V_CLOSE { break }
+        let q = k.pts
+        let same = q[0] == q[1] && (v == V_LINE || (q[0] == q[2] && (v != V_CUBIC || q[0] == q[3])))
+        if !same {
+            r = true
+            break
+        }
+    }
+    s.known_to = k.v
+    s.known = r
+    r
+}
+priv fn teeny(s: Stroker, to: Point) -> bool {
+    let t = NEARLY_ZERO * s.tol
+    near_zero_by(s.prev.x - to.x, t) && near_zero_by(s.prev.y - to.y, t)
+}
+priv fn stroke_line(mut s: Stroker, to: Point) {
+    if teeny(s, to) && (s.cap == CAP_BUTT || s.joined) { return }
+    if pre_join(mut s, to, true) is .Some(n) {
+        line_pt(mut s.outer, padd(to, n.0))
+        line_pt(mut s.inner, psub(to, n.0))
+        post_join(mut s, to, n.0, n.1)
+    }
+}
+
+// Curves
+
+const C_QUAD: u8 = 0
+const C_CONIC: u8 = 1
+const C_CUBIC: u8 = 2
+@derive(Copy)
+priv struct Curve {
+    kind: u8
+    p: [Point; 4]
+    w: f32 = 1.0
+}
+/// A quad being fitted beside a piece of the curve.
+@derive(Copy)
+priv struct Fit {
+    q: [Point; 3] = [ORIGIN; 3]
+    /// Tangents at its ends.
+    a: Point = ORIGIN
+    b: Point = ORIGIN
+    t0: f32
+    tm: f32
+    t1: f32
+    has_a: bool = false
+    has_b: bool = false
+    opposite: bool = false
+}
+priv fn new_fit(t0: f32, t1: f32) -> Fit { Fit { t0, tm: (t0 + t1) * 0.5, t1 } }
+priv fn fit_ok(f: Fit) -> bool { f.t0 < f.tm && f.tm < f.t1 }
+
+/// The point beside the curve at `t`, and the tangent scaled to the radius.
+priv fn beside(s: Stroker, c: Curve, t: f32) -> (Point, Point) {
+    let at = ORIGIN
+    let d = ORIGIN
+    let p = c.p
+    if c.kind == C_CUBIC {
+        at = cubic_at(p, t)
+        d = cubic_tangent(p, t)
+        if pzero(d) {
+            let whole = p
+            if near_zero(t) { d = psub(p[2], p[0]) } else if near_zero(1.0 - t) { d = psub(p[3], p[1]) } else {
+                let k = chop_cubic(p, t)
+                d = psub(k[3], k[2])
+                if pzero(d) {
+                    d = psub(k[3], k[1])
+                    whole = [k[0], k[1], k[2], k[3]]
+                }
+            }
+            if pzero(d) { d = psub(whole[3], whole[0]) }
+        }
+    } else {
+        let q = [p[0], p[1], p[2]]
+        if c.kind == C_QUAD {
+            at = quad_at(q, t)
+            d = quad_tangent(q, t)
+        } else {
+            let k = Conic { p: q, w: c.w }
+            at = conic_at(k, t)
+            d = conic_tangent(k, t)
+        }
+        if pzero(d) { d = psub(p[2], p[0]) }
+    }
+    let (u, ok) = with_len(d, s.r)
+    if !ok { u = pt(s.r, 0.0) }
+    (pt(at.x + s.side * u.y, at.y - s.side * u.x), u)
+}
+priv fn fit_ends(s: Stroker, c: Curve, mut f: Fit) {
+    if !f.has_a {
+        let (p, d) = beside(s, c, f.t0)
+        f.q[0] = p
+        f.a = d
+        f.has_a = true
+    }
+    if !f.has_b {
+        let (p, d) = beside(s, c, f.t1)
+        f.q[2] = p
+        f.b = d
+        f.has_b = true
+    }
+}
+priv fn off_line(p: Point, a: Point, b: Point) -> f32 {
+    let d = psub(b, a)
+    let v = psub(p, a)
+    let t = dot(d, v) / dot(d, d)
+    if t >= 0.0 && t <= 1.0 { dist_sqd(padd(pmul(a, 1.0 - t), pmul(b, t)), p) } else { dist_sqd(p, a) }
+}
+priv fn off_tangent(p: Point, a: Point, d: Point) -> f32 {
+    let t = dot(d, psub(p, a)) / dot(d, d)
+    if t >= 0.0 && t <= 1.0 { dist_sqd(padd(a, pmul(d, t)), p) } else { dist_sqd(p, a) }
+}
+const F_SPLIT: u8 = 0
+const F_LINE: u8 = 1
+const F_QUAD: u8 = 2
+/// Where the end tangents cross; `set` keeps it as the control point.
+priv fn meet(s: Stroker, mut f: Fit, set: bool) -> u8 {
+    let start = f.q[0]
+    let end = f.q[2]
+    let den = cross(f.a, f.b)
+    if den == 0.0 || !finite(den) {
+        f.opposite = dot(f.a, f.b) < 0.0
+        return F_LINE
+    }
+    f.opposite = false
+    let d = psub(start, end)
+    let na = cross(f.b, d)
+    let nb = cross(f.a, d)
+    if (na >= 0.0) == (nb >= 0.0) {
+        return if fmax(off_tangent(start, end, f.b), off_tangent(end, start, f.a)) <= s.tol2 { F_LINE } else { F_SPLIT }
+    }
+    na /= den
+    if na > na - 1.0 {
+        if set { f.q[1] = padd(start, pmul(f.a, na)) }
+        return F_QUAD
+    }
+    f.opposite = dot(f.a, f.b) < 0.0
+    F_LINE
+}
+priv fn sharp_angle(q: [Point; 3]) -> bool {
+    let a = psub(q[1], q[0])
+    let b = psub(q[1], q[2])
+    let la = len_sqd(a)
+    let lb = len_sqd(b)
+    if la > lb {
+        std.mem.swap(mut a, mut b)
+        lb = la
+    }
+    let (u, ok) = with_len(a, lb)
+    ok && dot(u, b) > 0.0
+}
+priv fn fits(s: Stroker, f: Fit, side: Point, on: Point) -> u8 {
+    let q = f.q
+    let good = dist_sqd(side, quad_at(q, 0.5)) <= s.tol * s.tol
+    if !good {
+        if side.x + s.tol < fmin(fmin(q[0].x, q[1].x), q[2].x) || side.x - s.tol > fmax(fmax(q[0].x, q[1].x), q[2].x) { return F_SPLIT }
+        if side.y + s.tol < fmin(fmin(q[0].y, q[1].y), q[2].y) || side.y - s.tol > fmax(fmax(q[0].y, q[1].y), q[2].y) { return F_SPLIT }
+        let v = psub(on, side)
+        let a = cross(v, psub(q[2], side))
+        let b = cross(v, psub(q[1], side))
+        let c = cross(v, psub(q[0], side))
+        a += c - 2.0 * b
+        b -= c
+        let (t, n) = unit_quad_roots(a, 2.0 * b, c)
+        if n != 1 { return F_SPLIT }
+        let e = s.tol * (1.0 - fabs(t[0] - 0.5) * 2.0)
+        good = dist_sqd(side, quad_at(q, t[0])) <= e * e
+    }
+    if good && !sharp_angle(q) { F_QUAD } else { F_SPLIT }
+}
+priv fn put_line(mut s: Stroker, a: Point) { if s.side > 0.0 { line_pt(mut s.outer, a) } else { line_pt(mut s.inner, a) } }
+/// Lays quads beside the piece `f` of the curve; false when the numbers ran out.
+priv fn lay(mut s: Stroker, c: Curve, from: Fit) -> bool {
+    let f = from
+    s.tries += 1
+    let limit: i32 = 16
+    let go = true
+    if c.kind == C_CUBIC {
+        if !s.tangents_met {
+            fit_ends(s, c, mut f)
+            let k = meet(s, mut f, false)
+            if k == F_QUAD { s.tangents_met = true } else if k == F_LINE || dist_sqd(f.q[0], f.q[2]) <= s.tol * s.tol {
+                let m = beside(s, c, f.tm).0
+                if off_line(m, f.q[0], f.q[2]) < s.tol2 {
+                    put_line(mut s, f.q[2])
+                    return true
+                }
+            }
+        }
+        go = s.tangents_met
+        limit = if go { 24 } else { 15 }
+    }
+    if go {
+        fit_ends(s, c, mut f)
+        let k = meet(s, mut f, true)
+        if k == F_QUAD {
+            let side = beside(s, c, f.tm).0
+            let on = if c.kind == C_CUBIC { cubic_at(c.p, f.tm) } else if c.kind == C_QUAD { quad_at([c.p[0], c.p[1], c.p[2]], f.tm) } else { conic_at(Conic { p: [c.p[0], c.p[1], c.p[2]], w: c.w }, f.tm) }
+            k = fits(s, f, side, on)
+        }
+        if k == F_QUAD {
+            if s.side > 0.0 { quad_pt(mut s.outer, f.q[1], f.q[2]) } else { quad_pt(mut s.inner, f.q[1], f.q[2]) }
+            return true
+        }
+        if k == F_LINE && (c.kind != C_CUBIC || !f.opposite) {
+            put_line(mut s, f.q[2])
+            return true
+        }
+    }
+    if !pfinite(f.q[2]) { return false }
+    s.depth += 1
+    let a = new_fit(f.t0, f.tm)
+    if s.depth > limit || s.tries > MOST_TRIES || !fit_ok(a) {
+        put_line(mut s, f.q[2])
+        s.depth -= 1
+        return true
+    }
+    a.q[0] = f.q[0]
+    a.a = f.a
+    a.has_a = true
+    if !lay(mut s, c, a) { return false }
+    let b = new_fit(f.tm, f.t1)
+    if !fit_ok(b) {
+        put_line(mut s, f.q[2])
+        s.depth -= 1
+        return true
+    }
+    b.q[2] = f.q[2]
+    b.b = f.b
+    b.has_b = true
+    if !lay(mut s, c, b) { return false }
+    s.depth -= 1
+    true
+}
+priv fn lay_both(mut s: Stroker, c: Curve, t0: f32, t1: f32) {
+    for i in 0..2u32 {
+        s.side = if i == 0 { 1.0 } else { -1.0 }
+        s.tangents_met = false
+        s.depth = 0
+        let ok = lay(mut s, c, new_fit(t0, t1))
+    }
+}
+/// The first `n` points lie on a line through the two farthest apart.
+priv fn in_line(p: [Point; 4], n: u64, slop: f32) -> bool {
+    let most: f32 = -1.0
+    let a: u64 = 0
+    let b: u64 = 1
+    for i in 0..(n - 1) {
+        for j in (i + 1)..n {
+            let d = psub(p[j], p[i])
+            let m = fmax(fabs(d.x), fabs(d.y))
+            if most < m {
+                a = i
+                b = j
+                most = m
+            }
+        }
+    }
+    let k = most * most * slop
+    for i in 0..n { if i != a && i != b && !(off_line(p[i], p[a], p[b]) <= k) { return false } }
+    true
+}
+/// Lines there and back, with round corners where the curve turns.
+priv fn flat_curve(mut s: Stroker, turns: [Point; 3], n: u64, end: Point) {
+    stroke_line(mut s, turns[0])
+    let j = s.join
+    s.join = JOIN_ROUND
+    for i in 1..n { stroke_line(mut s, turns[i]) }
+    stroke_line(mut s, end)
+    s.join = j
+}
+priv fn stroke_quad(mut s: Stroker, c: Curve) {
+    let p = c.p
+    let q = [p[0], p[1], p[2]]
+    if no_direction(psub(p[1], p[0])) || no_direction(psub(p[2], p[1])) { return stroke_line(mut s, p[2]) }
+    if in_line(p, 3, 0.000005) {
+        let t = quad_max_curvature(q)
+        if t == 0.0 || (c.kind == C_QUAD && t == 1.0) || (c.kind == C_CONIC && t != t) { return stroke_line(mut s, p[2]) }
+        let turn = if c.kind == C_QUAD { quad_at(q, t) } else { conic_at(Conic { p: q, w: c.w }, t) }
+        return flat_curve(mut s, [turn, ORIGIN, ORIGIN], 1, p[2])
+    }
+    let .Some(n) = pre_join(mut s, p[1], false) else { return stroke_line(mut s, p[2]) }
+    lay_both(mut s, c, 0.0, 1.0)
+    let e = normals(pt((p[2].x - p[1].x) * s.scale, (p[2].y - p[1].y) * s.scale), s.r) ?? n
+    post_join(mut s, p[2], e.0, e.1)
+}
+priv fn stroke_cubic(mut s: Stroker, p: [Point; 4]) {
+    let ab = no_direction(psub(p[1], p[0]))
+    let bc = no_direction(psub(p[2], p[1]))
+    let cd = no_direction(psub(p[3], p[2]))
+    if (ab && bc) || (bc && cd) || (ab && cd) { return stroke_line(mut s, p[3]) }
+    if in_line(p, 4, 0.00001) {
+        let (t, n) = cubic_max_curvature(p)
+        let turns: [Point; 3] = [ORIGIN; 3]
+        let m: u64 = 0
+        for i in 0..n {
+            if 0.0 >= t[i] || t[i] >= 1.0 { continue }
+            turns[m] = cubic_at(p, t[i])
+            if turns[m] != p[0] && turns[m] != p[3] { m += 1 }
+        }
+        if m == 0 { return stroke_line(mut s, p[3]) }
+        return flat_curve(mut s, turns, m, p[3])
+    }
+    let .Some(n) = pre_join(mut s, if ab { p[2] } else { p[1] }, false) else { return stroke_line(mut s, p[3]) }
+    let c = Curve { kind: C_CUBIC, p }
+    let (t, k) = cubic_inflections(p)
+    let last: f32 = 0.0
+    for i in 0..(k + 1) {
+        let next = if i < k { t[i] } else { 1.0 }
+        lay_both(mut s, c, last, next)
+        last = next
+    }
+    let cusp = cubic_cusp(p)
+    if cusp > 0.0 {
+        let q = cubic_at(p, cusp)
+        if s.r >= 0.0 { add_oval_at(mut s.cusps, Rect { l: q.x - s.r, t: q.y - s.r, r: q.x + s.r, b: q.y + s.r }, false, 1) }
+    }
+    let u = psub(p[1], p[0])
+    let v = psub(p[3], p[2])
+    if ab { u = psub(p[2], p[0]) }
+    if cd { v = psub(p[3], p[1]) }
+    let e = n
+    if !no_direction(u) && !no_direction(v) { e = normals(v, s.r) ?? n }
+    post_join(mut s, p[3], e.0, e.1)
+}
+
+@derive(Copy)
+priv struct Stroke {
+    width: f32
+    miter: f32 = 4.0
+    cap: i32 = 0
+    join: i32 = 0
+    /// Also fill the inside.
+    fill: bool = false
+    /// Device pixels per unit.
+    scale: f32 = 1.0
+}
+/// The outline of `src` drawn with a pen, in `s.outer`: SkStroke::strokePath.
+priv fn stroke_path(mut s: Stroker, src: Path, k: Stroke) {
+    s.outer.clear()
+    s.inner.clear()
+    s.cusps.clear()
+    s.r = k.width / 2.0
+    if s.r <= 0.0 || !p_finite(src) { return }
+    if as_rect(src) is .Some(c) { if c.closed { return stroke_rect(mut s.outer, c.rect, c.ccw, k) } }
+    s.scale = k.scale
+    s.tol = 1.0 / (k.scale * 4.0)
+    s.tol2 = s.tol * s.tol
+    s.cap = k.cap
+    s.join = k.join
+    s.inv_miter = 0.0
+    if k.join == JOIN_MITER { if k.miter <= 1.0 { s.join = JOIN_BEVEL } else { s.inv_miter = 1.0 / k.miter } }
+    s.no_center = k.fill && src.mask == M_LINE && last_verb(src) == V_CLOSE && is_convex(src)
+    s.segments = -1
+    s.contour_from = 0
+    s.prev_line = false
+    s.joined = false
+    s.known_to = 0
+    let it = Walk {}
+    let line = false
+    while true {
+        let v = next_seg(mut it, src)
+        if v == V_DONE { break }
+        let p = it.pts
+        if v == V_MOVE {
+            if s.segments > 0 { end_contour(mut s, false, false) }
+            s.segments = 0
+            s.first = p[0]
+            s.prev = p[0]
+            s.joined = false
+            continue
+        }
+        if v == V_CLOSE {
+            if k.cap != CAP_BUTT {
+                if s.segments == 0 {
+                    stroke_line(mut s, s.first)
+                    line = true
+                    continue
+                }
+                if same_points(s.inner.pts) && same_points(s.outer.pts.view_of()[s.contour_from..]) {
+                    line = true
+                    continue
+                }
+            }
+            end_contour(mut s, true, line)
+            continue
+        }
+        line = v == V_LINE
+        if v == V_LINE {
+            if !(teeny(s, p[1]) && !s.joined && drawn_after(mut s, src, it)) { stroke_line(mut s, p[1]) }
+        } else {
+            p[0] = s.prev
+            if v == V_CUBIC { stroke_cubic(mut s, p) } else { stroke_quad(mut s, Curve { kind: if v == V_QUAD { C_QUAD } else { C_CONIC }, p, w: it.weight }) }
+        }
+    }
+    end_contour(mut s, false, line)
+    if k.fill && !s.no_center {
+        if first_turn(src) == CX_CCW { add_backwards(mut s.outer, src) } else { s.outer.add(src, IDENTITY) }
+    }
+}
+priv fn stroke_rect(mut o: Path, rect: Rect, ccw: bool, k: Stroke) {
+    let radius = k.width / 2.0
+    let r = rect.outset(radius, radius)
+    let join = if k.join == JOIN_MITER && k.miter < 1.41421356 { JOIN_BEVEL } else { k.join }
+    if join == JOIN_MITER { add_rect_at(mut o, r, ccw, 0) } else if join == JOIN_ROUND { o.add_rrect(rrect_xy(r, radius, radius), ccw) } else {
+        let p = [
+            pt(rect.l, r.t), pt(rect.r, r.t), pt(r.r, rect.t), pt(r.r, rect.b),
+            pt(rect.r, r.b), pt(rect.l, r.b), pt(r.l, rect.b), pt(r.l, rect.t),
+        ]
+        let n: u64 = 8
+        for i in 0..n {
+            let q = if ccw { p[7 - i] } else { p[i] }
+            if i == 0 { move_pt(mut o, q) } else { line_pt(mut o, q) }
+        }
+        o.close()
+    }
+    if k.width < fmin(rect.width(), rect.height()) && !k.fill { add_rect_at(mut o, rect.outset(-radius, -radius), !ccw, 0) }
+}
+
+/// Which way the outermost contour goes, CX_UNKNOWN when it does not say: ComputeFirstDirection.
+priv fn first_turn(p: Path) -> u8 {
+    let ymax = loose_bounds(p).t
+    let best: f32 = 0.0
+    let v: u64 = 0
+    let from: u64 = 0
+    while v < p.verbs.len() {
+        let n: u64 = 1
+        v += 1
+        while v < p.verbs.len() && p.verbs[v] != V_MOVE {
+            n += verb_points(p.verbs[v])
+            v += 1
+        }
+        let q = p.pts.view_of()[from..(from + n)]
+        from += n
+        if n < 3 { continue }
+        let at: u64 = 0
+        for i in 1..n { if q[i].y > q[at].y { at = i } }
+        if q[at].y < ymax { continue }
+        let c: f32 = 0.0
+        let spread = false
+        if q[(at + 1) % n].y == q[at].y {
+            let lo = at
+            let hi = at
+            for i in (at + 1)..n {
+                if q[i].y != q[at].y { break }
+                if q[i].x < q[lo].x { lo = i } else if q[i].x > q[hi].x { hi = i }
+            }
+            if lo != hi {
+                c = if lo > hi { 1.0 } else { -1.0 }
+                spread = true
+            }
+        }
+        if !spread {
+            let a = other_point(q, at, n - 1)
+            if a == at { continue }
+            let b = other_point(q, at, 1)
+            c = cross(psub(q[at], q[a]), psub(q[b], q[a]))
+            if c == 0.0 { c = (psub_cross64(q[a], q[at], q[b])).to_f32() }
+            if c == 0.0 && q[a].y == q[at].y && q[b].y == q[at].y { c = q[at].x - q[b].x }
+        }
+        if c != 0.0 {
+            ymax = q[at].y
+            best = c
+        }
+    }
+    if best == 0.0 { CX_UNKNOWN } else if best > 0.0 { CX_CW } else { CX_CCW }
+}
+priv fn psub_cross64(p0: Point, p1: Point, p2: Point) -> f64 {
+    let x = p0.x.to_f64()
+    let y = p0.y.to_f64()
+    (p1.x.to_f64() - x) * (p2.y.to_f64() - y) - (p1.y.to_f64() - y) * (p2.x.to_f64() - x)
+}
+priv fn other_point(p: [Point], at: u64, step: u64) -> u64 {
+    let n = p.len()
+    let i = at
+    while true {
+        i = (i + step) % n
+        if i == at || p[i] != p[at] { return i }
+    }
+    at
+}
+
+// ---- as paints say
+
+/// How many device pixels a unit of the matrix is, for the precision of strokes.
+priv fn stroke_scale(m: Matrix) -> f32 {
+    let x = plen(pt(m.sx, m.ky))
+    let y = plen(pt(m.kx, m.sy))
+    let s = fmax(x, y)
+    if finite(x) && finite(y) && s > 0.0 { s } else { 1.0 }
+}
+/// Dashes and strokes `p` as the paint says, into `pen.outer`: skpathutils::FillPathWithPaint.
+/// True when the result is an outline to fill, false for a hairline.
+pub fn outline_path(mut pen: Stroker, mut dashed: Path, p: Path, paint: Paint, m: Matrix, cull: Option<Rect>) -> bool {
+    pen.outer.clear()
+    pen.tries = 0
+    if !p_finite(p) { return false }
+    let fill = paint.style == FILL_AND_STROKE
+    let k = Stroke { width: if paint.style == FILL || (fill && paint.width == 0.0) { -1.0 } else { paint.width }, miter: paint.miter, cap: paint.cap, join: paint.join, fill: fill && paint.width != 0.0, scale: stroke_scale(m) }
+    let how = D_NONE
+    let dash = paint.dashes()
+    if !dash.is_none() {
+        dashed.clear()
+        how = dash_path(p, dash, k, cull, mut dashed)
+    }
+    if k.width > 0.0 && how != D_DONE {
+        if how == D_LINES { stroke_path(mut pen, dashed, k) } else { stroke_path(mut pen, p, k) }
+    } else {
+        if how == D_NONE { transform_into(p, IDENTITY, mut pen.outer) } else { transform_into(dashed, IDENTITY, mut pen.outer) }
+        // Skia copies the path point by point here and forgets whether it was convex
+        pen.outer.convexity = CX_UNKNOWN
+        pen.outer.kind = P_GENERAL
+    }
+    if !p_finite(pen.outer) {
+        pen.outer.clear()
+        return false
+    }
+    how == D_DONE || k.width != 0.0
+}
+/// `sk.Path.outline`
+pub fn Path.outline(p: Path, paint: Paint) -> Path {
+    let pen = new_stroker()
+    let dashed = Path.new()
+    let fill = outline_path(mut pen, mut dashed, p, paint, IDENTITY, .None)
+    let o = Path.new()
+    std.mem.swap(mut o, mut pen.outer)
+    o
+}

@@ -1,0 +1,226 @@
+/// The borders of tables with `border-collapse: collapse`: one line on each edge between cells.
+namespace paint
+
+/// A line on an edge, in whole px from the first corner to the last.
+@derive(Copy)
+priv struct Rule {
+    edge: css.Edge
+    flat: bool
+    /// Place among the edges found.
+    turn: i32 = 0
+    at: f32
+    from: f32
+    to: f32
+    /// The border the cell itself has there, and whether the line is that, or its row's or table's.
+    own: css.Edge
+    mine: bool
+    /// It is the border of a cell beside it, not of a row, a column or the table.
+    cell: bool = false
+}
+
+priv fn is_collapsed(s: css.Styles, b: layout.Box) -> bool {
+    let st = style_of(s, b)
+    if b.anonymous { return b.kind == .Table && st.text.border_collapse }
+    st.text.border_collapse && (b.kind == .Table || b.kind == .TableCell || is_row(st))
+}
+
+/// Whether side `i` of the cell `k` has its line from the cell, its row or its table, and not from a neighbour.
+priv fn is_mine(cx: Cx, k: u32, i: u64, line: css.Edge) -> bool {
+    let at = k
+    for _ in 0..5 {
+        if !box_of(cx, at).anonymous {
+            let b = css_of(cx, at).border[i]
+            if b.width == line.width && b.style == line.style && b.color == line.color { return true }
+        }
+        if box_of(cx, at).kind == .Table || box_of(cx, at).parent == dom.NONE { return false }
+        at = box_of(cx, at).parent
+    }
+    false
+}
+
+/// A corner as a map key.
+priv fn corner(x: f32, y: f32) -> u64 {
+    let a = ((x + 100000.0) * 4.0).to_i64().to_u64()
+    let b = ((y + 100000.0) * 4.0).to_i64().to_u64()
+    (a << 32) | (b & 0xffffffff)
+}
+
+priv fn find_rules(cx: Cx, id: u32, mut out: Vec<Rule>, mut seen: Map<u64, u32>) {
+    for k in box_of(cx, id).children {
+        let b = box_of(cx, k)
+        if b.kind != .TableCell {
+            if b.kind == .TableRow || (!b.anonymous && is_row(css_of(cx, k))) { find_rules(cx, k, mut out, mut seen) }
+            continue
+        }
+        let .Some(edges) = b.collapsed else { continue }
+        if css_of(cx, k).text.visibility != .Visible { continue }
+        for p in places_of(cx.l, k) {
+            let r = p.rect
+            let x1 = r.x + r.w
+            let y1 = r.y + r.h
+            let own = css_of(cx, k).border
+            let all: [Rule; 4] = [
+                Rule { edge: edges[0], flat: true, at: r.y, from: r.x, to: x1, own: own[0], mine: is_mine(cx, k, 0, edges[0]) },
+                Rule { edge: edges[1], flat: false, at: x1, from: r.y, to: y1, own: own[1], mine: is_mine(cx, k, 1, edges[1]) },
+                Rule { edge: edges[2], flat: true, at: y1, from: r.x, to: x1, own: own[2], mine: is_mine(cx, k, 2, edges[2]) },
+                Rule { edge: edges[3], flat: false, at: r.x, from: r.y, to: y1, own: own[3], mine: is_mine(cx, k, 3, edges[3]) },
+            ]
+            // There is no line where it was cut.
+            let w = p.whole
+            let cut = [r.y > w.y + 0.005, x1 < w.x + w.w - 0.005, y1 < w.y + w.h - 0.005, r.x > w.x + 0.005]
+            // The later of two that meet here is painted under the earlier.
+            for i in [2u64, 1, 0, 3] {
+                let q = all[i]
+                if cut[i] || !draws(q.edge, q.edge.width) { continue }
+                // Both cells beside an edge know it.
+                let key = corner(if q.flat { q.from } else { q.at }, if q.flat { q.at } else { q.from }) ^ corner(q.to, if q.flat { 1.0 } else { 2.0 }) * 31
+                q.cell = q.own.width == q.edge.width && q.own.style == q.edge.style && q.own.color == q.edge.color
+                let at = seen.get(key) ?? css.NONE
+                if at != css.NONE {
+                    if q.cell { out[at.to_u64()].cell = true }
+                    continue
+                }
+                seen.insert(key, out.len().to_u32())
+                q.turn = out.len().to_i32()
+                out.push(q)
+            }
+        }
+    }
+}
+
+/// Beside a cell that spans several others each of those has a line of its own: the long line
+/// keeps what the shorter ones leave of it.
+priv fn apart(move rules: Vec<Rule>) -> Vec<Rule> {
+    rules.sort_by { a, b => {
+        if a.flat != b.flat { return if a.flat { .Less } else { .Greater } }
+        if (a.at - b.at).abs() > 0.005 { return if a.at < b.at { .Less } else { .Greater } }
+        let (x, y) = (a.to - a.from, b.to - b.from)
+        if (x - y).abs() > 0.005 { return if x < y { .Less } else { .Greater } }
+        a.turn.cmp(b.turn)
+    } }
+    let out: Vec<Rule> = Vec.with_capacity(rules.len())
+    // What is taken of the line the last rule was on.
+    let taken: Vec<(f32, f32)> = []
+    for i in 0..rules.len() {
+        let q = rules[i]
+        if i > 0 && (rules[i - 1].flat != q.flat || (rules[i - 1].at - q.at).abs() > 0.005) { taken.clear() }
+        let left: Vec<(f32, f32)> = [(q.from, q.to)]
+        for t in taken {
+            if t.1 <= q.from + 0.005 || t.0 >= q.to - 0.005 { continue }
+            let rest: Vec<(f32, f32)> = []
+            for p in left {
+                if t.1 <= p.0 + 0.005 || t.0 >= p.1 - 0.005 {
+                    rest.push(p)
+                    continue
+                }
+                if t.0 > p.0 + 0.005 { rest.push((p.0, t.0)) }
+                if t.1 < p.1 - 0.005 { rest.push((t.1, p.1)) }
+            }
+            left = rest
+        }
+        // Where a neighbour's line ends the cell goes on with its own.
+        let whole = left.len() == 1 && left[0].0 == q.from && left[0].1 == q.to
+        if !whole && !q.mine { q.edge = q.own }
+        if whole || q.mine || draws(q.edge, q.edge.width) {
+            for p in left { out.push(Rule { from: p.0, to: p.1, ..q }) }
+        }
+        let n = taken.len()
+        if n > 0 && (taken[n - 1].1 - q.from).abs() <= 0.005 { taken[n - 1].1 = q.to } else { taken.push((q.from, q.to)) }
+    }
+    out
+}
+
+/// Where a line `w` wide on an edge begins.
+priv fn rule_at(at: f32, w: f32) -> f32 { std.f32.floor(at - w / 2.0 + 0.5) }
+
+/// Wider lines are stronger, then those with the stronger style, then those of cells.
+priv fn strength(q: Rule) -> i32 {
+    let by: i32 = match q.edge.style {
+        .Double => 8
+        .Solid => 7
+        .Dashed => 6
+        .Dotted => 5
+        // Between cells a sunken line is a ridge, and a raised one a groove.
+        .Ridge | .Inset => 4
+        .Groove | .Outset => 2
+        _ => 1
+    }
+    (q.edge.width * 64.0).to_i32() * 32 + by * 2 + if q.cell { 1 } else { 0 }
+}
+
+priv fn draw_rules(cx: Cx, mut c: gfx.Canvas, id: u32) {
+    let rules: Vec<Rule> = []
+    let seen: Map<u64, u32> = Map.new()
+    find_rules(cx, id, mut rules, mut seen)
+    // The cell on the other side of an edge can be in another column.
+    if is_broken(box_of(cx, id)) { for q in mut rules { q.cell = true } }
+    rules = apart(move rules)
+    // Where they meet, wider lines cover narrower ones, and of two as wide the first one shows.
+    rules.sort_by { a, b => {
+        let by = strength(a).cmp(strength(b))
+        if by == .Equal { b.turn.cmp(a.turn) } else { by }
+    } }
+    // The widest line across each corner, for lines to reach over it.
+    let wide_flat: Map<u64, f32> = Map.new()
+    let wide_tall: Map<u64, f32> = Map.new()
+    // How strong the line is that has the corner; weaker ones end before it.
+    let top: Map<u64, i32> = Map.new()
+    // Of two equals one after the other the first has it.
+    let ends_flat: Map<u64, i32> = Map.new()
+    let ends_tall: Map<u64, i32> = Map.new()
+    for q in rules {
+        if q.flat { ends_flat.insert(corner(q.to, q.at), strength(q)) } else { ends_tall.insert(corner(q.at, q.to), strength(q)) }
+        for end in [q.from, q.to] {
+            let key = if q.flat { corner(end, q.at) } else { corner(q.at, end) }
+            if q.flat { wide_flat.insert(key, q.edge.width) } else { wide_tall.insert(key, q.edge.width) }
+            let own = strength(q)
+            if own > (top.get(key) ?? 0) { top.insert(key, own) }
+        }
+    }
+    let cuts: Vec<layout.Piece> = []
+    if is_broken(box_of(cx, id)) { cuts = places_of(cx.l, id) }
+    for q in rules {
+        let w = q.edge.width
+        let at = rule_at(q.at, w)
+        let a = if q.flat { wide_tall.get(corner(q.from, q.at)) ?? 0.0 } else { wide_flat.get(corner(q.at, q.from)) ?? 0.0 }
+        let b = if q.flat { wide_tall.get(corner(q.to, q.at)) ?? 0.0 } else { wide_flat.get(corner(q.at, q.to)) ?? 0.0 }
+        let own = strength(q)
+        let start = if q.flat { corner(q.from, q.at) } else { corner(q.at, q.from) }
+        let has_a = own >= (top.get(start) ?? 0) && own > (if q.flat { ends_flat.get(start) ?? 0 } else { ends_tall.get(start) ?? 0 })
+        let has_b = own >= (top.get(if q.flat { corner(q.to, q.at) } else { corner(q.at, q.to) }) ?? 0)
+        let from = std.f32.floor(q.from - a / 2.0 + 0.5) + if has_a { 0.0 } else { a }
+        let to = std.f32.floor(q.to - b / 2.0 + 0.5) + if has_b { b } else { 0.0 }
+        if to <= from { continue }
+        let deep = w
+        for p in cuts {
+            // Of a line on the edge of a column the half in it is drawn, and none goes past that.
+            let edge = std.f32.floor(p.rect.y + 0.5)
+            let end = std.f32.floor(p.rect.y + p.rect.h + 0.5)
+            let y = if q.flat { q.at } else { q.from }
+            if y < p.rect.y - 0.005 || (if q.flat { q.from } else { q.at }) < p.rect.x - w || (if q.flat { q.to } else { q.at }) > p.rect.x + p.rect.w + w { continue }
+            if (if q.flat { y } else { q.to }) > p.rect.y + p.rect.h + 0.005 { continue }
+            let first = p.rect.y <= p.whole.y + 0.005
+            let last = p.rect.y + p.rect.h >= p.whole.y + p.whole.h - 0.005
+            if !q.flat {
+                if !first { from = std.f32.max(from, edge) }
+                if !last { to = std.f32.min(to, end) }
+            } else if !first && q.at < p.rect.y + 0.005 {
+                at = edge
+                deep = std.f32.ceil(w / 2.0)
+            } else if !last && q.at > p.rect.y + p.rect.h - 0.005 {
+                deep = std.f32.floor(w / 2.0)
+                at = end - deep
+            }
+        }
+        let f = if q.flat {
+            Frame { x: from, y: at, w: to - from, h: deep, border: [deep, 0.0, 0.0, 0.0], padding: NO_SIDES, radii: NO_RADII }
+        } else {
+            Frame { x: at, y: from, w, h: to - from, border: [0.0, 0.0, 0.0, w], padding: NO_SIDES, radii: NO_RADII }
+        }
+        let e = q.edge
+        if e.style == .Inset { e.style = .Ridge } else if e.style == .Outset { e.style = .Groove }
+        // One px has no room for two shades.
+        if w < 2.0 && e.style is .Ridge | .Groove { e.style = .Solid }
+        straight_sides(mut c, [e, e, e, e], f)
+    }
+}

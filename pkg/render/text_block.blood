@@ -1,0 +1,581 @@
+/// Laid out text: its lines, what draws them, and the places in them where a caret can be.
+///
+/// Letters that need nothing but their place in a row (Latin, Greek, Cyrillic) are set a character
+/// at a time in the font asked for. A line with anything else goes through `txt`, which finds the
+/// fonts, joins and stacks the letters, and orders text that runs right to left.
+namespace render
+
+/// The size text is shaped at; the result is scaled to the size asked for, so a label keeps its
+/// shape while it is zoomed. The system font's tracking table adds nothing at this size, which
+/// leaves its letters as wide as `text_width` has them.
+priv const SHAPE_SIZE: f32 = 12.0
+/// Wider than any line, when lines do not wrap.
+priv const NO_WRAP: f32 = 1.0e6
+/// How many laid out texts are kept.
+priv const KEPT_BLOCKS: u64 = 2048
+
+/// A place between two characters: a byte of the text, and x from the left of its run.
+@derive(Copy)
+priv struct Stop {
+    byte: u64
+    x: f32
+}
+
+/// Bytes `from..to` of a text in one font and one direction, on one line.
+@derive(Copy)
+priv struct BlockRun {
+    font: sk.Font
+    from: u64
+    to: u64
+    /// From the left of the block.
+    x: f32
+    width: f32
+    /// `TextBlock.ids[glyph..glyph + glyphs]`.
+    glyph: u64 = 0
+    glyphs: u64 = 0
+    /// Characters one after the other; `lay_out` finds their glyphs.
+    as_text: bool = false
+    /// `TextBlock.stops[stop..stop + stops]`, in the order of the text.
+    stop: u64 = 0
+    stops: u64 = 0
+    /// The `@Name` it is part of, as bytes of the text.
+    tag: Option<(u64, u64)> = .None
+}
+
+@derive(Copy)
+priv struct BlockLine {
+    /// Without the `\n`; otherwise the lines cover the text, spaces they wrap at included.
+    from: u64
+    to: u64
+    x: f32
+    width: f32
+    rtl: bool
+    /// `TextBlock.runs[run..run + runs]`, from left to right.
+    run: u64
+    runs: u64
+}
+
+/// Lines from top to bottom, one at least. Everything is counted from the block's left edge.
+priv struct TextBlock {
+    text: str
+    lines: Vec<BlockLine> = []
+    runs: Vec<BlockRun> = []
+    ids: Vec<u16> = []
+    xy: Vec<f32> = []
+    stops: Vec<Stop> = []
+    /// Of the widest line.
+    width: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct BlockStyle {
+    font: sk.Font
+    max_w: f32 = std.f32.INFINITY
+    /// `.None`: at the side the line starts from.
+    align: Option<InlineTextAlign> = .None
+    /// Px added after every character.
+    tracking: f32 = 0.0
+    /// Words one space apart, and `@Name` tags in runs of their own. Has no places for a caret.
+    rich: bool = false
+}
+
+/// `txt` with the styles the chrome's fonts have there, and the texts it laid out.
+priv struct Shaper {
+    fonts: txt.Fonts
+    sheet: css.Styles
+    /// Face and tracking (in thousandths of the size) -> its style in `sheet`; the next one there
+    /// is the same without wrapping.
+    styles: Map<(u64, i32), u32> = Map.new()
+    slots: Vec<Slot> = []
+    /// The key of a text and its style -> its slot.
+    slot_of: Map<u64, u64> = Map.new()
+    /// The slot to look at first when a new text needs one.
+    hand: u64 = 0
+}
+
+priv struct Slot {
+    key: u64
+    used: bool
+    block: TextBlock
+}
+
+fn Shaper.new() -> Shaper needs { sk.Lib } {
+    let s: Shaper = Shaper { fonts: txt.Fonts.new(), sheet: css.Styles { entries: [], all: [], svg: [], calcs: [], matrices: [], urls: [] } }
+    // The board is drawn at any size.
+    s.fonts.steady_emoji()
+    s
+}
+
+/// Characters that need nothing but their place in a row.
+priv fn is_simple(c: u32) -> bool {
+    c < 0x300 || (c >= 0x370 && c < 0x483) || (c >= 0x48a && c < 0x530) || (c >= 0x1e00 && c <= 0x200a) || (c >= 0x2010 && c < 0x202a)
+        || (c >= 0x202f && c < 0x2060) || (c >= 0x2070 && c < 0x20d0) || (c >= 0x2100 && c < 0x2c00)
+}
+
+/// Whether `s` is set a character at a time in `font`.
+priv fn is_plain(mut ui: Ui, font: sk.Font, s: view str) -> bool needs { sk.Lib } {
+    let table: Option<u64> = table_of(ui, font)
+    for c in s.chars() {
+        if c < 128 { continue }
+        let plain: bool = match table {
+            .Some(i) => !table_advance(ui.shaper.fonts, mut ui.tables[i], c).is_nan(),
+            .None => is_simple(c) && ui.shaper.fonts.glyph(font.face, c) != 0,
+        }
+        if !plain { return false }
+    }
+    true
+}
+
+// ---- laying out
+
+/// Lays out `text` as `st` says, or finds it laid out. What this answers with is for `block_at`,
+/// and good until the next text is laid out.
+priv fn block_of(mut ui: Ui, text: view str, st: BlockStyle) -> u64 needs { sk.Lib } {
+    let align: u32 = match st.align {
+        .None => 0,
+        .Some(.Left) => 1,
+        .Some(.Center) => 2,
+        .Some(.Right) => 3,
+    }
+    let key: u64 = std.hash.wymix(st.font.face.key() ^ 0x9e3779b97f4a7c15, st.font.size.to_bits().to_u64() + 0x51ed270b1)
+    key = std.hash.wymix(key ^ st.max_w.to_bits().to_u64(), st.tracking.to_bits().to_u64() + 0xe7037ed1a0b428db)
+    key = std.hash.wymix(key ^ st.font.skew_x.to_bits().to_u64(), (align * 2 + if st.rich { 1 } else { 0 }).to_u64() + 0x8ebc6af09c88c6e3)
+    key = std.hash.wyhash(text, key)
+    if ui.shaper.slot_of.lookup(key) is .Some(i) {
+        ui.shaper.slots[i].used = true
+        return i
+    }
+    let slot: Slot = Slot { key, used: false, block: lay_out(mut ui, text, st) }
+    ui.shaper.keep(move slot)
+}
+
+/// Puts a block in a free slot, or in one that was not used again since this last came by.
+priv fn Shaper.keep(mut s: Shaper, move slot: Slot) -> u64 {
+    let key: u64 = slot.key
+    if s.slots.len() < KEPT_BLOCKS {
+        s.slots.push(move slot)
+        s.slot_of.insert(key, s.slots.len() - 1)
+        return s.slots.len() - 1
+    }
+    while s.slots[s.hand].used {
+        s.slots[s.hand].used = false
+        s.hand = (s.hand + 1) % KEPT_BLOCKS
+    }
+    let at: u64 = s.hand
+    s.hand = (at + 1) % KEPT_BLOCKS
+    let _ = s.slot_of.remove(s.slots[at].key)
+    s.slots[at] = move slot
+    s.slot_of.insert(key, at)
+    at
+}
+
+/// The block that `block_of` answered with.
+priv fn block_at(ui: Ui, slot: u64) -> view TextBlock from { ui } { ui.shaper.slots[slot].block }
+
+priv fn lay_out(mut ui: Ui, text: view str, st: BlockStyle) -> TextBlock needs { sk.Lib } {
+    let b: TextBlock = TextBlock { text: text.to_owned() }
+    let from: u64 = 0
+    loop {
+        let to: u64 = text.skip_bytes(from) { c => c != '\n' }
+        let part: view str = text[from..to]
+        if !is_plain(mut ui, st.font, part) {
+            set_shaped(mut b, mut ui, from, to, st)
+        } else if st.rich {
+            set_words(mut b, mut ui, from, to, st)
+        } else {
+            for line in wrap_tracked(mut ui, part, st.font, st.max_w, st.tracking) { set_plain(mut b, mut ui, from + line.0, from + line.1, st) }
+        }
+        if to >= text.len() { break }
+        from = to + 1
+    }
+    for i in 0..b.runs.len() {
+        if !b.runs[i].as_text { continue }
+        b.runs[i].glyph = b.ids.len()
+        set_glyphs(ui.shaper.fonts, text[b.runs[i].from..b.runs[i].to], b.runs[i].font, mut b.ids, mut b.xy)
+        b.runs[i].glyphs = b.ids.len() - b.runs[i].glyph
+    }
+    for line in b.lines { b.width = std.f32.max(b.width, line.width) }
+    let room: f32 = if st.max_w.is_finite() { std.f32.max(st.max_w, b.width) } else { b.width }
+    for i in 0..b.lines.len() {
+        let line: BlockLine = b.lines[i]
+        let free: f32 = room - line.width
+        let x: f32 = match st.align {
+            .None => if line.rtl { free } else { 0.0 },
+            .Some(.Left) => 0.0,
+            .Some(.Center) => free * 0.5,
+            .Some(.Right) => free,
+        }
+        b.lines[i].x = x
+        for r in line.run..line.run + line.runs { b.runs[r].x += x }
+    }
+    b
+}
+
+/// Adds a line of characters set one after the other.
+priv fn set_plain(mut b: TextBlock, mut ui: Ui, from: u64, to: u64, st: BlockStyle) needs { sk.Lib } {
+    let stop: u64 = b.stops.len()
+    let glyph: u64 = b.ids.len()
+    let x: f32 = 0.0
+    let at: u64 = from
+    let stop_at: u64 = from
+    while at < to {
+        if at == stop_at {
+            b.stops.push(Stop { byte: at, x })
+            stop_at = src.next_grapheme_boundary(b.text, at)
+        }
+        let d = b.text.decode_char(at)
+        if st.tracking != 0.0 {
+            b.ids.push(ui.shaper.fonts.glyph(st.font.face, d.c).to_u16())
+            b.xy.push(x)
+            b.xy.push(0.0)
+        }
+        let one: view str = b.text[at..at + d.len]
+        x += text_width(mut ui, st.font, one) + st.tracking
+        at += d.len
+    }
+    b.stops.push(Stop { byte: to, x })
+    b.lines.push(BlockLine { from, to, x: 0.0, width: x, rtl: false, run: b.runs.len(), runs: 1 })
+    b.runs.push(BlockRun {
+        font: st.font,
+        from,
+        to,
+        x: 0.0,
+        width: x,
+        glyph,
+        glyphs: b.ids.len() - glyph,
+        as_text: st.tracking == 0.0,
+        stop,
+        stops: b.stops.len() - stop,
+    })
+}
+
+/// Adds the words of `from..to`, one space apart, every `@Name` in a run of its own.
+priv fn set_words(mut b: TextBlock, mut ui: Ui, from: u64, to: u64, st: BlockStyle) needs { sk.Lib } {
+    let font: sk.Font = st.font
+    let space: f32 = text_width(mut ui, font, " ")
+    let tags: Vec<(u64, u64)> = tags_in(b.text, from, to)
+    let next_tag: u64 = 0
+    let line_run: u64 = b.runs.len()
+    let line_from: u64 = from
+    let x: f32 = 0.0
+    let at: u64 = from
+    while at < to {
+        if b.text.byte(at) == ' ' {
+            at += 1
+            continue
+        }
+        let end: u64 = std.num.min(b.text.skip_bytes(at) { c => c != ' ' && c != '\n' }, to)
+        // The pieces of the word, on this line if they fit.
+        let first: u64 = b.runs.len()
+        let w: f32 = 0.0
+        let piece: u64 = at
+        while piece < end {
+            while next_tag < tags.len() && tags[next_tag].0 < piece { next_tag += 1 }
+            let stop: u64 = end
+            let tag: Option<(u64, u64)> = .None
+            if next_tag < tags.len() && tags[next_tag].0 < end {
+                if tags[next_tag].0 == piece {
+                    tag = .Some(tags[next_tag])
+                    stop = tags[next_tag].1
+                } else {
+                    stop = tags[next_tag].0
+                }
+            }
+            let said: view str = b.text[piece..stop]
+            let width: f32 = text_width(mut ui, font, said)
+            b.runs.push(BlockRun { font, from: piece, to: stop, x: w, width, as_text: true, tag })
+            w += width
+            piece = stop
+        }
+        if first > line_run {
+            if x + space + w > st.max_w {
+                end_line(mut b, line_from, at, first, x, false)
+                line_run = first
+                line_from = at
+                x = 0.0
+            } else {
+                x += space
+            }
+        }
+        if w > st.max_w && b.runs.len() == first + 1 {
+            // A word wider than the line is broken by characters.
+            b.runs.truncate(first)
+            let word: str = b.text[at..end].clone()
+            for part in wrap_tracked(mut ui, word, font, st.max_w, 0.0) {
+                if b.runs.len() > line_run {
+                    end_line(mut b, line_from, at + part.0, b.runs.len(), x, false)
+                    line_run = b.runs.len()
+                    line_from = at + part.0
+                }
+                let chunk: view str = word[part.0..part.1]
+                x = text_width(mut ui, font, chunk)
+                b.runs.push(BlockRun { font, from: at + part.0, to: at + part.1, x: 0.0, width: x, as_text: true })
+            }
+        } else {
+            for i in first..b.runs.len() { b.runs[i].x += x }
+            x += w
+        }
+        at = end
+    }
+    end_line(mut b, line_from, to, b.runs.len(), x, false)
+}
+
+/// Adds the line of the runs before `run` that no line has yet.
+priv fn end_line(mut b: TextBlock, from: u64, to: u64, run: u64, width: f32, rtl: bool) {
+    let first: u64 = 0
+    if b.lines.len() > 0 {
+        let last: BlockLine = b.lines[b.lines.len() - 1]
+        first = last.run + last.runs
+    }
+    b.lines.push(BlockLine { from, to, x: 0.0, width, rtl, run: first, runs: run - first })
+}
+
+/// The `@Name` tags of a line of `text`.
+priv fn tags_in(text: str, from: u64, to: u64) -> Vec<(u64, u64)> {
+    let line: view str = text[from..to]
+    if !line.contains("@") { return [] }
+    let out: Vec<(u64, u64)> = []
+    for t in model.tag_spans(line) { out.push((from + t.start, from + t.end)) }
+    out
+}
+
+/// Adds the lines of `from..to` as `txt` sets them.
+priv fn set_shaped(mut b: TextBlock, mut ui: Ui, from: u64, to: u64, st: BlockStyle) needs { sk.Lib } {
+    let style: u32 = shaper_style(mut ui, st)
+    // Each piece is known by its place in `starts`.
+    let pieces: Vec<txt.Piece> = []
+    let starts: Vec<u64> = []
+    let tags: Vec<(u64, u64)> = if st.rich { tags_in(b.text, from, to) } else { [] }
+    let at: u64 = from
+    for i in 0..tags.len() + 1 {
+        let next: u64 = if i < tags.len() { tags[i].0 } else { to }
+        if next > at {
+            pieces.push(.Text { style, id: starts.len().to_u32(), text: b.text[at..next].clone() })
+            starts.push(at)
+        }
+        if i == tags.len() { break }
+        pieces.push(.Text { style: style + 1, id: starts.len().to_u32(), text: b.text[next..tags[i].1].clone() })
+        starts.push(next)
+        at = tags[i].1
+    }
+    let k: f32 = st.font.size / SHAPE_SIZE
+    let p: txt.Prepared = txt.prepare(mut ui.shaper.fonts, ui.shaper.sheet, style, move pieces)
+    let g: txt.Paragraph = p.lines(ui.shaper.sheet, if st.max_w.is_finite() { st.max_w / k } else { NO_WRAP }, [], txt.LineOptions {})
+    let rtl: bool = p.sides.len() > 0 && p.sides[0].rtl
+    let first_line: u64 = b.lines.len()
+    for l in g.lines {
+        let line_from: u64 = to
+        for i in l.runs.to_u64()..(l.runs + l.run_count).to_u64() {
+            let r: txt.Run = g.runs[i]
+            if r.id == css.NONE { continue }
+            let base: u64 = starts[r.id.to_u64()]
+            let run: BlockRun = BlockRun {
+                font: sk.Font { face: r.face, size: r.size * k, skew_x: r.skew, embolden: if r.bold { 1 } else { 0 }, ..st.font },
+                from: base + r.start.to_u64(),
+                to: base + r.end.to_u64(),
+                x: (r.x - l.x) * k,
+                width: r.width * k,
+                glyph: b.ids.len(),
+                glyphs: r.count.to_u64(),
+                stop: b.stops.len(),
+                stops: r.stop_count.to_u64(),
+            }
+            if r.face == st.font.face {
+                run.font.skew_x = st.font.skew_x
+                run.font.embolden = st.font.embolden
+            }
+            for t in tags { if run.from >= t.0 && run.to <= t.1 { run.tag = .Some(t) } }
+            for j in r.glyphs.to_u64()..(r.glyphs + r.count).to_u64() {
+                b.ids.push(g.ids[j])
+                b.xy.push(g.xy[j * 2] * k)
+                b.xy.push(g.xy[j * 2 + 1] * k)
+            }
+            for s in g.stops[r.stops.to_u64()..(r.stops + r.stop_count).to_u64()] { b.stops.push(Stop { byte: base + s.byte.to_u64(), x: s.x * k }) }
+            line_from = std.num.min(line_from, run.from)
+            b.runs.push(run)
+        }
+        end_line(mut b, line_from, to, b.runs.len(), l.w * k, rtl)
+    }
+    if b.lines.len() == first_line { end_line(mut b, from, to, b.runs.len(), 0.0, rtl) }
+    b.lines[first_line].from = from
+    for i in first_line + 1..b.lines.len() { b.lines[i - 1].to = b.lines[i].from }
+}
+
+/// The style in `Shaper.sheet` for text in the font of `st`.
+priv fn shaper_style(mut ui: Ui, st: BlockStyle) -> u32 needs { sk.Lib } {
+    let share: i32 = (st.tracking / st.font.size * 1000.0).round().to_i32()
+    let face: sk.Face = st.font.face
+    if ui.shaper.styles.lookup((face.key(), share)) is .Some(i) { return i }
+    let name: str = "chrome ${face.key()}"
+    let known: bool = false
+    for w in ui.shaper.fonts.web { if w.face == face { known = true } }
+    if !known {
+        // The face goes in as it is: with no tables taken out, and not moved along its axes.
+        ui.shaper.fonts.cache.web.insert(face.key(), face)
+        ui.shaper.fonts.cache.axes.insert(face.key(), [])
+        let rule: css.FontFace = css.FontFace { family: name.clone(), sources: [], weight_min: 1.0, weight_max: 1000.0, slope_min: -90.0, slope_max: 90.0, weight_auto: false, stretch_auto: false, slope_auto: false }
+        // Set like the plain text around it, without kerning and ligatures.
+        if table_of(ui, st.font) is .Some(_) {
+            for tag in ["kern", "liga", "clig", "calt"] { rule.features.push(css.Setting { tag: sk.tag(tag), value: 0.0 }) }
+        }
+        ui.shaper.fonts.add_web(face, move rule)
+    }
+    let black: css.Color = css.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+    let zero: css.Pair = css.Pair { x: .Px(0.0), y: .Px(0.0) }
+    let edge: css.Edge = css.Edge { width: 0.0, style: .None, color: black }
+    let text: css.TextStyle = css.TextStyle {
+        color: black,
+        stroke_color: black,
+        fill: black,
+        families: [.Name(name), .Generic(.SystemUi)],
+        size: SHAPE_SIZE,
+        weight: ui.shaper.fonts.weight_of(face),
+        letter_share: share.to_f32() / 1000.0,
+        collapse: .Preserve,
+        overflow_wrap: .Anywhere,
+        align: .Left,
+    }
+    let style: css.Style = css.Style {
+        text,
+        bidi: .Plaintext,
+        border: [edge, edge, edge, edge],
+        radius: [zero, zero, zero, zero],
+        background: black,
+        outline: edge,
+        transform_origin: zero,
+        decoration: css.Decoration { color: black },
+        object_pos: zero,
+    }
+    let at: u32 = ui.shaper.sheet.all.len().to_u32()
+    let whole: css.Style = style.clone()
+    whole.text.wrap = .NoWrap
+    ui.shaper.sheet.all.push(move style)
+    ui.shaper.sheet.all.push(move whole)
+    ui.shaper.styles.insert((face.key(), share), at)
+    at
+}
+
+// ---- drawing
+
+/// The glyphs of the characters of `s` one after the other, as far apart as the font says.
+priv fn set_glyphs(f: txt.Fonts, s: view str, font: sk.Font, mut ids: Vec<u16>, mut xy: Vec<f32>) needs { sk.Lib } {
+    let at: f32 = 0.0
+    for c in s.chars() {
+        let g: u32 = f.glyph(font.face, c)
+        ids.push(g.to_u16())
+        xy.push(at)
+        xy.push(0.0)
+        at += f.advance(font.face, font.size, g)
+    }
+}
+priv fn put_str(mut c: gfx.Canvas, ui: Ui, s: view str, x: f32, y: f32, font: sk.Font, paint: gfx.Paint) needs { sk.Lib } {
+    let ids: Vec<u16> = []
+    let xy: Vec<f32> = []
+    set_glyphs(ui.shaper.fonts, s, font, mut ids, mut xy)
+    c.draw_glyphs(ids, xy, x, y, font.to_gfx(), paint)
+}
+
+priv fn draw_run(mut c: gfx.Canvas, b: TextBlock, r: BlockRun, x: f32, y: f32, paint: gfx.Paint) needs { sk.Lib } {
+    if r.glyphs > 0 { c.draw_glyphs(b.ids[r.glyph..r.glyph + r.glyphs], b.xy[r.glyph * 2..(r.glyph + r.glyphs) * 2], x + r.x, y, r.font.to_gfx(), paint) }
+}
+
+/// Draws line `i` of a block whose left edge is `x`, on the baseline `y`.
+priv fn draw_line(mut c: gfx.Canvas, b: TextBlock, i: u64, x: f32, y: f32, paint: gfx.Paint) needs { sk.Lib } {
+    let line: BlockLine = b.lines[i]
+    for r in line.run..line.run + line.runs { draw_run(mut c, b, b.runs[r], x, y, paint) }
+}
+
+/// Draws one line of text with its baseline starting at `x, y`.
+priv fn draw_text(mut c: gfx.Canvas, mut ui: Ui, font: sk.Font, s: view str, x: f32, y: f32, paint: gfx.Paint) needs { sk.Lib } {
+    if is_plain(mut ui, font, s) {
+        put_str(mut c, ui, s, x, y, font, paint)
+        return
+    }
+    let key: u64 = block_of(mut ui, s, BlockStyle { font })
+    draw_line(mut c, block_at(ui, key), 0, x, y, paint)
+}
+
+// ---- places in the text
+
+/// Index of the line the caret at byte `off` belongs to. At a soft wrap the offset belongs to
+/// both lines; the caret goes to the start of the lower one.
+priv fn caret_line(b: TextBlock, off: u64) -> u64 {
+    let best: u64 = 0
+    for i in 0..b.lines.len() {
+        let line: BlockLine = b.lines[i]
+        if off < line.from || off > line.to { continue }
+        best = i
+        let wraps_here: bool = off == line.to && i + 1 < b.lines.len() && b.lines[i + 1].from == line.to
+        if !wraps_here { return i }
+    }
+    best
+}
+
+/// x of byte `off` in the run: of the character it is in, when it is inside one.
+priv fn run_x(b: TextBlock, r: BlockRun, off: u64) -> f32 {
+    let x: f32 = r.x
+    for i in r.stop..r.stop + r.stops { if i == r.stop || b.stops[i].byte <= off { x = r.x + b.stops[i].x } }
+    x
+}
+
+/// x of the caret at byte `off` on line `i`: where the character after it begins, or at the end of
+/// the line where the one before it ends.
+priv fn caret_x(b: TextBlock, i: u64, off: u64) -> f32 {
+    let line: BlockLine = b.lines[i]
+    let best: Option<BlockRun> = .None
+    for r in b.runs[line.run..line.run + line.runs] {
+        if r.stops == 0 { continue }
+        if best is .Some(have) {
+            let nearer: bool = if r.from <= off { have.from > off || r.from > have.from } else { have.from > off && r.from < have.from }
+            if !nearer { continue }
+        }
+        best = .Some(r)
+    }
+    if best is .Some(r) { run_x(b, r, off) } else { line.x }
+}
+
+/// The byte on line `i` whose place is nearest to `x`.
+priv fn offset_near(b: TextBlock, i: u64, x: f32) -> u64 {
+    let line: BlockLine = b.lines[i]
+    // The space a line wraps at ends it; past it the caret would show on the next line.
+    let last: u64 = line.to
+    if i + 1 < b.lines.len() && b.lines[i + 1].from == line.to && line.to > line.from {
+        last = std.num.max(src.prev_grapheme_boundary(b.text, line.to), line.from)
+    }
+    let best: u64 = last
+    let run_away: f32 = std.f32.INFINITY
+    for r in b.runs[line.run..line.run + line.runs] {
+        let away: f32 = if x < r.x { r.x - x } else { std.f32.max(x - (r.x + r.width), 0.0) }
+        if away >= run_away { continue }
+        let nearest: f32 = std.f32.INFINITY
+        for s in b.stops[r.stop..r.stop + r.stops] {
+            let d: f32 = (r.x + s.x - x).abs()
+            if s.byte > last || d >= nearest { continue }
+            best = s.byte
+            nearest = d
+            run_away = away
+        }
+    }
+    best
+}
+
+/// The stretches of line `i` that bytes `from..to` take up, as x from and x to, left to right. More
+/// than one where text of both directions meets; one of no width when only the line's end is in.
+priv fn spans_on(b: TextBlock, i: u64, from: u64, to: u64) -> Vec<(f32, f32)> {
+    let line: BlockLine = b.lines[i]
+    let out: Vec<(f32, f32)> = []
+    if from >= std.num.max(line.to, line.from + 1) || to <= line.from { return out }
+    for r in b.runs[line.run..line.run + line.runs] {
+        if r.stops == 0 || std.num.max(from, r.from) >= std.num.min(to, r.to) { continue }
+        let a: f32 = run_x(b, r, std.num.max(from, r.from))
+        let z: f32 = run_x(b, r, std.num.min(to, r.to))
+        let (left, right) = (std.f32.min(a, z), std.f32.max(a, z))
+        let n: u64 = out.len()
+        if n > 0 && left - out[n - 1].1 < 0.5 { out[n - 1].1 = right } else { out.push((left, right)) }
+    }
+    if out.is_empty() {
+        let x: f32 = caret_x(b, i, std.num.max(from, line.from))
+        out.push((x, x))
+    }
+    out
+}

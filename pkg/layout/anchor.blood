@@ -1,0 +1,336 @@
+/// Anchor positioning: finds the box a name stands for, puts lengths in place of `anchor()` and
+/// `anchor-size()`, and cuts the containing block down to a `position-area`.
+namespace layout
+
+/// What the anchor of a positioned box changes about its placing, on the page.
+@derive(Copy)
+priv struct Hold {
+    /// The part of the containing block that `position-area` leaves.
+    area: Rect
+    /// The box has a `position-area`: `toward` is where it leans to in there, across and down.
+    held: bool = false
+    toward: [i32; 2] = [0, 0]
+    /// The middle of the anchor.
+    mid: Option<(f32, f32)> = .None
+}
+
+/// Where a box leans in a direction `position-area` spans all of: over the anchor.
+priv const OVER: i32 = 2
+
+priv fn has_anchor(s: css.Styles, l: css.Len) -> bool {
+    if l is .Calc(i) {
+        for op in s.calcs[i.to_u64()] { if op is .Anchor(_) { return true } }
+    }
+    false
+}
+
+/// Whether a style asks for an anchor anywhere.
+priv fn asks_anchor(s: css.Styles, st: Ls, i: u64) -> bool {
+    if s.all[i].anchor != "" { return true }
+    if s.anchors.is_empty() { return false }
+    for k in 0..4 { if has_anchor(s, st.inset[k]) || has_anchor(s, st.margin[k]) { return true } }
+    for l in [st.width, st.height, st.min_w, st.min_h, st.max_w, st.max_h] { if has_anchor(s, l) { return true } }
+    false
+}
+
+/// Whether one of the other places it tries has to do with an anchor.
+priv fn asks_elsewhere(s: css.Styles, i: u64) -> bool {
+    for t in s.all[i].tries { if asks_anchor(s, style_of(s, t), t.to_u64()) { return true } }
+    false
+}
+
+/// The box that `x` is placed in.
+priv fn holder_of(e: Eng, x: u64) -> u32 {
+    if e.nd[x].level == .Abs { return e.boxes[x].container }
+    if e.nd[x].span != NONE { e.nd[x].span } else { e.boxes[x].parent }
+}
+
+/// Whether box `c` can be an anchor for the positioned box `id`: it is laid out in the same
+/// containing block, and before it.
+priv fn reaches(e: Eng, c: u64, id: u64) -> bool {
+    let k = e.boxes[id].container
+    let at = c.to_u32()
+    if at == k { return false }
+    let last = NONE
+    while at != k {
+        if at == NONE { return false }
+        if e.nd[at.to_u64()].level == .Abs { last = at }
+        at = holder_of(e, at.to_u64())
+    }
+    last == NONE || last.to_u64() < id
+}
+
+/// Whether `anchor-scope` lets `id` see the name on `c`.
+priv fn in_scope(e: Eng, s: css.Styles, c: u64, id: u64, name: str) -> bool {
+    let at = c.to_u32()
+    while at != NONE {
+        let b = at.to_u64()
+        if !e.boxes[b].anonymous {
+            for n in s.all[e.boxes[b].style.to_u64()].anchor_scope {
+                if n == "*" || n == name { return lies_in(e, id, b) }
+            }
+        }
+        at = if e.nd[b].span != NONE { e.nd[b].span } else { e.boxes[b].parent }
+    }
+    true
+}
+priv fn lies_in(e: Eng, id: u64, up: u64) -> bool {
+    let at = id.to_u32()
+    while at != NONE {
+        if at.to_u64() == up { return true }
+        at = if e.nd[at.to_u64()].span != NONE { e.nd[at.to_u64()].span } else { e.boxes[at.to_u64()].parent }
+    }
+    false
+}
+
+/// The last box with the name that can be an anchor for `id`.
+priv fn anchor_box(e: Eng, s: css.Styles, id: u64, name: str) -> Option<u64> {
+    if name == "" { return .None }
+    let i = e.anchors.len()
+    while i > 0 {
+        i -= 1
+        let c = e.anchors[i].to_u64()
+        let named = false
+        for n in s.all[e.boxes[c].style.to_u64()].anchors { if n == name { named = true } }
+        if named && reaches(e, c, id) && in_scope(e, s, c, id, name) { return .Some(c) }
+    }
+    .None
+}
+
+priv fn anchor_rect(e: Eng, s: css.Styles, id: u64, name: str) -> Option<Rect> {
+    let c = anchor_box(e, s, id, name) ?? return .None
+    let r = e.boxes[c].border
+    // The parts of an inline box count together.
+    for p in e.anchors { if e.boxes[p.to_u64()].node == e.boxes[c].node && e.boxes[p.to_u64()].style == e.boxes[c].style { r = join(r, e.boxes[p.to_u64()].border) } }
+    let at = c.to_u32()
+    while at != NONE && at != e.boxes[id].container {
+        let b = at.to_u64()
+        if e.nd[b].disp != .Inline && !e.boxes[b].anonymous { r = transformed(s, e.boxes[b].style.to_u64(), e.boxes[b].border, r) }
+        at = holder_of(e, b)
+    }
+    let k = e.boxes[id].container
+    if k != NONE && e.nd[k.to_u64()].flow != NONE && e.nd[k.to_u64()].disp != .Inline {
+        let flow = e.nd[k.to_u64()].flow
+        return .Some(out_of(strip_back(e, flow, r), e.nd[strip_base(e, flow)].mode, 0.0, 0.0))
+    }
+    .Some(r)
+}
+
+/// Whether an anchor of `id` is not in its place yet.
+priv fn waits(e: Eng, s: css.Styles, id: u64) -> bool {
+    let own = s.all[e.boxes[id].style.to_u64()].anchor.clone()
+    if s.all[e.boxes[id].style.to_u64()].anchor_area.is_some() && in_scroller(e, id) { return true }
+    if anchor_box(e, s, id, own) is .Some(c) { if !e.nd[c].placed { return true } }
+    for l in lens_of(e.st[id]) {
+        if l is .Calc(i) {
+            for op in s.calcs[i.to_u64()] {
+                if op is .Anchor(a) { if anchor_box(e, s, id, s.anchors[a.to_u64()].name) is .Some(c) { if !e.nd[c].placed { return true } } }
+            }
+        }
+    }
+    false
+}
+priv fn lens_of(st: Ls) -> [css.Len; 14] {
+    [st.inset[0], st.inset[1], st.inset[2], st.inset[3], st.margin[0], st.margin[1], st.margin[2], st.margin[3], st.width, st.height, st.min_w, st.min_h, st.max_w, st.max_h]
+}
+
+/// What a length is of: an inset (`side`: top, right, bottom, left) or a size, along the page's
+/// width or height.
+@derive(Copy)
+priv struct Use {
+    across: bool
+    side: u64 = 4
+}
+
+/// The value of a length with `anchor()` in it, or none where that means nothing.
+priv fn anchored(e: Eng, s: css.Styles, id: u64, l: css.Len, u: Use, cb: Rect) -> Option<f32> {
+    let basis = if u.across { cb.w } else { cb.h }
+    let i = match l { .Calc(i) => i, _ => return .Some(px(s, l, basis)) }
+    let ops: Vec<css.CalcOp> = []
+    for op_ in s.calcs[i.to_u64()] {
+        let op = op_
+        if op is .Anchor(a) { op = .Px(anchor_value(e, s, id, a.to_u64(), u, cb) ?? return .None) }
+        ops.push(op)
+    }
+    .Some(css.run_calc(ops, basis))
+}
+
+priv fn anchor_value(e: Eng, s: css.Styles, id: u64, a: u64, u: Use, cb: Rect) -> Option<f32> {
+    let name = if s.anchors[a].name == "" { s.all[e.boxes[id].style.to_u64()].anchor.clone() } else { s.anchors[a].name.clone() }
+    if anchor_rect(e, s, id, name) is .Some(r) {
+        if side_value(e, id, s.anchors[a].side, u, cb, r) is .Some(v) { return .Some(v) }
+    }
+    if s.anchors[a].fallback is .Some(l) { return anchored(e, s, id, l, u, cb) }
+    .None
+}
+
+priv fn side_value(e: Eng, id: u64, side: css.AnchorSide, u: Use, cb: Rect, r: Rect) -> Option<f32> {
+    let k = e.boxes[id].container
+    let around = if k == NONE { e.page } else { e.nd[k.to_u64()].mode }
+    match side {
+        .Width => return .Some(r.w)
+        .Height => return .Some(r.h)
+        .Own => return .Some(if u.across { r.w } else { r.h })
+        .InlineSize => return .Some(if around == FLAT { r.w } else { r.h })
+        .BlockSize => return .Some(if around == FLAT { r.h } else { r.w })
+        _ => {}
+    }
+    if u.side == 4 { return .None }
+    let far = starts_far(around, containing_rtl(e, k), !u.across)
+    let near_side = u.side == 0 || u.side == 3
+    let share: f32 = match side {
+        .Left => if u.across { 0.0 } else { return .None }
+        .Right => if u.across { 1.0 } else { return .None }
+        .Top => if u.across { return .None } else { 0.0 }
+        .Bottom => if u.across { return .None } else { 1.0 }
+        .Start => if far { 1.0 } else { 0.0 }
+        .End => if far { 0.0 } else { 1.0 }
+        .SelfStart => if starts_far(e.nd[id].mode, e.st[id].rtl, !u.across) { 1.0 } else { 0.0 }
+        .SelfEnd => if starts_far(e.nd[id].mode, e.st[id].rtl, !u.across) { 0.0 } else { 1.0 }
+        .Inside => if near_side { 0.0 } else { 1.0 }
+        .Outside => if near_side { 1.0 } else { 0.0 }
+        .Share(p) => if far { 1.0 - p } else { p }
+        _ => return .None
+    }
+    let at = if u.across { r.x + r.w * share } else { r.y + r.h * share }
+    .Some(if near_side { at - if u.across { cb.x } else { cb.y } } else if u.across { cb.x + cb.w - at } else { cb.y + cb.h - at })
+}
+
+/// Puts lengths for everything in the style of `id` that asks for an anchor. `whole` is its
+/// containing block on the page.
+priv fn hold(mut e: Eng, s: css.Styles, id: u64, whole_: Rect) -> Hold {
+    let whole = whole_
+    let out = Hold { area: whole }
+    let i = e.boxes[id].style.to_u64()
+    let own = anchor_rect(e, s, id, s.all[i].anchor)
+    if own is .Some(r) {
+        out.mid = .Some((r.x + r.w / 2.0, r.y + r.h / 2.0))
+        if s.all[i].anchor_area is .Some(spans) {
+            let c: [u8; 4] = [0, 3, 0, 3]
+            for p in spans {
+                let (down, from, to) = lines_of(e, id, p)
+                let at: u64 = if down { 2 } else { 0 }
+                c[at] = from
+                c[at + 1] = to
+            }
+            whole = scrolled(e, id, whole)
+            let x = [min(whole.x, r.x), r.x, r.x + r.w, max(whole.x + whole.w, r.x + r.w)]
+            let y = [min(whole.y, r.y), r.y, r.y + r.h, max(whole.y + whole.h, r.y + r.h)]
+            out.area = Rect { x: x[c[0].to_u64()], y: y[c[2].to_u64()], w: x[c[1].to_u64()] - x[c[0].to_u64()], h: y[c[3].to_u64()] - y[c[2].to_u64()] }
+            out.held = true
+            out.toward = [leaning(c[0], c[1]), leaning(c[2], c[3])]
+        }
+    }
+    let box = out.area
+    let f = e.nd[id].facing
+    face(mut e, id, FLAT)
+    let st = e.st[id]
+    for k in 0..4 {
+        let u = Use { across: k % 2 == 1, side: k }
+        if has_anchor(s, st.inset[k]) { e.st[id].inset[k] = as_len(anchored(e, s, id, st.inset[k], u, box), .Auto) }
+        if has_anchor(s, st.margin[k]) { e.st[id].margin[k] = as_len(anchored(e, s, id, st.margin[k], Use { across: u.across }, Rect { h: box.w, ..box }), .Px(0.0)) }
+        if out.held && is_auto(e.st[id].margin[k]) { e.st[id].margin[k] = .Px(0.0) }
+    }
+    for k in 0..2 {
+        if out.held && is_auto(e.st[id].inset[k]) && is_auto(e.st[id].inset[k + 2]) {
+            e.st[id].inset[k] = .Px(0.0)
+            e.st[id].inset[k + 2] = .Px(0.0)
+        }
+    }
+    let wide = Use { across: true }
+    let high = Use { across: false }
+    if has_anchor(s, st.width) { e.st[id].width = as_len(anchored(e, s, id, st.width, wide, box), .Auto) }
+    if has_anchor(s, st.min_w) { e.st[id].min_w = as_len(anchored(e, s, id, st.min_w, wide, box), .Auto) }
+    if has_anchor(s, st.max_w) { e.st[id].max_w = as_len(anchored(e, s, id, st.max_w, wide, box), .Auto) }
+    if has_anchor(s, st.height) { e.st[id].height = as_len(anchored(e, s, id, st.height, high, box), .Auto) }
+    if has_anchor(s, st.min_h) { e.st[id].min_h = as_len(anchored(e, s, id, st.min_h, high, box), .Auto) }
+    if has_anchor(s, st.max_h) { e.st[id].max_h = as_len(anchored(e, s, id, st.max_h, high, box), .Auto) }
+    face(mut e, id, f)
+    out
+}
+/// Axis (down or across), first and last line of a part of `position-area`.
+priv fn lines_of(e: Eng, id: u64, p: css.AreaSpan) -> (bool, u8, u8) {
+    let k = e.boxes[id].container
+    let mode = if p.own { e.nd[id].mode } else if k == NONE { e.page } else { e.nd[k.to_u64()].mode }
+    let rtl = if p.own { e.st[id].rtl } else { containing_rtl(e, k) }
+    let down = match p.axis {
+        .X => false
+        .Y => true
+        .Inline => mode != FLAT
+        .Block => mode == FLAT
+    }
+    if p.logical && starts_far(mode, rtl, down) { (down, 3 - p.to, 3 - p.from) } else { (down, p.from, p.to) }
+}
+
+/// The containing block of a box with `position-area` is all that scrolls.
+priv fn scrolled(e: Eng, id: u64, whole: Rect) -> Rect {
+    let k = e.boxes[id].container
+    let out = whole
+    if !in_scroller(e, id) { return out }
+    let p = e.boxes[k.to_u64()].padding_w
+    for c_ in e.boxes[k.to_u64()].children {
+        let c = c_.to_u64()
+        if e.nd[c].level == .Abs { continue }
+        let b = e.boxes[c].border
+        let m = e.boxes[c].margin_w
+        out = join(out, Rect { x: b.x - m[3] - p[3], y: b.y - m[0] - p[0], w: b.w + m[1] + m[3] + p[1] + p[3], h: b.h + m[0] + m[2] + p[0] + p[2] })
+    }
+    // It does not scroll to before its start.
+    let (far_x, far_y) = (starts_far(e.nd[k.to_u64()].mode, e.st[k.to_u64()].rtl, false), starts_far(e.nd[k.to_u64()].mode, e.st[k.to_u64()].rtl, true))
+    let (r, b) = (out.x + out.w, out.y + out.h)
+    if far_x { r = whole.x + whole.w } else { out.x = whole.x }
+    if far_y { b = whole.y + whole.h } else { out.y = whole.y }
+    Rect { x: out.x, y: out.y, w: r - out.x, h: b - out.y }
+}
+priv fn in_scroller(e: Eng, id: u64) -> bool {
+    let k = e.boxes[id].container
+    if k == NONE || k == 0 || e.nd[k.to_u64()].disp == .Inline || e.nd[k.to_u64()].flow != NONE { return false }
+    scrolls(e.st[k.to_u64()].over_x) || scrolls(e.st[k.to_u64()].over_y)
+}
+
+priv fn as_len(v: Option<f32>, none: css.Len) -> css.Len { if v is .Some(x) { .Px(x) } else { none } }
+
+/// Toward the anchor from beside it, or between both its sides.
+priv fn leaning(from: u8, to: u8) -> i32 {
+    if from == 0 && to == 3 { OVER } else if from == 1 && to == 2 { 0 } else if from == 0 { 1 } else { 0 - 1 }
+}
+
+/// Outside positioned boxes there is nothing to hold on to.
+priv fn without_anchors(s: css.Styles, mut st: Ls) {
+    if s.anchors.is_empty() { return }
+    for k in 0..4 {
+        st.inset[k] = fallen(s, st.inset[k], .Auto)
+        st.margin[k] = fallen(s, st.margin[k], .Px(0.0))
+    }
+    st.width = fallen(s, st.width, .Auto)
+    st.height = fallen(s, st.height, .Auto)
+    st.min_w = fallen(s, st.min_w, .Auto)
+    st.min_h = fallen(s, st.min_h, .Auto)
+    st.max_w = fallen(s, st.max_w, .Auto)
+    st.max_h = fallen(s, st.max_h, .Auto)
+}
+priv fn fallen(s: css.Styles, l: css.Len, none: css.Len) -> css.Len {
+    if !has_anchor(s, l) { return l }
+    if l is .Calc(i) {
+        let ops = s.calcs[i.to_u64()].clone()
+        if ops.len() == 1 {
+            let op = ops[0]
+            if op is .Anchor(a) { if s.anchors[a.to_u64()].fallback is .Some(q) { return fallen(s, q, none) } }
+        }
+        let total: Vec<css.CalcOp> = []
+        for op_ in ops {
+            let op = op_
+            if op is .Anchor(a) {
+                match s.anchors[a.to_u64()].fallback {
+                    .Some(.Px(v)) => { op = .Px(v) }
+                    .Some(.Pct(v)) => { op = .Pct(v) }
+                    _ => return none
+                }
+            }
+            if op is .Pct(_) { return none }
+            total.push(op)
+        }
+        return .Px(css.run_calc(total, 0.0))
+    }
+    none
+}

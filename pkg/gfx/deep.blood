@@ -1,0 +1,224 @@
+/// Outlines seen with perspective: what lies behind the eye is cut off, curves get other weights.
+/// SkPathPriv::PerspectiveClip and the part of SkEdgeClipper it needs, which `ras` shares.
+namespace gfx
+
+pub fn pin_between(v: f64, a: f64, b: f64) -> f64 {
+    let lo = if b < a { b } else { a }
+    let hi = if b < a { a } else { b }
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+pub fn x_at_y(a: Point, b: Point, y: f32) -> f32 {
+    if near_zero(b.y - a.y) { return midpoint(a.x, b.x) }
+    let x0 = a.x.to_f64()
+    let y0 = a.y.to_f64()
+    let x1 = b.x.to_f64()
+    pin_between(x0 + (y.to_f64() - y0) * (x1 - x0) / (b.y.to_f64() - y0), x0, x1).to_f32()
+}
+pub fn all_finite(p: [Point]) -> bool {
+    let k: f32 = 0.0
+    for q in p { k = k * q.x * q.y }
+    k == 0.0
+}
+pub fn mono_quad_t(a: f32, b: f32, c: f32, at: f32) -> Option<f32> {
+    let (t, n) = unit_quad_roots(a - b - b + c, 2.0 * (b - a), a - at)
+    if n > 0 { .Some(t[0]) } else { .None }
+}
+/// A guess when the exact way finds nothing.
+pub fn closest_cubic_t(p0: f32, p1: f32, p2: f32, p3: f32, at: f32) -> f32 {
+    let t: f32 = 0.5
+    let best = t
+    let step: f32 = 0.25
+    let d = p0
+    let a = p3 + 3.0 * (p1 - p2) - d
+    let b = 3.0 * (p2 - p1 - p1 + d)
+    let c = 3.0 * (p1 - d)
+    let x = at - d
+    let closest = SCALAR_MAX
+    for i in 0..200u32 {
+        let loc = ((a * t + b) * t + c) * t
+        let dist = fabs(loc - x)
+        if closest > dist {
+            closest = dist
+            best = t
+        }
+        let last = t
+        t += if loc < x { step } else { -step }
+        step *= 0.5
+        if !(closest > 0.25 && last != t) { break }
+    }
+    best
+}
+pub fn chop_cubic_at_y(p: [Point; 4], y: f32) -> [Point; 7] {
+    if cubic_crossing(p[0].y, p[1].y, p[2].y, p[3].y, y) is .Some(t) { return chop_cubic64(p, t) }
+    chop_cubic(p, closest_cubic_t(p[0].y, p[1].y, p[2].y, p[3].y, y))
+}
+
+/// How near the eye outlines are cut: SkPathPriv::kW0PlaneDistance.
+const NEAREST_W: f32 = 0.00006103515625
+
+/// What a piece of a cut outline goes to.
+priv struct Rest {
+    p: Path
+    at: Point = ORIGIN
+    /// A contour starts, and the segment has given something already.
+    fresh: bool = false
+    more: bool = false
+}
+priv fn begin(mut r: Rest, a: Point) {
+    if r.fresh {
+        move_pt(mut r.p, a)
+        r.at = a
+        r.fresh = false
+    }
+    if r.more || a != r.at { line_pt(mut r.p, a) }
+    r.more = true
+}
+priv fn rest_line(mut r: Rest, a: Point, b: Point) {
+    let p = [a, b]
+    let i: u64 = if a.y < b.y { 0 } else { 1 }
+    if p[1 - i].y <= 0.0 || !pfinite(a) || !pfinite(b) { return }
+    if p[i].y < 0.0 { p[i] = pt(x_at_y(a, b, 0.0), 0.0) }
+    begin(mut r, p[0])
+    line_pt(mut r.p, p[1])
+    r.at = p[1]
+}
+priv fn rest_quad(mut r: Rest, q: [Point; 3]) {
+    if !all_finite(q) { return }
+    let (y, ny) = chop_quad_y(q)
+    for i in 0..(ny + 1) {
+        let (x, nx) = chop_quad_x([y[2 * i], y[2 * i + 1], y[2 * i + 2]])
+        for k in 0..(nx + 1) {
+            let p = [x[2 * k], x[2 * k + 1], x[2 * k + 2]]
+            let back = p[0].y > p[2].y
+            if back { p = [p[2], p[1], p[0]] }
+            if p[2].y <= 0.0 { continue }
+            if p[0].y < 0.0 {
+                if mono_quad_t(p[0].y, p[1].y, p[2].y, 0.0) is .Some(t) {
+                    let d = chop_quad(p, t)
+                    p[0] = pt(d[2].x, 0.0)
+                    p[1] = pt(d[3].x, if d[3].y < 0.0 { 0.0 } else { d[3].y })
+                } else { for j in 0..3 { if p[j].y < 0.0 { p[j].y = 0.0 } } }
+            }
+            if back { p = [p[2], p[1], p[0]] }
+            begin(mut r, p[0])
+            quad_pt(mut r.p, p[1], p[2])
+            r.at = p[2]
+        }
+    }
+}
+priv fn rest_cubic(mut r: Rest, q: [Point; 4]) {
+    let .Some(b) = bounds_of(q) else { return }
+    if !(b.b > 0.0) { return }
+    let big: f32 = 4194304.0
+    if b.l < -big || b.t < -big || b.r > big || b.b > big { return rest_line(mut r, q[0], q[3]) }
+    let (y, ny) = chop_cubic_y(q)
+    for i in 0..(ny + 1) {
+        let (x, nx) = chop_cubic_x([y[3 * i], y[3 * i + 1], y[3 * i + 2], y[3 * i + 3]])
+        for k in 0..(nx + 1) {
+            let p = [x[3 * k], x[3 * k + 1], x[3 * k + 2], x[3 * k + 3]]
+            let back = p[0].y > p[3].y
+            if back { p = [p[3], p[2], p[1], p[0]] }
+            if p[3].y <= 0.0 { continue }
+            if p[0].y < 0.0 {
+                let d = chop_cubic_at_y(p, 0.0)
+                if d[3].y < 0.0 && d[4].y < 0.0 && d[5].y < 0.0 { d = chop_cubic_at_y([d[3], d[4], d[5], d[6]], 0.0) }
+                p[0] = pt(d[3].x, 0.0)
+                p[1] = pt(d[4].x, if d[4].y < 0.0 { 0.0 } else { d[4].y })
+                p[2] = d[5]
+            }
+            if back { p = [p[3], p[2], p[1], p[0]] }
+            begin(mut r, p[0])
+            cubic_pt(mut r.p, p[1], p[2], p[3])
+            r.at = p[3]
+        }
+    }
+}
+/// What of `p` is in front of the eye; `None` when all of it is.
+priv fn before_eye(p: Path, m: Matrix) -> Option<Path> {
+    let (a, b, c) = (m.p0.to_f64(), m.p1.to_f64(), (m.p2 - NEAREST_W).to_f64())
+    let k = 1.0 / std.f64.sqrt(a * a + b * b)
+    let (fa, fb, fc) = ((a * k).to_f32(), (b * k).to_f32(), (c * k).to_f32())
+    if a == 0.0 && b == 0.0 { return .None }
+    if !finite64(a * k) || !finite64(b * k) || !finite64(c * k) || (a * k == 0.0 && b * k == 0.0) { return .Some(Path.new()) }
+    let r = loose_bounds(p)
+    let near = fa * (if fa >= 0.0 { r.l } else { r.r }) + fb * (if fb >= 0.0 { r.t } else { r.b }) + fc
+    let far = fa * (if fa >= 0.0 { r.r } else { r.l }) + fb * (if fb >= 0.0 { r.b } else { r.t }) + fc
+    if near * far > 0.0 { return if near < 0.0 { .Some(Path.new()) } else { .None } }
+    // Turned so that the eye's plane is the x axis
+    let turn = Matrix { sx: fb, kx: fa, tx: -fa * fc, ky: -fa, sy: fb, ty: -fb * fc }
+    let .Some(back) = turn.invert() else { return .Some(Path.new()) }
+    let flat = p.transformed(back)
+    if !p_finite(flat) { return .Some(Path.new()) }
+    let o = Rest { p: Path.new() }
+    let e = Edges {}
+    while true {
+        let v = next_edge(mut e, flat)
+        if v == V_DONE { break }
+        let q = e.pts
+        o.fresh = e.fresh
+        o.more = false
+        if v == V_LINE { rest_line(mut o, q[0], q[1]) } else if v == V_QUAD { rest_quad(mut o, [q[0], q[1], q[2]]) } else if v == V_CONIC {
+            let d: [Point; 65] = [ORIGIN; 65]
+            // Among so many nobody sees one that is not quite round, and 32 pieces of each would fill gigabytes
+            let n: u64 = 1
+            if p.pts.len() > 1000000 {
+                d[0] = q[0]
+                d[1] = q[1]
+                d[2] = q[2]
+            } else { n = quads_of_conic(Conic { p: [q[0], q[1], q[2]], w: e.weight }, 0.25, mut d) }
+            for i in 0..n {
+                o.fresh = e.fresh
+                o.more = false
+                rest_quad(mut o, [d[2 * i], d[2 * i + 1], d[2 * i + 2]])
+            }
+        } else { rest_cubic(mut o, q) }
+    }
+    let s = o.p.transformed(turn)
+    s.even_odd = p.even_odd
+    .Some(if p_finite(s) { move s } else { Path.new() })
+}
+/// SkConic::TransformW
+priv fn deep_weight(p: [Point; 3], w: f32, m: Matrix) -> f32 {
+    let z0 = (m.p0 * p[0].x + m.p1 * p[0].y + m.p2).to_f64()
+    let z1 = (m.p0 * (p[1].x * w) + m.p1 * (p[1].y * w) + m.p2 * w).to_f64()
+    let z2 = (m.p0 * p[2].x + m.p1 * p[2].y + m.p2).to_f64()
+    std.f64.sqrt(z1 * z1 / (z0 * z2)).to_f32()
+}
+priv fn deep_cubic(mut o: Path, p: [Point; 4], level: u32) {
+    if level == 0 { return cubic_pt(mut o, p[1], p[2], p[3]) }
+    let d = chop_cubic(p, 0.5)
+    deep_cubic(mut o, [d[0], d[1], d[2], d[3]], level - 1)
+    deep_cubic(mut o, [d[3], d[4], d[5], d[6]], level - 1)
+}
+/// SkPathBuilder::transform for a matrix with perspective.
+priv fn transform_deep(whole: Path, m: Matrix, mut o: Path) {
+    o.clear()
+    o.even_odd = whole.even_odd
+    let cut = before_eye(whole, m)
+    let p = if cut is .Some(k) { k } else { whole }
+    let at: u64 = 0
+    let w: u64 = 0
+    for v in p.verbs {
+        let n = verb_points(v)
+        if v == V_CLOSE {
+            o.close()
+            continue
+        }
+        if at + n > p.pts.len() || (v != V_MOVE && at == 0) { break }
+        let a = p.pts[at]
+        if v == V_MOVE { move_pt(mut o, a) } else if v == V_LINE { line_pt(mut o, a) } else {
+            let from = p.pts[at - 1]
+            let b = p.pts[at + 1]
+            if v == V_CUBIC { deep_cubic(mut o, [from, a, b, p.pts[at + 2]], 2) } else {
+                let k: f32 = 1.0
+                if v == V_CONIC {
+                    k = p.weights[w]
+                    w += 1
+                }
+                conic_pt(mut o, a, b, deep_weight([from, a, b], k, m))
+            }
+        }
+        at += n
+    }
+    m.map_all(mut o.pts)
+}

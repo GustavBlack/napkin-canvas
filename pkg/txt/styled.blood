@@ -1,0 +1,168 @@
+/// `word-break`, `line-break` and `hyphens`: what a style changes about where lines may break.
+namespace txt
+
+priv fn is_lang(lang: str, a: str) -> bool { lang.len() >= 2 && (lang.byte(0) | 32) == a.byte(0) && (lang.byte(1) | 32) == a.byte(1) && (lang.len() == 2 || lang.byte(2) == '-') }
+
+/// Chrome's rules for a style and a language. Without a language `line-break` does nothing.
+priv fn rules_for(how: css.LineBreak, lang: str) -> breaks.Rules {
+    let zh = is_lang(lang, "zh")
+    let cjk = zh || is_lang(lang, "ja") || is_lang(lang, "ko")
+    match how {
+        .Loose => if cjk { .LooseCj } else if lang.is_empty() { .Normal } else { .Loose }
+        .Normal => if cjk { .NormalCj } else { .Normal }
+        // Korean has a table of its own here, which Chrome does not ship.
+        .Strict => if lang.is_empty() || is_lang(lang, "ko") { .Normal } else { .Strict }
+        _ => if zh { .NormalCj } else { .Normal }
+    }
+}
+/// What `breaks` said about the whole text, for each way it was asked.
+priv struct Asked {
+    hows: Vec<breaks.How> = []
+    answers: Vec<Vec<u8>> = []
+    /// What it says about phrases, once asked.
+    phrases: Vec<u8> = []
+}
+
+/// Applies a style to the text of an item. It governs the break at the end of the text, not the one
+/// at its start.
+priv fn mark_style(mut m: Marks, mut asked: Asked, text: str, from: u64, to: u64, look: Look, lang: str) needs { sk.Lib } {
+    if from >= to { return }
+    if look.line_break is .Anywhere {
+        // Spaces stay on the line of the letter before them, unless they never hang.
+        let bound = !(look.collapse is .BreakSpaces)
+        for i in from + 1..to + 1 { if i < text.len() && m.flags[i] & B_CLUSTER != 0 && !(bound && m.flags[i] & B_SPACE != 0) { m.flags[i] = m.flags[i] | B_SOFT } }
+        return
+    }
+    let how = breaks.How {
+        rules: rules_for(look.line_break, lang)
+        word: match look.word_break { .BreakAll => .BreakAll, .KeepAll => .KeepAll, _ => .Normal }
+        loose: look.line_break is .Loose
+    }
+    if !(how.rules is .Normal && how.word is .Normal) {
+        let k: u64 = 0
+        while k < asked.hows.len() && !(asked.hows[k].rules == how.rules && asked.hows[k].word == how.word && asked.hows[k].loose == how.loose) { k += 1 }
+        if k == asked.hows.len() {
+            asked.hows.push(how)
+            asked.answers.push(breaks.opportunities(text, how))
+        }
+        mark_again(mut m, text, from, to, asked.answers[k])
+    }
+    let whole = look.word_break is .AutoPhrase && look.wrap
+    if whole && is_lang(lang, "ja") {
+        if asked.phrases.is_empty() { asked.phrases = breaks.phrases(text) }
+        for i in from + 1..std.num.min(to + 1, text.len()) {
+            if m.flags[i] & B_SOFT != 0 && asked.phrases[i] == 0 {
+                m.flags[i] = m.flags[i] & ~B_SOFT | B_PHRASE
+                m.phrases = true
+            }
+        }
+    }
+    if whole && (look.hyphens is .Auto || text.contains("\u{ad}")) {
+        // No hyphens either.
+        m.phrases = true
+        for i in from + 1..std.num.min(to + 1, text.len()) { if m.flags[i] & B_HYPHEN != 0 && m.flags[i] & B_SOFT != 0 { m.flags[i] = m.flags[i] & ~B_SOFT | B_PHRASE } }
+    }
+    if look.hyphens is .None {
+        let b: [u8] = text
+        for i in from + 2..to + 1 { if i < m.flags.len() && b[i - 2] == 0xc2 && b[i - 1] == 0xad { m.flags[i] = m.flags[i] & (255 - B_SOFT - B_HYPHEN) } }
+    }
+    if look.hyphens is .Auto && look.wrap { mark_hyphens(mut m, text, from, to, lang, look.hyphen_least) }
+}
+/// Puts other breaks between `from` and `to`.
+priv fn mark_again(mut m: Marks, text: str, from: u64, to: u64, soft: [u8]) {
+    let b: [u8] = text
+    let p: u32 = 0
+    let i = from
+    while i <= to && i < b.len() {
+        let d = decode(b, i)
+        let c = d.0
+        if p != 0 && c != ' ' && c != '\t' && m.flags[i] & B_CLUSTER != 0 {
+            let f = m.flags[i] & (255 - B_SOFT - B_HYPHEN)
+            m.flags[i] = if breaks_at(p, c, soft[i]) { f | (if p == 0xad { B_SOFT | B_HYPHEN } else { B_SOFT }) } else { f }
+        }
+        if !is_control(c) { p = c }
+        i += d.1
+    }
+}
+
+/// A place where `hyphens: auto` can break the word that begins at `word`, on a line that begins at
+/// `from` or before the word. The dictionary is asked anew about what is left of a broken word.
+@derive(Copy)
+pub struct Dash {
+    at: u32
+    word: u32
+    from: u32
+}
+
+/// `hyphens: auto`, by the system's dictionaries.
+priv fn mark_hyphens(mut m: Marks, text: str, from: u64, to: u64, lang: str, least: [u16; 3]) needs { sk.Lib } {
+    let dictionary = sk.Hyphens.open(lang) ?? return
+    let english = is_lang(lang, "en")
+    let b: [u8] = text
+    let i = from
+    while i < to {
+        let d = decode(b, i)
+        if !is_letter(d.0) {
+            i += d.1
+            continue
+        }
+        let start = i
+        while i < to {
+            let e = decode(b, i)
+            if (!is_word(e.0) && e.0 != '\'' && e.0 != 0x2019) || (i > start && m.flags[i] & B_SOFT != 0) { break }
+            i += e.1
+        }
+        // Names in English stay whole.
+        if letters(b, start, i) < least[0].to_u64() || i - start > 200 || (english && is_upper(d.0)) { continue }
+        let first = m.dashes.len()
+        // Where the word can be broken so far; each place is the start of a rest.
+        let starts: Vec<u64> = [start]
+        let k: u64 = 0
+        while k < starts.len() {
+            let rest = text[starts[k]..i].clone()
+            for h in dictionary.places(rest) {
+                let x = starts[k] + h.to_u64()
+                if letters(b, starts[k], x) < std.num.max(least[1], 1).to_u64() || letters(b, x, i) < std.num.max(least[2], 1).to_u64() || m.flags[x] & B_CLUSTER == 0 { continue }
+                m.flags[x] = m.flags[x] | B_DASH
+                m.dashes.push(Dash { at: x.to_u32(), word: start.to_u32(), from: starts[k].to_u32() })
+                let known = false
+                for s in starts { if s == x { known = true } }
+                if !known { starts.push(x) }
+            }
+            k += 1
+        }
+        // In order of their places, few as they are.
+        for j in first..m.dashes.len() {
+            let q = j
+            while q > first && m.dashes[q].at < m.dashes[q - 1].at {
+                m.dashes.swap(q, q - 1)
+                q -= 1
+            }
+        }
+    }
+    dictionary.close()
+}
+priv fn letters(b: [u8], from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    for i in from..to { if b[i] & 0xc0 != 0x80 { n += 1 } }
+    n
+}
+/// Whether the line that starts at `from` can end with a hyphen at `at`.
+priv fn dash_at(p: Prepared, from: u32, at: u32, item: Item) -> bool {
+    let v: [Dash] = p.marks.dashes
+    let lo: u64 = 0
+    let hi = v.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if v[mid].at < at { lo = mid + 1 } else { hi = mid }
+    }
+    while lo < v.len() && v[lo].at == at {
+        if v[lo].from == std.num.max(v[lo].word, from) {
+            // The last word is broken only when a line of its own is too short for it.
+            return !(item.end >= p.last_text && v[lo].word > item.start && from < v[lo].word && !p.text[at.to_u64()..std.num.max(at, std.num.min(item.end, p.last_text)).to_u64()].contains(" "))
+        }
+        lo += 1
+    }
+    false
+}
+priv fn is_upper(c: u32) -> bool { c >= 'A' && c <= 'Z' }

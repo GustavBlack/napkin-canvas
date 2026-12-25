@@ -1,0 +1,123 @@
+/// Caches that outlive a document. Keep one per thread and hand it to every call.
+namespace doc
+
+pub struct Engine {
+    pub fonts: txt.Fonts
+    /// The folder of the board: pages in it may frame any page in it. Pages elsewhere, and all pages
+    /// when it is empty, may frame what is in their own folder.
+    pub folder: str = ""
+    /// Rasters by the hash and length of their bytes. Each holds one reference.
+    priv images: Map<str, Raster> = Map.new()
+    priv image_bytes: u64 = 0
+    /// `@font-face` files by the hash and length of their bytes, so a reload finds the same face
+    /// and with it the glyphs kept for it.
+    priv faces: Map<str, sk.Face> = Map.new()
+    priv units: Vec<css.Units> = []
+    /// The document whose fonts are in `fonts`.
+    priv current: u64 = 0
+    priv docs: u64 = 0
+    priv tick: u64 = 0
+}
+
+@derive(Copy)
+priv struct Raster {
+    image: sk.Image
+    w: u32
+    h: u32
+    /// How much memory it holds.
+    size: u64
+    used: u64
+}
+
+/// Kept for documents to come.
+priv const MAX_IMAGE_BYTES: u64 = 512 * 1024 * 1024
+
+pub fn Engine.new() -> Engine needs { sk.Lib, std.sys.Fs } {
+    use_system_fonts()
+    Engine { fonts: txt.Fonts.new() }
+}
+
+/// Releases the images it holds; documents keep theirs.
+pub fn Engine.free(move e: Engine) needs { sk.Lib } {
+    for r in e.images.values() { r.image.free() }
+}
+
+priv fn content_key(bytes: [u8]) -> str { "${std.hash.wyhash(bytes, 0)}:${bytes.len()}" }
+
+/// The raster in `bytes` with a reference for the caller, or `.None` when it is not one. `upright`
+/// turns it as its EXIF orientation says.
+fn Engine.raster(mut e: Engine, bytes: [u8], upright: bool) -> Option<Raster> needs { sk.Lib } {
+    e.tick += 1
+    let way = if upright { pix.orientation_of(bytes) } else { 1 }
+    let key = content_key(bytes)
+    if way != 1 { key.push(" upright") }
+    if e.images.lookup(key) is .Some(hit) {
+        let r = Raster { used: e.tick, ..hit }
+        e.images.insert(key, r)
+        r.image.retain()
+        return .Some(r)
+    }
+    if photo(bytes, upright) is .Some(img) {
+        return .Some(e.keep(key, Raster { image: img, w: img.width().to_u32(), h: img.height().to_u32(), size: bytes.len(), used: e.tick }))
+    }
+    let .Some(p) = pix.decode(bytes, pix.How { upright }) else { return .None }
+    let img = sk.Image.from_rgba(p.w.to_i32(), p.h.to_i32(), false, p.rgba)
+    if img.is_none() { return .None }
+    .Some(e.keep(key, Raster { image: img, w: p.w, h: p.h, size: p.rgba.len(), used: e.tick }))
+}
+/// With a reference for the engine and one for the caller.
+fn Engine.keep(mut e: Engine, move key: str, r: Raster) -> Raster needs { sk.Lib } {
+    e.images.insert(key, r)
+    e.image_bytes += r.size
+    r.image.retain()
+    while e.image_bytes > MAX_IMAGE_BYTES && e.images.len() > 1 { e.evict_oldest() }
+    r
+}
+
+/// A JPEG or a large PNG as the file it is, unpacked when it is drawn: a 4K photo is 33 MB of pixels.
+/// None for everything else, which is to be decoded. `upright` turns it as its EXIF says.
+pub fn photo(bytes: [u8], upright: bool) -> Option<sk.Image> needs { sk.Lib } {
+    if !is_jpeg(bytes) && png_pixels(bytes) < LARGE_PNG { return .None }
+    let img = sk.Image.from_file(bytes, if upright { pix.orientation_of(bytes) } else { 1 })
+    if img.is_none() { return .None }
+    if img.width().to_u64() * img.height().to_u64() > MAX_PHOTO {
+        img.free()
+        return .None
+    }
+    .Some(img)
+}
+/// Smaller PNGs are not worth unpacking twice.
+priv const LARGE_PNG: u64 = 1024 * 1024
+/// Pixels. A larger picture would push everything else out each time it is drawn.
+priv const MAX_PHOTO: u64 = 64 * 1024 * 1024
+priv fn is_jpeg(b: [u8]) -> bool { b.len() > 3 && b[0] == 0xff && b[1] == 0xd8 && b[2] == 0xff }
+priv fn png_pixels(b: [u8]) -> u64 {
+    if b.len() < 24 || b[0] != 0x89 || b[1] != 'P' || b[2] != 'N' || b[3] != 'G' { return 0 }
+    let (w, h) = (std.bytes.load_u32_be(b, 16).to_u64(), std.bytes.load_u32_be(b, 20).to_u64())
+    if w > 65535 || h > 65535 { 0 } else { w * h }
+}
+
+fn Engine.evict_oldest(mut e: Engine) needs { sk.Lib } {
+    let oldest = ""
+    let used = e.tick
+    for (key, r) in e.images.entries() {
+        if r.used < used {
+            used = r.used
+            oldest = key.clone()
+        }
+    }
+    if e.images.lookup(oldest) is .Some(r) {
+        r.image.free()
+        e.image_bytes -= r.size
+        let _ = e.images.remove(oldest)
+    } else { e.image_bytes = 0 }
+}
+
+/// The face in a font file, the same one for the same bytes.
+fn Engine.face(mut e: Engine, bytes: [u8]) -> sk.Face needs { sk.Lib } {
+    let key = content_key(bytes)
+    if e.faces.lookup(key) is .Some(f) { return f }
+    let f = e.fonts.open_face(bytes)
+    if !f.is_none() { e.faces.insert(key, f) }
+    f
+}

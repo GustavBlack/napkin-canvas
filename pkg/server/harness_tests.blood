@@ -1,0 +1,197 @@
+/// What the server tests share: a server on a free port over a fresh deck, and a small HTTP client
+/// talking to it as `napkin mcp` and the CLI do.
+///
+/// Bodies and expectations are written with `'` for `"`.
+namespace server
+
+const TOKENS: str = "body { margin: 0; font-family: Helvetica, Arial, sans-serif; }\nh1 { margin: 0; height: 100px; font-size: 64px; }\np { margin: 0; height: 40px; font-size: 24px; }\n"
+
+fn page_html(title: str, heading: str, sub: str) -> str {
+    "<!doctype html>\n<html>\n<head>\n  <meta charset=\"utf-8\">\n  <title>$title</title>\n  <link rel=\"stylesheet\" href=\"./tokens.css\">\n</head>\n<body>\n  <h1 id=\"title\">$heading</h1>\n  <p class=\"sub\">$sub</p>\n</body>\n</html>\n"
+}
+
+/// 1x1 transparent PNG.
+const PIXEL_PNG: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+
+/// What the program provides. The workers read the environment, so it is the snapshot.
+bundle Machine = {
+    std.os.Libc, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live,
+    std.sys.Poll.Live, std.sys.Env.Snapshot, std.tasks.PoolTasks, watcher.FsEvents,
+}
+
+/// The scenarios played against a server. A forked task takes no function value that needs
+/// services, so a test names its scenario.
+enum Play {
+    Health
+    DeleteKind
+    Unreadable
+    Cards
+    Show
+    Artboards
+    Reload
+    Streams
+    Selection
+    Shutdown
+    Agents
+    Mentions
+    Exclude
+    StillExcluded
+    Discover
+    ShotCache
+    Diagnostics
+    Downloads
+    Create
+    Files
+    Projects
+    Fonts
+    FontsInside
+    Token
+    Origins
+    Client
+}
+
+fn Play.act(p: Play, h: Harness, s: CanvasServer) needs { PlayServices } fails { Trouble } {
+    match p {
+        .Health => play_health(h)?
+        .DeleteKind => play_delete_kind(h)?
+        .Unreadable => play_unreadable(h)?
+        .Cards => play_cards(h)?
+        .Show => play_show(h)?
+        .Artboards => play_artboards(h)?
+        .Reload => play_reload(h)?
+        .Streams => play_streams(h, s)?
+        .Selection => play_selection(h)?
+        .Shutdown => play_shutdown(h, s)?
+        .Agents => play_agents(h)?
+        .Mentions => play_mentions(h)?
+        .Exclude => play_exclude(h)?
+        .StillExcluded => play_still_excluded(h)?
+        .Discover => play_discover(h)?
+        .ShotCache => play_shot_cache(h, s)?
+        .Diagnostics => play_diagnostics(h)?
+        .Downloads => play_downloads(h)?
+        .Create => play_create(h)?
+        .Files => play_files(h)?
+        .Projects => play_projects(h)?
+        .Fonts => play_fonts(h, s)?
+        .FontsInside => play_fonts_inside(h)?
+        .Token => play_token(h)?
+        .Origins => play_origins(h)?
+        .Client => play_client(h, s)?
+    }
+}
+
+/// What a scenario may use. It runs beside the server, in a fork.
+bundle PlayServices = { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.tasks.Tasks }
+
+/// A running server and the folders it works on.
+struct Harness {
+    port: u16
+    /// Holds `deck/` and `data/`.
+    root: str
+    workspace: str
+}
+
+/// Something the test itself could not do.
+@derive(Show)
+struct Trouble { what: str }
+
+/// `assert` for a function holding an open socket, which may not end without closing it.
+fn must(yes: bool, what: str) fails { Trouble } { if !yes { fail Trouble { what: "expected $what" } } }
+
+fn write_file(path: str, text: str) needs { std.sys.Fs } fails { Trouble } {
+    std.sys.Fs.make_dir_all(parent_of(path)) catch { e => fail Trouble { what: "$path: $e" } }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text)) catch { e => fail Trouble { what: "$path: $e" } }
+}
+
+fn read_file(path: str) -> str needs { std.sys.Fs } {
+    std.text.from_utf8_lossy(std.sys.Fs.read(path) ?? [])
+}
+
+fn mode_of(path: str) -> u32 needs { std.sys.Fs } fails { Trouble } {
+    (std.sys.Fs.stat(path) catch { e => fail Trouble { what: "$path: $e" } }).mode.to_u32() & 0o777
+}
+
+fn set_mode(path: str, mode: u32) needs { std.sys.Process } fails { Trouble } {
+    let cmd = std.sys.command("/bin/chmod")
+    cmd.args.push(if mode == 0 { "000" } else if mode == 0o600 { "600" } else { "644" })
+    cmd.args.push(path.clone())
+    let done: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if done is .None { fail Trouble { what: "cannot chmod $path" } }
+}
+
+fn parent_of(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) != '/' { end -= 1 }
+    if end > 1 { path[..end - 1].clone() } else { "/" }
+}
+
+/// Runs `play` against a server over a fresh deck of two pages. What went wrong, or nothing.
+fn with_deck(play: Play) -> str needs { ServeServices } { with_config(ServerConfig {}, play) }
+
+/// [[server.with_deck]] with `base` for everything but the port, the folders and the project.
+fn with_config(base: ServerConfig, play: Play) -> str needs { ServeServices } { in_temp { root: str => play_in(root, base, play) } }
+
+/// Runs `body` on a new folder; both return what went wrong, or nothing.
+fn in_temp(body: |str| -> str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let failure: str = try {
+        std.r#test.with_temp_dir("canvas-server", { dir: str => body(real_path(dir) ?? dir) })?
+    } catch {
+        why => "$why"
+    }
+    if failure != "" { let _ = dbg(failure.clone()) }
+    failure
+}
+
+/// The failure as [[server.in_temp]] wants it.
+fn said(move outcome: Result<(), Trouble>) -> str {
+    match move outcome {
+        .Ok(_) => ""
+        .Err(why) => why.what
+    }
+}
+
+fn play_in(root: str, base: ServerConfig, play: Play) -> str needs { ServeServices } {
+    said(try {
+        write_file("$root/deck/tokens.css", TOKENS)?
+        write_file("$root/deck/01-cover.html", page_html("Cover", "Cover", "First slide"))?
+        write_file("$root/deck/02-next.html", page_html("Next", "Next steps", "Second slide"))?
+        serve_and_play(deck_config(root, base), root, play)?
+    })
+}
+
+/// Plays on the folders as they are.
+fn play_again(root: str, play: Play) -> str needs { ServeServices } { said(try serve_and_play(deck_config(root, ServerConfig {}), root, play)) }
+
+priv fn deck_config(root: str, base: ServerConfig) -> ServerConfig {
+    let config = base.clone()
+    config.port = 0
+    config.data_dir = "$root/data"
+    config.workspace_dir = .Some("$root/deck")
+    config.default_project = "deck"
+    config
+}
+
+/// Starts a server, runs `play` beside it, and stops it.
+fn serve_and_play(config: ServerConfig, root: str, play: Play) needs { ServeServices } fails { Trouble } {
+    let server = CanvasServer.new(config) catch { why => fail Trouble { what: "$why" } }
+    let h = Harness { port: server.port(), root: root.clone(), workspace: join_path(root, "deck") }
+    let said: Result<(), Trouble> = scope {
+        let playing = fork { play_then_stop(h, server, play) }
+        server.serve()
+        std.tasks.Task.join_ok(move playing)
+    }
+    server.close()
+    if said is .Err(why) { fail why }
+    // The port is given back.
+    if move (try std.sys.Net.connect(std.sys.SocketAddr.localhost(h.port), .None)) is .Ok(fd) {
+        std.sys.Net.close_quiet(move fd)
+        fail Trouble { what: "still listening" }
+    }
+}
+
+priv fn play_then_stop(h: Harness, server: CanvasServer, play: Play) -> Result<(), Trouble> needs { PlayServices } {
+    let outcome = try play.act(h, server)
+    server.state.stop.stop()
+    outcome
+}

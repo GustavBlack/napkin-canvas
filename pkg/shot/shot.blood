@@ -1,0 +1,190 @@
+/// Pictures become pixels with `ras`.
+namespace shot
+
+priv const RASTERS: i32 = 6
+/// Rasters kept for the next picture. More than so many threads at once make their own. With four, twenty slides at once took
+/// 126 MB instead of 106, for some 5% less work.
+priv const MOST_RASTERS: u64 = 2
+/// On macOS one for each worker of the window: without one, a worker reads the fonts of every picture again. Some seconds
+/// after the last picture all but one go.
+priv const MOST_RASTERS_OF_A_MAC: u64 = 4
+
+priv struct Rasters {
+    free: Vec<Option<OwnRaster>> = []
+    album: Album = Album {}
+    /// See [[render.note_work]].
+    work: u64 = 0
+}
+/// Frees a canvas.
+pub fn end_canvas(move c: ras.Canvas) needs { sk.Lib } { c.last_words({ mut px => sk.empty_words(mut px) }) }
+/// Whoever finds it in use tries again: it takes a moment.
+priv fn with_rasters<R: ?Discard>(f: |mut Rasters| -> R from { f }) -> R needs { sk.Lib } {
+    let raw = sk.shared(RASTERS, 0)
+    if raw == 0 { raw = sk.shared(RASTERS, std.hot.box_new_shared<Rasters>(Rasters {})) }
+    loop { if std.hot.try_with_box_mut<Rasters, R>(raw, f) is .Some(v) { return v } }
+}
+priv fn take_raster() -> OwnRaster needs { sk.Lib } {
+    let got: Option<OwnRaster> = .None
+    with_rasters({ mut r => for o in mut r.free { if got is .None { std.mem.swap(mut got, mut o) } } })
+    got ?? OwnRaster.new()
+}
+priv fn give_raster(move o: OwnRaster) needs { sk.Lib } {
+    let back: Option<OwnRaster> = .Some(move o)
+    with_rasters({ mut r =>
+        while r.free.len() < (if std.os.target() is .MacOs { MOST_RASTERS_OF_A_MAC } else { MOST_RASTERS }) { r.free.push(.None) }
+        for o in mut r.free { if o is .None { std.mem.swap(mut back, mut o) } }
+    })
+}
+/// Whether a picture may be so large: pixels take four bytes, and 2 GB are the most.
+pub fn fits_raster(w: i32, h: i32) -> bool { w > 0 && h > 0 && w.to_i64() * h.to_i64() <= 536870911 }
+/// Lets go of the pixels of photos nobody drew for some seconds. Call it now and then.
+pub fn rest_photos() needs { sk.Lib } { if sk.shared(RASTERS, 0) != 0 { with_rasters({ mut r => r.album.tidy(std.perf.now_ns()) }) } }
+/// Lets go of all kept rasters but one.
+fn rest_rasters() needs { sk.Lib } {
+    let gone: Vec<Option<OwnRaster>> = []
+    with_rasters({ mut r => while r.free.len() > 1 { if move r.free.try_remove(r.free.len() - 1) is .Some(o) { gone.push(move o) } } })
+}
+/// Says that something was loaded or drawn, or freed: [[shot.Rest]] waits for a pause after it.
+pub fn note_work() needs { sk.Lib } { with_rasters({ mut r => r.work += 1 }) }
+fn work_done() -> u64 needs { sk.Lib } { if sk.shared(RASTERS, 0) == 0 { 0 } else { with_rasters({ mut r => r.work }) } }
+/// How many bytes of them are kept.
+pub fn photo_bytes() -> u64 needs { sk.Lib } { if sk.shared(RASTERS, 0) == 0 { 0 } else { with_rasters({ mut r => r.album.bytes }) } }
+/// `r` on `w` times `h` pixels of `back`, seen through `m`.
+pub fn own_page(r: sk.Recorded, m: gfx.Matrix, clip: Option<gfx.Rect>, w: i32, h: i32, back: gfx.Color) -> ras.Canvas needs { sk.Lib } {
+    let o = take_raster()
+    let c = r.with({ p, own => o.draw_in(p, own, m, clip, w, h, back) })
+    give_raster(move o)
+    c
+}
+/// The same as an image, none when it is too large. The caller frees it.
+pub fn own_image(r: sk.Recorded, m: gfx.Matrix, w: i32, h: i32, back: gfx.Color) -> sk.Image needs { sk.Lib } {
+    if !fits_raster(w, h) { return sk.NO_IMAGE }
+    image_from(own_page(r, m, .None, w, h, back), w, h)
+}
+/// Ends `c`.
+priv fn image_from(move c: ras.Canvas, w: i32, h: i32) -> sk.Image needs { sk.Lib } {
+    let px = c.take_words()
+    end_canvas(move c)
+    sk.Image.from_words(w, h, move px)
+}
+
+/// `p` on `w` times `h` clear pixels; none when it is too large. `known` says which images its numbers are. The
+/// caller frees it.
+pub fn image_of_picture(p: gfx.Picture, known: sk.Handles, w: i32, h: i32) -> sk.Image needs { sk.Lib } {
+    if !fits_raster(w, h) { return sk.NO_IMAGE }
+    let o = take_raster()
+    let c = o.draw(p, known, gfx.IDENTITY, w, h, gfx.TRANSPARENT)
+    give_raster(move o)
+    image_from(move c, w, h)
+}
+/// `p` on `w` times `h` black pixels, blue, green, red, alpha, as windows have them; none when it is too large.
+pub fn window_pixels(p: gfx.Picture, known: sk.Handles, w: i32, h: i32) -> Vec<u8> needs { sk.Lib } {
+    if !fits_raster(w, h) { return [] }
+    let o = take_raster()
+    let c = o.draw(p, known, gfx.IDENTITY, w, h, gfx.BLACK)
+    give_raster(move o)
+    if c.gave_up() { return [] }
+    let px: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4)
+    c.each_row(0, h, { row => for v in row { px.push_u32_le((v & 0xff00ff00) | ((v >> 16) & 0xff) | ((v & 0xff) << 16)) } })
+    end_canvas(move c)
+    px
+}
+/// The same as pixels: red, green, blue, alpha, not premultiplied.
+pub fn pixels_of_picture(p: gfx.Picture, known: sk.Handles, w: i32, h: i32) -> Vec<u8> needs { sk.Lib } {
+    let i = image_of_picture(p, known, w, h)
+    defer i.free()
+    i.pixels(0, 0, w, h)
+}
+/// The coverage of one glyph, see `ras.Canvas.glyph`; `m` is `sx, ky, kx, sy`.
+pub fn glyph_cover(font: gfx.Font, id: u16, m: [f32; 4], sub: (u32, u32), p: gfx.Paint) -> Option<(gfx.IRect, Vec<u8>)> needs { sk.Lib } {
+    let o = take_raster()
+    let made = o.cover(font, id, m, sub, p)
+    give_raster(move o)
+    made
+}
+/// Text contrast and gamma that weigh glyphs as Chrome does on this system.
+pub fn text_contrast() -> f32 { if std.os.target() is .MacOs { 0.0 } else { 0.2 } }
+pub fn text_gamma() -> f32 { if std.os.target() is .MacOs { 0.0 } else { 1.2 } }
+
+/// Keeps fonts, glyphs and blurs between pictures.
+pub struct OwnRaster {
+    priv store: ras.Store
+    priv cache: ras.Cache
+    /// By what tells font files apart.
+    priv files: Map<u64, ras.FontFile> = Map.new()
+    /// What single glyphs are made on, one at most. A canvas for each took three times as long as the glyph, and one that lies in
+    /// here rather than behind a pointer ten times: a raster is moved whenever it is taken.
+    priv small: Vec<ras.Canvas> = []
+}
+pub fn OwnRaster.new() -> OwnRaster { OwnRaster { store: ras.Store.new(), cache: ras.Cache.new() } }
+
+/// `p` on `w` times `h` pixels of `back`, seen through `m`. `handles` says which images its numbers are.
+pub fn OwnRaster.draw(mut o: OwnRaster, p: gfx.Picture, handles: sk.Handles, m: gfx.Matrix, w: i32, h: i32, back: gfx.Color) -> ras.Canvas needs { sk.Lib } {
+    o.draw_in(p, handles, m, .None, w, h, back)
+}
+/// The same with nothing outside of `clip`, which goes through `m` too.
+priv fn OwnRaster.draw_in(mut o: OwnRaster, p: gfx.Picture, handles: sk.Handles, m: gfx.Matrix, clip: Option<gfx.Rect>, w: i32, h: i32, back: gfx.Color) -> ras.Canvas needs { sk.Lib } {
+    // The photos that are lent
+    let photos: Vec<(gfx.Image, pix.Photo, u32)> = []
+    for k in o.store.wanted(p, m, w, h) {
+        match k {
+            .Image { image, first, smaller } => {
+                let from = handles.image_of(image)
+                if from.is_none() { continue }
+                let photo = from.photo()
+                if photo.is_none() {
+                    o.store.give_image(image, from.is_opaque(), 0, [ras.Mip { w: image.w, h: image.h, px: from.words() }], smaller)
+                    continue
+                }
+                let have = with_rasters({ mut r => r.album.take(photo, first) })
+                if have is .None { if unpacked_photo(photo, image.w, image.h, first) is .Some(one) { have = .Some((first, [move one])) } }
+                if move have is .Some((at, sizes)) {
+                    // One kept larger than it is drawn now has to be halved, too
+                    o.store.give_image(image, from.is_opaque(), at, move sizes, smaller || at < first)
+                    photos.push((image, photo, at))
+                }
+            }
+            .Face(f) => if txt.face_source(f) is .Some(s) { o.store.give_face(f, o.file_at(s), s.place) }
+        }
+    }
+    let c = ras.Canvas.on(w, h, back)
+    c.contrast = text_contrast()
+    c.gamma = text_gamma()
+    c.swap_cache(mut o.cache)
+    c.set_matrix(m)
+    if clip is .Some(r) { c.clip_rect(r, false, false) }
+    c.draw_picture(p, o.store)
+    c.swap_cache(mut o.cache)
+    if !photos.is_empty() {
+        let now = std.perf.now_ns()
+        for (i, photo, first) in photos {
+            let sizes = o.store.take_image(i)
+            with_rasters({ mut r => r.album.give(photo, first, std.mem.take(mut sizes), now) })
+        }
+        rest_photos()
+    }
+    o.store.drop_images()
+    c
+}
+priv fn OwnRaster.cover(mut o: OwnRaster, font: gfx.Font, id: u16, m: [f32; 4], sub: (u32, u32), p: gfx.Paint) -> Option<(gfx.IRect, Vec<u8>)> needs { sk.Lib } {
+    if !o.store.has_face(font.face) {
+        let .Some(s) = txt.face_source(font.face) else { return .None }
+        o.store.give_face(font.face, o.file_at(s), s.place)
+    }
+    if o.small.is_empty() { o.small.push(ras.Canvas.on(1, 1, gfx.TRANSPARENT)) }
+    o.small[0].contrast = text_contrast()
+    o.small[0].gamma = text_gamma()
+    o.small[0].set_matrix(gfx.Matrix.css([m[0], m[1], m[2], m[3], 0.0, 0.0]))
+    o.small[0].swap_cache(mut o.cache)
+    let made = o.small[0].glyph(id, sub, font, p, o.store)
+    o.small[0].swap_cache(mut o.cache)
+    made
+}
+priv fn OwnRaster.file_at(mut o: OwnRaster, s: txt.FaceSource) -> ras.FontFile {
+    let key = std.hash.xxh64("${s.file.map()} ${s.index}", 0)
+    if o.files.lookup(key) is .Some(have) { return have }
+    let .Some(font) = ot.Face.from_file(s.file, s.index) else { return ras.NO_FONT_FILE }
+    let made = o.store.add_font(move font)
+    let _ = o.files.insert(key, made)
+    made
+}

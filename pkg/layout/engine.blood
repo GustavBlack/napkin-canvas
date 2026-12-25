@@ -1,0 +1,566 @@
+/// The arena the passes share: `build` fills it, `layout` sizes and places boxes relative to their
+/// `origin`, `finish` makes the rects absolute.
+namespace layout
+
+@derive(Copy, Eq)
+priv enum Disp { Block, Lines, Flex, Grid, Table, Group, Row, Cell, Column, Replaced, Inline, Marker, Columns, Math }
+
+/// How a box takes part in its parent.
+@derive(Copy, Eq)
+priv enum Level { Flow, Float, Abs, Atom, Span }
+
+@derive(Copy)
+priv enum Yields {
+    No
+    /// Nothing at least, as wide as ever at most: fields one types or picks in.
+    Least
+    /// No more than the content, which is this wide: boxes whose usual width is only a rule for them.
+    Content(f32)
+}
+
+/// The layout half of a computed style, with anonymous boxes and form controls filled in.
+@derive(Copy)
+priv struct Ls {
+    position: css.Position = .Static
+    inset: [css.Len; 4] = [.Auto, .Auto, .Auto, .Auto]
+    float: css.Float = .None
+    clear: css.Clear = .None
+    border_box: bool = false
+    width: css.Len = .Auto
+    height: css.Len = .Auto
+    min_w: css.Len = .Auto
+    min_h: css.Len = .Auto
+    max_w: css.Len = .Auto
+    max_h: css.Len = .Auto
+    /// NaN for none.
+    aspect: f32 = std.f32.NAN
+    aspect_auto: bool = true
+    margin: [css.Len; 4] = [.Px(0.0), .Px(0.0), .Px(0.0), .Px(0.0)]
+    padding: [css.Len; 4] = [.Px(0.0), .Px(0.0), .Px(0.0), .Px(0.0)]
+    over_x: css.Overflow = .Visible
+    over_y: css.Overflow = .Visible
+    rtl: bool = false
+    valign: css.VAlign = .Baseline
+    dir: css.FlexDir = .Row
+    wrap: css.FlexWrap = .NoWrap
+    balance: bool = false
+    lines: u32 = 1
+    grow: f32 = 0.0
+    shrink: f32 = 1.0
+    basis: css.Len = .Auto
+    basis_content: bool = false
+    order: i32 = 0
+    align_items: css.Align = .Normal
+    align_self: css.Align = .Auto
+    align_content: css.Align = .Normal
+    justify_items: css.Align = .Normal
+    justify_self: css.Align = .Auto
+    justify_content: css.Align = .Normal
+    safe: u16 = 0
+    row_gap: css.Len = .Px(0.0)
+    column_gap: css.Len = .Px(0.0)
+}
+
+/// Everything a box's layout depends on besides its subtree. NaN is indefinite or not forced.
+@derive(Copy)
+priv struct Space {
+    /// The containing block's width: always definite.
+    w: f32
+    /// Basis of percentage heights.
+    h: f32 = std.f32.NAN
+    /// Border box sizes the parent decided.
+    fw: f32 = std.f32.NAN
+    fh: f32 = std.f32.NAN
+    /// What `fh` was made for: the height of the content without breaks. The box gets
+    /// higher than `fh` when breaks make that not fit any more.
+    base: f32 = std.f32.NAN
+    /// `fh` counts as definite for the children's percentages.
+    fh_def: bool = true
+    /// The same for `fw` in boxes whose lines cross those around them.
+    fw_def: bool = false
+    /// Positions are wanted, not only sizes.
+    perform: bool = true
+    /// Block formatting context the box is in, and where its border box starts there.
+    bfc: u32 = 0
+    bx: f32 = 0.0
+    by: f32 = 0.0
+    /// Strip of columns the box is broken over (`Eng.strips`), and the cell and place in it where its
+    /// border box starts.
+    ctx: u32 = NONE
+    cell: u32 = 0
+    cy: f32 = 0.0
+    /// When what it starts with has no room, the box can go to the next cell as a whole.
+    movable: bool = false
+    /// It has a height of its own that has room: what it starts with stays, however high that is.
+    stays: bool = false
+    /// Something around it does not want breaks inside.
+    avoid: bool = false
+    /// No break before it is as good as one that leaves too few lines behind.
+    sticks: bool = false
+    /// `column-span: all` works in here.
+    spans: bool = false
+    /// For lines between blocks in an inline box: how many of the lines around those are above in the
+    /// same cell, and below. Such a block is a line itself.
+    above: u32 = 0
+    below: u32 = 0
+    /// Margin above the box since the box before it, and the room below the last letters of that one:
+    /// marks and ruby over the first line may stand there. Only where `Eng.notes`.
+    gap: f32 = 0.0
+    spare: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct Strut {
+    pos: f32 = 0.0
+    neg: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct Out {
+    w: f32 = 0.0
+    h: f32 = 0.0
+    /// Height of the content with padding and border, before `height`, `min-height` and `max-height`.
+    raw: f32 = 0.0
+    /// The same along the lines, of a box whose own lines cross them.
+    across: f32 = 0.0
+    /// First and last baseline from the top of the border box; NaN without one.
+    first: f32 = std.f32.NAN
+    last: f32 = std.f32.NAN
+    /// How far above the last one the baseline is by which an inline block stands: of a flex or grid box in
+    /// it Chrome takes the first.
+    seat: f32 = 0.0
+    /// The same from where its own lines start, of a box in another writing mode than what it is in.
+    in_first: f32 = std.f32.NAN
+    in_last: f32 = std.f32.NAN
+    /// Margins that collapse out of the bottom, the box's own included.
+    end: Strut = Strut {}
+    /// Top and bottom margins meet: `end` has them all.
+    through: bool = false
+    /// In a strip: the cell it ends in, and that it wants to start in the next cell instead.
+    cell: u32 = 0
+    early: bool = false
+    /// Room below its last letters for what follows: see `Space.spare`.
+    spare: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct Key {
+    w: f32 = std.f32.NAN
+    h: f32 = std.f32.NAN
+    fw: f32 = std.f32.NAN
+    fh: f32 = std.f32.NAN
+    def: bool = false
+    wide: bool = false
+    based: bool = false
+    gap: f32 = 0.0
+    spare: f32 = 0.0
+    asked: bool = false
+}
+
+@derive(Copy)
+priv struct Memo {
+    key: Key = Key {}
+    out: Out = Out {}
+}
+
+const MEMOS: u64 = 6
+
+@derive(Copy)
+priv struct Nd {
+    disp: Disp
+    level: Level = .Flow
+    /// Frames (see `turn.blood`): its own, that of the box around it, and the one its style is in now.
+    mode: u8 = 0
+    outer: u8 = 0
+    facing: u8 = 0
+    /// Vertical lines with their baseline in the middle.
+    centred: bool = false
+    /// Captions before and after a table whose rows cross the lines around it: its rect has room for
+    /// them until it is in its place.
+    cap_in: [f32; 2] = [0.0, 0.0]
+    /// The box whose border box corner `border.x, border.y` are relative to until `finish`.
+    origin: u32 = NONE
+    /// A new block formatting context.
+    root: bool = false
+    /// Layout containment: no baseline, and nothing inside counts as overflow.
+    shut: bool = false
+    /// Has floats that belong to an outer formatting context.
+    floats: bool = false
+    /// `css.CONTAIN_SIZE` and the like.
+    contain: u8 = 0
+    /// Size of the content under size containment.
+    hold_w: f32 = -1.0
+    hold_h: f32 = -1.0
+    /// The height came out of the content, through `calc-size()`: nothing in the box was laid out for it.
+    soft_h: bool = false
+    /// The containing block's width while a box is laid out whose lines cross those around it.
+    room_w: f32 = std.f32.NAN
+    /// What percentage margins are of while a box with crossing lines is measured.
+    margin_of: f32 = std.f32.NAN
+    /// Lines without anything on them.
+    empty: bool = false
+    /// `text-box-trim` of this box or one around it reaches its first or last line.
+    trim_start: bool = false
+    trim_end: bool = false
+    /// The size depends on the percentage basis of heights.
+    pct_h: bool = false
+    /// So does that of something inside, or its own.
+    deep: bool = false
+    /// And a width follows it by a ratio.
+    sways: bool = false
+    /// Containing block of absolute and of fixed descendants.
+    holds_abs: bool = false
+    holds_fixed: bool = false
+    room_loose: bool = false
+    /// Where the box would have been, in `origin`'s coordinates, for `inset: auto`.
+    static_x: f32 = 0.0
+    static_y: f32 = 0.0
+    /// Alignment of the static position: -1 start, 0 centre, 1 end.
+    static_ax: i32 = -1
+    static_ay: i32 = -1
+    /// A form control that is replaced but fills its room like other boxes.
+    control: bool = false
+    /// Something other than the start of inline boxes is before it on its line.
+    led: bool = false
+    /// What it asks for when its width is a share of what is around it.
+    yields: Yields = .No
+    /// Asks for an anchor; is in its place on the page.
+    anchored: bool = false
+    placed: bool = false
+    /// Inline-level before `position` made it a block.
+    inline_static: bool = false
+    /// Offset of a sticky box from where it would be, which the scroll extent ignores.
+    stuck_x: f32 = 0.0
+    stuck_y: f32 = 0.0
+    prep: u32 = NONE
+    para_w: f32 = std.f32.NAN
+    /// Offset by `position: relative`.
+    rel_x: f32 = 0.0
+    rel_y: f32 = 0.0
+    /// Size of the grid area of a grid item.
+    area_w: f32 = std.f32.NAN
+    area_h: f32 = std.f32.NAN
+    /// The innermost inline box a block interrupts, by its first part.
+    span: u32 = NONE
+    /// Shift of relatively positioned inline boxes around it.
+    shift_x: f32 = 0.0
+    shift_y: f32 = 0.0
+    /// Natural size of replaced content; NaN for none.
+    nat_w: f32 = std.f32.NAN
+    /// The preferred width of a table without what its percentages would make of that.
+    plain_max: f32 = std.f32.NAN
+    /// A table with nothing in it.
+    bare: bool = false
+    nat_h: f32 = std.f32.NAN
+    ratio: f32 = std.f32.NAN
+    replaced: bool = false
+    /// How far the baseline of a control is above its border box's bottom; NaN to stand on the line
+    /// with the margin box.
+    base_up: f32 = std.f32.NAN
+    /// Outside list marker of a list item.
+    marker: u32 = NONE
+    /// Of the marker's own line: above the baseline, and in all.
+    mark_up: f32 = 0.0
+    mark_h: f32 = 0.0
+    /// Index into `Eng.plans` of a grid, `Eng.tables` of a table, or `Eng.maths` of a part of a formula.
+    plan: u32 = NONE
+    /// Place among the grid's items, and index into `Eng.subs` of a subgrid.
+    item: u32 = NONE
+    sub: u32 = NONE
+    /// Spans of a cell or column.
+    colspan: u32 = 1
+    rowspan: u32 = 1
+    /// Captions make the table's place in the flow larger than its border box.
+    cap_top: f32 = 0.0
+    /// How far it goes on beside what is repeated at the bottom of the cell it ends in.
+    dips: f32 = 0.0
+    cap_bottom: f32 = 0.0
+    /// The `<legend>` a `<fieldset>` shows in its top border.
+    legend: u32 = NONE
+    /// The anonymous flex or grid container with the rest of a `<fieldset>` that has a legend.
+    held: u32 = NONE
+    /// Where the content ends whose lower edge had no room in that cell, from the top of the box.
+    edge_at: f32 = std.f32.NAN
+    /// Borders and paddings come from the collapsed table around it.
+    collapsed: bool = false
+    /// As wide as its content also when it is a block.
+    fits: bool = false
+    /// `min` and `max` are given, not measured (form controls).
+    given: bool = false
+    given_w: f32 = 0.0
+    /// Height of a control's content, whatever it shows; NaN to go by what it shows.
+    tall: f32 = std.f32.NAN
+    /// Rows a list shows, each as high as the highest option; 0 when it is no list.
+    rows: f32 = 0.0
+    /// Content is centred vertically (buttons, single-line inputs).
+    middle: bool = false
+    /// What is added to that in a field whose height is not that of its line.
+    sink: f32 = 0.0
+    definite_h: bool = false
+    /// Height of an item stretched in a row of known height; NaN otherwise.
+    cross_h: f32 = std.f32.NAN
+    /// Content min and max widths, for the basis `wh`.
+    min: f32 = std.f32.NAN
+    max: f32 = std.f32.NAN
+    wh: f32 = std.f32.NAN
+    strut_w: f32 = std.f32.NAN
+    strut: Strut = Strut {}
+    /// The same without the margin below the box, which does not move it.
+    strut_head: Strut = Strut {}
+    strut_through: bool = false
+    /// Breaks before and after it, with those of the first and last thing in it.
+    before: css.Break = .Auto
+    after: css.Break = .Auto
+    /// Something in it does not only want a break, but has one.
+    forces: bool = false
+    /// Height there is for a multi-column box's columns; NaN when it goes by them.
+    room: f32 = std.f32.NAN
+    /// `column-span: all`: `border` is relative to the box of the strip, not to the strip.
+    spanner: bool = false
+    /// In a strip: never broken, nor is anything in it.
+    solid: bool = false
+    /// The cell it starts in.
+    cell0: u32 = 0
+    /// The cell after the last spanner in it, 0 when there is none.
+    beyond: u32 = 0
+    /// For lines in a strip: index into `Eng.falls`.
+    falls: u32 = NONE
+    /// While `finish` runs: the strip the box is in, its border box there, and how far
+    /// `position: relative` moves it on the page.
+    flow: u32 = NONE
+    strip: Rect = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    move_x: f32 = 0.0
+    move_y: f32 = 0.0
+    memos: [Memo; 6]
+    memo_at: u64 = 0
+    memo_n: u64 = 0
+    done: bool = false
+    done_key: Key = Key {}
+    done_out: Out = Out {}
+}
+
+@derive(Copy)
+priv struct FloatBox {
+    left: bool
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    /// An `initial-letter`: what follows on its side goes below it.
+    letter: bool = false
+    /// Into `Eng.outlines`.
+    shape: u32 = NONE
+    /// In a strip of columns: the cell of the place it comes from.
+    cell: u32 = 0
+}
+
+@derive(Copy, Eq)
+priv enum Mark { Start, Text, Atom, Open, Close, Break }
+
+/// Boxes in a run of lines, by how they take part; `sizes` is what the atoms were last given.
+priv struct Held {
+    /// The box with the lines.
+    owner: u32 = 0
+    atoms: Vec<u32> = []
+    floats: Vec<u32> = []
+    abs: Vec<u32> = []
+    spans: Vec<u32> = []
+    /// Whether edges of some of them go by the width of the block, and the width they are for now.
+    shares: bool = false
+    edges_for: f32 = 0.0
+    /// For each float and positioned box, what comes before it on the line: a `Mark` and its id.
+    marks: Vec<(u32, Mark, u32)> = []
+    sizes: Vec<f32> = []
+}
+
+/// A text piece inside a relatively positioned inline box. The parts of an element's generated content
+/// have its id, and differ by style.
+@derive(Copy, Eq)
+priv struct Moved {
+    lines: u32
+    piece: u32
+    style: u32
+    span: u32
+}
+
+priv struct Eng {
+    boxes: Vec<Box> = []
+    /// The field that has the focus. Its text can be scrolled, so no ellipsis cuts it.
+    focused: u32 = NONE
+    /// Some text has marks or ruby.
+    notes: bool = false
+    /// In a positioned box of automatic height or in balanced columns. There Chrome makes no use of the
+    /// margins above annotations.
+    apart: bool = false
+    /// The next box is only measured, or all those of a grid are.
+    asked: bool = false
+    asking: bool = false
+    nd: Vec<Nd> = []
+    st: Vec<Ls> = []
+    prep: Vec<txt.Prepared> = []
+    held: Vec<Held> = []
+    text: Vec<txt.Paragraph> = []
+    /// Floats of the formatting contexts being laid out, in the root's border box coordinates.
+    bfcs: Vec<Vec<FloatBox>> = []
+    /// Of floats with a shape, from the corner of their margin box.
+    outlines: Vec<Vec<[f32; 4]>> = []
+    /// For `top_strut`: floats whose place still hangs on the margins being collapsed.
+    near: Vec<u32> = []
+    /// Where those margins start, what came before them, and whether they are yet to be added.
+    strut_at: f32 = 0.0
+    /// Left edge of the containing block, in the formatting context.
+    strut_x: f32 = 0.0
+    strut_pre: Strut = Strut {}
+    strut_on: bool = false
+    of_node: Vec<u32> = []
+    /// Text pieces inside relatively positioned inline boxes: lines box, piece id, inline box.
+    moved: Vec<Moved> = []
+    /// Some inline box is shifted.
+    shifted: bool = false
+    /// Parts of inline boxes split by blocks, with the first part.
+    split: Vec<(u32, u32)> = []
+    plans: Vec<GridPlan> = []
+    subs: Vec<SubGrid> = []
+    /// `-webkit-line-clamp` of the box being laid out: how many lines it shows, or 0, and those
+    /// before here; whether something comes after them, and whether that is known already.
+    clamp: u32 = 0
+    lines_seen: u32 = 0
+    clamp_more: bool = false
+    clamp_cuts: bool = false
+    /// The baselines of what is measured are wanted, not only its size.
+    based: bool = false
+    /// Whether `text-box-trim` cuts below the last line shown.
+    clamp_trim: bool = false
+    tables: Vec<TableData> = []
+    /// Of the boxes of formulas, by `Nd.plan`; how high fractions beside a table have their line; whether
+    /// a formula is being built.
+    maths: Vec<MathBox> = []
+    axes: Map<u32, f32> = Map.new()
+    in_math: bool = false
+    strips: Vec<Strip> = []
+    /// Positioned boxes the columns have to be high enough for, and those found to be missing there.
+    wants: Vec<Want> = []
+    found: Vec<Want> = []
+    /// How the last grid item was laid out.
+    placed: Space = Space { w: 0.0 }
+    gap_sets: Vec<GapSet> = []
+    /// For the lines of a paragraph in a strip: the cell of each and how far it moved down for that.
+    falls: Vec<Vec<(u32, f32)>> = []
+    pieces: Vec<Vec<Piece>> = []
+    vw: f32 = 0.0
+    vh: f32 = 0.0
+    quirks: bool = false
+    limited: bool = false
+    /// Frame of the root element: `<body>` has a say in it.
+    page: u8 = 0
+    /// Boxes with an `anchor-name`.
+    anchors: Vec<u32> = []
+    /// `Nd.span` of the box about to be made.
+    inside: u32 = NONE
+}
+
+@inline
+priv fn nan() -> f32 { std.f32.NAN }
+@inline
+priv fn max(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+@inline
+priv fn min(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+@inline
+priv fn or(a: f32, b: f32) -> f32 { if a.is_nan() { b } else { a } }
+@inline
+priv fn same(a: f32, b: f32) -> bool { a == b || a.is_nan() && b.is_nan() }
+/// Layout units: sizes that come from text are rounded up to 1/64 px.
+@inline
+priv fn unit_up(x: f32) -> f32 { std.f32.ceil(x * 64.0 - 0.01) / 64.0 }
+
+/// Chrome's lengths are whole 64ths of a pixel.
+priv const UNITS: f32 = 64.0
+/// Down to 1/64 px, which every length and share is cut to before it is added to others. A share that
+/// comes out whole but for the last bit is whole.
+@inline
+priv fn unit(x: f32) -> f32 { if x < 0.0 { std.f32.ceil(x * 64.0 - 0.01) / 64.0 } else { std.f32.floor(x * 64.0 + 0.01) / 64.0 } }
+
+/// The nearest 1/64 px.
+priv fn nearest(x: f32) -> f32 { std.f32.floor(x * 64.0 + 0.5) / 64.0 }
+
+/// Lengths reach no further than Chrome's layout units do.
+priv const FAR: f32 = 33554428.0
+
+/// px of a length, NaN for auto, keywords and percentages of nothing.
+priv fn px(s: css.Styles, l: css.Len, basis: f32) -> f32 {
+    let v = match l {
+        .Px(v) => v
+        .Pct(p) => p * basis
+        .Calc(i) => if basis.is_nan() { std.f32.NAN } else { css.run_calc(s.calcs[i.to_u64()], basis) }
+        _ => std.f32.NAN
+    }
+    if v > FAR { FAR } else if v < 0.0 - FAR { 0.0 - FAR } else { unit(v) }
+}
+@inline
+priv fn px0(s: css.Styles, l: css.Len, basis: f32) -> f32 { or(px(s, l, basis), 0.0) }
+/// An image or the like, which nothing stretches unless it says so.
+@inline
+priv fn keeps_size(e: Eng, id: u64) -> bool { e.nd[id].replaced && !e.nd[id].control }
+@inline
+priv fn is_auto(l: css.Len) -> bool { l is .Auto }
+priv fn is_pct(l: css.Len) -> bool { l is .Pct(_) || l is .Calc(_) || l is .Stretch }
+priv fn is_sized(l: css.Len) -> bool { l is .Sized(_) }
+priv fn is_keyword(l: css.Len) -> bool { l is .MinContent || l is .MaxContent || l is .FitContent }
+
+priv fn strut_add(mut a: Strut, m: f32) {
+    if m > a.pos {
+        a.pos = m
+    }
+    if m < a.neg {
+        a.neg = m
+    }
+}
+priv fn strut_join(a: Strut, b: Strut) -> Strut { Strut { pos: max(a.pos, b.pos), neg: min(a.neg, b.neg) } }
+@inline
+priv fn strut_sum(a: Strut) -> f32 { a.pos + a.neg }
+
+priv fn key_same(a: Key, b: Key) -> bool {
+    same(a.w, b.w) && same(a.fw, b.fw) && same(a.fh, b.fh) && same(a.h, b.h) && a.def == b.def && a.wide == b.wide && a.gap == b.gap && a.spare == b.spare && a.asked == b.asked
+}
+
+@inline
+priv fn kid(e: Eng, id: u64, i: u64) -> u64 { e.boxes[id].children[i].to_u64() }
+@inline
+priv fn kids(e: Eng, id: u64) -> u64 { e.boxes[id].children.len() }
+
+/// Border and padding, left plus right and top plus bottom, as last resolved.
+@inline
+priv fn pads_x(e: Eng, id: u64) -> f32 {
+    e.boxes[id].border_w[1] + e.boxes[id].border_w[3] + e.boxes[id].padding_w[1] + e.boxes[id].padding_w[3]
+}
+@inline
+priv fn pads_y(e: Eng, id: u64) -> f32 {
+    e.boxes[id].border_w[0] + e.boxes[id].border_w[2] + e.boxes[id].padding_w[0] + e.boxes[id].padding_w[2]
+}
+@inline
+priv fn left_of(e: Eng, id: u64) -> f32 { e.boxes[id].border_w[3] + e.boxes[id].padding_w[3] }
+@inline
+priv fn top_of(e: Eng, id: u64) -> f32 { e.boxes[id].border_w[0] + e.boxes[id].padding_w[0] }
+
+priv fn set_padding(mut e: Eng, s: css.Styles, id: u64, basis: f32) {
+    if e.nd[id].collapsed {
+        return
+    }
+    for i in 0..4 {
+        e.boxes[id].padding_w[i] = max(0.0, px0(s, e.st[id].padding[i], basis))
+    }
+}
+/// Auto margins become 0; the caller spreads them where that is due.
+priv fn set_margin(mut e: Eng, s: css.Styles, id: u64, basis: f32) {
+    for i in 0..4 {
+        e.boxes[id].margin_w[i] = px0(s, e.st[id].margin[i], basis)
+    }
+}
+@inline
+priv fn margins_x(e: Eng, id: u64) -> f32 { e.boxes[id].margin_w[1] + e.boxes[id].margin_w[3] }
+@inline
+priv fn margins_y(e: Eng, id: u64) -> f32 { e.boxes[id].margin_w[0] + e.boxes[id].margin_w[2] }
+
+/// The scrollable or clipped kinds of overflow, which make a formatting context.
+@inline
+priv fn scrolls(o: css.Overflow) -> bool { o is .Hidden || o is .Scroll || o is .Auto }

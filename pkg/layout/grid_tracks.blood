@@ -1,0 +1,451 @@
+/// Grid: the track sizing algorithm (CSS Grid 1, section 12).
+namespace layout
+
+@derive(Copy, Eq)
+priv enum Low { Fixed, Auto, Min, Max }
+@derive(Copy, Eq)
+priv enum High { Fixed, Auto, Min, Max, Fit, Fr }
+
+@derive(Copy)
+priv struct GTrack {
+    low: Low
+    high: High
+    /// The px of a fixed limit or `fit-content()`, or the `fr` factor.
+    v: f32 = 0.0
+    base: f32 = 0.0
+    limit: f32 = std.f32.INFINITY
+    plan: f32 = 0.0
+    grows: bool = false
+    /// An empty `auto-fit` track: no size and no gutter.
+    gone: bool = false
+    at: f32 = 0.0
+}
+
+/// What an item asks of the tracks `a..b`, as its margin box.
+@derive(Copy)
+priv struct Claim {
+    a: u64
+    b: u64
+    least: f32
+    min: f32
+    max: f32
+    flexible: bool = false
+}
+
+/// What the container's size is found under when it has none.
+@derive(Copy, Eq)
+priv enum Under { Definite, Min, Max }
+
+priv fn track_of(s: css.Styles, t: css.Track, basis: f32) -> GTrack {
+    match t {
+        .FitContent(l) => {
+            let v = px(s, l, basis)
+            if v.is_nan() { GTrack { low: .Auto, high: .Max } } else { GTrack { low: .Auto, high: .Fit, v } }
+        }
+        .MinMax { min: lo, max: hi } => {
+            let out = GTrack { low: .Auto, high: .Auto }
+            match lo {
+                .Fr(_) => {}
+                .Len(l) => match l {
+                    .MinContent => out.low = .Min
+                    .MaxContent => out.low = .Max
+                    _ => {
+                        let v = px(s, l, basis)
+                        if !v.is_nan() {
+                            out.low = .Fixed
+                            out.base = max(0.0, v)
+                        }
+                    }
+                }
+            }
+            match hi {
+                .Fr(f) => {
+                    out.high = .Fr
+                    out.v = f
+                }
+                .Len(l) => match l {
+                    .MinContent => out.high = .Min
+                    .MaxContent => out.high = .Max
+                    _ => {
+                        let v = px(s, l, basis)
+                        if !v.is_nan() {
+                            out.high = .Fixed
+                            out.v = max(0.0, v)
+                            out.limit = max(out.v, out.base)
+                        }
+                    }
+                }
+            }
+            out
+        }
+    }
+}
+
+@inline
+priv fn low_intrinsic(t: GTrack) -> bool { t.low != .Fixed }
+@inline
+priv fn high_intrinsic(t: GTrack) -> bool { t.high is .Auto | .Min | .Max | .Fit }
+
+/// Gutters between `n` tracks that are there.
+priv fn gutters(ts: Vec<GTrack>, a: u64, b: u64, gap: f32) -> f32 {
+    let n: f32 = 0.0
+    for i in a..b {
+        if !ts[i].gone {
+            n += 1.0
+        }
+    }
+    if n > 1.0 { (n - 1.0) * gap } else { 0.0 }
+}
+
+@derive(Copy, Eq)
+priv enum Phase { Least, MinContent, MaxContent, LimitMin, LimitMax }
+
+priv fn affected(t: GTrack, p: Phase, flex_only: bool) -> bool {
+    if t.gone || flex_only && t.high != .Fr {
+        return false
+    }
+    match p {
+        .Least => low_intrinsic(t)
+        .MinContent => t.low is .Min | .Max
+        .MaxContent => t.low == .Max
+        .LimitMin => high_intrinsic(t)
+        .LimitMax => t.high is .Auto | .Max | .Fit
+    }
+}
+
+/// Plans the growth of the tracks one claim covers.
+priv fn claim_space(mut ts: Vec<GTrack>, c: Claim, p: Phase, gap: f32, flex_only: bool) {
+    let want = match p {
+        .Least => c.least
+        .MinContent | .LimitMin => c.min
+        _ => c.max
+    }
+    let limits = p is .LimitMin | .LimitMax
+    let extra = want - gutters(ts, c.a, c.b, gap)
+    let n: u64 = 0
+    let factors: f32 = 0.0
+    for i in c.a..c.b {
+        extra -= if limits && ts[i].limit != std.f32.INFINITY { ts[i].limit } else { ts[i].base }
+        if affected(ts[i], p, flex_only) {
+            n += 1
+            factors += ts[i].v
+        }
+    }
+    if extra <= 0.0005 || n == 0 {
+        return
+    }
+    if flex_only {
+        for i in c.a..c.b {
+            if affected(ts[i], p, true) {
+                let share = if factors > 0.0 { extra * ts[i].v / factors } else { extra / n.to_f32() }
+                ts[i].plan = max(ts[i].plan, share)
+            }
+        }
+        return
+    }
+    let gain: Vec<f32> = Vec.filled(c.b - c.a, 0.0)
+    share_space(ts, c, p, limits, false, mut extra, mut gain)
+    // `fit-content()` ends at its length even where the rest goes beyond their limits.
+    if extra > 0.0005 && p == .LimitMax { share_space(ts, c, p, limits, true, mut extra, mut gain) }
+    if extra > 0.0005 {
+        let beyond: u64 = 0
+        for i in c.a..c.b {
+            if affected(ts[i], p, false) && goes_beyond(ts[i], p) {
+                beyond += 1
+            }
+        }
+        for i in c.a..c.b {
+            if affected(ts[i], p, false) && (beyond == 0 && p != .LimitMax || goes_beyond(ts[i], p)) {
+                gain[i - c.a] += extra / if beyond == 0 { n.to_f32() } else { beyond.to_f32() }
+            }
+        }
+    }
+    for i in c.a..c.b {
+        ts[i].plan = max(ts[i].plan, gain[i - c.a])
+    }
+}
+
+/// Shares `extra` equally among the affected tracks, each up to its headroom.
+priv fn share_space(ts: Vec<GTrack>, c: Claim, p: Phase, limits: bool, beyond: bool, mut extra: f32, mut gain: Vec<f32>) {
+    let room: Vec<f32> = Vec.with_capacity(c.b - c.a)
+    let active: u64 = 0
+    for i in c.a..c.b {
+        let r: f32 = 0.0
+        if affected(ts[i], p, false) { r = if beyond { if ts[i].high == .Fit { up_to_fit(ts[i]) } else { std.f32.INFINITY } } else { headroom(ts[i], limits) } }
+        let left = max(0.0, r - gain[i - c.a])
+        room.push(left)
+        if left > 0.0005 { active += 1 }
+    }
+    while active > 0 && extra > 0.0005 {
+        let least = extra / active.to_f32()
+        for r in room { if r > 0.0005 { least = min(least, r) } }
+        for k in 0..room.len() {
+            if room[k] <= 0.0005 { continue }
+            gain[k] += least
+            extra -= least
+            room[k] -= least
+            if room[k] <= 0.0005 { active -= 1 }
+        }
+    }
+}
+
+priv fn up_to_fit(t: GTrack) -> f32 { max(0.0, t.v - if t.limit == std.f32.INFINITY { t.base } else { t.limit }) }
+
+/// How far a track can take extra space before it counts as going beyond its limit.
+priv fn headroom(t: GTrack, limits: bool) -> f32 {
+    if !limits {
+        let cap = if t.high == .Fit { min(t.limit, max(t.v, t.base)) } else { t.limit }
+        return cap - t.base
+    }
+    if t.limit != std.f32.INFINITY && !t.grows { 0.0 } else if t.high == .Fit { up_to_fit(t) } else { std.f32.INFINITY }
+}
+
+priv fn goes_beyond(t: GTrack, p: Phase) -> bool {
+    match p {
+        .Least | .MinContent => high_intrinsic(t)
+        .MaxContent => t.high is .Max | .Auto | .Fit
+        // `fit-content()` ends at its length.
+        .LimitMax => t.high != .Fit
+        _ => true
+    }
+}
+
+priv fn apply_plan(mut ts: Vec<GTrack>, p: Phase) {
+    let limits = p is .LimitMin | .LimitMax
+    for t in mut ts {
+        if limits {
+            if t.plan > 0.0 {
+                if t.limit == std.f32.INFINITY {
+                    t.limit = t.base + t.plan
+                    t.grows = p == .LimitMin
+                } else {
+                    t.limit += t.plan
+                }
+            } else if t.limit == std.f32.INFINITY && t.high != .Fr && p == .LimitMax && high_intrinsic(t) {
+                t.limit = t.base
+            }
+        } else {
+            t.base += t.plan
+            t.limit = max(t.limit, t.base)
+        }
+        t.plan = 0.0
+    }
+}
+
+priv fn spans_phase(mut ts: Vec<GTrack>, claims: Vec<Claim>, span: u64, p: Phase, gap: f32) {
+    for c in claims {
+        if !c.flexible && c.b - c.a == span {
+            claim_space(mut ts, c, p, gap, false)
+        }
+    }
+    apply_plan(mut ts, p)
+}
+
+/// Sizes the tracks for `avail` px (NaN when indefinite). `least` is the smallest inner size the
+/// container will have, and `stretch` whether `auto` tracks take up what is left.
+priv fn size_tracks(mut ts: Vec<GTrack>, claims: Vec<Claim>, avail: f32, under: Under, gap: f32, least: f32, stretch: bool) {
+    let spans: Vec<u64> = []
+    let flexible = false
+    for c in claims {
+        if c.flexible {
+            flexible = true
+        } else {
+            if c.b - c.a > 1 && !spans.contains(c.b - c.a) {
+                spans.push(c.b - c.a)
+            }
+        }
+        if c.b - c.a != 1 || c.flexible {
+            continue
+        }
+        let t = ts[c.a]
+        match t.low {
+            .Fixed => {}
+            .Min => t.base = max(t.base, c.min)
+            .Max => t.base = max(t.base, c.max)
+            .Auto => t.base = max(t.base, c.least)
+        }
+        ts[c.a] = t
+    }
+    for c in claims {
+        if c.b - c.a != 1 || c.flexible {
+            continue
+        }
+        let t = ts[c.a]
+        let had: f32 = if t.limit == std.f32.INFINITY { 0.0 } else { t.limit }
+        match t.high {
+            .Min => t.limit = max(had, c.min)
+            .Max | .Auto => t.limit = max(had, c.max)
+            .Fit => t.limit = max(had, min(c.max, t.v))
+            _ => {}
+        }
+        t.limit = max(t.limit, t.base)
+        ts[c.a] = t
+    }
+    for t in mut ts {
+        t.limit = max(t.limit, t.base)
+    }
+    spans.sort()
+    for span in spans {
+        spans_phase(mut ts, claims, span, .Least, gap)
+        spans_phase(mut ts, claims, span, .MinContent, gap)
+        spans_phase(mut ts, claims, span, .MaxContent, gap)
+        spans_phase(mut ts, claims, span, .LimitMin, gap)
+        spans_phase(mut ts, claims, span, .LimitMax, gap)
+        for t in mut ts {
+            t.grows = false
+        }
+    }
+    if flexible {
+        for p in [Phase.Least, Phase.MinContent, Phase.MaxContent] {
+            for c in claims {
+                if c.flexible {
+                    claim_space(mut ts, c, p, gap, true)
+                }
+            }
+            apply_plan(mut ts, p)
+        }
+    }
+    for t in mut ts {
+        if t.limit == std.f32.INFINITY {
+            t.limit = t.base
+        }
+    }
+
+    let gaps = gutters(ts, 0, ts.len(), gap)
+    if avail.is_nan() {
+        if under != .Min {
+            for t in mut ts {
+                if t.high != .Fr {
+                    t.base = t.limit
+                }
+            }
+        }
+    } else {
+        let free = avail - gaps - base_sum(ts)
+        while free > 0.001 {
+            let n: f32 = 0.0
+            let room = std.f32.INFINITY
+            for t in ts {
+                if t.limit > t.base + 0.0005 && t.high != .Fr {
+                    n += 1.0
+                    room = min(room, t.limit - t.base)
+                }
+            }
+            if n == 0.0 {
+                break
+            }
+            let share = min(room, free / n)
+            for t in mut ts {
+                if t.limit > t.base + 0.0005 && t.high != .Fr {
+                    t.base += share
+                    free -= share
+                }
+            }
+        }
+    }
+
+    let any = false
+    for t in ts {
+        any = any || t.high == .Fr && !t.gone
+    }
+    if any && !(avail.is_nan() && under == .Min) {
+        let fr = if avail.is_nan() { wanted_fr(ts, claims, gap) } else { fr_size(ts, 0, ts.len(), avail - gaps) }
+        if avail.is_nan() && !least.is_nan() {
+            let sum = gaps
+            for t in ts {
+                sum += if t.high == .Fr { max(t.base, fr * t.v) } else { t.base }
+            }
+            if sum < least {
+                fr = fr_size(ts, 0, ts.len(), least - gaps)
+            }
+        }
+        // In whole 64ths of a px; what that leaves goes to the first track it makes up one for.
+        let over: f32 = 0.0
+        for t in mut ts {
+            if t.high == .Fr && !t.gone && fr * t.v > t.base {
+                let v = fr * t.v + over
+                t.base = std.f32.floor(v * 64.0) / 64.0
+                over = max(0.0, v - t.base)
+            }
+        }
+    }
+
+    if stretch {
+        let room = if avail.is_nan() { least } else { avail }
+        let free = room - gaps - base_sum(ts)
+        if free > 0.0 {
+            let n: f32 = 0.0
+            for t in ts {
+                if (t.high == .Auto || t.high == .Fit && t.v < 0.0) && !t.gone {
+                    n += 1.0
+                }
+            }
+            for t in mut ts {
+                if (t.high == .Auto || t.high == .Fit && t.v < 0.0) && !t.gone {
+                    let share = unit(free / n)
+                    t.base += share
+                    free -= share
+                    n -= 1.0
+                }
+            }
+        }
+    }
+}
+
+priv fn base_sum(ts: Vec<GTrack>) -> f32 {
+    let sum: f32 = 0.0
+    for t in ts {
+        sum += t.base
+    }
+    sum
+}
+
+/// Size of 1fr when tracks `a..b` fill `space`.
+priv fn fr_size(ts: Vec<GTrack>, a: u64, b: u64, space: f32) -> f32 {
+    let rigid: Vec<bool> = []
+    for i in a..b {
+        rigid.push(ts[i].high != .Fr || ts[i].gone)
+    }
+    loop {
+        let left = space
+        let factors: f32 = 0.0
+        for i in a..b {
+            if rigid[i - a] {
+                left -= ts[i].base
+            } else {
+                factors += ts[i].v
+            }
+        }
+        if factors == 0.0 {
+            break 0.0
+        }
+        let fr = max(0.0, left) / max(factors, 1.0)
+        let again = false
+        for i in a..b {
+            if !rigid[i - a] && fr * ts[i].v < ts[i].base {
+                rigid[i - a] = true
+                again = true
+            }
+        }
+        if !again {
+            break fr
+        }
+        continue
+    }
+}
+
+/// Size of 1fr when the container has no size of its own.
+priv fn wanted_fr(ts: Vec<GTrack>, claims: Vec<Claim>, gap: f32) -> f32 {
+    let fr: f32 = 0.0
+    for t in ts {
+        if t.high == .Fr && !t.gone {
+            fr = max(fr, t.base / max(t.v, 1.0))
+        }
+    }
+    for c in claims {
+        if c.flexible {
+            fr = max(fr, fr_size(ts, c.a, c.b, c.max - gutters(ts, c.a, c.b, gap)))
+        }
+    }
+    fr
+}

@@ -1,0 +1,90 @@
+/// Running operations from inside the process, without HTTP.
+///
+/// A thread that must not block, such as the one drawing the window, asks and looks for answers
+/// when it likes:
+///
+/// ```
+/// let client = server.client()
+/// let id = client.ask("artboard.shot", "default", "{\"cardId\":\"1A\"}")
+/// ...
+/// if client.poll() is .Some(answer) { ... }
+/// ```
+namespace server
+
+priv struct ClientJob {
+    id: u64
+    op: str
+    project: str
+    body: str
+    to: std.sync.Sink<ClientAnswer>
+    gone: std.tasks.CancelSource
+}
+
+/// What an operation answered: its JSON, or the failure.
+pub struct ClientAnswer {
+    pub id: u64
+    pub outcome: Result<str, ServerError>
+}
+
+/// Asks for operations and collects their answers. Ends in [[server.Client.close]].
+pub struct Client {
+    priv jobs: std.sync.Sink<ClientJob>
+    priv answers: std.sync.Channel<ClientAnswer>
+    /// Never sent to: a channel closes for good with its last sender, and there is none between
+    /// one answer and the next question.
+    priv open: std.sync.Sink<ClientAnswer>
+    priv gone: std.tasks.CancelSource
+    priv last_id: std.sync.Atomic<u64>
+}
+
+pub fn CanvasServer.client(s: CanvasServer) -> Client {
+    let answers = std.sync.Channel.unbounded<ClientAnswer>()
+    let open = answers.sink()
+    Client { jobs: s.asked.sink(), answers: move answers, open: move open, gone: std.tasks.CancelSource.new(), last_id: std.sync.Atomic.new<u64>(0) }
+}
+
+/// Queues operation `op` on `project` with the JSON object `body` and returns at once with the id
+/// its answer will carry. A stopped server never answers.
+pub fn Client.ask(c: Client, op: str, project: str, body: str) -> u64 {
+    let id = c.last_id.fetch_add(1, std.sync.Ordering.SeqCst) + 1
+    let job = ClientJob { id, op: op.clone(), project: project.clone(), body: body.clone(), to: c.answers.sink(), gone: c.gone.share() }
+    match move c.jobs.send(move job) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => drop_client_job(move item)
+        .Err(.Closed { item }) => drop_client_job(move item)
+    }
+    id
+}
+
+/// The next answer, if one is there. Never blocks.
+pub fn Client.poll(c: Client) -> Option<ClientAnswer> { c.answers.try_recv().ok() }
+
+/// The next answer, waiting up to `timeout_ms` for it.
+pub fn Client.wait(c: Client, timeout_ms: u64) -> Option<ClientAnswer> { c.answers.recv_timeout(timeout_ms * 1_000_000).ok() }
+
+/// Gives up on what was asked and not begun.
+pub fn Client.close(move c: Client) {
+    let Client { jobs, answers, open, gone, last_id: _ } = move c
+    gone.cancel()
+    std.tasks.CancelSource.close(move gone)
+    std.sync.Sink.release(move jobs)
+    std.sync.Sink.release(move open)
+    std.sync.Channel.release(move answers)
+}
+
+fn drop_client_job(move job: ClientJob) {
+    let ClientJob { to, gone, .. } = move job
+    std.sync.Sink.release(move to)
+    std.tasks.CancelSource.close(move gone)
+}
+
+/// Runs clients' operations until the server stops.
+fn answer_clients(state: AppState, asked: std.sync.Channel<ClientJob>) needs { OpServices } {
+    while move (try asked.recv()) is .Ok(job) {
+        if !job.gone.is_cancelled() {
+            let outcome: Result<str, ServerError> = try state.run(job.op, Caller { project: .Some(job.project.clone()) }, std.bytes.of_str(job.body), { => !job.gone.is_cancelled() && !state.is_shutting_down() })
+            let _ = job.to.try_send(ClientAnswer { id: job.id, outcome })
+        }
+        drop_client_job(move job)
+    }
+}

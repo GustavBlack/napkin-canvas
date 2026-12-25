@@ -1,0 +1,741 @@
+/// Which face draws a character: CSS Fonts 4 matching over the document's own faces, then the
+/// system's, then whatever font of the system has the character.
+namespace txt
+
+priv const NONE: u32 = 0xffffffff
+/// Slant of a synthesized oblique, as Chrome draws it.
+priv const OBLIQUE: f32 = -0.25
+priv const BOLD_FROM: f32 = 600.0
+/// Degrees from which a style is slanted.
+priv const SLANT_FROM: f32 = 14.0
+
+/// A face at one place in its design space, with what is synthesized on top.
+@derive(Copy)
+pub struct Inst {
+    face: sk.Face
+    skew: f32 = 0.0
+    bold: bool = false
+    /// `size-adjust`
+    scale: f32 = 1.0
+    /// Index into `Fonts.web`, or none for a system face.
+    web: u32 = 0xffffffff
+    /// Has all of printable ASCII, whatever its `unicode-range`.
+    ascii: bool = false
+    /// The same, its `unicode-range` included.
+    plain: bool = false
+}
+
+/// The faces of one `font-family` list at one weight, width, slant and size, found as needed.
+pub struct FaceSet {
+    families: Vec<css.Family>
+    /// The next of `families` to look up; past the end the default font follows.
+    next: u64 = 0
+    want: Want
+    variations: Vec<css.Setting>
+    lang: str
+    palette: css.Palette = .Normal
+    palettes: Vec<css.PaletteValues> = []
+    insts: Vec<u32> = []
+    /// Instances for characters that no family has.
+    others: Map<u32, u32> = Map.new()
+}
+
+@derive(Copy)
+pub struct Want {
+    weight: f32
+    stretch: f32
+    slant: css.Slant
+    /// Degrees; 14 for `italic`.
+    slope: f32
+    size: f32
+    optical: bool
+    /// What may be synthesized.
+    fake_bold: bool
+    fake_italic: bool
+    /// `font-size-adjust`
+    adjust: css.SizeAdjust = .None
+}
+
+priv struct SystemFamily {
+    name: str
+    styles: Vec<sk.FaceStyle>
+    /// Where the system's list has them.
+    entries: Vec<u32>
+    /// The weight each style is matched by.
+    weights: Vec<i32>
+}
+
+/// What survives from one document to the next.
+pub struct FaceCache {
+    store: FaceStore = FaceStore {}
+    insts: Vec<Inst> = []
+    sets: Vec<FaceSet> = []
+    set_of: Map<u64, u32> = Map.new()
+    families: Map<str, u32> = Map.new()
+    known: Vec<SystemFamily> = []
+    /// Faces moved along their axes, by face and position. Every new one lives for good in `sk`.
+    moved: Map<u64, sk.Face> = Map.new()
+    axes: Map<u64, Vec<sk.Axis>> = Map.new()
+    covers: Map<u64, bool> = Map.new()
+    metrics: Map<u64, sk.Metrics> = Map.new()
+    advances: Map<u64, f32> = Map.new()
+    old_mac: Map<u64, bool> = Map.new()
+    /// What faces know of formulas, with its place in `maths` by the key of the face.
+    maths: Vec<MathFacts> = []
+    math_of: Map<u64, u32> = Map.new()
+    /// `typo_share` of each face.
+    typo: Map<u64, f32> = Map.new()
+    /// Web faces by the key of the one given: see `strip`.
+    web: Map<u64, sk.Face> = Map.new()
+    ascii: Map<u64, bool> = Map.new()
+    /// By face and feature, whether it changes letters: see `has_feature`.
+    features: Map<u64, bool> = Map.new()
+    emoji: Map<u64, bool> = Map.new()
+    colors: Map<u64, bool> = Map.new()
+}
+
+@inline
+priv fn mix(a: u64, b: u64) -> u64 { std.hash.wymix(a ^ 0x9e3779b97f4a7c15, b ^ 0xe7037ed1a0b428db) }
+@inline
+priv fn mix_f(a: u64, b: f32) -> u64 { mix(a, b.to_bits().to_u64()) }
+
+priv fn slant_number(s: css.Slant) -> i32 {
+    match s {
+        .Normal => 0
+        .Italic => 1
+        .Oblique => 2
+    }
+}
+
+priv const WIDTHS: [f32; 10] = [1.0, 0.5, 0.625, 0.75, 0.875, 1.0, 1.125, 1.25, 1.5, 2.0]
+
+/// Lower is better. 5.2 of CSS Fonts 4: between 400 and 500 look up to 500 first, then lighter,
+/// then bolder; below 400 lighter first; above 500 bolder first.
+priv fn weight_rank(want: f32, min: f32, max: f32) -> f32 {
+    let v = std.f32.max(min, std.f32.min(want, max))
+    if v == want { return 0.0 }
+    let away = std.f32.abs(v - want)
+    if want >= 400.0 && want <= 500.0 {
+        if v > want && v <= 500.0 { away } else if v < want { 1000.0 + away } else { 2000.0 + away }
+    } else if (want < 400.0) == (v < want) {
+        away
+    } else {
+        1000.0 + away
+    }
+}
+priv fn stretch_rank(want: f32, min: f32, max: f32) -> f32 {
+    let v = std.f32.max(min, std.f32.min(want, max))
+    if v == want { return 0.0 }
+    let away = std.f32.abs(v - want)
+    if (want <= 1.0) == (v < want) { away } else { 100.0 + away }
+}
+/// Whether fontconfig lists one font before another: by the names of their files, then as they are in there.
+priv fn comes_first(s: fonts.System, a: u32, b: u32) -> bool {
+    let (x, y) = (s.source(a).0, s.source(b).0)
+    if x == y { a < b } else { x < y }
+}
+/// Fontconfig goes by the slant, then by the weight on a scale of its own, then by the width.
+priv fn listed_rank(w: Want, s: sk.FaceStyle, weight: i32, wide: f32) -> f64 {
+    let heavy = std.f32.abs(system_weight(w.weight) - system_weight(weight.to_f32()))
+    // Of two as near the narrower one.
+    slant_rank(w.slant, s.slant).to_f64() * 1.0e8 + heavy.to_f64() * 1.0e5 + std.f32.abs(w.stretch - wide).to_f64() * 10.0 + wide.to_f64() * 0.01
+}
+priv const FC_WEIGHTS: [(f32, f32); 12] = [(100.0, 0.0), (200.0, 40.0), (300.0, 50.0), (350.0, 55.0), (380.0, 75.0), (400.0, 80.0), (500.0, 100.0), (600.0, 180.0), (700.0, 200.0), (800.0, 205.0), (900.0, 210.0), (1000.0, 215.0)]
+priv fn system_weight(w: f32) -> f32 {
+    let a = FC_WEIGHTS[0]
+    for b in FC_WEIGHTS {
+        if w <= b.0 { return if b.0 == a.0 { b.1 } else { a.1 + (b.1 - a.1) * (w - a.0) / (b.0 - a.0) } }
+        a = b
+    }
+    a.1
+}
+priv fn slant_rank(want: css.Slant, have: i32) -> f32 {
+    let order: [f32; 3] = match want {
+        .Normal => [0.0, 2.0, 1.0]
+        .Italic => [2.0, 0.0, 1.0]
+        .Oblique => [2.0, 1.0, 0.0]
+    }
+    order[std.num.clamp(have, 0, 2).to_u64()]
+}
+/// The same for a web font, which has a range of slopes.
+priv fn slope_rank(want: f32, min: f32, max: f32) -> f32 {
+    if want >= min && want <= max { return 0.0 }
+    let steep = std.f32.abs(want) >= SLANT_FROM
+    let sign: f32 = if want < 0.0 { -1.0 } else { 1.0 }
+    let near = if want < min { min } else { max }
+    let more = (near - want) * sign > 0.0
+    std.f32.abs(near - want) + if more == steep { 0.0 } else { 200.0 }
+}
+/// One number that orders by width, then slant, then weight.
+priv fn rank(stretch: f32, slant: f32, weight: f32) -> f64 {
+    stretch.to_f64() * 1.0e8 + slant.to_f64() * 1.0e5 + weight.to_f64()
+}
+
+priv fn axes_of(mut c: FaceCache, face: sk.Face) -> Vec<sk.Axis> needs { sk.Lib } {
+    if c.axes.get_view(face.key()) is .Some(a) { return a.to_owned() }
+    let a = face_axes(c, face)
+    c.axes.insert(face.key(), a.clone())
+    a
+}
+
+/// Sets the design axes a style asks for. `weight` and `stretch` are already within what the face
+/// claims.
+priv fn has_axis(axes: Vec<sk.Axis>, tag: u32) -> bool {
+    for a in axes { if a.tag == tag { return true } }
+    false
+}
+priv fn move_axes(mut c: FaceCache, face: sk.Face, weight: f32, stretch: f32, slope: Option<f32>, w: Want, first: Vec<css.Setting>, last: Vec<css.Setting>) -> sk.Face needs { sk.Lib } {
+    let axes = axes_of(mut c, face)
+    if axes.is_empty() { return face }
+    let tags: Vec<u32> = []
+    let values: Vec<f32> = []
+    let h = face.key()
+    let plain = true
+    for a in axes {
+        let v = a.def
+        if a.tag == T_WGHT {
+            v = weight
+        } else if a.tag == T_WDTH {
+            v = stretch * 100.0
+        } else if a.tag == T_OPSZ && w.optical {
+            v = w.size
+        } else if slope is .Some(deg) {
+            // `italic` is the axis of that name where there is one, and an angle otherwise.
+            let own = w.slant is .Italic && has_axis(axes, T_ITAL)
+            if a.tag == T_SLNT { v = if own { 0.0 } else { 0.0 - deg } }
+            if a.tag == T_ITAL { v = if own { 1.0 } else { 0.0 } }
+        }
+        for s in first { if s.tag == a.tag { v = s.value } }
+        for s in last { if s.tag == a.tag { v = s.value } }
+        v = std.f32.max(a.min, std.f32.min(v, a.max))
+        if v != a.def { plain = false }
+        tags.push(a.tag)
+        values.push(v)
+        h = mix_f(mix(h, a.tag.to_u64()), v)
+    }
+    if c.moved.lookup(h) is .Some(f) { return f }
+    let at = face_place(c, face)
+    let same = !at.is_empty() || plain
+    for i in 0..tags.len() {
+        for p in at { if p.0 == tags[i] && p.1 != values[i] { same = false } }
+    }
+    let moved = if same { face } else { face_moved(mut c, face, tags, values) }
+    if moved.is_none() { moved = face }
+    c.moved.insert(h, moved)
+    moved
+}
+
+priv const T_WGHT: u32 = 0x77676874
+priv const T_WDTH: u32 = 0x77647468
+priv const T_OPSZ: u32 = 0x6f70737a
+priv const T_SLNT: u32 = 0x736c6e74
+priv const T_ITAL: u32 = 0x6974616c
+
+priv fn covers_ascii(c: FaceCache, face: sk.Face) -> bool needs { sk.Lib } {
+    for u in 32..127u32 { if face_glyph(c, face, u) == 0 { return false } }
+    true
+}
+
+priv fn add_inst(mut c: FaceCache, i: Inst, ranges: Vec<(u32, u32)>) -> u32 needs { sk.Lib } {
+    let k = c.insts.len().to_u32()
+    let ascii = match c.ascii.lookup(i.face.key()) {
+        .Some(b) => b
+        .None => {
+            let b = covers_ascii(c, i.face)
+            c.ascii.insert(i.face.key(), b)
+            b
+        }
+    }
+    let plain = ascii
+    if !ranges.is_empty() {
+        plain = false
+        for r in ranges { if r.0 <= 0x20 && r.1 >= 0x7e { plain = ascii } }
+    }
+    c.insts.push(Inst { ascii, plain, ..i })
+    k
+}
+
+/// The document's faces of one family that fit best, the last declared first: several when they
+/// split the characters between them by `unicode-range`.
+priv fn web_faces(mut f: Fonts, family: str, w: Want, variations: Vec<css.Setting>, palette: css.Palette, palettes: Vec<css.PaletteValues>) -> Vec<u32> needs { sk.Lib } {
+    let best: f64 = 1.0e30
+    for i in 0..f.web.len() { if !f.web[i].ranged && std.text.eq_fold(f.web[i].rule.family, family) { find_ranges(mut f, i) } }
+    for x in f.web {
+        if std.text.eq_fold(x.rule.family, family) { best = std.f64.min(best, web_rank(x.rule, w)) }
+    }
+    let out: Vec<u32> = []
+    if best == 1.0e30 { return out }
+    for k in 0..f.web.len() {
+        let i = f.web.len() - 1 - k
+        if !std.text.eq_fold(f.web[i].rule.family, family) || web_rank(f.web[i].rule, w) != best { continue }
+        let r = f.web[i].rule.clone()
+        let weight = std.f32.max(r.weight_min, std.f32.min(w.weight, r.weight_max))
+        let stretch = std.f32.max(r.stretch_min, std.f32.min(w.stretch, r.stretch_max))
+        let slope = std.f32.max(r.slope_min, std.f32.min(w.slope, r.slope_max))
+        let clean = clean_face(mut f.cache, f.web[i])
+        let face = move_axes(mut f.cache, in_palette(mut f.cache, clean, family, palette, palettes), weight, stretch, .Some(slope), w, r.variations, variations)
+        out.push(add_inst(mut f.cache, Inst {
+            face,
+            // What an axis of its own gives, `auto` leaves at that.
+            skew: if w.fake_italic && !(w.slant is .Italic && has_axis(axes_of(mut f.cache, clean), T_ITAL)) && w.slope >= SLANT_FROM && r.slope_max < SLANT_FROM && !(r.slope_auto && r.slope_max > r.slope_min) { OBLIQUE } else { 0.0 },
+            bold: w.fake_bold && w.weight >= BOLD_FROM && r.weight_max < BOLD_FROM && !(r.weight_auto && r.weight_max > r.weight_min) && face_style(f.cache, f.web[i].face).weight < 600,
+            scale: r.size_adjust,
+            web: i.to_u32(),
+        }, r.ranges))
+    }
+    out
+}
+/// `auto` descriptors take the ranges of the font's axes.
+priv fn find_ranges(mut f: Fonts, i: u64) needs { sk.Lib } {
+    f.web[i].ranged = true
+    let r = f.web[i].rule.clone()
+    if !r.weight_auto && !r.stretch_auto && !r.slope_auto { return }
+    for a in axes_of(mut f.cache, clean_face(mut f.cache, f.web[i])) {
+        if a.tag == T_WGHT && r.weight_auto {
+            f.web[i].rule.weight_min = a.min
+            f.web[i].rule.weight_max = a.max
+        } else if a.tag == T_WDTH && r.stretch_auto {
+            f.web[i].rule.stretch_min = a.min / 100.0
+            f.web[i].rule.stretch_max = a.max / 100.0
+        } else if a.tag == T_SLNT && r.slope_auto {
+            f.web[i].rule.slope_min = 0.0 - a.max
+            f.web[i].rule.slope_max = 0.0 - a.min
+        }
+    }
+}
+priv fn clean_face(mut c: FaceCache, x: WebFace) -> sk.Face needs { sk.Lib } {
+    if c.web.lookup(x.face.key()) is .Some(y) { return y }
+    let y = strip(mut c, x.face)
+    c.web.insert(x.face.key(), y)
+    y
+}
+priv fn web_rank(r: css.FontFace, w: Want) -> f64 {
+    rank(stretch_rank(w.stretch, r.stretch_min, r.stretch_max), slope_rank(w.slope, r.slope_min, r.slope_max), weight_rank(w.weight, r.weight_min, r.weight_max))
+}
+
+/// Index into `known`, or `NONE` when the system has no such family.
+priv fn system_family(mut c: FaceCache, name: str) -> u32 needs { sk.Lib } {
+    if c.families.lookup_str(name) is .Some(i) { return i }
+    let k = listed_family(mut c, name)
+    c.families.insert(name.clone(), k)
+    k
+}
+priv fn listed_family(mut c: FaceCache, name: str) -> u32 needs { sk.Lib } {
+    listed(mut c)
+    let all = c.store.system[0].styles(name)
+    if all.is_empty() && std.os.target() is .MacOs && name.contains("-") {
+        // macOS: a font may also be asked for by its PostScript name, `HelveticaNeue-Bold`.
+        if c.store.system[0].by_name(name) is .Some(e) { if std.text.eq_fold(c.store.system[0].entries[e.to_u64()].postscript, name) { all.push(e) } }
+    }
+    if all.is_empty() { return NONE }
+    let styles: Vec<sk.FaceStyle> = []
+    let weights: Vec<i32> = []
+    for e in all {
+        let s = entry_style(c.store.system[0], e)
+        styles.push(s)
+        // The font's own word counts, not the system's idea of its weight.
+        weights.push(if all.len() > 1 { c.store.system[0].entries[e.to_u64()].stated } else { s.weight })
+    }
+    c.known.push(SystemFamily { name: name.clone(), styles, entries: all, weights })
+    (c.known.len() - 1).to_u32()
+}
+/// The face that `local()` names: by its full name or its PostScript name.
+pub fn Fonts.local_face(mut f: Fonts, name: str) -> sk.Face needs { sk.Lib } {
+    listed(mut f.cache)
+    match f.cache.store.system[0].by_name(name) { .Some(e) => entry_face(mut f.cache, e, .None), .None => sk.NO_FACE }
+}
+/// The face in a font file (TTF, OTF, WOFF or WOFF2), `sk.NO_FACE` when it is none. Keep it between documents.
+pub fn Fonts.open_face(mut f: Fonts, bytes: [u8]) -> sk.Face needs { sk.Lib } { face_of_bytes(mut f.cache, bytes) }
+priv fn be16(t: Vec<u8>, i: u64) -> u64 { if i + 1 < t.len() { t[i].to_u64() * 256 + t[i + 1].to_u64() } else { 0 } }
+
+priv fn system_inst(mut f: Fonts, family: str, w: Want, variations: Vec<css.Setting>) -> Option<u32> needs { sk.Lib } {
+    let k = system_family(mut f.cache, family)
+    if k == NONE { return .None }
+    let best: f64 = 1.0e30
+    let pick = sk.FaceStyle { weight: 400, width: 5, slant: 0 }
+    let own = pick.weight
+    let at: u64 = 0
+    for i in 0..f.cache.known[k.to_u64()].styles.len() {
+        let s = f.cache.known[k.to_u64()].styles[i]
+        let weight = f.cache.known[k.to_u64()].weights[i]
+        let wide = WIDTHS[std.num.clamp(s.width, 1, 9).to_u64()]
+        let r = if std.os.target() is .MacOs { rank(stretch_rank(w.stretch, wide, wide), slant_rank(w.slant, s.slant), weight_rank(w.weight, weight.to_f32(), weight.to_f32())) } else { listed_rank(w, s, weight, wide) }
+        if r < best || r == best && !(std.os.target() is .MacOs) && comes_first(f.cache.store.system[0], f.cache.known[k.to_u64()].entries[i], f.cache.known[k.to_u64()].entries[at]) {
+            best = r
+            pick = s
+            own = weight
+            at = i
+        }
+    }
+    let face = entry_face(mut f.cache, f.cache.known[k.to_u64()].entries[at], .None)
+    if face.is_none() { return .None }
+    .Some(add_inst(mut f.cache, dress(mut f.cache, face, sk.FaceStyle { weight: own, ..pick }, w, variations), []))
+}
+
+/// Moves a system face along its axes and synthesizes what it lacks.
+priv fn dress(mut c: FaceCache, face: sk.Face, have: sk.FaceStyle, w: Want, variations: Vec<css.Setting>) -> Inst needs { sk.Lib } {
+    let axes = axes_of(mut c, face)
+    let any_weight = false
+    // Elsewhere than on macOS a font of the system stays at the named place it was found by.
+    if std.os.target() is .MacOs { for a in axes { if a.tag == T_WGHT && a.max >= 700.0 { any_weight = true } } }
+    let moved = face
+    if any_weight || !variations.is_empty() {
+        moved = move_axes(mut c, face, if any_weight { w.weight } else { have.weight.to_f32() }, w.stretch, .None, w, [], variations)
+    }
+    Inst {
+        face: moved,
+        skew: if have.slant == 0 && !(w.slant is .Normal) && w.fake_italic { OBLIQUE } else { 0.0 },
+        bold: w.fake_bold && w.weight >= BOLD_FROM && have.weight.to_f32() < BOLD_FROM && !any_weight,
+    }
+}
+
+/// Languages that Chrome on macOS has fonts of their own for.
+@derive(Copy, Eq)
+priv enum Area { None, Japan, China, Taiwan, Korea }
+
+priv fn area_of(lang: str) -> Area {
+    if lang.len() < 2 || !(std.os.target() is .MacOs) { return .None }
+    let l = std.text.ascii_lower_str(lang)
+    let first = l[..l.find("-") ?? l.len()]
+    match first {
+        "ja" => .Japan
+        "ko" => .Korea
+        "zh" => if l.contains("hant") || l.contains("-tw") || l.contains("-hk") || l.contains("-mo") { Area.Taiwan } else { Area.China }
+        _ => .None
+    }
+}
+/// What draws text when no family exists, and what a family lacks before the system's own pick.
+priv fn standard_name(a: Area) -> str {
+    match a {
+        .None => generic_name(.Serif, a)
+        _ => generic_name(.SansSerif, a)
+    }
+}
+
+/// The family Chrome's settings give a generic one; "" for those it does not know.
+priv fn generic_name(g: css.Generic, a: Area) -> str {
+    if !(a is .None) {
+        let own = match (g, a) {
+            (.Serif, .Japan) => "Hiragino Mincho ProN"
+            (.Serif, .China) => "Songti SC"
+            (.Serif, .Taiwan) => "Songti TC"
+            (.Serif, .Korea) => "AppleMyungjo"
+            (.SansSerif, .Japan) => "Hiragino Kaku Gothic ProN"
+            (.SansSerif, .China) => "PingFang SC"
+            (.SansSerif, .Taiwan) => "PingFang TC"
+            (.SansSerif, .Korea) => "Apple SD Gothic Neo"
+            (.Cursive, .China) => "Kaiti SC"
+            (.Cursive, .Taiwan) => "Kaiti TC"
+            _ => ""
+        }
+        if !own.is_empty() { return own }
+    }
+    if std.os.target() is .MacOs {
+        match g {
+            .Serif => "Times"
+            .SansSerif => "Helvetica"
+            .Monospace => "Menlo"
+            .Cursive => "Apple Chancery"
+            .Fantasy => "Papyrus"
+            .Math => "STIX Two Math"
+            .SystemUi => ".AppleSystemUIFont"
+            _ => ""
+        }
+    } else {
+        match g {
+            .Serif => "serif"
+            .SansSerif => "sans-serif"
+            .Monospace => "monospace"
+            .Cursive => "cursive"
+            .Fantasy => "fantasy"
+            // What Chrome asks for; without it, its standard font.
+            .Math => "Latin Modern Math"
+            .SystemUi => "system-ui"
+            _ => ""
+        }
+    }
+}
+
+/// Appends the faces of the next family of a set that the system or the document has. False when
+/// the list is used up.
+priv fn grow(mut f: Fonts, set: u32) -> bool needs { sk.Lib } {
+    let from = f.cache.sets[set.to_u64()].insts.len()
+    let more = grow_list(mut f, set)
+    for i in from..f.cache.sets[set.to_u64()].insts.len() { fit_inst(mut f, set, f.cache.sets[set.to_u64()].insts[i]) }
+    more
+}
+priv fn grow_list(mut f: Fonts, set: u32) -> bool needs { sk.Lib } {
+    let si = set.to_u64()
+    let area = area_of(f.cache.sets[si].lang)
+    while f.cache.sets[si].next <= f.cache.sets[si].families.len() {
+        let i = f.cache.sets[si].next
+        f.cache.sets[si].next = i + 1
+        let w = f.cache.sets[si].want
+        let variations = f.cache.sets[si].variations.clone()
+        if i == f.cache.sets[si].families.len() {
+            if !f.cache.sets[si].insts.is_empty() { return false }
+            // Nothing in the list exists: the browser's standard font.
+            if system_inst(mut f, standard_name(area), w, variations) is .Some(k) {
+                f.cache.sets[si].insts.push(k)
+                return true
+            }
+            let face = any_face(mut f.cache)
+            if face.is_none() { return false }
+            let k = add_inst(mut f.cache, dress(mut f.cache, face, face_style(f.cache, face), w, variations), [])
+            f.cache.sets[si].insts.push(k)
+            return true
+        }
+        let name = match f.cache.sets[si].families[i] {
+            .Name(n) => n.clone()
+            .Generic(g) => generic_name(g, area)
+        }
+        if name.is_empty() && !(f.cache.sets[si].families[i] is .Name(_)) { continue }
+        if f.cache.sets[si].families[i] is .Name(_) {
+            let web = web_faces(mut f, name, w, variations, f.cache.sets[si].palette.clone(), f.cache.sets[si].palettes.clone())
+            if !web.is_empty() {
+                for k in web { f.cache.sets[si].insts.push(k) }
+                return true
+            }
+            // The system's hidden fonts have no names for pages.
+            if name.is_empty() || name.starts_with(".") { continue }
+            // Elsewhere the first of these is the name of a font that is not there.
+            if std.os.target() is .MacOs && std.text.eq_fold(name, "BlinkMacSystemFont") || std.text.eq_fold(name, "system-ui") { name = generic_name(.SystemUi, area) }
+        }
+        if system_inst(mut f, name, w, variations) is .Some(k) {
+            f.cache.sets[si].insts.push(k)
+            return true
+        }
+    }
+    false
+}
+
+/// The face set of a style.
+priv fn face_set(mut f: Fonts, t: css.TextStyle) -> u32 needs { sk.Lib } {
+    let h = mix_f(mix_f(mix_f(slant_number(t.slant).to_u64(), t.weight), t.stretch), t.size)
+    let slope = match t.slant {
+        .Normal => 0.0
+        .Italic => SLANT_FROM
+        .Oblique => t.slope
+    }
+    h = mix_f(mix(h, (if t.optical_sizing { 1 } else { 2 }) + if t.fake_bold { 4 } else { 0 } + if t.fake_italic { 8 } else { 0 } + if t.slant is .Italic { 16 } else { 0 }), slope)
+    for x in t.families {
+        h = match x {
+            .Name(n) => std.hash.wyhash(n, h)
+            .Generic(g) => mix(h, generic_number(g))
+        }
+    }
+    for v in t.variations { h = mix_f(mix(h, v.tag.to_u64()), v.value) }
+    h = match t.size_adjust {
+        .None => h
+        .Number { of, value } => mix_f(mix(h, metric_number(of)), value)
+    }
+    h = match t.palette {
+        .Normal => h
+        .Light => mix(h, 1)
+        .Dark => mix(h, 2)
+        .Named(_) => palette_hash(t.palettes, h)
+        .Mix(steps) => palette_hash(t.palettes, mix_hash(steps, h))
+    }
+    h = std.hash.wyhash(t.lang, h)
+    if f.cache.set_of.lookup(h) is .Some(i) { return i }
+    let k = f.cache.sets.len().to_u32()
+    f.cache.sets.push(FaceSet {
+        families: t.families.clone(),
+        want: Want { weight: t.weight, stretch: t.stretch, slant: t.slant, slope, size: t.size, optical: t.optical_sizing, fake_bold: t.fake_bold, fake_italic: t.fake_italic, adjust: t.size_adjust },
+        variations: t.variations.clone(),
+        lang: t.lang.clone(),
+        palette: t.palette.clone(),
+        palettes: t.palettes.clone(),
+    })
+    f.cache.set_of.insert(h, k)
+    let _ = grow(mut f, k)
+    k
+}
+priv fn generic_number(g: css.Generic) -> u64 {
+    match g {
+        .Serif => 1
+        .SansSerif => 2
+        .Monospace => 3
+        .Cursive => 4
+        .Fantasy => 5
+        .SystemUi => 6
+        .Math => 7
+        _ => 8
+    }
+}
+
+priv fn is_blank_char(cp: u32) -> bool { cp == 0xa0 || (cp >= 0x2000 && cp <= 0x200a) || cp == 0x202f || cp == 0x205f || is_separator(cp) }
+/// U+2028 and U+2029 are drawn as a space, whatever the font has for them.
+priv fn is_separator(cp: u32) -> bool { cp == 0x2028 || cp == 0x2029 }
+/// Hyphens that a font without them draws with its hyphen-minus, on macOS only.
+priv fn is_hyphen(cp: u32) -> bool { (cp == 0x2010 || cp == 0x2011) && std.os.target() is .MacOs }
+/// Whether a font without `cp` has what it is made of: a letter and its accents, one by one.
+priv fn is_made(f: Fonts, i: Inst, cp: u32) -> bool needs { sk.Lib } {
+    if cp == 0x2011 { return face_glyph(f.cache, i.face, 0x2010) != 0 }
+    if ot.decompose_char(cp) is .Some(two) {
+        if two.1 != 0 && (face_glyph(f.cache, i.face, two.1) == 0 || i.web != NONE && !in_web_range(f, i.web, two.1)) { return false }
+        return face_glyph(f.cache, i.face, two.0) != 0 && (i.web == NONE || in_web_range(f, i.web, two.0)) || is_made(f, i, two.0)
+    }
+    false
+}
+
+priv fn has_colors(mut c: FaceCache, face: sk.Face) -> bool needs { sk.Lib } {
+    if c.colors.lookup(face.key()) is .Some(x) { return x }
+    let x = is_emoji_face(mut c, face) || face_has(c, face, "COLR") || face_has(c, face, "sbix") || face_has(c, face, "CBDT") || face_has(c, face, "SVG ")
+    c.colors.insert(face.key(), x)
+    x
+}
+
+priv fn is_emoji_face(mut c: FaceCache, face: sk.Face) -> bool needs { sk.Lib } {
+    if c.emoji.lookup(face.key()) is .Some(x) { return x }
+    let x = std.os.target() is .MacOs && face_family(c, face).contains("Apple Color Emoji")
+    c.emoji.insert(face.key(), x)
+    x
+}
+
+/// Whether an instance has a character, its `unicode-range` included.
+priv fn has_char(mut f: Fonts, inst: u32, cp: u32) -> bool needs { sk.Lib } {
+    let i = f.cache.insts[inst.to_u64()]
+    if i.web != NONE && !in_web_range(f, i.web, cp) { return false }
+    if i.ascii && cp < 127 && cp >= 32 { return true }
+    let key = mix(i.face.key(), cp.to_u64())
+    if f.cache.covers.lookup(key) is .Some(b) { return b }
+    // `ot` makes the other spaces out of the space.
+    let b = face_glyph(f.cache, i.face, cp) != 0 || (is_blank_char(cp) && face_glyph(f.cache, i.face, 0x20) != 0) || (is_hyphen(cp) && face_glyph(f.cache, i.face, 0x2d) != 0) || cp >= 0xc0 && is_made(f, i, cp)
+    f.cache.covers.insert(key, b)
+    b
+}
+priv fn in_web_range(f: Fonts, web: u32, cp: u32) -> bool {
+    let i = web.to_u64()
+    if f.web[i].rule.ranges.is_empty() { return true }
+    for r in f.web[i].rule.ranges { if cp >= r.0 && cp <= r.1 { return true } }
+    false
+}
+
+/// The instance that measures an empty line and draws most characters: the first in the list that
+/// has a space.
+priv fn primary(mut f: Fonts, set: u32) -> u32 needs { sk.Lib } {
+    let k = first_with(mut f, set, 0x20)
+    if k != NONE || f.cache.sets[set.to_u64()].insts.is_empty() { k } else { f.cache.sets[set.to_u64()].insts[0] }
+}
+/// The first instance in the list whose range has `cp`, whether the font does or not.
+priv fn first_with(mut f: Fonts, set: u32, cp: u32) -> u32 needs { sk.Lib } {
+    let si = set.to_u64()
+    for k in f.cache.sets[si].insts {
+        let web = f.cache.insts[k.to_u64()].web
+        if web == NONE || in_web_range(f, web, cp) { return k }
+    }
+    while grow(mut f, set) {
+        let k = f.cache.sets[si].insts[f.cache.sets[si].insts.len() - 1]
+        let web = f.cache.insts[k.to_u64()].web
+        if web == NONE || in_web_range(f, web, cp) { return k }
+    }
+    NONE
+}
+
+/// What the system draws `cp` with, or `NONE` when nothing has it.
+priv fn system_pick(mut f: Fonts, set: u32, cp: u32, plain: bool) -> u32 needs { sk.Lib } {
+    let si = set.to_u64()
+    let key = if plain { cp | PLAIN_KEY } else { cp }
+    if f.cache.sets[si].others.lookup(key) is .Some(k) { return k }
+    let first = primary(mut f, set)
+    let w = f.cache.sets[si].want
+    let lang = f.cache.sets[si].lang.clone()
+    let area = area_of(lang)
+    // The standard font is the last of every list.
+    if system_inst(mut f, standard_name(area), w, []) is .Some(k) {
+        if has_char(mut f, k, cp) {
+            f.cache.sets[si].others.insert(key, k)
+            return k
+        }
+    }
+    let family = if first == NONE { "" } else { face_family(f.cache, f.cache.insts[first.to_u64()].face) }
+    // The system font has a cascade of its own, found only under this name.
+    if family.starts_with(".SF") || family == "System Font" { family = generic_name(.SystemUi, .None) }
+    // Elsewhere Chrome asks once more for the first family without its style, and fontconfig has an answer of its own to `serif`.
+    if !(std.os.target() is .MacOs) && (w.weight >= 600.0 || !(w.slant is .Normal)) && !f.cache.sets[si].families.is_empty() {
+        if f.cache.sets[si].families[0] is .Generic(.Serif) {
+            family = "DejaVu Serif"
+            w.weight = 400.0
+            w.slant = .Normal
+        }
+    }
+    let face = fallback_face(mut f.cache, family, w, lang, cp, plain)
+    let k = if !face.is_none() && face_glyph(f.cache, face, cp) != 0 && face_family(f.cache, face) != ".LastResort" { other_inst(mut f, set, face) } else { NONE }
+    f.cache.sets[si].others.insert(key, k)
+    k
+}
+/// What the list says about a character that a family lacks.
+priv fn fallback_face(mut c: FaceCache, family: str, w: Want, lang: str, cp: u32, plain: bool) -> sk.Face needs { sk.Lib } {
+    listed(mut c)
+    let want = listed_want(w)
+    want.plain = plain
+    let .Some(p) = c.store.system[0].for_char(family, want, lang, cp) else { return sk.NO_FACE }
+    // The emoji font the system keeps for itself has the same pictures, but opened from its file it does not
+    // grow at small sizes.
+    if c.store.system[0].entries[p.entry.to_u64()].postscript == ".AppleColorEmojiUI" {
+        if c.store.system[0].by_name("AppleColorEmoji") is .Some(e) { return entry_face(mut c, e, .None) }
+    }
+    // The system's PingFang has a cut of its own from 20 px on.
+    let name = c.store.system[0].entries[p.entry.to_u64()].postscript.clone()
+    if w.size >= 20.0 && name.starts_with(".PingFangUIText") {
+        if c.store.system[0].beside(p.entry, name.replace("UIText", "UIDisplay")) is .Some(e) { return entry_face(mut c, e, .Some(p.place.clone())) }
+    }
+    entry_face(mut c, p.entry, .Some(p.place.clone()))
+}
+/// Some font of the system, when it has none of those that browsers count on.
+priv fn any_face(mut c: FaceCache) -> sk.Face needs { sk.Lib } {
+    listed(mut c)
+    for i in 0..c.store.system[0].entries.len() {
+        if c.store.system[0].has_letters(i.to_u32()) { return entry_face(mut c, i.to_u32(), .None) }
+    }
+    sk.NO_FACE
+}
+priv fn listed_want(w: Want) -> fonts.Want {
+    fonts.Want { weight: w.weight, stretch: w.stretch * 100.0, slant: match w.slant { .Normal => fonts.Slant.Upright, .Italic => fonts.Slant.Italic, .Oblique => fonts.Slant.Oblique } }
+}
+/// An instance for a face the system picked, shared by the characters of the set that need it.
+priv fn other_inst(mut f: Fonts, set: u32, face: sk.Face) -> u32 needs { sk.Lib } {
+    let si = set.to_u64()
+    let w = f.cache.sets[si].want
+    let scale: f32 = if w.adjust is .Number { of: _, value: _ } { first_scale(mut f, set) } else { 1.0 }
+    w.size *= scale
+    // The system has already set the weight, on axes with numbers of their own.
+    let at: Vec<css.Setting> = []
+    for p in face_place(f.cache, face) { if p.0 != T_OPSZ { at.push(css.Setting { tag: p.0, value: p.1 }) } }
+    let i = dress(mut f.cache, face, face_style(f.cache, face), w, at)
+    if !at.is_empty() { i.bold = false }
+    for k in f.cache.sets[si].others.values_view() {
+        if k == NONE { continue }
+        let o = f.cache.insts[k.to_u64()]
+        if o.face == i.face && o.web == NONE && o.bold == i.bold && o.skew == i.skew { return k }
+    }
+    i.scale = scale
+    add_inst(mut f.cache, i, [])
+}
+/// Kept under a key that is no character.
+priv const EMOJI_KEY: u32 = 0x110000
+/// With the character: its text form.
+priv const PLAIN_KEY: u32 = 0x400000
+priv fn emoji_inst(mut f: Fonts, set: u32) -> u32 needs { sk.Lib } {
+    let si = set.to_u64()
+    if f.cache.sets[si].others.lookup(EMOJI_KEY) is .Some(k) { return k }
+    let name = if std.os.target() is .MacOs { "Apple Color Emoji" } else { "Noto Color Emoji" }
+    let fam = system_family(mut f.cache, name)
+    let k = NONE
+    if fam != NONE {
+        let face = entry_face(mut f.cache, f.cache.known[fam.to_u64()].entries[0], .None)
+        if !face.is_none() { k = add_inst(mut f.cache, Inst { face, scale: if f.cache.sets[si].want.adjust is .Number { of: _, value: _ } { first_scale(mut f, set) } else { 1.0 } }, []) }
+    }
+    f.cache.sets[si].others.insert(EMOJI_KEY, k)
+    k
+}
+
+priv fn metrics_at(mut c: FaceCache, face: sk.Face, size: f32) -> sk.Metrics needs { sk.Lib } {
+    let key = mix_f(face.key(), size)
+    if c.metrics.lookup(key) is .Some(m) { return m }
+    // The height of an x is that of the letter, as in Chrome: what fonts say about it is often something else.
+    let m = face_metrics(c, face, size)
+    c.metrics.insert(key, m)
+    m
+}

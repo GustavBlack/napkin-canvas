@@ -1,0 +1,358 @@
+/// One open board: what the window shows of it, and everything the person does to it.
+///
+/// The view lives on the main thread. Edits to the board go to the `Saver`, which merges them into
+/// the server's store and so tells agents; what agents do comes back through `Links.heard`.
+namespace app
+
+/// How long what an agent broadcasts stays up.
+priv const BROADCAST_MS: u64 = 8_000
+/// Agent broadcasts kept.
+priv const MAX_BROADCASTS: u64 = 32
+/// Undo steps kept for the board.
+priv const BOARD_HISTORY: u64 = 200
+
+/// What an undo step changed: the board, or the source of the artboard on this card.
+@derive(Eq)
+priv enum UndoOrigin {
+    Board
+    Html(str)
+}
+
+/// Takes the newest `target` from one side of the order of steps to the other.
+priv fn transfer_origin(mut from: Vec<UndoOrigin>, mut to: Vec<UndoOrigin>, target: UndoOrigin) {
+    let i = from.len()
+    while i > 0 {
+        i -= 1
+        if from[i] != target { continue }
+        let _ = from.try_remove(i)
+        push_origin(mut to, target)
+        return
+    }
+}
+
+priv fn push_origin(mut stack: Vec<UndoOrigin>, origin: UndoOrigin) {
+    stack.push(origin.clone())
+    if stack.len() > BOARD_HISTORY * 2 { let _ = stack.try_remove(0) }
+}
+
+/// The note, sticky or text being typed into.
+priv struct CardEditor {
+    /// `artboard_id` holds the card's id.
+    editor: src.InlineTextEditor
+    /// The card's size when typing began. A note grows with its text and never shrinks below this
+    /// height; a text card is refitted to its text.
+    size_before: (f64, f64)
+    /// For a text card, the type size its height stood for when typing began.
+    type_size: Option<f32>
+}
+
+/// A press in text, to tell double and triple clicks.
+@derive(Copy)
+priv struct TextClick { at_ns: u64, at: model.Point, count: u32 }
+
+/// The selection and camera just before an interaction call: a delete clears the selection before its
+/// command runs.
+priv struct Before {
+    element: Option<model.ElementHit> = .None
+    artboard: Option<str> = .None
+    camera: Option<model.Camera> = .None
+}
+
+/// Ends in `free`.
+pub struct BoardView {
+    pub folder: str
+    data_dir: str
+    project: str
+    server_url: str
+    /// What `~/` stands for.
+    home: str
+    hub: server.ProjectHub
+    links: Links
+    /// Why the board is not on disk; stays up until a save goes through.
+    save_error: Option<str> = .None
+
+    board: model.Board
+    /// The board as the server last published it: what remote changes are told from.
+    server_board: model.Board
+    /// What the next save is a change to. It moves on with every save and every remote change, so
+    /// edits in quick succession do not undo one another before the first comes back.
+    save_base: model.Board
+    /// A remote board waiting for the current drag to end.
+    pending: Option<model.Board> = .None
+    history: model.History<model.Board>
+    /// The order of board and source edits, so that Cmd+Z takes back whichever was last.
+    undo_origin: Vec<UndoOrigin> = []
+    redo_origin: Vec<UndoOrigin> = []
+    it: CanvasInteraction
+    manager: ArtboardManager
+    textures: render.ArtboardTextures
+    details: render.ArtboardDetails
+    /// Cards changed since the artboards were last brought in line.
+    dirty: bool = true
+
+    pub theme: render.ThemeMode
+    agents: Vec<model.AgentPresence>
+    claims: Vec<model.Claim>
+    broadcasts: Vec<model.AgentMessage>
+    /// Broadcasts up to this moment were dismissed.
+    dismissed_ms: u64 = 0
+    targets: Vec<render.HudHitTarget> = []
+    toast: Option<Toast> = .None
+    pdf_menu: bool = false
+    pdf_selected_only: bool = false
+    pub name: str
+    menu: Option<OpenMenu> = .None
+
+    cursor: model.Point = model.Point { x: 0.0, y: 0.0 }
+    cursor_shown: mac.CursorIcon = .Default
+    modifiers: mac.ModifiersState
+    /// Pressed on a control: the release belongs to it.
+    hud_press: bool = false
+    minimap_drag: bool = false
+    middle_pan: bool = false
+    last_frame_ns: u64 = 0
+    fps: f32 = 0.0
+    stats: FrameStats
+    camera_moved_ns: Option<u64> = .None
+    text_click: Option<TextClick> = .None
+    card_editor: Option<CardEditor> = .None
+    previewed_ns: u64 = 0
+    /// How many bytes of unpacked photos are held, and since when it is that many.
+    unpacked: u64 = 0
+    unpacked_ns: Option<u64> = .None
+    ime_on: bool = false
+    /// Wall time less the frame clock, so that a frame can tell the time without asking.
+    wall_ms: u64 = 0
+    /// Asked to go to the home screen.
+    pub wants_home: bool = false
+}
+
+/// The board `running` serves, as it is now. `links` are the view's own.
+pub fn BoardView.new(running: server.CanvasServer, config: AppConfig, move links: Links) -> BoardView
+    needs { mac.Metal, sk.Lib, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { AppError }
+{
+    let board = match try { running.state.store.get(config.project)? } {
+        .Ok(found) => found
+        .Err(why) => {
+            links.release()
+            fail AppError.Model(why)
+        }
+    }
+    let folder = running.state.workspace.clone() ?? config.workspace_dir.clone()
+    let hub = running.state.collab.hub(config.project)
+    let (agents, claims) = hub.agents_and_claims()
+    let home = model.home_dir() ?? ""
+    BoardView {
+        name: board_name(folder, config.project), folder, data_dir: config.data_dir.clone(), project: config.project.clone(),
+        server_url: running.url(), home, links: move links, server_board: board.clone(), save_base: board.clone(), board,
+        history: model.History.new<model.Board>(BOARD_HISTORY), it: CanvasInteraction.new(),
+        manager: ArtboardManager.new(running.state.guard.share(), home), textures: render.ArtboardTextures.with_budget(render.DEFAULT_TEXTURE_BYTES), details: render.ArtboardDetails.new(),
+        theme: config.theme, agents, claims, broadcasts: hub.recent_messages(MAX_BROADCASTS), hub: move hub,
+        modifiers: mac.ModifiersState.from_bits(0), stats: FrameStats {},
+    }
+}
+
+pub fn BoardView.free(move v: BoardView) needs { mac.Metal, sk.Lib } {
+    let BoardView { hub, links, manager, textures, details, .. } = move v
+    textures.clear()
+    details.clear()
+    manager.free()
+    hub.release()
+    links.release()
+}
+
+/// Whether this is the board of `record`.
+pub fn BoardView.shows(v: BoardView, record: model.BoardRecord) -> bool {
+    v.folder == record.folder && v.data_dir == record.data_dir && v.project == record.project
+}
+
+pub fn BoardView.is_empty(v: BoardView) -> bool { v.board.cards.is_empty() }
+
+/// Takes the window: framed whole the first time, afterwards as it was left.
+pub fn BoardView.enter(mut v: BoardView, modifiers: mac.ModifiersState, theme: render.ThemeMode, first: bool) needs { AppServices } {
+    mac.set_title("Napkin Canvas — ${v.name}")
+    mac.set_cursor(.Default)
+    v.cursor_shown = .Default
+    v.theme = theme
+    v.set_modifiers(modifiers)
+    v.last_frame_ns = 0
+    v.sync_manager()
+    if first { v.it.fit_all(v.board, viewport()) }
+    mac.request_redraw()
+}
+
+/// Leaves the window with nothing half done: typed text is kept, menus are closed and no button or
+/// key counts as held. Returns the keys that are. The board and its server go on running.
+pub fn BoardView.leave(mut v: BoardView, mut ui: render.Ui) -> mac.ModifiersState needs { AppServices } {
+    v.commit_text(mut ui)
+    let _ = v.close_menus()
+    v.hud_press = false
+    v.minimap_drag = false
+    v.middle_pan = false
+    let held = v.modifiers
+    v.set_modifiers(mac.ModifiersState.from_bits(0))
+    v.it.space_held = false
+    v.sync_ime()
+    held
+}
+
+fn BoardView.set_modifiers(mut v: BoardView, held: mac.ModifiersState) {
+    v.modifiers = held
+    v.it.set_modifiers(held.shift, held.meta)
+}
+
+/// Finishes whatever text is being typed, in an artboard or on the board.
+fn BoardView.commit_text(mut v: BoardView, mut ui: render.Ui) needs { AppServices } {
+    if v.manager.inline_editor.is_some() {
+        let before = v.before()
+        v.it.set_inline_editing(false)
+        v.execute(mut ui, [.CommitInlineTextEdit], before)
+    }
+    v.commit_card_text(mut ui)
+}
+
+/// Keeps what is being typed and waits until everything is on disk. False when it was still being
+/// written after `limit`.
+pub fn BoardView.finish(mut v: BoardView, mut ui: render.Ui, limit: std.time.Duration) -> bool needs { AppServices } {
+    v.commit_text(mut ui)
+    std.sync.Shared.with(v.links.saver, { s => s.finish(limit) })
+}
+
+pub fn BoardView.show_toast(mut v: BoardView, text: str) needs { mac.Sys, mac.Waker } {
+    v.toast = .Some(Toast { text: text.clone(), since_ns: mac.now_ns() })
+    mac.request_redraw()
+}
+
+/// The status pill: a passing message, or the save failure for as long as it lasts.
+fn BoardView.status_text(v: BoardView) -> Option<str> {
+    if v.toast is .Some(t) { return .Some(t.text.clone()) }
+    if v.save_error is .Some(why) { .Some("Not saved, retrying: $why") } else { .None }
+}
+
+/// `file` as named from the board's folder.
+fn BoardView.short_path(v: BoardView, file: str) -> str {
+    if file.starts_with("${v.folder}/") { file[v.folder.len() + 1..].clone() } else { file.clone() }
+}
+
+fn BoardView.sync_manager(mut v: BoardView) needs { AppServices } {
+    if !v.dirty { return }
+    v.dirty = false
+    let _ = v.manager.sync_board_cards(v.board, v.folder)
+}
+
+/// Tries again every artboard and image that could not be read.
+fn BoardView.retry_failed_loads(mut v: BoardView) needs { mac.Sys } {
+    if !v.manager.forget_failures() { return }
+    v.dirty = true
+    mac.request_redraw()
+}
+
+// ---- with the server
+
+/// Something finished on another thread: a painted artboard, a save, an agent's event.
+pub fn BoardView.on_wake(mut v: BoardView, mut ui: render.Ui) needs { AppServices } {
+    if std.sync.Shared.with(v.links.pool, { p => p.has_results() }) { mac.request_redraw() }
+    v.sync_save_health()
+    v.drain_events(mut ui)
+}
+
+fn BoardView.sync_save_health(mut v: BoardView) needs { mac.Sys, mac.Waker } {
+    let now = std.sync.Shared.with(v.links.saver, { s => s.error() })
+    if now == v.save_error { return }
+    let recovered = now.is_none()
+    v.save_error = now
+    if recovered {
+        v.show_toast("Board saved")
+        v.retry_failed_loads()
+    }
+    mac.request_redraw()
+}
+
+/// Applies everything the server had to say.
+fn BoardView.drain_events(mut v: BoardView, mut ui: render.Ui) needs { AppServices } {
+    let reload: Vec<str> = []
+    let changed = false
+    while std.sync.Shared.with(v.links.heard, { c => c.try_recv().ok() }) is .Some(event) {
+        changed = true
+        match event {
+            .Board { board, .. } => v.pending = .Some(board.clone())
+            .ArtboardReloaded { html_path, .. } => if !reload.contains(html_path) { reload.push(html_path.clone()) }
+            .Presence { agents, claims, .. } => {
+                v.agents = agents.clone()
+                v.claims = claims.clone()
+            }
+            .Broadcast { message, .. } => {
+                v.broadcasts.push(message.clone())
+                if v.broadcasts.len() > MAX_BROADCASTS { let _ = v.broadcasts.try_remove(0) }
+            }
+            // Our own selection coming back; a ping carries nothing to draw.
+            .Selection { .. } | .Ping { .. } => {}
+        }
+    }
+    v.apply_remote_board(mut ui)
+    for raw in reload {
+        let .Some(path) = resolve_source_path(raw, v.folder, v.home) else { continue }
+        v.sync_manager()
+        let _ = v.manager.reload_path(path, v.board)
+    }
+    if changed { mac.request_redraw() }
+}
+
+/// Merges the server's latest board into the one here, once no drag is under way.
+fn BoardView.apply_remote_board(mut v: BoardView, mut ui: render.Ui) needs { AppServices } {
+    if v.it.drag.is_some() { return }
+    let .Some(incoming) = v.pending.take() else { return }
+    if incoming == v.server_board { return }
+    let merged = merge_board(v.server_board, v.board, incoming)
+    v.save_base = merge_board(v.server_board, v.save_base, incoming)
+    v.server_board = incoming
+    if merged == v.board { return }
+    v.board = merged
+    v.dirty = true
+    let editing_gone = if v.card_editor is .Some(open) { v.board.card_index(open.editor.artboard_id).is_none() } else { false }
+    if editing_gone {
+        v.card_editor = .None
+        v.it.editing_card = .None
+    }
+    v.fit_card_to_text(mut ui)
+
+    let kept: Vec<str> = []
+    for id in v.it.selected_cards { if v.board.card_index(id).is_some() { kept.push(id.clone()) } }
+    let artboard_gone = if v.it.active_artboard_id is .Some(id) { v.board.card_index(id).is_none() } else { false }
+    let hovered_gone = if v.it.hovered_card is .Some(id) { v.board.card_index(id).is_none() } else { false }
+    let cmds: Vec<AppCommand> = []
+    if artboard_gone {
+        v.manager.cancel_inline_edit()
+        v.manager.set_pinned_artboard(.None)
+        v.it.set_inline_editing(false)
+        for cmd in v.it.exit_artboard_edit() { if !(cmd is .CommitInlineTextEdit) { cmds.push(cmd.clone()) } }
+    }
+    v.it.selected_cards = kept
+    if hovered_gone { v.it.hovered_card = .None }
+    if !cmds.is_empty() { v.execute(mut ui, cmds, Before {}) }
+}
+
+fn BoardView.save_board(mut v: BoardView) needs { std.sys.Stdio } {
+    v.dirty = true
+    let base = std.mem.replace(mut v.save_base, v.board.clone())
+    if !std.sync.Shared.with(v.links.saver, { s => s.save(base, v.board) }) { warn("the board saver stopped; edits are not being saved") }
+}
+
+/// Tells agents that the source of this card's artboard changed.
+fn BoardView.announce_write(v: BoardView, card_id: str) {
+    let .Some(path) = v.manager.doc_path(card_id) else { return }
+    let .Some(revision) = v.manager.revision(card_id) else { return }
+    let _ = std.sync.Shared.with(v.links.saver, { s => s.wrote(path, revision) })
+}
+
+fn BoardView.publish_selection(v: BoardView) needs { std.sys.Clock } {
+    let _ = v.hub.set_selection(model.HumanSelection {
+        card_ids: v.it.selected_cards.clone(), active_artboard_id: v.it.active_artboard_id.clone(),
+        element: v.it.selected_element_pin(v.board), updated_at_ms: 0,
+    })
+}
+
+fn BoardView.record_undo(mut v: BoardView, origin: UndoOrigin) {
+    push_origin(mut v.undo_origin, origin)
+    v.redo_origin.clear()
+}

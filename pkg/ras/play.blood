@@ -1,0 +1,167 @@
+/// Playing what `gfx.Canvas` recorded, for its own sake and as a pattern or a filter's source.
+namespace ras
+
+/// Draws all of `p` with the matrix and clip there are now: `sk.Canvas.draw_picture`. `st` has the images
+/// its numbers stand for.
+pub fn Canvas.draw_picture(mut c: Canvas, p: gfx.Picture, st: Store) {
+    if p.is_none() || c.blit.rc.box.is_empty() { return }
+    let n = c.save()
+    let base = c.world
+    // What is seen, two pixels larger: hairlines have a width of their own
+    let seen = gfx.Rect { l: -3.4e38, t: -3.4e38, r: 3.4e38, b: 3.4e38 }
+    if base.invert() is .Some(back) {
+        let grow = gfx.Matrix { tx: 0.0, ty: 0.0, ..back }.map_rect(gfx.Rect { l: -2.0, t: -2.0, r: 2.0, b: 2.0 })
+        let b = c.clip_bounds()
+        seen = gfx.Rect { l: b.l + grow.l, t: b.t + grow.t, r: b.r + grow.r, b: b.b + grow.b }
+    }
+    // A layer that a single paint can do the work of, and the `Restore` that goes with it
+    let paler = Paler { op: 0, a: 0 }
+    let gone: u64 = 0
+    let i = p.next(0, seen)
+    while i < p.ops.len() {
+        charge(mut c.blit, 50, 1)
+        if spent(c.blit) { break }
+        let o = p.ops[i]
+        let skip = o is .Restore && i == gone && gone != 0
+        if o is .Layer { layer, end } {
+            if paler_of(p, i, layer.to_u64(), end.to_u64()) is .Some(k) {
+                paler = k
+                gone = end.to_u64()
+                skip = true
+            }
+        }
+        if !skip {
+            if paint_no(p, o) is .Some(k) {
+                if paler.op == i && i != 0 {
+                    let q = p.paints[k.to_u64()].clone()
+                    let a = 128 + byte_of(q.color.a) * paler.a
+                    q.color.a = ((a + (a >> 8)) >> 8).to_f32() * (1.0 / 255.0)
+                    play_op(mut c, p, o, q, base, st)
+                } else { play_op(mut c, p, o, p.paints[k.to_u64()], base, st) }
+            } else { play_op(mut c, p, o, gfx.Paint.fill(gfx.BLACK), base, st) }
+        }
+        i = p.next(i + 1, seen)
+    }
+    c.restore_to(n, st)
+}
+/// Which operation's paint a layer's opacity goes to, and how much of it there is.
+@derive(Copy)
+priv struct Paler {
+    op: u64
+    a: u32
+}
+/// SkPaint::getAlpha
+priv fn byte_of(a: f32) -> u32 { round_int(fpin(a, 0.0, 1.0) * 255.0).to_u32() }
+/// What Skia does to a recording when it is finished, for it shows in the last bit: a layer around a
+/// single operation becomes a paler paint, and so does the layer SVG has around a filter's.
+/// SkRecordNoopSaveLayerDrawRestores and SkRecordMergeSvgOpacityAndFilterLayers.
+priv fn paler_of(p: gfx.Picture, i: u64, layer: u64, end: u64) -> Option<Paler> {
+    let l = p.layers[layer]
+    let q = p.paints[l.paint.to_u64()]
+    let at: u64 = if end == i + 2 { i + 1 } else if end == i + 6 { i + 3 } else { return .None }
+    if !l.backdrop.is_none() || !q.filter.is_none() || q.blend != gfx.SRC_OVER || !(q.shader is .None) || !q.color_filter.is_none() || q.blur > 0.0 || !q.dash.is_none() || q.dash_on > 0.0 { return .None }
+    if color_u32(q.color) & 16777215 != 0 { return .None }
+    if end == i + 6 {
+        let same = p.ops[i + 1] is .Save { .. } && p.ops[i + 2] is .ClipRect { .. } && p.ops[i + 3] is .Layer { .. } && p.ops[i + 4] is .Restore && p.ops[i + 5] is .Restore
+        if !same { return .None }
+    } else if p.ops[at] is .Layer { .. } || p.ops[at] is .Line { .. } || p.ops[at] is .Points { .. } || p.ops[at] is .Glyphs { .. } {
+        // Lines are points to a recording, and points may lie on each other. So may letters: Skia's recordings fade
+        // those one by one all the same, which is not what a page with `opacity` means
+        return .None
+    }
+    let .Some(k) = paint_no(p, p.ops[at]) else { return .None }
+    let d = p.paints[k.to_u64()]
+    if d.blend != gfx.SRC_OVER || !d.color_filter.is_none() || !d.filter.is_none() { return .None }
+    .Some(Paler { op: at, a: color_u32(q.color) >> 24 })
+}
+priv fn paint_no(p: gfx.Picture, o: gfx.Op) -> Option<u32> {
+    match o {
+        .Paint(k) => .Some(k)
+        .Layer { layer, .. } => .Some(p.layers[layer.to_u64()].paint)
+        .Rect { paint, .. } | .RRect { paint, .. } | .Between { paint, .. } | .Oval { paint, .. } | .Line { paint, .. } | .Points { paint, .. } | .Path { paint, .. } | .Image { paint, .. } | .Glyphs { paint, .. } => .Some(paint)
+        _ => .None
+    }
+}
+priv fn play_op(mut c: Canvas, p: gfx.Picture, o: gfx.Op, q: gfx.Paint, base: gfx.Matrix, st: Store) {
+    match o {
+        .Save { .. } => { let _ = c.save() }
+        .Layer { layer, .. } => { let _ = c.save_layer(p.layers[layer.to_u64()].bounds, q, p.layers[layer.to_u64()].backdrop, st) }
+        .Restore => c.restore(st)
+        .Concat(m) => c.concat(m)
+        .Concat9(k) => {
+            let v = p.matrices[k.to_u64()]
+            c.concat(gfx.Matrix { sx: v[0], kx: v[1], tx: v[2], ky: v[3], sy: v[4], ty: v[5], p0: v[6], p1: v[7], p2: v[8] })
+        }
+        .SetMatrix(m) => c.set_matrix(base.concat(m))
+        .ClipRect { r, out } => c.clip_rect(r, out, true)
+        .ClipRRect { rrect, out } => c.clip_rrect(p.rrects[rrect.to_u64()], out, true)
+        .ClipPath { path, out, aa } => c.clip_path(p.paths[path.to_u64()], out, aa)
+        .Clear(k) => c.clear(k)
+        .Paint(_) => c.draw_paint(q, st)
+        .Rect { r, .. } => c.draw_rect(r, q, st)
+        .RRect { rrect, .. } => c.draw_rrect(p.rrects[rrect.to_u64()], q, st)
+        .Between { outer, .. } => c.draw_drrect(p.rrects[outer.to_u64()], p.rrects[outer.to_u64() + 1], q, st)
+        .Oval { r, .. } => c.draw_oval(r, q, st)
+        .Line { a, b, .. } => c.draw_line(a.x, a.y, b.x, b.y, q, st)
+        .Points { from, to, .. } => c.draw_points(p.at[from.to_u64()..to.to_u64()], q, st)
+        .Path { path, .. } => c.draw_path(p.paths[path.to_u64()], q, st)
+        .Image { image, .. } => {
+            let i = p.images[image.to_u64()]
+            if i.nine != [0; 4] { c.draw_image_nine(i.image, i.nine[0], i.nine[1], i.nine[2], i.nine[3], i.dst, q, st) } else { c.draw_image(i.image, i.src, i.dst, i.sampling, i.strict, q, st) }
+        }
+        .Glyphs { run, .. } => {
+            let r = p.runs[run.to_u64()]
+            draw_run(mut c, p.run_ids(r), p.run_at(r), r.x, r.y, r.font, q, st)
+        }
+        .Picture(k) => c.draw_picture(p.pictures[k.to_u64()], st)
+        .Link(_) => {}
+    }
+}
+
+// Patterns
+
+/// One tile of a pattern as it was drawn last.
+priv struct Tile {
+    picture: gfx.Picture
+    tile: gfx.Rect
+    image: gfx.Image
+}
+/// `tile` of a picture as an image in `own`, that repeats both ways: SkPictureShader::rasterShader. `m`
+/// is all that is between the picture and the pixels.
+priv fn tile_look(mut own: Store, mut last: Option<Tile>, p: gfx.Picture, tile: gfx.Rect, local: gfx.Matrix, m: gfx.Matrix, st: Store, mut work: i64, most: i64) -> Look {
+    let (_, s) = take_scale(m, tile.center())
+    let w = s.sx * tile.width()
+    let h = s.sy * tile.height()
+    let area = w * h
+    if area > 4194304.0 {
+        let k = std.f32.sqrt(4194304.0 / area)
+        w = w * k
+        h = h * k
+    }
+    let tw = ceil_int(w)
+    let th = ceil_int(h)
+    // Only a tile that is thinner than a pixel is larger still
+    if tw <= 0 || th <= 0 || tw.to_i64() * th.to_i64() > 16777216 { return Look {} }
+    let sx = tw.to_f32() / tile.width()
+    let sy = th.to_f32() / tile.height()
+    let look = Look { part: gfx.IRect { l: 0, t: 0, r: tw, b: th }, tx: tile_of(gfx.TILE_REPEAT, tw), ty: tile_of(gfx.TILE_REPEAT, th), sampling: gfx.LINEAR, local: local.concat(gfx.Matrix.scale(1.0 / sx, 1.0 / sy)) }
+    if last is .Some(k) { if k.image.w == tw && k.image.h == th && k.tile == tile && k.picture == p { return Look { image: k.image, ..look } } }
+    let c = Canvas.new(tw, th)
+    c.blit.work = work
+    c.blit.most = most
+    c.concat(rect_to_rect(tile, look.part.to_rect()))
+    c.draw_picture(p, st)
+    work = c.blit.work
+    own.images.clear()
+    let px: Vec<u32> = []
+    std.mem.swap(mut px, mut c.dev.px)
+    look.image = own.image_of(tw, th, PREMULTIPLIED, move px)
+    last = if stands_alone(p) { .Some(Tile { picture: p.clone(), tile, image: look.image }) } else { .None }
+    look
+}
+/// Whether it looks the same whatever images there are.
+priv fn stands_alone(p: gfx.Picture) -> bool {
+    if p.images.len() + p.runs.len() + p.pictures.len() + p.layers.len() > 0 { return false }
+    for q in p.paints { if q.shader is .Image { .. } || q.shader is .Picture { .. } || !q.filter.is_none() { return false } }
+    true
+}

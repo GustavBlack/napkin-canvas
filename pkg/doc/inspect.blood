@@ -1,0 +1,527 @@
+/// What is where on an artboard, mapped back to exact source bytes.
+///
+/// Coordinates are artboard CSS pixels from the top left of the document. A box that `transform` moves,
+/// its own or an ancestor's, is what `getBoundingClientRect` gives: the bounds of where it is drawn.
+namespace doc
+
+/// Computed properties reported in `ElementHit.styles`.
+priv const STYLE_SUMMARY: [str; 13] = [
+    "display", "font-family", "font-size", "font-weight", "font-style", "line-height", "letter-spacing",
+    "text-align", "color", "background-color", "padding", "border-radius", "opacity",
+]
+
+/// Elements whose whole subtree is metadata, never painted.
+priv fn is_metadata(tag: str) -> bool {
+    match tag {
+        "head" | "style" | "script" | "meta" | "link" | "title" | "template" | "noscript" | "base" => true
+        _ => false
+    }
+}
+
+/// Layout of one element, gathered in document order.
+priv struct LayoutBox {
+    node_id: u32
+    order: u64
+    /// `<html>` is 0.
+    depth: u64
+    tag: str
+    rect: model.Rect
+    /// Its parts, when it is broken over columns.
+    pieces: Vec<model.Rect>
+    /// What is left visible by the ancestors that clip.
+    clip: Option<model.Rect>
+    /// Some ancestor has an `overflow` other than `visible`.
+    cropped: bool
+    /// The element and every ancestor generate boxes.
+    rendered: bool
+    /// Rendered, visible and not empty.
+    hittable: bool
+    /// Index among all elements of the same tag in document order.
+    tag_occurrence: u64
+}
+
+priv fn LayoutBox.contains(b: LayoutBox, x: f64, y: f64) -> bool {
+    if !b.hittable || !contains_half_open(b.rect, x, y) { return false }
+    let inside = b.pieces.is_empty()
+    for p in b.pieces { if contains_half_open(p, x, y) { inside = true } }
+    if !inside { return false }
+    match b.clip {
+        .Some(c) => contains_half_open(c, x, y)
+        .None => true
+    }
+}
+
+/// Every element of the page in document order, with its box, computed style summary and source.
+pub fn inspect_elements(d: ArtboardDoc) -> Vec<model.ElementHit> {
+    let out: Vec<model.ElementHit> = []
+    for b in collect_boxes(d) { out.push(build_hit(d, b)) }
+    out
+}
+
+/// Every visible `<a href>` that leads outside (`http`, `https`, `mailto`, `tel`), as its clipped
+/// box and address: a PDF's clickable links. One that goes over several lines has a box on each.
+pub fn extract_links(d: ArtboardDoc) -> Vec<(model.Rect, str)> {
+    let out: Vec<(model.Rect, str)> = []
+    for b in collect_boxes(d) {
+        if !b.hittable || b.tag != "a" { continue }
+        let .Some(raw) = d.attr(b.node_id, "href") else { continue }
+        let href = raw.trim()
+        let lower = href.ascii_lower_str()
+        let allowed = lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:") || lower.starts_with("tel:")
+        if !allowed || href.contains("\0") { continue }
+        let parts = b.pieces.clone()
+        let id = d.box_of(b.node_id)
+        if parts.is_empty() && id != layout.NONE { for q in paint.line_quads(d.styles, d.layout, id) { parts.push(bounds_of(q)) } }
+        if b.pieces.is_empty() && !are_lines_of(parts, b.rect) { parts = [b.rect] }
+        for part in parts {
+            let rect = part
+            if b.clip is .Some(c) { rect = intersect(rect, c) }
+            if rect.w > 0.0 && rect.h > 0.0 { out.push((rect, href.clone())) }
+        }
+    }
+    if d.frames.is_empty() { return out }
+    for b in collect_boxes(d) {
+        for f in d.frames { if f.node == b.node_id && b.hittable { links_in(d, f, b, mut out) } }
+    }
+    out
+}
+
+/// Whether they are more than one line, and together all of `whole`: a block inside a link is no part of its
+/// lines.
+priv fn are_lines_of(parts: Vec<model.Rect>, whole: model.Rect) -> bool {
+    let (l, t, r, b) = (whole.x + whole.w, whole.y + whole.h, whole.x, whole.y)
+    let below = false
+    for p in parts {
+        if !(p.w > 0.0 && p.h > 0.0) { continue }
+        below = below || p.y >= t + 1.0 || p.y + p.h + 1.0 <= b
+        l = std.num.min(l, p.x)
+        t = std.num.min(t, p.y)
+        r = std.num.max(r, p.x + p.w)
+        b = std.num.max(b, p.y + p.h)
+    }
+    below && l <= whole.x + 1.0 && t <= whole.y + 1.0 && r >= whole.x + whole.w - 1.0 && b >= whole.y + whole.h - 1.0
+}
+
+/// The links of the page in a frame, where they are in the page around it.
+priv fn links_in(d: ArtboardDoc, f: PageFrame, b: LayoutBox, mut out: Vec<(model.Rect, str)>) {
+    let id = d.box_of(f.node)
+    if id == layout.NONE { return }
+    let whole = d.layout.boxes[id.to_u64()].border
+    if !(whole.w > 0.0 && whole.h > 0.0) { return }
+    // A transform moves and scales it; one that turns it leaves the box around it.
+    let (sx, sy) = (b.rect.w / whole.w.to_f64(), b.rect.h / whole.h.to_f64())
+    let left = b.rect.x + (f.at.x - whole.x).to_f64() * sx
+    let top = b.rect.y + (f.at.y - whole.y).to_f64() * sy
+    let seen = model.Rect { x: left, y: top, w: f.at.w.to_f64() * sx, h: f.at.h.to_f64() * sy }
+    if b.clip is .Some(c) { seen = intersect(seen, c) }
+    let z = f.zoom.to_f64()
+    for (r, href) in extract_links(f.page) {
+        let at = model.Rect { x: left + r.x * z * sx, y: top + (r.y - f.scroll.to_f64()) * z * sy, w: r.w * z * sx, h: r.h * z * sy }
+        let rect = intersect(at, seen)
+        if rect.w > 0.0 && rect.h > 0.0 { out.push((rect, href.clone())) }
+    }
+}
+
+/// The element under a point best suited for selection: the deepest visible one, ties broken by the
+/// smaller box, then paint order. `<html>` and `<body>` only when nothing else is there.
+pub fn hit_test(d: ArtboardDoc, x: f64, y: f64) -> Option<model.ElementHit> {
+    let boxes = collect_boxes(d)
+    let stack = stack_at(boxes, x, y)
+    for i in stack {
+        if boxes[i].tag != "html" && boxes[i].tag != "body" { return .Some(build_hit(d, boxes[i])) }
+    }
+    if stack.len() == 0 { .None } else { .Some(build_hit(d, boxes[stack[0]])) }
+}
+
+/// Every visible element under a point, deepest first.
+pub fn hit_test_stack(d: ArtboardDoc, x: f64, y: f64) -> Vec<model.ElementHit> {
+    let boxes = collect_boxes(d)
+    let out: Vec<model.ElementHit> = []
+    for i in stack_at(boxes, x, y) { out.push(build_hit(d, boxes[i])) }
+    out
+}
+
+/// The node of `selector`: through the source map first, then by CSS over the document.
+priv fn find_element_node_id(d: ArtboardDoc, selector: str) -> Option<u32> {
+    let s = selector.trim()
+    if s == "" { return .None }
+    if !d.source_map_dirty && d.source_map.find_by_selector(s) is .Some(target) {
+        for b in collect_boxes(d) {
+            if match_source(d, b) is .Some(el) { if same_source(el, target) { return .Some(b.node_id) } }
+        }
+    }
+    let .Some(found) = css.query(d.tree, s) else { return .None }
+    if found.len() == 0 { .None } else { .Some(found[0]) }
+}
+
+/// Finds an element by selector: through the source map, so the result has the byte spans of that
+/// very element, then by CSS over the document.
+pub fn find_element_by_selector(d: ArtboardDoc, selector: str) -> Option<model.ElementHit> {
+    let s = selector.trim()
+    if s == "" { return .None }
+    let boxes = collect_boxes(d)
+    if d.source_map.find_by_selector(s) is .Some(target) {
+        for b in boxes {
+            if match_source(d, b) is .Some(el) { if same_source(el, target) { return .Some(build_hit(d, b)) } }
+        }
+    }
+    let .Some(found) = css.query(d.tree, s) else { return .None }
+    if found.len() == 0 { return .None }
+    for b in boxes { if b.node_id == found[0] { return .Some(build_hit(d, b)) } }
+    .None
+}
+
+/// Looks an element up by the `node_id` of an earlier hit; a text node gives its parent. Ids hold
+/// only until the document is rebuilt.
+pub fn find_element_by_node_id(d: ArtboardDoc, node_id: u64) -> Option<model.ElementHit> {
+    if node_id >= d.tree.nodes.len() { return .None }
+    let id = node_id.to_u32()
+    if !(d.tree.nodes[node_id].kind is .Element) { id = d.tree.nodes[node_id].parent }
+    for b in collect_boxes(d) { if b.node_id == id { return .Some(build_hit(d, b)) } }
+    .None
+}
+
+/// Indices of the boxes under a point, deepest first.
+priv fn stack_at(boxes: Vec<LayoutBox>, x: f64, y: f64) -> Vec<u64> {
+    let hits: Vec<u64> = []
+    for i in 0..boxes.len() { if boxes[i].contains(x, y) { hits.push(i) } }
+    hits.sort_by { a, b =>
+        before(boxes[a], boxes[b])
+    }
+    hits
+}
+
+priv fn before(a: LayoutBox, b: LayoutBox) -> std.Ordering {
+    if a.depth != b.depth { return if a.depth > b.depth { .Less } else { .Greater } }
+    let (p, q) = (area(a.rect), area(b.rect))
+    if p != q { return if p < q { .Less } else { .Greater } }
+    if a.order > b.order { .Less } else if a.order < b.order { .Greater } else { .Equal }
+}
+
+@derive(Copy)
+priv struct Frame {
+    node: u32
+    depth: u64
+    parent_rendered: bool
+    clip: Option<model.Rect>
+    /// The same for an absolutely positioned element: only what clips it from its containing block up.
+    abs_clip: Option<model.Rect>
+    fixed_clip: Option<model.Rect>
+    /// Some ancestor has an `overflow` other than `visible`, the one that goes to the viewport too.
+    cropped: bool
+    /// False inside metadata and SVG: counted for `tag_occurrence` only.
+    emit: bool
+}
+
+priv fn collect_boxes(d: ArtboardDoc) -> Vec<LayoutBox> {
+    let boxes: Vec<LayoutBox> = []
+    let root = d.tree.root()
+    if root == dom.NONE { return boxes }
+    let occurrences: Map<str, u64> = Map.new()
+    let stack: Vec<Frame> = [Frame { node: root, depth: 0, parent_rendered: true, clip: .None, abs_clip: .None, fixed_clip: .None, cropped: d.styles.page_crops, emit: true }]
+    // Rarely is anything moved, and asking costs a walk up for every box.
+    let moved = false
+    for s in d.styles.all { if !s.transforms.is_empty() { moved = true } }
+    while stack.try_pop() is .Some(f) {
+        let i = f.node.to_u64()
+        if !(d.tree.nodes[i].kind is .Element) { continue }
+        let tag = d.tree.nodes[i].tag.ascii_lower_str()
+        let tag_occurrence = occurrences.lookup(tag) ?? 0
+        occurrences.insert(tag.clone(), tag_occurrence + 1)
+
+        let emit = f.emit && !is_metadata(tag)
+        let child = Frame { node: 0, depth: f.depth + 1, parent_rendered: false, clip: f.clip, abs_clip: f.abs_clip, fixed_clip: f.fixed_clip, cropped: f.cropped, emit }
+        let clip = f.clip
+        if emit {
+            let entry = d.styles.entry(f.node)
+            let has_style = entry.style != css.NONE
+            let rendered = f.parent_rendered && has_style && !(d.styles.all[entry.style.to_u64()].outside is .None)
+            let rect = model.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+            let pieces: Vec<model.Rect> = []
+            let visible = rendered
+            if rendered {
+                let id = d.box_of(f.node)
+                if id != layout.NONE {
+                    rect = model_rect(d.layout.boxes[id.to_u64()].border)
+                    pieces = pieces_of(d, id)
+                    if moved {
+                        let to = bounds_of(paint.quad(d.styles, d.layout, id))
+                        for i in 0..pieces.len() { pieces[i] = carried(pieces[i], rect, to) }
+                        rect = to
+                    }
+                }
+                let st = d.styles.all.get_view(entry.style.to_u64()) ?? return boxes
+                visible = st.text.visibility is .Visible
+                if st.position is .Absolute { clip = f.abs_clip } else if st.position is .Fixed { clip = f.fixed_clip }
+                child.clip = clip
+                if !(st.overflow_x is .Visible) || !(st.overflow_y is .Visible) {
+                    child.cropped = true
+                    // That of the root is the viewport's.
+                    if tag != "html" {
+                        child.clip = match clip {
+                            .Some(c) => .Some(intersect(c, rect))
+                            .None => .Some(rect)
+                        }
+                    }
+                }
+                if !(st.position is .Static) || !st.transforms.is_empty() { child.abs_clip = child.clip }
+                if !st.transforms.is_empty() { child.fixed_clip = child.clip }
+            }
+            child.parent_rendered = rendered
+            // The <svg> root is one replaced box; its children have no layout of their own.
+            if d.tree.nodes[i].ns is .Svg { child.emit = false }
+            boxes.push(LayoutBox {
+                node_id: f.node,
+                order: boxes.len(),
+                depth: f.depth,
+                tag,
+                rect,
+                pieces,
+                clip,
+                cropped: f.cropped,
+                rendered,
+                hittable: visible && rect.w > 0.0 && rect.h > 0.0,
+                tag_occurrence,
+            })
+        }
+        let c = d.tree.nodes[i].last_child
+        while c != dom.NONE {
+            stack.push(Frame { node: c, ..child })
+            c = d.tree.nodes[c.to_u64()].prev
+        }
+    }
+    boxes
+}
+
+/// The parts of the box `id` when it is broken over columns: an inline one is where its lines are.
+priv fn pieces_of(d: ArtboardDoc, id: u32) -> Vec<model.Rect> {
+    let out: Vec<model.Rect> = []
+    if d.layout.pieces.is_empty() { return out }
+    let b = d.layout.boxes[id.to_u64()]
+    if b.pieces != layout.NONE {
+        for p in d.layout.pieces[b.pieces.to_u64()] { out.push(model_rect(p.rect)) }
+        return out
+    }
+    if !(b.kind is .Inline) { return out }
+    let up = b.parent
+    while up != layout.NONE && d.layout.boxes[up.to_u64()].kind is .Inline { up = d.layout.boxes[up.to_u64()].parent }
+    if up == layout.NONE { return out }
+    let lines = d.layout.boxes[up.to_u64()]
+    if lines.pieces == layout.NONE || lines.text == layout.NONE { return out }
+    let c = lines.content_box()
+    for f in d.layout.text[lines.text.to_u64()].fragments {
+        if f.id == id { out.push(model_rect(layout.Rect { x: c.x + f.x, y: c.y + f.y, w: f.w, h: f.h })) }
+    }
+    if out.len() == 1 { out.clear() }
+    out
+}
+
+priv fn bounds_of(q: [f32; 8]) -> model.Rect {
+    let (x0, y0, x1, y1) = (q[0], q[1], q[0], q[1])
+    for i in 1..4 {
+        x0 = std.f32.min(x0, q[i * 2])
+        y0 = std.f32.min(y0, q[i * 2 + 1])
+        x1 = std.f32.max(x1, q[i * 2])
+        y1 = std.f32.max(y1, q[i * 2 + 1])
+    }
+    model.Rect { x: x0.to_f64(), y: y0.to_f64(), w: x1.to_f64() - x0.to_f64(), h: y1.to_f64() - y0.to_f64() }
+}
+
+/// `r` in `to` where it was in `from`.
+priv fn carried(r: model.Rect, from: model.Rect, to: model.Rect) -> model.Rect {
+    let kx = if from.w > 0.0 { to.w / from.w } else { 1.0 }
+    let ky = if from.h > 0.0 { to.h / from.h } else { 1.0 }
+    model.Rect { x: to.x + (r.x - from.x) * kx, y: to.y + (r.y - from.y) * ky, w: r.w * kx, h: r.h * ky }
+}
+
+priv fn model_rect(r: layout.Rect) -> model.Rect {
+    model.Rect { x: r.x.to_f64(), y: r.y.to_f64(), w: r.w.to_f64(), h: r.h.to_f64() }
+}
+
+priv fn build_hit(d: ArtboardDoc, b: LayoutBox) -> model.ElementHit {
+    let styles: Map<str, str> = Map.new()
+    let style = d.styles.entry(b.node_id).style
+    if style != css.NONE {
+        for prop in STYLE_SUMMARY {
+            let value = css.text_of(d.styles, style, prop)
+            if value != "" { styles.insert(prop.clone(), value) }
+        }
+    }
+    if !b.rendered { styles.insert("display", "none") }
+    let hit = model.ElementHit {
+        node_id: b.node_id.to_u64(),
+        tag: b.tag.clone(),
+        id_attr: d.id_attr(b.node_id),
+        classes: d.classes(b.node_id),
+        selector: "",
+        rect: b.rect,
+        pieces: b.pieces.clone(),
+        text: d.direct_text(b.node_id),
+        byte_span: model.ByteSpan { start: 0, end: 0 },
+        open_tag_insert_pos: 0,
+        line: 0,
+        styles,
+        editable_text: false,
+    }
+    match match_source(d, b) {
+        .Some(el) => {
+            hit.selector = el.selector.clone()
+            hit.byte_span = el.byte_span
+            hit.text_span = el.text_span
+            hit.style_attr_span = el.style_attr_span
+            hit.open_tag_insert_pos = el.open_tag_insert_pos
+            hit.line = el.line
+            hit.editable_text = el.editable_text
+        }
+        .None => hit.selector = dom_selector(d, b.node_id)
+    }
+    hit
+}
+
+/// Maps an element to its source.
+///
+/// A wrong match would make a later patch write into the wrong element, so every candidate is
+/// checked against the document (tag, `id`, classes, direct text). When the lookup by position
+/// fails the check, one by attributes and text alone is tried; failing that the element is reported
+/// as unmapped, which makes it not editable.
+priv fn match_source(d: ArtboardDoc, b: LayoutBox) -> Option<view src.SourceElement> from { d } {
+    let id = d.id_attr(b.node_id)
+    let classes = d.classes(b.node_id)
+    let text = d.direct_text(b.node_id)
+    if d.source_map.find_best_match(b.tag, id, classes, text, .Some(b.tag_occurrence)) is .Some(el) {
+        if plausible_match(el, b.tag, id, classes, text) { return .Some(el) }
+    }
+    if d.source_map.find_best_match(b.tag, id, classes, text, .None) is .Some(el) {
+        if plausible_match(el, b.tag, id, classes, text) { return .Some(el) }
+    }
+    .None
+}
+
+priv fn plausible_match(el: src.SourceElement, tag: str, id: Option<str>, classes: Vec<str>, text: Option<str>) -> bool {
+    if !el.tag.eq_ignore_ascii_case(tag) { return false }
+    let source_id = (el.id_attr.clone() ?? "").trim()
+    if source_id != (id.clone() ?? "") { return false }
+    if sorted_set(el.classes) != sorted_set(classes) { return false }
+    let .Some(raw) = el.text_preview.clone() else { return true }
+    let preview = collapse(raw)
+    if preview == "" { return true }
+    match text {
+        .Some(t) => t.contains(preview)
+        .None => false
+    }
+}
+
+/// Runs of white space as one space each, none at the ends. A no-break space is white space here.
+priv fn collapse(s: str) -> str {
+    let out = ""
+    let gap = false
+    for c in s.chars() {
+        if std.text.is_whitespace(c) {
+            gap = true
+            continue
+        }
+        if gap && !out.is_empty() { out.push(" ") }
+        gap = false
+        out.push_char(c)
+    }
+    out
+}
+
+priv fn sorted_set(xs: Vec<str>) -> Vec<str> {
+    let out = xs.clone()
+    out.sort()
+    out.dedup()
+    out
+}
+
+priv fn same_source(a: src.SourceElement, b: src.SourceElement) -> bool { a.index == b.index && a.byte_span == b.byte_span }
+
+fn ArtboardDoc.id_attr(d: ArtboardDoc, node: u32) -> Option<str> {
+    let id = (d.attr(node, "id") ?? "").trim()
+    if id == "" { .None } else { .Some(id) }
+}
+
+fn ArtboardDoc.classes(d: ArtboardDoc, node: u32) -> Vec<str> { (d.attr(node, "class") ?? "").split_whitespace() }
+
+/// Text directly inside an element, whitespace collapsed; a child element counts as a space.
+fn ArtboardDoc.direct_text(d: ArtboardDoc, node: u32) -> Option<str> {
+    let raw = ""
+    let c = d.tree.nodes[node.to_u64()].first_child
+    while c != dom.NONE {
+        match d.tree.nodes[c.to_u64()].kind {
+            .Text => raw.push(d.tree.nodes[c.to_u64()].text)
+            .Element => raw.push(" ")
+            _ => ()
+        }
+        c = d.tree.nodes[c.to_u64()].next
+    }
+    let text = collapse(raw)
+    if text == "" { .None } else { .Some(text) }
+}
+
+/// Selector from the path in the document, for elements the source map cannot place (such as an
+/// implied `<body>`). Stops at the nearest ancestor with an `id`.
+priv fn dom_selector(d: ArtboardDoc, node: u32) -> str {
+    let parts: Vec<str> = []
+    let at = node
+    while at != dom.NONE && d.tree.nodes[at.to_u64()].kind is .Element {
+        let tag = d.tree.nodes[at.to_u64()].tag.ascii_lower_str()
+        if d.id_attr(at) is .Some(id) {
+            parts.push("#${css_escape(id)}")
+            break
+        }
+        let part = tag.clone()
+        for class in d.classes(at) {
+            part.push(".")
+            part.push(css_escape(class))
+        }
+        let parent = d.tree.nodes[at.to_u64()].parent
+        if parent != dom.NONE {
+            let (same, pos) = (0u64, 0u64)
+            for c in d.tree.children(parent) {
+                if !(d.tree.nodes[c.to_u64()].kind is .Element) || !d.tree.nodes[c.to_u64()].tag.eq_ignore_ascii_case(tag) { continue }
+                same += 1
+                if c == at { pos = same }
+            }
+            if same > 1 { part.push(":nth-of-type($pos)") }
+        }
+        parts.push(part)
+        if tag == "html" || tag == "body" { break }
+        at = parent
+    }
+    parts.reverse()
+    std.text.join(parts, " > ")
+}
+
+priv fn css_escape(ident: str) -> str {
+    let out = ""
+    let first = true
+    for ch in ident.chars() {
+        let c: u32 = ch
+        let digit = c >= 48 && c <= 57
+        let plain = c >= 128 || digit || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95
+        if plain && !(first && digit) { out.push_scalar(c) }
+        else if digit {
+            out.push("\\")
+            out.push_hex_u64(c.to_u64(), 1)
+            out.push(" ")
+        } else {
+            out.push("\\")
+            out.push_scalar(c)
+        }
+        first = false
+    }
+    out
+}
+
+priv fn contains_half_open(r: model.Rect, x: f64, y: f64) -> bool { x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h }
+
+priv fn intersect(a: model.Rect, b: model.Rect) -> model.Rect {
+    let x = std.f64.max(a.x, b.x)
+    let y = std.f64.max(a.y, b.y)
+    let right = std.f64.min(a.x + a.w, b.x + b.w)
+    let bottom = std.f64.min(a.y + a.h, b.y + b.h)
+    model.Rect { x, y, w: std.f64.max(right - x, 0.0), h: std.f64.max(bottom - y, 0.0) }
+}
+
+priv fn area(r: model.Rect) -> f64 { std.f64.max(r.w, 0.0) * std.f64.max(r.h, 0.0) }

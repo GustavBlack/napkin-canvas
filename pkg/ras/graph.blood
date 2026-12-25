@@ -1,0 +1,597 @@
+/// `gfx.Filter` worked out: which part of a drawing each filter needs, how far its result reaches, and
+/// the result. A step of a `gfx.Filter` becomes the nodes Skia makes of it: a drop shadow is a blur, a
+/// colour, a move and a merge.
+namespace ras
+
+priv enum Work {
+    Soften { s: gfx.Point, tile: i32 }
+    Dye(gfx.ColorFilter)
+    Move { m: gfx.Matrix, sampling: i32 }
+    Crop { r: gfx.Rect, tile: i32 }
+    Merge
+    Blend(i32)
+    Arith([f32; 4])
+    Grow { more: bool, r: gfx.Point }
+    Shove { x: i32, y: i32, scale: f32 }
+    /// These look their numbers up in the step of the filter.
+    Weigh(u64)
+    Light(u64)
+    Shader(u64)
+    Picture(u64)
+    Image { image: gfx.Image, src: gfx.Rect, dst: gfx.Rect, sampling: i32 }
+}
+priv struct Node {
+    work: Work
+    /// 0 is what is drawn, 1 the first node.
+    from: Vec<u32>
+    /// Makes something of nothing, by itself or by what it reads.
+    fills: bool = false
+    own: bool = false
+    /// Works in any matrix, not only in scales.
+    any: bool = true
+}
+priv struct Graph {
+    nodes: Vec<Node>
+    end: u32 = 0
+}
+/// Sizes that stand for no end.
+const FAR: gfx.Rect = gfx.Rect { l: -536870912.0, t: -536870912.0, r: 536870912.0, b: 536870912.0 }
+
+priv fn put_node(mut g: Graph, move work: Work, from: [u32], fills0: bool, any0: bool) -> u32 {
+    let fills = fills0
+    let any = any0
+    let crop = work is .Crop { .. }
+    for n in from {
+        if n == 0 { continue }
+        fills = fills || (!crop && g.nodes[n.to_u64() - 1].fills)
+        any = any && g.nodes[n.to_u64() - 1].any
+    }
+    g.nodes.push(Node { work: move work, from: from.to_vec(), fills, own: fills0, any })
+    g.nodes.len().to_u32()
+}
+/// What cannot be is the thing drawn itself, as a missing filter is in Skia.
+priv fn put_crop(mut g: Graph, r: gfx.Rect, tile: i32, from: u32) -> u32 {
+    if !r.is_finite() || !(r.l <= r.r && r.t <= r.b) { return 0 }
+    put_node(mut g, .Crop { r, tile }, [from], tile != gfx.TILE_DECAL, false)
+}
+priv fn put_nothing(mut g: Graph) -> u32 { put_crop(mut g, gfx.NO_RECT, gfx.TILE_DECAL, 0) }
+priv fn put_soften(mut g: Graph, sx: f32, sy: f32, tile: i32, from: u32) -> u32 {
+    if !finite(sx) || !finite(sy) || sx < 0.0 || sy < 0.0 { return 0 }
+    put_node(mut g, .Soften { s: pt(sx, sy), tile }, [from], false, false)
+}
+priv fn put_dye(mut g: Graph, mut c: Canvas, f: gfx.ColorFilter, from: u32) -> u32 {
+    if f.is_none() { return from }
+    let k = f.clone()
+    let n = from
+    if n != 0 {
+        if g.nodes[n.to_u64() - 1].work is .Dye(before) {
+            k = f.after(before)
+            n = g.nodes[n.to_u64() - 1].from[0]
+        }
+    }
+    let fills = tint_fills(mut c, k)
+    put_node(mut g, .Dye(move k), [n], fills, true)
+}
+priv fn put_move(mut g: Graph, x: f32, y: f32, sampling: i32, from: u32) -> u32 {
+    let m = gfx.Matrix.translate(x, y)
+    if m.invert() is .None { return 0 }
+    put_node(mut g, .Move { m, sampling }, [from], false, true)
+}
+priv fn tile_mode(t: i32) -> i32 { if t < 0 || t > 3 { gfx.TILE_DECAL } else { t } }
+/// Skia's constructors, SkImageFilters::Blur and so on.
+priv fn graph_of(mut c: Canvas, st: Store, f: gfx.Filter) -> Graph {
+    let g = Graph { nodes: [] }
+    let at: Vec<u32> = [0]
+    for i in 0..f.steps.len() {
+        let s = f.steps[i]
+        let a: u32 = if s.from.len() > 0 { at[s.from[0].to_u64()] } else { 0 }
+        let b: u32 = if s.from.len() > 1 { at[s.from[1].to_u64()] } else { 0 }
+        let cut = true
+        let n: u32 = match s.kind {
+            .Blur { sx, sy, tile } => {
+                let k = tile_mode(tile)
+                if k != gfx.TILE_DECAL && s.crop is .None { put_soften(mut g, sx, sy, k, a) } else if !finite(sx) || !finite(sy) || sx < 0.0 || sy < 0.0 {
+                    cut = false
+                    0
+                } else {
+                    let q = a
+                    if k != gfx.TILE_DECAL { if s.crop is .Some(r) { q = put_crop(mut g, r, k, a) } }
+                    put_soften(mut g, sx, sy, gfx.TILE_DECAL, q)
+                }
+            }
+            .Shadow { dx, dy, sx, sy, color, only } => {
+                let q = put_soften(mut g, sx, sy, gfx.TILE_DECAL, a)
+                q = put_dye(mut g, mut c, gfx.ColorFilter.blend(color, gfx.SRC_IN), q)
+                q = put_move(mut g, dx, dy, gfx.LINEAR, q)
+                if only { q } else { put_node(mut g, .Merge, [q, a], false, true) }
+            }
+            .Color(k) => put_dye(mut g, mut c, k, a)
+            .Offset { dx, dy } => put_move(mut g, dx, dy, gfx.NEAREST, a)
+            .Blend(mode) => if mode == gfx.SRC { b } else if mode == gfx.DST { a } else if mode == gfx.CLEAR || mode < 0 || mode > 28 {
+                cut = false
+                put_nothing(mut g)
+            } else { put_node(mut g, .Blend(mode), [a, b], false, true) }
+            .Arithmetic(k) => if !finite(k[0]) || !finite(k[1]) || !finite(k[2]) || !finite(k[3]) {
+                cut = false
+                0
+            } else if near_zero(k[0]) && near_zero(k[3]) && near(k[1], 1.0) && near_zero(k[2]) { b } else if near_zero(k[0]) && near_zero(k[3]) && near_zero(k[1]) && near(k[2], 1.0) { a } else if near_zero(k[0]) && near_zero(k[1]) && near_zero(k[2]) && near_zero(k[3]) {
+                cut = false
+                put_nothing(mut g)
+            } else { put_node(mut g, .Arith(k), [a, b], k[3] != 0.0, true) }
+            .Merge => {
+                let from: Vec<u32> = []
+                for k in s.from { from.push(at[k.to_u64()]) }
+                if from.len() == 0 {
+                    cut = false
+                    put_nothing(mut g)
+                } else { put_node(mut g, .Merge, from, false, true) }
+            }
+            .Shader(k) => if k.is_none() {
+                cut = false
+                put_nothing(mut g)
+            } else { put_node(mut g, .Shader(i), [], true, true) }
+            .Dilate { rx, ry } => put_grow(mut g, true, rx, ry, a, mut cut)
+            .Erode { rx, ry } => put_grow(mut g, false, rx, ry, a, mut cut)
+            .Displace { x_channel, y_channel, scale } => if x_channel < 0 || x_channel > 3 || y_channel < 0 || y_channel > 3 || !finite(scale) {
+                cut = false
+                0
+            } else { put_node(mut g, .Shove { x: x_channel, y: y_channel, scale }, [a, b], false, false) }
+            .Convolve(box) => {
+                let k = box.view()
+                if k.w < 1 || k.h < 1 || k.w.to_i64() * k.h.to_i64() > 256 || k.k.len() < k.w.to_u64() * k.h.to_u64() || k.ox < 0 || k.ox >= k.w || k.oy < 0 || k.oy >= k.h {
+                    cut = false
+                    0
+                } else {
+                    let q = a
+                    let tile = tile_mode(k.tile)
+                    if tile != gfx.TILE_DECAL { if s.crop is .Some(r) { q = put_crop(mut g, r, tile, a) } }
+                    put_node(mut g, .Weigh(i), [q], true, false)
+                }
+            }
+            .Light(box) => {
+                let l = box.view()
+                let ok = finite(l.k) && finite(l.shininess) && finite(l.surface_scale) && l.k >= 0.0
+                for v in l.at { ok = ok && finite(v) }
+                if !ok {
+                    cut = false
+                    0
+                } else {
+                    let q = a
+                    if s.crop is .Some(r) { q = put_crop(mut g, r, gfx.TILE_DECAL, a) }
+                    put_node(mut g, .Light(i), [q], true, false)
+                }
+            }
+            .Tile { src, dst } => {
+                let q = put_crop(mut g, src, gfx.TILE_REPEAT, a)
+                put_crop(mut g, dst, gfx.TILE_DECAL, q)
+            }
+            .Image { image, src, dst, sampling } => put_picture(mut g, st, image, src, dst, sampling)
+            .Picture { rect, .. } => put_node(mut g, .Picture(i), [], false, true)
+            .Crop(r) => put_crop(mut g, r, gfx.TILE_DECAL, a)
+        }
+        let o = n
+        if cut { if s.crop is .Some(r) { o = put_crop(mut g, r, gfx.TILE_DECAL, n) } }
+        at.push(o)
+    }
+    g.end = at[at.len() - 1]
+    g
+}
+priv fn put_grow(mut g: Graph, more: bool, rx: f32, ry: f32, from: u32, mut cut: bool) -> u32 {
+    if rx < 0.0 || ry < 0.0 {
+        cut = false
+        return 0
+    }
+    if rx > 0.0 || ry > 0.0 { put_node(mut g, .Grow { more, r: pt(rx, ry) }, [from], false, false) } else { from }
+}
+priv fn put_picture(mut g: Graph, st: Store, image: gfx.Image, src: gfx.Rect, dst: gfx.Rect, sampling: i32) -> u32 {
+    if src.is_empty() || dst.is_empty() || !has_image(st, known(st, image)) { return put_nothing(mut g) }
+    let (w, h) = st.image_size(known(st, image))
+    let all = gfx.Rect.xywh(0.0, 0.0, w.to_f32(), h.to_f32())
+    if all.contains(src) { return put_node(mut g, .Image { image, src, dst, sampling }, [], false, true) }
+    let .Some(k) = all.intersect(src) else { return put_nothing(mut g) }
+    let d = rect_to_rect(src, dst).map_rect(k)
+    if d.is_empty() { return put_nothing(mut g) }
+    put_node(mut g, .Image { image, src: k, dst: d, sampling }, [], false, true)
+}
+priv fn graph_fills(g: Graph) -> bool { g.end != 0 && g.nodes[g.end.to_u64() - 1].fills }
+/// The colour filter a graph is nothing more than.
+priv fn only_dye(g: Graph) -> Option<gfx.ColorFilter> {
+    if g.end == 0 { return .None }
+    let n = g.nodes[g.end.to_u64() - 1]
+    if n.fills || n.from.len() != 1 { return .None }
+    if n.from[0] != 0 { return .None }
+    if n.work is .Dye(k) { .Some(k.clone()) } else { .None }
+}
+
+// How far things reach
+
+/// Blurs wider than this are drawn as wide as this.
+priv fn layer_sigma(m: Mapping, s: gfx.Point) -> gfx.Point {
+    let v = map_size(m.m, s)
+    let x = fmin(v.x, 532.0)
+    let y = fmin(v.y, 532.0)
+    pt(if !finite(x) || no_sigma(x) { 0.0 } else { x }, if !finite(y) || no_sigma(y) { 0.0 } else { y })
+}
+priv fn ceil_size(v: gfx.Point) -> (i32, i32) { (ceil_int(v.x - ROUND_EPS), ceil_int(v.y - ROUND_EPS)) }
+priv fn blur_box(m: Mapping, s: gfx.Point, r: gfx.IRect) -> gfx.IRect {
+    let v = layer_sigma(m, s)
+    let (x, y) = ceil_size(pt(3.0 * v.x, 3.0 * v.y))
+    r.outset(x, y)
+}
+priv fn crop_box(m: Mapping, r: gfx.Rect, tile: i32) -> gfx.IRect {
+    let k = map_area(m.m, r)
+    if tile == gfx.TILE_DECAL { snug_out(k) } else { snug_in(k) }
+}
+priv fn grow_size(m: Mapping, r: gfx.Point) -> (i32, i32) {
+    let v = map_size(m.m, r)
+    (imin(round_int(v.x), 256), imin(round_int(v.y), 256))
+}
+priv fn shove_box(m: Mapping, scale: f32, r: gfx.IRect) -> gfx.IRect {
+    let (x, y) = ceil_size(map_size(m.m, pt(0.5 * scale, 0.5 * scale)))
+    r.outset(x, y)
+}
+priv fn moved_by(r: gfx.IRect, l: i32, t: i32, rr: i32, b: i32) -> gfx.IRect { gfx.IRect { l: sat_add(r.l, l), t: sat_add(r.t, t), r: sat_add(r.r, rr), b: sat_add(r.b, b) } }
+priv fn weigh_reads(k: gfx.Kernel, r: gfx.IRect) -> gfx.IRect { moved_by(r, -k.ox, -k.oy, k.w - k.ox - 1, k.h - k.oy - 1) }
+priv fn weigh_shows(k: gfx.Kernel, r: gfx.IRect) -> gfx.IRect { moved_by(r, k.ox - k.w + 1, k.oy - k.h + 1, k.ox, k.oy) }
+priv fn same_kernel(k: gfx.Kernel) -> gfx.Kernel { k.clone() }
+priv fn kernel_of(f: gfx.Filter, i: u64) -> gfx.Kernel { if f.steps[i].kind is .Convolve(k) { same_kernel(k.view()) } else { gfx.Kernel { w: 1, h: 1, k: [0.0], gain: 0.0, bias: 0.0, ox: 0, oy: 0, tile: 3, alpha: false } } }
+/// A move of the caller's units, in those of the layer.
+priv fn layer_move(m: Mapping, k: gfx.Matrix) -> gfx.Matrix { m.m.concat(k.concat(m.m.invert() ?? gfx.IDENTITY)) }
+
+/// Whether nothing is left where the top, and where the back, is nothing.
+priv fn needs_both(mode: i32) -> (bool, bool) {
+    (mode == 0 || mode == 1 || mode == 5 || mode == 6 || mode == 7 || mode == 10 || mode == 13, mode == 0 || mode == 2 || mode == 5 || mode == 6 || mode == 8 || mode == 9 || mode == 13)
+}
+/// From how far the back and the top reach, how far both together do.
+priv fn mix_reach(need: (bool, bool), back: Option<gfx.IRect>, top: Option<gfx.IRect>) -> Option<gfx.IRect> {
+    if need.0 {
+        if !need.1 { return top }
+        if top is .Some(a) { if back is .Some(b) { return .Some(a.intersect(b) ?? gfx.NO_IRECT) } }
+        return if top is .None { back } else { top }
+    }
+    if need.1 { return back }
+    if top is .Some(a) { if back is .Some(b) { return .Some(b.join(a)) } }
+    .None
+}
+/// How far each node reaches when what is drawn reaches as far as `content`, or without end: every
+/// onGetOutputLayerBounds.
+priv fn reaches(f: gfx.Filter, g: Graph, m: Mapping, content: Option<gfx.IRect>) -> Vec<Option<gfx.IRect>> {
+    let o: Vec<Option<gfx.IRect>> = [content]
+    for n in g.nodes {
+        let a: Option<gfx.IRect> = if n.from.len() > 0 { o[n.from[0].to_u64()] } else { .None }
+        let b: Option<gfx.IRect> = if n.from.len() > 1 { o[n.from[1].to_u64()] } else { .None }
+        let r: Option<gfx.IRect> = match n.work {
+            .Soften { s, .. } => if a is .Some(k) { .Some(blur_box(m, s, k)) } else { .None }
+            .Dye(_) => if n.own { .None } else { a }
+            .Move { m: k, .. } => if a is .Some(q) { .Some(map_box(layer_move(m, k), q)) } else { .None }
+            .Crop { r, tile } => {
+                let k = crop_box(m, r, tile)
+                let some = true
+                if a is .Some(q) { if k.intersect(q) is .Some(z) { k = z } else { some = false } }
+                if !some { .Some(gfx.NO_IRECT) } else if tile == gfx.TILE_DECAL { .Some(k) } else { .None }
+            }
+            .Merge => {
+                let all = gfx.NO_IRECT
+                let end = true
+                for i in n.from { if o[i.to_u64()] is .Some(k) { all = all.join(k) } else { end = false } }
+                if end { .Some(all) } else { .None }
+            }
+            .Blend(mode) => mix_reach(needs_both(mode), a, b)
+            .Arith(k) => if k[3] != 0.0 { .None } else { mix_reach((k[2] == 0.0, k[1] == 0.0), a, b) }
+            .Grow { more, r } => if a is .Some(k) {
+                let (x, y) = grow_size(m, r)
+                .Some(if more { k.outset(x, y) } else { k.outset(-x, -y) })
+            } else { .None }
+            .Shove { scale, .. } => if b is .Some(k) { .Some(shove_box(m, scale, k)) } else { .None }
+            .Weigh(i) => {
+                let k = kernel_of(f, i)
+                if k.alpha && k.bias != 0.0 { .None } else if a is .Some(q) { .Some(weigh_shows(k, q)) } else { .None }
+            }
+            .Light(_) | .Shader(_) => .None
+            .Picture(i) => if f.steps[i].kind is .Picture { rect, .. } { .Some(snug_out(map_area(m.m, rect))) } else { .None }
+            .Image { dst, .. } => .Some(snug_out(map_area(m.m, dst)))
+        }
+        o.push(r)
+    }
+    o
+}
+/// How far they reach in the caller's units: computeFastBounds.
+priv fn fast_reach(f: gfx.Filter, g: Graph, bounds: gfx.Rect) -> gfx.Rect {
+    let o: Vec<gfx.Rect> = [bounds]
+    for n in g.nodes {
+        let a = if n.from.len() > 0 { o[n.from[0].to_u64()] } else { bounds }
+        let b = if n.from.len() > 1 { o[n.from[1].to_u64()] } else { bounds }
+        let r: gfx.Rect = match n.work {
+            .Soften { s, .. } => a.outset(s.x * 3.0, s.y * 3.0)
+            .Dye(_) => if n.own { FAR } else { a }
+            .Move { m, .. } => m.map_rect(a)
+            .Crop { r, tile } => if a.intersect(r) is .Some(k) { if tile == gfx.TILE_DECAL { k } else { FAR } } else { gfx.NO_RECT }
+            .Merge => {
+                let all = a
+                for i in 1..n.from.len() { all = all.join(o[n.from[i].to_u64()]) }
+                all
+            }
+            .Blend(mode) => {
+                let (x, y) = needs_both(mode)
+                fast_mix((x && mode != gfx.MODULATE, y), a, b)
+            }
+            .Arith(k) => if k[3] != 0.0 { FAR } else { fast_mix((k[2] == 0.0, k[1] == 0.0), a, b) }
+            .Grow { more, r } => if more { a.outset(r.x, r.y) } else { a.outset(-r.x, -r.y) }
+            .Shove { scale, .. } => b.outset(0.5 * fabs(scale), 0.5 * fabs(scale))
+            .Weigh(_) | .Light(_) | .Shader(_) => FAR
+            .Picture(i) => if f.steps[i].kind is .Picture { rect, .. } { rect } else { FAR }
+            .Image { dst, .. } => dst
+        }
+        o.push(r)
+    }
+    o[g.end.to_u64()]
+}
+priv fn fast_mix(need: (bool, bool), back: gfx.Rect, top: gfx.Rect) -> gfx.Rect {
+    if need.0 { return if need.1 { top.intersect(back) ?? gfx.NO_RECT } else { top } }
+    if need.1 { back } else { back.join(top) }
+}
+/// Which part of its inputs node `n` reads to make `w`: every onGetInputLayerBounds.
+priv fn reads(f: gfx.Filter, g: Graph, m: Mapping, all: Vec<Option<gfx.IRect>>, n: u64, w: gfx.IRect, mut o: Vec<(u32, gfx.IRect)>) {
+    o.clear()
+    let d = g.nodes[n - 1]
+    let a: u32 = if d.from.len() > 0 { d.from[0] } else { 0 }
+    let b: u32 = if d.from.len() > 1 { d.from[1] } else { 0 }
+    match d.work {
+        .Soften { s, .. } => o.push((a, blur_box(m, s, w)))
+        .Dye(_) => o.push((a, w))
+        .Move { m: k, sampling } => o.push((a, move_reads(m, k, sampling, w)))
+        .Crop { r, tile } => o.push((a, useful(crop_box(m, r, tile), w, tile)))
+        .Merge => for i in d.from { o.push((i, w)) }
+        .Blend(_) | .Arith(_) => {
+            let k = mix_wants(all, n, w)
+            o.push((a, k))
+            o.push((b, k))
+        }
+        .Grow { r, .. } => {
+            let (x, y) = grow_size(m, r)
+            o.push((a, w.outset(x, y)))
+        }
+        .Shove { scale, .. } => {
+            o.push((b, shove_box(m, scale, w)))
+            o.push((a, w))
+        }
+        .Weigh(i) => o.push((a, weigh_reads(kernel_of(f, i), w)))
+        .Light(_) => o.push((a, w.outset(1, 1)))
+        .Shader(_) | .Picture(_) | .Image { .. } => {}
+    }
+}
+/// Graphs with no more pieces of work than this are worked through piece by piece as Skia does.
+const FEW_PIECES: u64 = 64
+/// Which part of its result each node has to make to fill `want`, and at 0 which part of what is drawn is
+/// needed.
+priv struct Wants {
+    of: Vec<gfx.IRect>
+    /// Whether each node makes the box around all its readers want, once. Skia makes every part a reader
+    /// wants by itself, which takes twice as long for every drop shadow on another; what comes of it is
+    /// only not quite the same where large blurs work on smaller pictures.
+    once: bool
+}
+priv fn wants(f: gfx.Filter, g: Graph, m: Mapping, want: gfx.IRect, all: Vec<Option<gfx.IRect>>) -> Wants {
+    let end = g.end.to_u64()
+    let o: Vec<gfx.IRect> = []
+    for i in 0..(g.nodes.len() + 1) { o.push(gfx.NO_IRECT) }
+    let to: Vec<(u32, gfx.IRect)> = []
+    let pieces: Vec<(u32, gfx.IRect)> = [(g.end, want)]
+    let i: u64 = 0
+    while i < pieces.len() && i <= FEW_PIECES {
+        let (n, w) = pieces[i]
+        i += 1
+        add_want(mut o, n.to_u64(), w)
+        if n == 0 || hollow(w) { continue }
+        reads(f, g, m, all, n.to_u64(), w, mut to)
+        for t in to { if !pieces.contains(t) { pieces.push(t) } }
+    }
+    if i == pieces.len() { return Wants { of: move o, once: false } }
+    for j in 0..o.len() { o[j] = gfx.NO_IRECT }
+    o[end] = want
+    let n = end
+    while n > 0 {
+        if !hollow(o[n]) {
+            reads(f, g, m, all, n, o[n], mut to)
+            for t in to { add_want(mut o, t.0.to_u64(), t.1) }
+        }
+        n -= 1
+    }
+    Wants { of: move o, once: true }
+}
+priv fn add_want(mut o: Vec<gfx.IRect>, i: u64, r: gfx.IRect) { if !hollow(r) { o[i] = o[i].join(r) } }
+/// Two at once are only needed where there can be something.
+priv fn mix_wants(all: Vec<Option<gfx.IRect>>, n: u64, w: gfx.IRect) -> gfx.IRect {
+    if all[0] is .Some(_) { if all[n] is .Some(k) { return k.intersect(w) ?? gfx.NO_IRECT } }
+    w
+}
+/// Which part of what is drawn the graph needs to fill `want`.
+priv fn needs(f: gfx.Filter, g: Graph, m: Mapping, want: gfx.IRect, all: Vec<Option<gfx.IRect>>) -> gfx.IRect {
+    let o = wants(f, g, m, want, all).of[0]
+    if all[0] is .Some(k) { o.intersect(k) ?? gfx.NO_IRECT } else { o }
+}
+priv fn move_reads(m: Mapping, k: gfx.Matrix, sampling: i32, want: gfx.IRect) -> gfx.IRect {
+    let .Some(r) = unmap_box(layer_move(m, k), want) else { return gfx.NO_IRECT }
+    if sampling != gfx.NEAREST { r.outset(1, 1) } else { r }
+}
+
+// The work
+
+priv struct Done {
+    node: u32
+    want: gfx.IRect
+    shot: Shot
+}
+/// The results so far.
+priv struct Bench {
+    all: Vec<Option<gfx.IRect>>
+    wants: Wants
+    /// One per node when each works once.
+    done: Vec<Done>
+}
+/// The result of a filter: `user` keeps the images its steps name.
+priv fn filtered(mut f: Fx, user: Store, k: gfx.Filter, g: Graph, t: Task) -> Shot {
+    let all = reaches(k, g, t.map, .Some(t.src.area))
+    let b = Bench { wants: wants(k, g, t.map, t.want, all), all: move all, done: [] }
+    if !b.wants.once { return node_shot(mut f, user, k, g, g.end, t, mut b) }
+    let end = g.end.to_u64()
+    // The last node that reads each
+    let last: Vec<u64> = []
+    for i in 0..(end + 1) { last.push(i) }
+    for n in 1..(end + 1) { for i in g.nodes[n - 1].from { last[i.to_u64()] = n } }
+    let kept = f.st.images.len()
+    let made: Vec<u32> = []
+    b.done.push(Done { node: 0, want: t.want, shot: t.src })
+    for n in 1..(end + 1) {
+        let u = Task { want: b.wants.of[n], ..t }
+        let o = if hollow(u.want) || !t.map.m.is_finite() { Shot {} } else { do_node(mut f, user, k, g, n.to_u32(), u, mut b) }
+        b.done.push(Done { node: n.to_u32(), want: u.want, shot: o })
+        // Gives back the pictures nobody will read any more
+        for i in kept..f.st.images.len() { made.push(i.to_u32() + 1) }
+        kept = f.st.images.len()
+        let i: u64 = 0
+        while i < made.len() {
+            let used = made[i] == t.src.img.id || made[i] == o.img.id
+            for j in 1..n { if last[j] > n && b.done[j].shot.img.id == made[i] { used = true } }
+            if used {
+                i += 1
+                continue
+            }
+            let at = made[i].to_u64() - 1
+            give_back(mut f.tool.spare, mut f.st.images[at].px)
+            f.st.images[at].mips.clear()
+            let _ = made.swap_remove(i) ?? 0
+        }
+    }
+    b.done[end].shot
+}
+/// The part `t.want` of what node `n` makes: SkImageFilter_Base::filterImage
+priv fn node_shot(mut f: Fx, user: Store, k: gfx.Filter, g: Graph, n: u32, t: Task, mut b: Bench) -> Shot {
+    if n == 0 { return t.src }
+    if hollow(t.want) || !t.map.m.is_finite() { return Shot {} }
+    if b.wants.once {
+        let d = b.done[n.to_u64()]
+        return if d.want == t.want || no_shot(d.shot) { d.shot } else { cropped(mut f, t, d.shot, t.want, gfx.TILE_DECAL) }
+    }
+    for d in b.done { if d.node == n && d.want == t.want { return d.shot } }
+    let o = do_node(mut f, user, k, g, n, t, mut b)
+    b.done.push(Done { node: n, want: t.want, shot: o })
+    o
+}
+priv fn do_node(mut f: Fx, user: Store, k: gfx.Filter, g: Graph, n: u32, t: Task, mut b: Bench) -> Shot {
+    let d = g.nodes[n.to_u64() - 1]
+    let a: u32 = if d.from.len() > 0 { d.from[0] } else { 0 }
+    match d.work {
+        .Soften { s, tile } => {
+            let u = Task { want: blur_box(t.map, s, t.want), ..t }
+            let i = node_shot(mut f, user, k, g, a, u, mut b)
+            let v = layer_sigma(t.map, s)
+            if v.x == 0.0 && v.y == 0.0 { return i }
+            if tile == gfx.TILE_DECAL { return softened(mut f, t, i, v) }
+            let .Some(w) = blur_box(t.map, s, i.area).intersect(t.want) else { return Shot {} }
+            let e = cropped(mut f, u, i, i.area, tile)
+            softened(mut f, Task { want: w, ..t }, e, v)
+        }
+        .Dye(c) => {
+            let i = node_shot(mut f, user, k, g, a, t, mut b)
+            dyed(mut f, t, i, c)
+        }
+        .Move { m, sampling } => {
+            let i = node_shot(mut f, user, k, g, a, Task { want: move_reads(t.map, m, sampling, t.want), ..t }, mut b)
+            moved(mut f, t, i, layer_move(t.map, m), sampling)
+        }
+        .Crop { r, tile } => {
+            let c = crop_box(t.map, r, tile)
+            let i = node_shot(mut f, user, k, g, a, Task { want: useful(c, t.want, tile), ..t }, mut b)
+            cropped(mut f, t, i, c, tile)
+        }
+        .Merge => {
+            let all: Vec<Shot> = []
+            for i in d.from { all.push(node_shot(mut f, user, k, g, i, t, mut b)) }
+            merged(mut f, t, all)
+        }
+        .Image { image, src, dst, sampling } => image_shot(mut f, user, t, image, src, dst, sampling)
+        .Blend(_) | .Arith(_) => {
+            let w = mix_wants(b.all, n.to_u64(), t.want)
+            if hollow(w) { return Shot {} }
+            let u = Task { want: w, ..t }
+            let back = node_shot(mut f, user, k, g, a, u, mut b)
+            let top = node_shot(mut f, user, k, g, d.from[1], u, mut b)
+            if d.work is .Arith(q) { mixed(mut f, w, back, top, -1, q) } else if d.work is .Blend(mode) { mixed(mut f, w, back, top, mode, [0.0; 4]) } else { Shot {} }
+        }
+        .Grow { more, r } => {
+            let (x, y) = grow_size(t.map, r)
+            let i = node_shot(mut f, user, k, g, a, Task { want: t.want.outset(x, y), ..t }, mut b)
+            let .Some(o) = (if more { i.area.outset(x, y) } else { i.area.outset(-x, -y) }).intersect(t.want) else { return Shot {} }
+            let across = thickened(mut f, o.outset(0, y), i, more, true, x)
+            thickened(mut f, o, across, more, false, y)
+        }
+        .Shove { x, y, scale } => {
+            let reach = shove_box(t.map, scale, t.want)
+            let i = node_shot(mut f, user, k, g, d.from[1], Task { want: reach, ..t }, mut b)
+            if no_shot(i) { return i }
+            let .Some(o) = shove_box(t.map, scale, i.area).intersect(t.want) else { return Shot {} }
+            let how = node_shot(mut f, user, k, g, a, Task { want: o, ..t }, mut b)
+            let v = t.map.m.map_vector(pt(scale, scale))
+            if no_shot(how) { return moved(mut f, t, i, gfx.Matrix.translate(-0.5 * v.x, -0.5 * v.y), gfx.NEAREST) }
+            shoved(mut f, o, how, i, reach, x, y, v)
+        }
+        .Weigh(at) => {
+            let q = kernel_of(k, at)
+            let i = node_shot(mut f, user, k, g, a, Task { want: weigh_reads(q, t.want), ..t }, mut b)
+            let o = t.want
+            if !(q.alpha && q.bias != 0.0) {
+                let .Some(z) = weigh_shows(q, i.area).intersect(o) else { return Shot {} }
+                o = z
+            }
+            weighed(mut f, o, i, q)
+        }
+        .Light(at) => {
+            let i = node_shot(mut f, user, k, g, a, Task { want: t.want.outset(1, 1), ..t }, mut b)
+            if k.steps[at].kind is .Light(l) { lit(mut f, t, i, l.view()) } else { Shot {} }
+        }
+        .Shader(at) => {
+            if !open(mut f, t.want, E_CLEAR) { return Shot {} }
+            f.tool.m = concat44(f.tool.to_dev, t.map.m)
+            if k.steps[at].kind is .Shader(s) { flood(mut f.tool, gfx.Paint { shader: s.clone(), blend: gfx.SRC, ..gfx.Paint.fill(gfx.BLACK) }, Look {}, user) }
+            snap(mut f, t.want, E_CLEAR)
+        }
+        .Picture(at) => {
+            let .Picture { picture, rect } = k.steps[at].kind else { return Shot {} }
+            let .Some(o) = snug_out(map_area(t.map.m, rect)).intersect(t.want) else { return Shot {} }
+            if !open(mut f, o, E_UNKNOWN) { return Shot {} }
+            f.tool.world = concat44(f.tool.to_dev, t.map.m)
+            f.tool.to_dev = gfx.IDENTITY
+            f.tool.from_dev = gfx.IDENTITY
+            place(mut f.tool)
+            f.tool.clip_rect(rect, false, false)
+            f.tool.draw_picture(picture.view(), user)
+            snap(mut f, o, E_UNKNOWN)
+        }
+    }
+}
+/// FilterResult::MakeFromImage
+priv fn image_shot(mut f: Fx, user: Store, t: Task, i: gfx.Image, src: gfx.Rect, dst: gfx.Rect, sampling: i32) -> Shot {
+    let (w, h) = user.image_size(known(user, i))
+    let all = gfx.IRect { l: 0, t: 0, r: w, b: h }
+    let s = src
+    let d = dst
+    if !all.to_rect().contains(src) {
+        let .Some(q) = src.intersect(all.to_rect()) else { return Shot {} }
+        d = rect_to_rect(src, dst).map_rect(q)
+        s = q
+    }
+    if d.is_empty() { return Shot {} }
+    let part = snug_out(s)
+    if part.to_rect() == s {
+        // Smaller sizes are made from this part alone
+        let own = cut_of(mut f.st, user, known(user, i), part)
+        if uses_mips(sampling) { f.st.make_mipmaps(own) }
+        return moved(mut f, t, Shot { foreign: true, ..shot_at(own, size_box(part), part.l, part.t, E_UNKNOWN) }, concat44(t.map.m, rect_to_rect(s, d)), sampling)
+    }
+    let .Some(box) = snug_out(map_area(t.map.m, d)).intersect(t.want) else { return Shot {} }
+    if !open(mut f, box, E_CLEAR) { return Shot {} }
+    f.tool.m = concat44(f.tool.to_dev, t.map.m)
+    f.tool.draw_image(i, s, d, sampling, true, gfx.Paint.fill(gfx.BLACK), user)
+    snap(mut f, box, E_CLEAR)
+}

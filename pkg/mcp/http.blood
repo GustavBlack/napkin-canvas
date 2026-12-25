@@ -1,0 +1,514 @@
+/// One POST and its answer: plain HTTP/1.1 on a socket, `https` through the system `curl`
+/// because Blood's TLS is unaudited. Both give up when `stop` says so.
+namespace mcp
+
+// How often a transfer by `curl` looks whether it was given up: nothing ends the wait for a child early.
+priv const CURL_LOOK_NS: u64 = 500_000_000
+// curl refuses a config line of 10 MB, so larger bodies go through a private file.
+priv const CURL_INLINE_BODY: u64 = 8_000_000
+priv const NS_PER_SECOND: u64 = 1_000_000_000
+
+priv struct Request {
+    url: str
+    base_url: str
+    op: str
+    headers: Vec<(str, str)>
+    body: str
+    seconds: u64
+    connect_seconds: u64
+}
+
+priv struct Reply {
+    status: u16
+    body: Vec<u8>
+}
+
+priv struct Target {
+    host: str
+    port: u16
+    host_header: str
+    path: str
+    authorization: str
+}
+
+// The scheme, lowercased, and what follows its `:` and any slashes: like the URL standard, a
+// web address needs no `//`, so `http:/api` names the host `api`.
+priv fn split_scheme(url: str) -> Option<(str, str)> {
+    let colon = try { url.find(":")? } catch { std.NotFound { .. } => return .None }
+    if colon == 0 { return .None }
+    for i in 0..colon {
+        let c = url.byte(i)
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if !letter && (i == 0 || !((c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.')) { return .None }
+    }
+    let from = colon + 1
+    while from < url.len() && (url.byte(from) == '/' || url.byte(from) == '\\') { from += 1 }
+    .Some((ascii_lower(url[0..colon].clone()), url[from..].clone()))
+}
+
+priv fn parse_target(url: str) -> Target fails { McpError } {
+    let (scheme, after) = match split_scheme(url) {
+        .Some(found) => (found.0.clone(), found.1.clone())
+        .None => fail McpError.Http("relative URL without a base")
+    }
+    if scheme != "http" { fail McpError.Http("URL scheme is not allowed") }
+    let parts = split_authority(after)
+    let authority = parts.0.clone()
+    let host_port = after_userinfo(authority)
+    let authorization = ""
+    if host_port.len() < authority.len() {
+        let userinfo = authority[0..authority.len() - host_port.len() - 1].clone()
+        let pair = if userinfo.contains(":") { userinfo } else { "$userinfo:" }
+        authorization = "Basic ${base64(std.bytes.of_str(pair).view_of())}"
+    }
+    let host = ""
+    let port_text = ""
+    if host_port.starts_with("[") {
+        let close = try { host_port.find("]")? } catch { std.NotFound { .. } => fail McpError.Http("invalid IPv6 address") }
+        host = host_port[1..close].clone()
+        let tail = host_port[close + 1..].clone()
+        if tail.starts_with(":") {
+            port_text = tail[1..].clone()
+        } else if !tail.is_empty() {
+            fail McpError.Http("invalid port number")
+        }
+    } else if host_port.contains(":") {
+        let at = host_port.find(":") ?? 0
+        host = host_port[0..at].clone()
+        port_text = host_port[at + 1..].clone()
+    } else {
+        host = host_port.clone()
+    }
+    if host.is_empty() { fail McpError.Http("empty host") }
+    let port: u64 = 80
+    if !port_text.is_empty() {
+        port = std.num.parse_u64(port_text) ?? 65536
+        if port > 65535 { fail McpError.Http("invalid port number") }
+    }
+    let rest = parts.1.clone()
+    if rest.contains("#") {
+        let hash = rest.find("#") ?? rest.len()
+        rest = rest[0..hash].clone()
+    }
+    let shown = if host.contains(":") { "[$host]" } else { host.clone() }
+    Target {
+        host: move host,
+        port: port.to_u16(),
+        host_header: if port == 80 { shown } else { "$shown:$port" },
+        path: if rest.starts_with("/") { move rest } else { "/$rest" },
+        authorization: move authorization,
+    }
+}
+
+priv fn base64(bytes: [u8]) -> str {
+    let table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < bytes.len() {
+        let left = bytes.len() - i
+        let word = (bytes[i].to_u32() << 16)
+            | (if left > 1 { bytes[i + 1].to_u32() << 8 } else { 0 })
+            | (if left > 2 { bytes[i + 2].to_u32() } else { 0 })
+        out.push_byte(table.byte(((word >> 18) & 63).to_u64()))
+        out.push_byte(table.byte(((word >> 12) & 63).to_u64()))
+        out.push_byte(if left > 1 { table.byte(((word >> 6) & 63).to_u64()) } else { '=' })
+        out.push_byte(if left > 2 { table.byte((word & 63).to_u64()) } else { '=' })
+        i += 3
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn os_reason(kind: std.sys.IoKind) -> str {
+    let code = match kind {
+        .Other { code } => code
+        .BrokenPipe => std.os.EPIPE
+        .WouldBlock => std.os.EAGAIN
+        _ => 0
+    }
+    if code == 0 { kind.message() } else { "${kind.message()} (os error $code)" }
+}
+
+priv fn addresses(target: Target) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { McpError } {
+    let out: Vec<std.sys.SocketAddr> = []
+    let literal = try { std.sys.SocketAddr.parse_ip(target.host, target.port)? } catch {
+        std.Malformed { .. } => {
+            let found = try { std.sys.Dns.resolve(target.host)? } catch {
+                std.sys.DnsError.InvalidHost { .. } | std.sys.DnsError.NotFound { .. } | std.sys.DnsError.TemporaryFailure { .. }
+                | std.sys.DnsError.ServerFailure { .. } | std.sys.DnsError.OutOfMemory { .. } | std.sys.DnsError.Platform { .. } =>
+                    fail McpError.Unreachable { base_url: "", reason: "failed to lookup address information: nodename nor servname provided, or not known" }
+            }
+            for text in found {
+                out.push(std.sys.SocketAddr.parse_ip(text, target.port) ?? continue)
+            }
+            return out
+        }
+    }
+    out.push(literal)
+    out
+}
+
+/// Waits until `fd` is ready, the deadline passes (`Timeout`) or the call is cancelled.
+priv fn await_fd(fd: i32, writable: bool, deadline: u64, op: str, stop: web.Stop)
+    needs { std.sys.Poll, std.sys.Clock }
+    fails { McpError }
+{
+    try {
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller) ?? ()
+        let flag: std.sys.InterestFlag = if writable { .Writable } else { .Readable }
+        std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(flag))?
+        let bell = stop.hang(poller.waker(std.sys.Token { raw: 2 })?)
+        defer stop.unhang(bell)
+        let events: Vec<std.sys.PollEvent> = []
+        loop (_n: u64 = 0) {
+            if stop.is_stopped() { fail McpError.Http("cancelled") }
+            let now = std.sys.Clock.now()
+            if now >= deadline { fail McpError.Timeout { op: op.clone() } }
+            events.clear()
+            let _ = std.sys.Poll.wait(mut poller, mut events, .Some(deadline - now))?
+            if events.any({ e => e.token.raw == 1 }) { break }
+            continue(0)
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail McpError.Http(os_reason(kind))
+        e => fail e
+    }
+}
+
+priv fn exchange(request: Request, stop: web.Stop) -> Reply
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    fails { McpError }
+{
+    let deadline = std.sys.Clock.now() + request.seconds * NS_PER_SECOND
+    let target = parse_target(request.url)?
+    let resolved = try { addresses(target)? } catch {
+        McpError.Unreachable { reason, .. } => fail McpError.Unreachable { base_url: request.base_url.clone(), reason }
+        e => fail e
+    }
+    let reason = "no addresses to connect to"
+    for address in resolved {
+        if stop.is_stopped() { fail McpError.Http("cancelled") }
+        let wait = std.os.Timespec { sec: request.connect_seconds.to_i64(), nsec: 0 }
+        try {
+            let fd = std.sys.Net.connect(address, .Some(wait))?
+            defer std.sys.Net.close_quiet(move fd)
+            return transfer(fd, target, request, deadline, stop)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .TimedOut { fail McpError.Timeout { op: request.op.clone() } }
+                reason = os_reason(kind)
+            }
+            e => fail e
+        }
+    }
+    fail McpError.Unreachable { base_url: request.base_url.clone(), reason: move reason }
+}
+
+priv fn transfer(fd: std.os.Fd, target: Target, request: Request, deadline: u64, stop: web.Stop) -> Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { McpError }
+{
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(request.body.len() + 512)
+    out.push_str("POST ${target.path} HTTP/1.1\r\nhost: ${target.host_header}\r\naccept: */*\r\nconnection: close\r\n")
+    for header in request.headers { out.push_str("${header.0}: ${header.1}\r\n") }
+    if !target.authorization.is_empty() && !has_header(request.headers, "authorization") {
+        out.push_str("authorization: ${target.authorization}\r\n")
+    }
+    out.push_str("content-length: ${request.body.len()}\r\n\r\n")
+    out.push_str(request.body)
+    let raw = fd.borrow().raw_fd()
+    let send_failure = ""
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail McpError.Http(os_reason(kind))
+    }
+    let sent: u64 = 0
+    while sent < out.len() {
+        try {
+            sent += std.sys.Net.send_from(fd, out, sent)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock) {
+                    // A server may answer and close before reading everything.
+                    send_failure = os_reason(kind)
+                    break
+                }
+                await_fd(raw, true, deadline, request.op, stop)?
+            }
+        }
+    }
+    let got: std.bytes.Bytes = std.bytes.Bytes.new()
+    let parser = Parser {}
+    loop (_n: u64 = 0) {
+        await_fd(raw, false, deadline, request.op, stop)?
+        let eof = false
+        try {
+            eof = std.sys.Net.recv(fd, mut got)? == 0
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock) {
+                    fail McpError.Http(if send_failure.is_empty() { os_reason(kind) } else { send_failure.clone() })
+                }
+            }
+        }
+        if parser.advance(got.view_of(), eof)? is .Some(reply) { break reply.clone() }
+        if eof {
+            let why = if !send_failure.is_empty() {
+                send_failure.clone()
+            } else if parser.head_done {
+                "end of file before message length reached"
+            } else {
+                "connection closed before message completed"
+            }
+            fail McpError.Http(move why)
+        }
+        continue(0)
+    }
+}
+
+priv fn has_header(headers: Vec<(str, str)>, name: str) -> bool {
+    for header in headers {
+        if header.0 == name { return true }
+    }
+    false
+}
+
+// Where an incremental reading of one response stands.
+priv struct Parser {
+    head_done: bool = false
+    at: u64 = 0
+    status: u16 = 0
+    length: Option<u64> = .None
+    chunked: bool = false
+    body: Vec<u8> = []
+}
+
+priv fn find_crlf(data: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i + 1 < data.len() {
+        if data[i] == '\r' && data[i + 1] == '\n' { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn line_at(data: [u8], from: u64, to: u64) -> str { std.text.from_utf8_lossy(data[from..to]) }
+
+/// Reads as much of the response as `data` holds: `.Some` once it is complete.
+fn Parser.advance(mut p: Parser, data: [u8], eof: bool) -> Option<Reply> fails { McpError } {
+    while !p.head_done {
+        let end = loop (i: u64 = p.at) {
+            if i + 3 >= data.len() { return .None }
+            if data[i] == '\r' && data[i + 1] == '\n' && data[i + 2] == '\r' && data[i + 3] == '\n' { break i }
+            continue(i + 1)
+        }
+        p.read_head(line_at(data, p.at, end))?
+        p.at = end + 4
+        // Interim responses are skipped.
+        if p.status >= 200 { p.head_done = true }
+    }
+    if p.status == 204 || p.status == 304 { return .Some(Reply { status: p.status, body: [] }) }
+    if p.chunked {
+        return p.advance_chunks(data)?
+    }
+    if p.length is .Some(length) {
+        if data.len() - p.at < length { return .None }
+        return .Some(Reply { status: p.status, body: copy_bytes(data[p.at..p.at + length]) })
+    }
+    if eof { .Some(Reply { status: p.status, body: copy_bytes(data[p.at..]) }) } else { .None }
+}
+
+priv fn copy_bytes(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    for b in data { out.push(b) }
+    out
+}
+
+priv fn Parser.read_head(mut p: Parser, head: str) fails { McpError } {
+    let lines = head.split("\r\n")
+    let first = lines[0].clone()
+    if !first.starts_with("HTTP/1.") || first.len() < 12 { fail McpError.Http("invalid HTTP version parsed") }
+    let status = std.num.parse_u64(first[9..12].clone()) ?? 0
+    if status < 100 || status > 999 { fail McpError.Http("invalid HTTP status-code parsed") }
+    p.status = status.to_u16()
+    p.length = .None
+    p.chunked = false
+    for i in 1..lines.len() {
+        let line = lines[i].clone()
+        let colon = try { line.find(":")? } catch { std.NotFound { .. } => continue }
+        let name = ascii_lower(line[0..colon].clone())
+        let value = line[colon + 1..].trim()
+        if name == "content-length" {
+            try {
+                p.length = .Some(std.num.parse_u64(value)?)
+            } catch {
+                std.Malformed { .. } => fail McpError.Http("invalid content-length parsed")
+                std.Overflow { .. } => fail McpError.Http("invalid content-length parsed")
+            }
+        } else if name == "transfer-encoding" && ascii_lower(value).contains("chunked") {
+            p.chunked = true
+        }
+    }
+}
+
+priv fn Parser.advance_chunks(mut p: Parser, data: [u8]) -> Option<Reply> fails { McpError } {
+    loop (_n: u64 = 0) {
+        let line_end = match find_crlf(data, p.at) {
+            .Some(found) => found
+            .None => return .None
+        }
+        let size: u64 = 0
+        let digits: u64 = 0
+        for i in p.at..line_end {
+            let b = data[i]
+            let digit: u8 = if b >= '0' && b <= '9' {
+                b - '0'
+            } else if b >= 'a' && b <= 'f' {
+                b - 'a' + 10
+            } else if b >= 'A' && b <= 'F' {
+                b - 'A' + 10
+            } else {
+                break
+            }
+            if digits >= 12 { fail McpError.Http("invalid chunk size") }
+            size = size * 16 + digit.to_u64()
+            digits += 1
+        }
+        if digits == 0 { fail McpError.Http("invalid chunk size") }
+        // Nothing after the last chunk is of use.
+        if size == 0 {
+            let body: Vec<u8> = std.mem.take(mut p.body)
+            return .Some(Reply { status: p.status, body: move body })
+        }
+        let start = line_end + 2
+        if data.len() < start + size + 2 { return .None }
+        for i in start..start + size { p.body.push(data[i]) }
+        p.at = start + size + 2
+        continue(0)
+    }
+}
+
+// ----- https, through curl ------------------------------------------------------------------------
+
+/// `value` inside double quotes in a curl config file.
+priv fn curl_quote(mut out: std.bytes.Bytes, value: str) {
+    out.push_byte('"')
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == '"' || b == '\\' {
+            out.push_byte('\\')
+            out.push_byte(b)
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn curl_option(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_str(name)
+    out.push_str(" = ")
+    curl_quote(mut out, value)
+    out.push_byte('\n')
+}
+
+// The token travels in this config on stdin, never in argv.
+priv fn curl_config(request: Request, data: str) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len() + 512)
+    curl_option(mut out, "url", request.url)
+    for header in request.headers { curl_option(mut out, "header", "${header.0}: ${header.1}") }
+    curl_option(mut out, "header", "Expect:")
+    curl_option(mut out, "data-binary", data)
+    curl_option(mut out, "connect-timeout", "${request.connect_seconds}")
+    curl_option(mut out, "max-time", "${request.seconds}")
+    if is_loopback_url(request.base_url) { curl_option(mut out, "noproxy", "*") }
+    curl_option(mut out, "write-out", "\n%{http_code}")
+    out
+}
+
+priv fn curl_exchange(request: Request, stop: web.Stop) -> Reply
+    needs { std.sys.Process, std.sys.Fs }
+    fails { McpError }
+{
+    if request.body.len() <= CURL_INLINE_BODY {
+        return run_curl(request, curl_config(request, request.body), stop)?
+    }
+    try {
+        let dir = std.r#test.TempDir.new_in("/tmp", "napkin-mcp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("body.json")?
+        std.sys.Fs.write(path, std.bytes.of_str(request.body))?
+        run_curl(request, curl_config(request, "@$path"), stop)?
+    } catch {
+        std.sys.IoError { kind, path } => fail McpError.Io("$path: ${os_reason(kind)}")
+        e => fail e
+    }
+}
+
+priv fn run_curl(request: Request, config: std.bytes.Bytes, stop: web.Stop) -> Reply
+    needs { std.sys.Process }
+    fails { McpError }
+{
+    let cmd = std.sys.command("curl")
+    for arg in ["-q", "-sS", "-K", "-"] { std.sys.arg(mut cmd, arg) }
+    let got: std.bytes.Bytes = std.bytes.Bytes.new()
+    let output = try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        // A config curl rejects closes the pipe early; its own message is the one to report.
+        child.write_all(config.view_of()) ?? ()
+        child.close_stdin()
+        loop (_n: u64 = 0) {
+            if stop.is_stopped() {
+                child.abort()
+                fail McpError.Http("cancelled")
+            }
+            let ended = false
+            try {
+                ended = child.read_stdout_within(mut got, CURL_LOOK_NS)? == 0
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    if !(kind is .TimedOut) { ended = true }
+                }
+            }
+            if ended { break }
+            continue(0)
+        }
+        child.close()?
+    } catch {
+        std.sys.IoError { kind, path } => fail McpError.Http("$path: ${os_reason(kind)}")
+        e => fail e
+    }
+    let code: u8 = match output.status {
+        .Code { code } => code
+        _ => 255
+    }
+    if code != 0 {
+        // The first line says what happened; the rest is advice about curl's own flags.
+        let lines = output.stderr.trim().split("\n")
+        let said = lines[0].clone()
+        if code == 28 { fail McpError.Timeout { op: request.op.clone() } }
+        // No name, no connection or no trusted TLS session: the server was never reached.
+        if code == 5 || code == 6 || code == 7 || code == 35 || code == 51 || code == 58 || code == 60 || code == 77 {
+            fail McpError.Unreachable { base_url: request.base_url.clone(), reason: move said }
+        }
+        fail McpError.Http(move said)
+    }
+    split_status(got.view_of())?
+}
+
+// curl's `write-out` puts the status on a line of its own after the body.
+priv fn split_status(data: [u8]) -> Reply fails { McpError } {
+    let at = data.len()
+    while at > 0 && data[at - 1] != '\n' { at -= 1 }
+    if at == 0 { fail McpError.Http("curl wrote no status") }
+    let status = std.num.parse_u64(std.text.from_utf8_lossy(data[at..])) ?? 0
+    if status < 100 || status > 999 { fail McpError.Http("curl wrote no status") }
+    Reply { status: status.to_u16(), body: copy_bytes(data[0..at - 1]) }
+}

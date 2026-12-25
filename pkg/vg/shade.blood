@@ -1,0 +1,319 @@
+/// Filling, stroking and markers.
+namespace vg
+
+struct Stroke {
+    width: f32
+    cap: i32
+    join: i32
+    miter: f32
+    dash: gfx.Dash
+    dashed: bool
+}
+
+priv fn stroke_of(x: Cx, id: u32, st: css.SvgStyle, e: Env, length: f32) -> Option<Stroke> {
+    if st.stroke is .None { return .None }
+    let width = resolve_len(x, st.stroke_width, .Diag, e) ?? 1.0
+    if !(width > 0.0) || st.stroke_opacity <= 0.0 { return .None }
+    let out = Stroke { width, cap: st.stroke_cap, join: st.stroke_join, miter: st.stroke_miter, dash: gfx.NO_DASH, dashed: false }
+    if st.dash.is_empty() { return .Some(out) }
+    // `pathLength` redefines how long the path counts as.
+    let k: f32 = 1.0
+    if attr(x, id, "pathLength") is .Some(v) {
+        let want = number(v) ?? 0.0
+        if want > 0.0 && length > 0.0 { k = length / want }
+    }
+    let list: Vec<f32> = []
+    let sum: f32 = 0.0
+    for l in st.dash {
+        let v = resolve_len(x, l, .Diag, e) ?? 0.0
+        if v < 0.0 { return .Some(out) }
+        sum += v
+        list.push(v * k)
+    }
+    if !(sum > 0.0) || !std.f32.is_finite(sum) { return .Some(out) }
+    if list.len() % 2 == 1 {
+        for i in 0..list.len() { list.push(list[i]) }
+    }
+    out.dash = gfx.Dash.new(list, (resolve_len(x, st.dash_offset, .Diag, e) ?? 0.0) * k)
+    out.dashed = true
+    .Some(out)
+}
+
+/// A stroke that is not scaled with the user space `m`, in that space. Nothing where a pen would no longer
+/// be round, or it has dashes.
+priv fn narrowed(s: Stroke, m: [f32; 6]) -> Option<Stroke> {
+    let k = std.f32.sqrt(m[0] * m[0] + m[1] * m[1])
+    let off = std.f32.abs(m[0] * m[2] + m[1] * m[3]) + std.f32.abs(k * k - m[2] * m[2] - m[3] * m[3])
+    if s.dashed || !(k > 0.0) || !(off <= k * k * 0.0001) { return .None }
+    .Some(Stroke { width: s.width / k, ..s.clone() })
+}
+
+priv fn stroked(base: gfx.Paint, s: Stroke) -> gfx.Paint {
+    gfx.Paint { style: gfx.STROKE, width: s.width, cap: s.cap, join: s.join, miter: s.miter, dash: s.dash.clone(), ..base.clone() }
+}
+
+priv fn needs_length(x: Cx, id: u32, st: css.SvgStyle) -> bool { !st.dash.is_empty() && attr(x, id, "pathLength").is_some() }
+
+/// `fill`, `stroke` and `markers` in the order `paint-order` gives them: 0, 1 and 2.
+priv fn order_of(text: str) -> [u8; 3] {
+    let out: [u8; 3] = [0, 1, 2]
+    if text == "normal" || text.is_empty() { return out }
+    let n: u64 = 0
+    let seen: [bool; 3] = [false, false, false]
+    for w in text.split(" ") {
+        let k: u64 = match w {
+            "fill" => 0
+            "stroke" => 1
+            "markers" => 2
+            _ => { continue }
+        }
+        if seen[k] || n > 2 { continue }
+        seen[k] = true
+        out[n] = k.to_u8()
+        n += 1
+    }
+    for k in 0u64..3 {
+        if !seen[k] && n < 3 {
+            out[n] = k.to_u8()
+            n += 1
+        }
+    }
+    out
+}
+
+/// Draws one shape. `alpha` is the element's opacity when it could be folded into the paint.
+priv fn shape(mut c: gfx.Canvas, x: Cx, id: u32, st: css.SvgStyle, alpha: f32, e: Env, mut f: txt.Fonts) needs { sk.Lib } {
+    let g = geo_of(x, id, e)
+    if g is .None { return }
+    if st.fill_even_odd && g is .Path(p) {
+        let q = p.clone()
+        q.set_even_odd(true)
+        g = .Path(q)
+    }
+    let aa: i32 = if st.crisp { 0 } else { 1 }
+    for step in order_of(st.paint_order) {
+        match step {
+            0 => fill_geo(mut c, x, g, st, alpha, aa, e, mut f)
+            1 => stroke_geo(mut c, x, id, g, st, alpha, aa, e, mut f)
+            _ => markers(mut c, x, id, st, e, mut f)
+        }
+    }
+}
+
+priv fn box_for(p: css.SvgPaint, g: Geo) -> Option<layout.Rect> {
+    if p is .Url { .. } { geo_bounds(g) } else { .None }
+}
+
+priv fn fill_geo(mut c: gfx.Canvas, x: Cx, g: Geo, st: css.SvgStyle, alpha: f32, aa: i32, e: Env, mut f: txt.Fonts) needs { sk.Lib } {
+    if st.fill is .None { return }
+    match brush(x, st.fill, st.fill_opacity * alpha, box_for(st.fill, g), PLAIN, e, mut f) {
+        .None => {}
+        .Paint(p) => draw_geo(mut c, g, gfx.Paint { aa, ..p.clone() })
+        .Tiles { pic, w, h, m, alpha: a } => {
+            let n = c.save()
+            c.clip_path(geo_path(g))
+            draw_tiles(mut c, x, move pic, w, h, m, a)
+            c.restore_to(n)
+        }
+    }
+}
+
+priv fn stroke_geo(mut c: gfx.Canvas, x: Cx, id: u32, g: Geo, st: css.SvgStyle, alpha: f32, aa: i32, e: Env, mut f: txt.Fonts) needs { sk.Lib } {
+    let long: f32 = if needs_length(x, id, st) { geo_path(g).length() } else { 0.0 }
+    let .Some(s) = stroke_of(x, id, st, e, long) else { return }
+    let thin: Option<Stroke> = if st.non_scaling_stroke { narrowed(s, e.m) } else { .None }
+    if thin is .Some(t) { s = t.clone() }
+    // Only a rounded rect starts its dashes elsewhere in Skia.
+    let shape = if s.dashed && !(g is .Rect(_)) { Geo.Path(geo_path(g)) } else { g.clone() }
+    let fixed = st.non_scaling_stroke && thin.is_none() && invertible(e.m) && !is_identity(e.m)
+    let out = if fixed { e.m } else { PLAIN }
+    let b = brush(x, st.stroke, st.stroke_opacity * alpha, box_for(st.stroke, g), out, e, mut f)
+    if b is .None { return }
+    let n = c.save()
+    if fixed {
+        c.concat(gfx.Matrix.css(inverse(e.m)))
+        shape = .Path(geo_path(shape).transformed(gfx.Matrix.css(e.m)))
+    }
+    match b {
+        .None => {}
+        .Paint(p) => draw_geo(mut c, shape, gfx.Paint { aa, ..stroked(p, s) })
+        .Tiles { pic, w, h, m, alpha: a } => {
+            c.clip_path(geo_path(shape).outline(stroked(gfx.Paint.fill(gfx.BLACK), s)))
+            draw_tiles(mut c, x, move pic, w, h, m, a)
+        }
+    }
+    c.restore_to(n)
+}
+
+// ---- markers
+
+@derive(Copy)
+struct Vertex {
+    x: f32
+    y: f32
+    angle: f32
+}
+
+@derive(Copy)
+struct Slope {
+    x: f32
+    y: f32
+}
+priv fn degrees(s: Slope) -> f64 { std.f64.atan2(s.y.to_f64(), s.x.to_f64()) * 180.0 / std.f64.PI }
+priv fn halfway(a: Slope, b: Slope) -> f32 {
+    let p = degrees(a)
+    let q = degrees(b)
+    if std.f64.abs(p - q) > 180.0 { p += 360.0 }
+    ((p + q) / 2.0).to_f32()
+}
+
+/// Where markers go and which way they point. A piece without length points to the right, as in
+/// Chrome.
+priv fn vertices(segs: Vec<Seg>) -> Vec<Vertex> {
+    let out: Vec<Vertex> = []
+    let n = segs.len()
+    // Where the current subpath starts, and which way it leaves.
+    let start: u64 = 0
+    let first = Slope { x: 0.0, y: 0.0 }
+    for i in 0..n {
+        let s = segs[i]
+        let into = Slope { x: s.bx, y: s.by }
+        let ends = i + 1 == n || segs[i + 1].kind == SegKind.Move
+        let away = if i + 1 < n { Slope { x: segs[i + 1].ax, y: segs[i + 1].ay } } else { Slope { x: 0.0, y: 0.0 } }
+        let angle: f32 = 0.0
+        match s.kind {
+            .Move => {
+                start = i
+                first = away
+                angle = degrees(if ends { into } else { away }).to_f32()
+            }
+            .Line => { angle = if ends { degrees(into).to_f32() } else { halfway(into, away) } }
+            .Close => {
+                angle = halfway(into, first)
+                out[start].angle = angle
+            }
+        }
+        out.push(Vertex { x: s.x1, y: s.y1, angle })
+    }
+    out
+}
+
+priv fn takes_markers(tag: str) -> bool { tag == "path" || tag == "line" || tag == "polyline" || tag == "polygon" }
+
+priv fn vertices_of(x: Cx, id: u32, e: Env) -> Vec<Vertex> {
+    let segs: Vec<Seg> = []
+    match tag_of(x, id) {
+        "path" => {
+            let p = gfx.Path.new()
+            path_data(path_text(x, id), mut p, true, mut segs)
+        }
+        "line" => {
+            let x0 = attr_length(x, id, "x1", .X, e) ?? 0.0
+            let y0 = attr_length(x, id, "y1", .Y, e) ?? 0.0
+            segs.push(seg(.Move, x0, y0, x0, y0))
+            segs.push(seg(.Line, x0, y0, attr_length(x, id, "x2", .X, e) ?? 0.0, attr_length(x, id, "y2", .Y, e) ?? 0.0))
+        }
+        _ => {
+            let v = numbers(word(x, id, "points"))
+            for i in 0..v.len() / 2 {
+                let a = v[i * 2]
+                let b = v[i * 2 + 1]
+                segs.push(if i == 0 { seg(.Move, a, b, a, b) } else { seg(.Line, v[i * 2 - 2], v[i * 2 - 1], a, b) })
+            }
+            let n = v.len() / 2
+            if n > 0 && tag_of(x, id) == "polygon" { segs.push(seg(.Close, v[n * 2 - 2], v[n * 2 - 1], v[0], v[1])) }
+        }
+    }
+    vertices(segs)
+}
+
+priv fn marker_of(x: Cx, id: str) -> u32 {
+    if id.is_empty() { return dom.NONE }
+    let at = find(x, id)
+    if at != dom.NONE && is_svg(x, at) && tag_of(x, at) == "marker" { at } else { dom.NONE }
+}
+
+priv fn markers(mut c: gfx.Canvas, x: Cx, id: u32, st: css.SvgStyle, e: Env, mut f: txt.Fonts) needs { sk.Lib } {
+    if st.marker_start.is_empty() && st.marker_mid.is_empty() && st.marker_end.is_empty() { return }
+    if e.depth >= MAX_DEPTH || !takes_markers(tag_of(x, id)) { return }
+    let a = marker_of(x, st.marker_start)
+    let b = marker_of(x, st.marker_mid)
+    let d = marker_of(x, st.marker_end)
+    if a == dom.NONE && b == dom.NONE && d == dom.NONE { return }
+    let v = vertices_of(x, id, e)
+    let n = v.len()
+    if n == 0 { return }
+    let width = resolve_len(x, st.stroke_width, .Diag, e) ?? 1.0
+    if a != dom.NONE { marker(mut c, x, a, v[0], true, id, width, e, mut f) }
+    if b != dom.NONE && n > 2 {
+        for i in 1..n - 1 { marker(mut c, x, b, v[i], false, id, width, e, mut f) }
+    }
+    if d != dom.NONE { marker(mut c, x, d, v[n - 1], false, id, width, e, mut f) }
+}
+
+@derive(Copy)
+struct Placement {
+    /// Marker viewport to the shape's space, then its contents to the viewport.
+    m: [f32; 6]
+    inner: [f32; 6]
+    w: f32
+    h: f32
+}
+
+priv fn place_marker(x: Cx, id: u32, v: Vertex, start: bool, width: f32, e: Env) -> Option<Placement> {
+    let w = attr_length(x, id, "markerWidth", .X, e) ?? 3.0
+    let h = attr_length(x, id, "markerHeight", .Y, e) ?? 3.0
+    if !(w > 0.0) || !(h > 0.0) { return .None }
+    let orient = word(x, id, "orient")
+    let angle = if orient == "auto" {
+        v.angle
+    } else if orient == "auto-start-reverse" {
+        v.angle + (if start { 180.0 } else { 0.0 })
+    } else {
+        orient_angle(orient)
+    }
+    let m = mul(move_by(v.x, v.y), turn(angle))
+    if word(x, id, "markerUnits") != "userSpaceOnUse" { m = mul(m, [width, 0.0, 0.0, width, 0.0, 0.0]) }
+    let inner: [f32; 6] = PLAIN
+    if view_box(word(x, id, "viewBox")) is .Some(b) {
+        if b.w <= 0.0 || b.h <= 0.0 { return .None }
+        inner = fit(b, aspect(word(x, id, "preserveAspectRatio")), 0.0, 0.0, w, h)
+    }
+    let rx = attr_length(x, id, "refX", .X, e) ?? 0.0
+    let ry = attr_length(x, id, "refY", .Y, e) ?? 0.0
+    let r = point(inner, rx, ry)
+    .Some(Placement { m: mul(m, move_by(- r.0, - r.1)), inner, w, h })
+}
+priv fn orient_angle(text: str) -> f32 {
+    let b: [u8] = text
+    let q = num_at(b, skip_ws(b, 0))
+    let rest: view str = text[q.end..]
+    q.v * match rest.trim_view() {
+        "rad" => 180.0 / std.f32.PI
+        "grad" => 0.9
+        "turn" => 360.0
+        _ => 1.0
+    }
+}
+
+priv fn hard_clip(mut c: gfx.Canvas, w: f32, h: f32) {
+    let p = gfx.Path.new()
+    p.add_rect(0.0, 0.0, w, h)
+    c.clip_path_hard(p)
+}
+
+priv fn marker(mut c: gfx.Canvas, x: Cx, id: u32, v: Vertex, start: bool, host: u32, width: f32, e: Env, mut f: txt.Fonts) needs { sk.Lib } {
+    let .Some(p) = place_marker(x, id, v, start, width, e) else { return }
+    if !invertible(p.m) { return }
+    let n = c.save()
+    defer c.restore_to(n)
+    c.concat(gfx.Matrix.css(p.m))
+    // Chrome clips markers without antialiasing.
+    if clips(style_of(x, id)) { hard_clip(mut c, p.w, p.h) }
+    c.concat(gfx.Matrix.css(p.inner))
+    let env = env_at(x, id, e)
+    env.m = mul(e.m, mul(p.m, p.inner))
+    env.host = host
+    env.host_m = e.m
+    children(mut c, x, id, svg_style_of(x, id), env, mut f)
+}

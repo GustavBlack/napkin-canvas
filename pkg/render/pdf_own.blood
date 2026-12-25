@@ -1,0 +1,171 @@
+/// PDFs: `pdfw` plays the recorded pages. A page with something no page
+/// description has words for becomes pixels first (`flat.blood`).
+namespace render
+
+/// What becomes pixels gets a whole number of them for one px, 144 to the inch: with 150 every edge would lie between two,
+/// and readers smear it or move it by one.
+priv const PDF_FLAT: FlatHow = FlatHow { scale: 1.0, text: true, inset: 0.01 }
+
+/// What becomes of images that are no JPEG files.
+@derive(Copy)
+priv struct PdfImages {
+    /// The quality of photos as JPEGs; 0 keeps every pixel of every image.
+    jpeg: u32
+    /// Opaque ones stay in the plain form that `share` can shrink afterwards.
+    plain: bool = false
+}
+priv const ORIGINAL_IMAGES: PdfImages = PdfImages { jpeg: 90 }
+priv const EXACT_IMAGES: PdfImages = PdfImages { jpeg: 0 }
+priv const IMAGES_TO_SHARE: PdfImages = PdfImages { jpeg: 0, plain: true }
+
+/// Gives the file to `take` in parts, as they are done. False when `wanted` turned false before a page or `take` wants no more.
+priv fn write_pdf_own(pages: [PdfPage], title: str, how: PdfImages, wanted: () -> bool, take: |[u8]| -> bool) -> bool needs { sk.Lib } {
+    let c = pdfw.Canvas.new(title, PDF_CREATOR, PDF_RASTER_DPI)
+    // By what tells font files apart.
+    let files: Map<u64, pdfw.FontFile> = Map.new()
+    for p in pages {
+        if !wanted() { return false }
+        let (width, height) = (p.viewport[0].to_f32(), p.viewport[1].to_f32())
+        c.page(width * PDF_POINTS_PER_CSS_PX, height * PDF_POINTS_PER_CSS_PX)
+        c.scale(PDF_POINTS_PER_CSS_PX, PDF_POINTS_PER_CSS_PX)
+        put_recorded(mut c, mut files, p.picture, width, height, how)
+        c.end_page()
+        if !take(c.drain()) { return false }
+    }
+    if !wanted() { return false }
+    take(c.finish())
+}
+
+priv fn put_recorded(mut c: pdfw.Canvas, mut files: Map<u64, pdfw.FontFile>, r: sk.Recorded, width: f32, height: f32, how: PdfImages) needs { sk.Lib } {
+    r.with({ p, handles => put_page(mut c, mut files, p, handles, width, height, how) })
+}
+priv fn put_page(mut c: pdfw.Canvas, mut files: Map<u64, pdfw.FontFile>, p: gfx.Picture, h: sk.Handles, width: f32, height: f32, how: PdfImages) needs { sk.Lib } {
+    if !needs_pixels(p, h) {
+        supply(mut c, mut files, p, h, how)
+        c.play(p)
+        return
+    }
+    let r = flattened(p, h, width, height, PDF_FLAT)
+    supply(mut c, mut files, r.picture, r.handles, how)
+    c.play(r.picture)
+    r.free()
+}
+
+/// Hands over the images, faces and glyphs a picture needs.
+priv fn supply(mut c: pdfw.Canvas, mut files: Map<u64, pdfw.FontFile>, p: gfx.Picture, h: sk.Handles, how: PdfImages) needs { sk.Lib } {
+    while true {
+        let list = c.wanted(p)
+        if list.is_empty() { return }
+        for w in list {
+            match w {
+                .Image { image, gray } => give_image(mut c, image, gray, h.image_of(image), how)
+                .Face(face) => {
+                    let .Some(s) = txt.face_source(face) else {
+                        c.give_face(face, "", pdfw.NO_FONT_FILE, [], false)
+                        continue
+                    }
+                    let file = own_file(mut c, mut files, s)
+                    let colour = has_colors(face)
+                    if colour { s.place.clear() }
+                    c.give_face(face, c.name_at(file, s.name, s.place), file, s.place, colour)
+                }
+                .Glyph { face, id, px } => draw_glyph(mut c, h, face, px, id)
+            }
+        }
+    }
+}
+/// JPEGs stay the files they are, turned ones too. Photos in other files become JPEGs if the export asks for them;
+/// drawings, screenshots and small images never do, as it would spoil their edges and colours. A JPEG in
+/// four inks does not stay, as every reader shows it in colours of its own, nor does a gray one when the
+/// file is to be made smaller afterwards, as that knows only colour.
+priv fn give_image(mut c: pdfw.Canvas, at: gfx.Image, gray: bool, i: sk.Image, how: PdfImages) needs { sk.Lib } {
+    if !gray {
+        let stored: Option<(Vec<u8>, u32)> = if i.photo().is_none() { if i.jpeg() is .Some(file) { .Some((file, 1)) } else { .None } } else { i.photo().stored() }
+        if stored is .Some((file, way)) && pix.is_jpeg(file) {
+            let parts = if pdfw.jpeg_info(file) is .Some(j) { j.parts } else { 0 }
+            if (parts == 3 || (parts == 1 && !how.plain)) && pix.profile_to_keep(file) is .Some(profile) && c.give_jpeg_with(at, file, profile, way) { return }
+        }
+    }
+    // A photo straight from its file: an image holds colours multiplied by their alpha
+    let px = if i.photo().is_none() { i.pixels(0, 0, at.w, at.h) } else if i.photo().pixels(8) is .Some(p) { move p.rgba } else { [] }
+    if px.len() < at.w.to_u64() * at.h.to_u64() * 4 { return }
+    let opaque = is_opaque(px)
+    if !gray && how.jpeg > 0 && opaque && photo_as_jpeg(px, at.w.to_u32(), at.h.to_u32(), how.jpeg) is .Some(file) { if c.give_jpeg(at, file) { return } }
+    c.give_pixels(at, gray, px, !how.plain || !opaque)
+}
+/// The most a JPEG may move a colour of an image that could be a drawing: photos stay well below it, and next to letters
+/// and lines it is twice as much.
+priv const UNSEEN: i32 = 16
+/// None when it is not a photo, or smaller without loss.
+priv fn photo_as_jpeg(px: [u8], w: u32, h: u32, quality: u32) -> Option<Vec<u8>> {
+    let gray: Vec<u8> = Vec.with_capacity(px.len() / 4)
+    let i: u64 = 0
+    while i < px.len() && px[i] == px[i + 1] && px[i] == px[i + 2] {
+        gray.push(px[i])
+        i += 4
+    }
+    let sure = pdf.is_photo(px, w, h)
+    if !sure && !pdf.may_be_photo(px, w, h, i >= px.len()) { return .None }
+    let .Some(file) = (if i >= px.len() { pix.jpeg_of_gray(w, h, gray, quality) } else { pix.jpeg_of_rgba(w, h, px, quality, .Full) }) else { return .None }
+    if sure { return .Some(file) }
+    let .Some(got) = pix.decode(file, pix.How {}) else { return .None }
+    if got.rgba.len() != px.len() { return .None }
+    for k in 0..px.len() { if (px[k].to_i32() - got.rgba[k].to_i32()).abs() > UNSEEN { return .None } }
+    if file.len() * 2 < std.compress.deflate.deflate_zlib_level(px, 1).len() { .Some(file) } else { .None }
+}
+/// The font file a face was made of. Its outlines stay in the mapped file, and only those the document uses
+/// are read.
+priv fn own_file(mut c: pdfw.Canvas, mut files: Map<u64, pdfw.FontFile>, s: txt.FaceSource) -> pdfw.FontFile {
+    let mark: Vec<u8> = []
+    mark.push_u64(s.file.map())
+    mark.push(' ')
+    mark.push_u64(s.index.to_u64())
+    let key = std.hash.xxh64(mark, 1)
+    if files.lookup(key) is .Some(have) { return have }
+    let .Some(font) = ot.Face.from_file(s.file, s.index) else { return pdfw.NO_FONT_FILE }
+    let made = c.add_font(move font)
+    files.insert(key, made)
+    made
+}
+/// Gives the document a glyph it cannot make: its outline, or a picture of it.
+priv fn draw_glyph(mut c: pdfw.Canvas, h: sk.Handles, made: gfx.Face, px: i32, id: u16) needs { sk.Lib } {
+    let one = gfx.Font { face: made, size: 1.0 }
+    let .Some(l) = txt.Letters.open(one) else { return }
+    let width = l.advance(id)
+    let p = gfx.Path.new()
+    let _ = l.add(id, 0.0, 0.0, mut p)
+    let b = l.room(id)
+    l.done()
+    if px > 0 {
+        let k = px.to_f32()
+        let r = gfx.Rect { l: b.l * k, t: b.t * k, r: b.r * k, b: b.b * k }.outset(1.0, 1.0).round_out()
+        let (w, t) = (r.width(), r.height())
+        if !b.is_empty() && w < 4000 && t < 4000 {
+            let d = gfx.Canvas.new(gfx.Rect.xywh(0.0, 0.0, w.to_f32(), t.to_f32()))
+            d.draw_glyphs([id], [0.0f32, 0.0], -r.l.to_f32(), -r.t.to_f32(), gfx.Font { size: k, ..one }, gfx.Paint.fill(gfx.BLACK))
+            let shot = shot.image_of_picture(d.finish(), h, w, t)
+            let part = if shot.is_none() { gfx.NO_IRECT } else { ink_box(shot.words(), gfx.IRect { l: 0, t: 0, r: w, b: t }) }
+            if !part.is_empty() {
+                // A clear pixel around it: some readers draw to the edge of an image what lies on it
+                part = part.outset(1, 1).intersect(gfx.IRect { l: 0, t: 0, r: w, b: t }) ?? part
+                let bytes = shot.pixels(part.l, part.t, part.width(), part.height())
+                shot.free()
+                // Black all over: a plain glyph, which is better as a shape.
+                if !only_black(bytes) {
+                    let at = part.to_rect().offset(r.l.to_f32(), r.t.to_f32())
+                    c.give_glyph_picture(made, px, id, part.width().to_u32(), part.height().to_u32(), bytes, gfx.Rect { l: at.l / k, t: at.t / k, r: at.r / k, b: at.b / k }, width)
+                    return
+                }
+            } else { shot.free() }
+        }
+    }
+    c.give_glyph_path(made, px, id, p, width)
+}
+priv fn only_black(px: [u8]) -> bool {
+    let i: u64 = 0
+    while i + 3 < px.len() {
+        if px[i] != 0 || px[i + 1] != 0 || px[i + 2] != 0 { return false }
+        i += 4
+    }
+    true
+}

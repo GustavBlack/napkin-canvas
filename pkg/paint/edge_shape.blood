@@ -1,0 +1,169 @@
+/// `border-shape`: a border that runs along a shape, or fills what is between two.
+namespace paint
+
+/// The edges of a border when they are not those of the box.
+priv enum Edges {
+    /// The frame's own, rounded or not. One simple shape becomes the frame itself.
+    Own
+    /// The inner edge, as `Contour.q`; the outer one is the frame.
+    Twin([f32; 12])
+    /// Any two paths, and how far outside the first and inside the second the edges are.
+    Paths { outer: gfx.Path, out: f32, inner: gfx.Path, into: f32, miter: f32 }
+}
+
+/// Stands for the width of a border whose edges are not that far apart everywhere: sides moved in by
+/// more than this are measured from the inner edge.
+priv const FAR_EDGE: f32 = 65536.0
+
+/// The side a border in a shape takes its looks from: the first that shows.
+priv fn leading_edge(st: css.Style) -> u64 {
+    for i in [TOP, LEFT, BOTTOM, RIGHT] {
+        if st.border[i].width > 0.0 && !(st.border[i].style is .None | .Hidden) { return i }
+    }
+    TOP
+}
+priv fn leading_width(st: css.Style) -> f32 {
+    let e = st.border[leading_edge(st)]
+    if e.style is .None | .Hidden { 0.0 } else { e.width }
+}
+
+/// `inset()`, `circle()` and `ellipse()`: the shapes that are rounded rects.
+priv fn round_shape(s: css.Styles, b: layout.Box, r: layout.Rect, e: css.EdgeShape) -> Option<Contour> {
+    let q = inset(r, sides_of(b, e.area))
+    match e.shape {
+        .Inset { sides, radii } => .Some(inset_shape(s, sides, radii, q))
+        _ => {
+            let .Some(o) = oval_of(s, e.shape, q) else { return .None }
+            let x = std.f32.max(0.0, o[2])
+            let y = std.f32.max(0.0, o[3])
+            .Some(rounded(layout.Rect { x: o[0] - x, y: o[1] - y, w: x * 2.0, h: y * 2.0 }, [x, y, x, y, x, y, x, y]))
+        }
+    }
+}
+
+priv fn shaped_frame(s: css.Styles, b: layout.Box, f: Frame) -> Frame {
+    let st = style_of(s, b)
+    let r = frame_rect(f)
+    let plain = Frame { radii: NO_RADII, curve: ROUND, ..f.clone() }
+    let .Some(o) = round_shape(s, b, r, st.edge_shapes[0]) else { return plain }
+    if st.edge_shapes.len() == 1 {
+        // The border runs along the shape, half of it on each side.
+        let w = leading_width(st)
+        let q = o.q
+        let h = w / 2.0
+        let k = NO_RADII
+        for i in 0..8 { k[i] = if q[4 + i] > 0.0 { q[4 + i] + h } else { 0.0 } }
+        return Frame { x: q[0] - h, y: q[1] - h, w: q[2] + w, h: q[3] + w, border: [w, w, w, w], radii: k, ..plain.clone() }
+    }
+    let .Some(i) = round_shape(s, b, r, st.edge_shapes[1]) else { return plain }
+    let q = o.q
+    Frame { x: q[0], y: q[1], w: q[2], h: q[3], border: [FAR_EDGE, FAR_EDGE, FAR_EDGE, FAR_EDGE], radii: [q[4], q[5], q[6], q[7], q[8], q[9], q[10], q[11]], edges: .Twin(i.q), ..plain.clone() }
+}
+
+/// The frame of a block box with any `border-shape`.
+priv fn frame_of(cx: Cx, id: u32) -> Frame needs { sk.Lib } {
+    let b = box_of(cx, id)
+    if b.anonymous { return box_frame(cx.s, b) }
+    let st = css_of(cx, id)
+    let all = st.edge_shapes
+    let round = true
+    for e in all { if !(e.shape is .Inset { .. } | .Circle { .. } | .Ellipse { .. }) { round = false } }
+    if round { return box_frame(cx.s, b) }
+    let f = Frame { radii: NO_RADII, curve: ROUND, ..plain_frame(cx.s, b) }
+    let outer = edge_of(cx, b, st, f, 0)
+    let one = all.len() == 1
+    let w = if one { leading_width(st) / 2.0 } else { 0.0 }
+    let inner = if one { outer.clone() } else { edge_of(cx, b, st, f, 1) }
+    let r = outer.bounds()
+    // Lines may meet in long points, but not where curves do.
+    let miter: f32 = if has_curves(all[0].shape) { 4.0 } else { 1000.0 }
+    let far = w * 4.0
+    Frame { x: r.l - far, y: r.t - far, w: r.width() + far * 2.0, h: r.height() + far * 2.0, border: [FAR_EDGE, FAR_EDGE, FAR_EDGE, FAR_EDGE], edges: .Paths { outer, out: w, inner, into: w, miter }, ..f }
+}
+priv fn edge_of(cx: Cx, b: layout.Box, st: css.Style, f: Frame, i: u64) -> gfx.Path needs { sk.Lib } {
+    let e = st.edge_shapes[i]
+    if round_shape(cx.s, b, frame_rect(f), e) is .Some(o) { return contour_path(o) }
+    shape_path(cx.s, e.shape, inset(frame_rect(f), sides_of(b, e.area)), st.zoom) ?? gfx.Path.new()
+}
+priv fn has_curves(shape: css.Shape) -> bool {
+    match shape {
+        .Polygon { .. } => false
+        .Path { d, .. } => {
+            for c in ["c", "C", "s", "S", "q", "Q", "t", "T", "a", "A"] { if d.contains(c) { return true } }
+            false
+        }
+        .Commands { list, .. } => {
+            for c in list { if c.op is .Curve | .Smooth | .Arc { return true } }
+            false
+        }
+        _ => true
+    }
+}
+
+/// The outer edge moved in by `by`, or the inner one when that is `FAR_EDGE` and more.
+priv fn edge_contour(f: Frame, by: f32) -> Option<Contour> {
+    let inside = by >= FAR_EDGE / 2.0
+    let d = if inside { by - FAR_EDGE } else { by }
+    match f.edges {
+        .Own => .None
+        .Twin(q) => {
+            if !inside { return .None }
+            let r = layout.Rect { x: q[0], y: q[1], w: q[2], h: q[3] }
+            let k = shrink_radii([q[4], q[5], q[6], q[7], q[8], q[9], q[10], q[11]], [d, d, d, d])
+            .Some(rounded(inset(r, [d, d, d, d]), k))
+        }
+        .Paths { outer, out, inner, into, miter } => {
+            let o = rounded(inflate(frame_rect(f), std.f32.max(0.0, 0.0 - d) * 4.0), NO_RADII)
+            .Some(Contour { bent: true, edge: if inside { inner.clone() } else { outer.clone() }, grow: if inside { 0.0 - into - d } else { out - d }, miter, ..o })
+        }
+    }
+}
+/// The path of such a contour.
+priv fn edge_path(o: Contour) -> gfx.Path needs { sk.Lib } {
+    let p = o.edge.clone()
+    if o.grow != 0.0 {
+        let line = p.outline(gfx.Paint { miter: o.miter, ..gfx.Paint.stroke(gfx.BLACK, std.f32.abs(o.grow) * 2.0) })
+        p = (if o.grow > 0.0 { p.union(line) } else { p.minus(line) }) ?? p
+    }
+    if o.dx != 0.0 || o.dy != 0.0 { p.transformed(gfx.Matrix.css([1.0, 0.0, 0.0, 1.0, o.dx, o.dy])) } else { p }
+}
+
+/// What a solid border in a shape covers.
+priv fn border_region(st: css.Style, f: Frame) -> gfx.Path needs { sk.Lib } {
+    if st.edge_shapes.len() == 1 && f.edges is .Paths { outer, miter, .. } {
+        return outer.outline(gfx.Paint { miter, ..gfx.Paint.stroke(gfx.BLACK, leading_width(st)) })
+    }
+    let all = contour_path(contour(f, NO_SIDES))
+    all.minus(contour_path(contour(f, f.border))) ?? all
+}
+
+priv fn shaped_border(mut c: gfx.Canvas, st: css.Style, f: Frame) needs { sk.Lib } {
+    let e = st.border[leading_edge(st)]
+    if !(e.color.a > 0.0) { return }
+    let ink = gfx.Paint.fill(sk_color(e.color))
+    if st.edge_shapes.len() > 1 {
+        c.draw_path(border_region(st, f), ink)
+        return
+    }
+    let w = leading_width(st)
+    if !(w > 0.0) { return }
+    match f.edges {
+        .Paths { outer, miter, .. } => {
+            let p = gfx.Paint { miter, ..gfx.Paint.stroke(sk_color(e.color), w) }
+            match e.style {
+                .Dashed => {
+                    p.dash_on = w * 2.0
+                    p.dash_off = w
+                }
+                .Dotted => {
+                    p.dash_on = 0.01
+                    p.dash_off = w * 2.0
+                    p.cap = gfx.CAP_ROUND
+                }
+                _ => {}
+            }
+            c.draw_path(outer, p)
+        }
+        _ => draw_sides(mut c, [e, e, e, e], f)
+    }
+}

@@ -1,0 +1,168 @@
+/// Who may be asked to leave when every place is taken.
+///
+/// Each connection says in its [[web.Seat]] what it is waiting for. A connection waiting for its
+/// client can lose its place to a new one; one whose request is being answered cannot.
+namespace web
+
+/// What a connection is doing, in the order in which it loses its place.
+@derive(Copy)
+enum Stage {
+    /// Its last request is answered and no other has begun.
+    Idle,
+    /// Its request has not arrived whole.
+    Head,
+    Body,
+    /// Its request is being answered.
+    Busy,
+}
+
+/// A client busy with one request after another is not idle in between: closing on it would lose the
+/// request already on its way.
+priv const IDLE_GRACE_MS: u64 = 250
+
+/// A request sent at once gets this long to arrive before its connection counts as slow.
+priv const HEAD_GRACE_MS: u64 = 250
+
+/// A body that has moved within this time is an upload, not a stalled one.
+priv const BODY_GRACE_MS: u64 = 1000
+
+/// The value of a seat that was taken away.
+priv const TAKEN: u64 = 7
+
+/// `0` while busy, [[web.TAKEN]], or the stage in the low three bits and the time in ms above.
+struct Seat {
+    priv cell: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv crowd: Crowd,
+    /// Wakes whoever sits here when the place is taken: one, or none.
+    priv bells: std.sync.Shared<std.sync.Mutex<Vec<std.sys.Waker>>>,
+}
+
+fn Seat.new(crowd: Crowd) -> Seat { Seat { cell: std.sync.Shared.new_atomic<u64>(0), crowd: crowd.share(), bells: std.sync.Shared.new_mutex(Vec.new_linear<std.sys.Waker>()) } }
+
+fn Seat.share(s: Seat) -> Seat { Seat { cell: s.cell.share(), crowd: s.crowd.share(), bells: s.bells.share() } }
+
+fn Seat.release(move s: Seat) {
+    let Seat { cell, crowd, bells } = move s
+    std.sync.Shared.release_atomic(move cell)
+    crowd.release()
+    std.sync.Shared.release_mutex_with(move bells) { move b => drop_wakers(move b) }
+}
+
+priv fn drop_wakers(move all: Vec<std.sys.Waker>) { Vec.drain_with(move all, { move w => std.sys.Waker.release(move w) }) }
+
+/// Has `waker` woken when the place is taken away, until [[web.Seat.unhang]].
+fn Seat.hang(s: Seat, move waker: std.sys.Waker) { std.sync.Shared.with_mutex(s.bells) { mut b => b.push_linear(move waker) } }
+
+fn Seat.unhang(s: Seat) {
+    let old = std.sync.Shared.with_mutex(s.bells) { mut b => std.mem.replace(mut b, Vec.new_linear<std.sys.Waker>()) }
+    drop_wakers(move old)
+}
+
+priv fn Seat.ring(s: Seat) {
+    let due = std.sync.Shared.with_mutex(s.bells) { mut b => copies(b) }
+    Vec.drain_with(move due, { move w => { w.wake(); std.sys.Waker.release(move w) } })
+}
+
+priv fn copies(all: Vec<std.sys.Waker>) -> Vec<std.sys.Waker> {
+    let out = Vec.new_linear<std.sys.Waker>()
+    for i in 0..all.len() { out.push_linear(all[i].share()) }
+    out
+}
+
+/// How long after a connection had to wait for a place the server counts as crowded.
+priv const CROWDED_MS: u64 = 1000
+
+/// Whether connections are waiting for a place. Replies then ask the client to connect again, so
+/// that places change hands without a request being lost.
+struct Crowd {
+    /// Until when, in ms.
+    priv until: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+fn Crowd.new() -> Crowd { Crowd { until: std.sync.Shared.new_atomic<u64>(0) } }
+
+priv fn Crowd.share(c: Crowd) -> Crowd { Crowd { until: c.until.share() } }
+
+fn Crowd.release(move c: Crowd) {
+    let Crowd { until } = move c
+    std.sync.Shared.release_atomic(move until)
+}
+
+fn Crowd.gather(c: Crowd, now_ms: u64) { std.sync.Shared.with(c.until, { a => a.store(now_ms + CROWDED_MS, std.sync.Ordering.SeqCst) }) }
+
+fn Seat.is_crowded(s: Seat, now_ms: u64) -> bool { std.sync.Shared.with(s.crowd.until, { a => a.load(std.sync.Ordering.SeqCst) }) > now_ms }
+
+priv fn Seat.value(s: Seat) -> u64 { std.sync.Shared.with(s.cell, { a => a.load(std.sync.Ordering.SeqCst) }) }
+
+priv fn Seat.trade(s: Seat, old: u64, new: u64) -> bool {
+    std.sync.Shared.with(s.cell, { a =>
+        let (_, won) = a.compare_exchange(old, new, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+        won
+    })
+}
+
+fn Seat.is_taken(s: Seat) -> bool { s.value() == TAKEN }
+
+/// Says what the connection does from `now_ms` on. False when its place was taken: close it.
+fn Seat.enter(s: Seat, stage: Stage, now_ms: u64) -> bool {
+    let next: u64 = match stage {
+        .Idle => now_ms * 8 + 1,
+        .Head => now_ms * 8 + 2,
+        .Body => now_ms * 8 + 3,
+        .Busy => 0,
+    }
+    // Only the acceptor writes besides us, and only once.
+    let old: u64 = s.value()
+    old != TAKEN && s.trade(old, next)
+}
+
+/// Frees the seat for the next connection. False when the place was already given away.
+fn Seat.leave(s: Seat) -> bool {
+    std.sync.Shared.with(s.cell, { a => a.swap(0, std.sync.Ordering.SeqCst) }) != TAKEN
+}
+
+@derive(Copy)
+enum Room {
+    /// A connection has lost its place.
+    Made,
+    /// None can go yet, but one will soon.
+    Soon,
+    /// Every connection is being answered.
+    Full,
+}
+
+/// Takes the place of the connection that has kept us waiting longest: idle ones first, then
+/// those whose request head, then those whose body does not arrive.
+fn make_room(seats: Vec<Seat>, now_ms: u64) -> Room {
+    let soon: bool = false
+    let best: Option<u64> = .None
+    let best_kind: u64 = TAKEN
+    let best_since: u64 = 0
+    let best_value: u64 = 0
+    for i in 0..seats.len() {
+        let value: u64 = seats[i].value()
+        if value == 0 { continue }
+        if value == TAKEN {
+            soon = true
+            continue
+        }
+        let kind: u64 = value % 8
+        let since: u64 = value / 8
+        let waited: u64 = now_ms.saturating_sub(since)
+        if (kind == 1 && waited < IDLE_GRACE_MS) || (kind == 2 && waited < HEAD_GRACE_MS) || (kind == 3 && waited < BODY_GRACE_MS) {
+            soon = true
+            continue
+        }
+        if kind < best_kind || (kind == best_kind && since < best_since) {
+            best = .Some(i)
+            best_kind = kind
+            best_since = since
+            best_value = value
+        }
+    }
+    let .Some(i) = best else { return if soon { .Soon } else { .Full } }
+    // Lost when its request arrived just now: look again.
+    if !seats[i].trade(best_value, TAKEN) { return .Soon }
+    seats[i].ring()
+    .Made
+}

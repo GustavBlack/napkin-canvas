@@ -1,0 +1,1088 @@
+/// Shaders: gradients as shadings with exact functions, images and pictures as themselves or as
+/// tiles.
+namespace pdfw
+
+priv struct Gradient {
+    kind: u8
+    /// Linear: two points. Radial: centre and radius of the last circle, then of the first. Sweep: centre, start and end in degrees.
+    geo: [f32; 6]
+    /// Plain sRGB, not premultiplied, straight lines from one to the next; from 0 to 1.
+    stops: Vec<Stop>
+    tile: i32
+    m: gfx.Matrix
+}
+@derive(Copy)
+priv struct Stop { at: f32, color: gfx.Color }
+
+priv enum Ink {
+    Gradient(Gradient)
+    Image { image: Image, tile_x: i32, tile_y: i32, sampling: i32, m: gfx.Matrix }
+    /// A pattern cell: its form, its size and where it goes.
+    Tiles { form: u32, w: f32, h: f32, m: gfx.Matrix }
+}
+
+priv fn ink_of(c: Canvas, s: Shader) -> Option<u64> { if s.at == 0 || s.at.to_u64() > c.shaders.len() { .None } else { .Some(s.at.to_u64() - 1) } }
+priv fn add_ink(mut c: Canvas, move i: Ink) -> Shader {
+    c.shaders.push(i)
+    Shader { at: c.shaders.len().to_u32() }
+}
+
+priv fn shader_of(mut c: Canvas, s: gfx.Shader) -> Shader {
+    match s {
+        .Gradient(b) => {
+            let g = b.view()
+            add_ink(mut c, .Gradient(Gradient { kind: g.kind, geo: g.geo, stops: straight_stops(g.stops), tile: g.stops.tile, m: g.stops.matrix }))
+        }
+        .Image { image, tile_x, tile_y, sampling, m } => {
+            let i = image_of(c, image)
+            image_shader(mut c, i, tile_x, tile_y, sampling, m)
+        }
+        .Picture { picture, tile, m } => {
+            begin_tile(mut c, tile.width(), tile.height())
+            c.translate(-tile.l, -tile.t)
+            c.play(picture.view())
+            end_tile(mut c, m.concat(gfx.Matrix.translate(tile.l, tile.t)))
+        }
+        _ => NO_SHADER
+    }
+}
+/// `m` places the image, one unit per pixel.
+priv fn image_shader(mut c: Canvas, i: Image, tile_x: i32, tile_y: i32, sampling: i32, m: gfx.Matrix) -> Shader {
+    if picture_of(c, i).is_none() || !m.is_finite() { return NO_SHADER }
+    add_ink(mut c, .Image { image: i, tile_x, tile_y, sampling, m })
+}
+
+/// The stops with a first one at 0, a last one at 1, and between them enough that straight lines in
+/// sRGB stand for whatever space the colours are mixed in.
+priv fn straight_stops(s: gfx.Stops) -> Vec<Stop> {
+    let n = s.colors.len()
+    let given: Vec<Stop> = []
+    let last: f32 = 0.0
+    // Ends that were not given are plain: no way round the hues leads to them.
+    let (early, late) = (false, false)
+    for i in 0..n {
+        let at = if s.positions.len() == n { s.positions[i] } else if n > 1 { i.to_f32() / (n - 1).to_f32() } else { 0.0 }
+        if at != at { at = last }
+        at = std.f32.max(last, std.f32.min(1.0, at))
+        if i == 0 && at > 0.0 { given.push(Stop { at: 0.0, color: s.colors[0] }); early = true }
+        given.push(Stop { at, color: s.colors[i] })
+        last = at
+    }
+    if last < 1.0 { given.push(Stop { at: 1.0, color: s.colors[n - 1] }); late = true }
+    let out: Vec<Stop> = []
+    for i in 0..given.len() {
+        if i + 1 == given.len() || given[i + 1].at <= given[i].at {
+            out.push(given[i])
+            continue
+        }
+        let (a, b) = (given[i], given[i + 1])
+        // The long way round goes through all hues even from a colour to itself.
+        let plain = (i == 0 && early) || (i + 2 == given.len() && late)
+        if same_color(a.color, b.color) && (plain || s.hue == 0 || hue_index(s.space) == 3) {
+            out.push(a)
+            continue
+        }
+        let mix = Mix.new(a.color, b.color, s.space, s.hue, s.premultiplied)
+        // A stop of its own for each end: a colour that fades out keeps its colour to the end.
+        out.push(Stop { at: a.at, color: mix.color(0.0) })
+        if !mix.straight() { for k in 0..4 { bend(mut out, mix, a.at, b.at, k.to_f32() / 4.0, (k + 1).to_f32() / 4.0, 5) } }
+        out.push(Stop { at: b.at, color: mix.color(1.0) })
+    }
+    out
+}
+/// Stops between `s` and `t`, more of them where the colour bends, until straight lines come within half
+/// a step of 8-bit colour, and one at `t` unless that is the end.
+priv fn bend(mut o: Vec<Stop>, m: Mix, from: f32, to: f32, s: f32, t: f32, depth: u32) {
+    let (a, b) = (m.color(s), m.color(t))
+    let close = true
+    for f in [0.25f32, 0.5, 0.75] {
+        let c = m.color(s + (t - s) * f)
+        for (x, y, z) in [(a.r, b.r, c.r), (a.g, b.g, c.g), (a.b, b.b, c.b), (a.a, b.a, c.a)] { if std.f32.abs(x + (y - x) * f - z) > 0.002 { close = false } }
+    }
+    if !close && depth > 0 {
+        let half = (s + t) / 2.0
+        bend(mut o, m, from, to, s, half, depth - 1)
+        bend(mut o, m, from, to, half, t, depth - 1)
+        return
+    }
+    if t < 1.0 { o.push(Stop { at: from + (to - from) * t, color: b }) }
+}
+priv fn same_color(a: gfx.Color, b: gfx.Color) -> bool { a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a }
+
+// ---- functions
+
+/// A function from 0..1 to the colours of the stops, or to their alpha.
+priv fn stops_function(mut f: File, stops: [Stop], alpha: bool) -> u32 {
+    let o: Vec<u8> = []
+    let bounds: Vec<u8> = []
+    let count: u64 = 0
+    let parts: Vec<u8> = []
+    for i in 1..stops.len() {
+        let (a, b) = (stops[i - 1], stops[i])
+        if b.at <= a.at { continue }
+        if count > 0 {
+            put_places(mut bounds, a.at.to_f64(), 6)
+            bounds.push(' ')
+        }
+        parts.push_str("<</FunctionType 2 /Domain [0 1] /N 1 /C0 [")
+        put_channels(mut parts, a.color, alpha)
+        parts.push_str("] /C1 [")
+        put_channels(mut parts, b.color, alpha)
+        parts.push_str("]>>\n")
+        count += 1
+    }
+    if count == 0 {
+        o.push_str("<</FunctionType 2 /Domain [0 1] /N 1 /C0 [")
+        put_channels(mut o, stops[0].color, alpha)
+        o.push_str("] /C1 [")
+        put_channels(mut o, stops[stops.len() - 1].color, alpha)
+        o.push_str("]>>")
+        return f.shared(o)
+    }
+    if count == 1 { return f.shared(parts) }
+    o.push_str("<</FunctionType 3 /Domain [0 1] /Bounds [")
+    o.append_copy(bounds)
+    o.push_str("] /Encode [")
+    for _ in 0..count { o.push_str("0 1 ") }
+    o.push_str("] /Functions [\n")
+    o.append_copy(parts)
+    o.push_str("]>>")
+    f.shared(o)
+}
+priv fn put_channels(mut o: Vec<u8>, c: gfx.Color, alpha: bool) {
+    if alpha { put_places(mut o, std.f32.max(0.0, std.f32.min(1.0, c.a)).to_f64(), 4) } else { put_rgb(mut o, c) }
+}
+/// Repeats a function of 0..1 over `lo..hi`, every other time backwards if it is a mirror.
+priv fn repeated_function(mut f: File, one: u32, from: f32, hi: i64, mirror: bool) -> u32 {
+    let lo = std.f32.floor(from).to_i64()
+    let o: Vec<u8> = []
+    o.push_str("<</FunctionType 3 /Domain [")
+    factor(mut o, from)
+    o.push_i64(hi)
+    o.push_str("] /Bounds [")
+    for i in (lo + 1)..hi { o.push_i64(i); o.push(' ') }
+    o.push_str("] /Encode [")
+    for i in lo..hi {
+        let back = mirror && (i & 1) != 0
+        let part = if i == lo { from - std.f32.floor(from) } else { 0.0 }
+        if part == 0.0 { o.push_str(if back { "1 0 " } else { "0 1 " }); continue }
+        factor(mut o, if back { 1.0 - part } else { part })
+        o.push_str(if back { "0 " } else { "1 " })
+    }
+    o.push_str("] /Functions [")
+    for _ in lo..hi { ref(mut o, one); o.push(' ') }
+    o.push_str("]>>")
+    f.shared(o)
+}
+
+// ---- shadings
+
+/// Most repeats that are written out; a gradient finer than that is its average colour.
+priv const MAX_REPEATS: f32 = 400.0
+
+/// The shadings of a gradient, good for whatever is inside `area`, which is in the gradient's own px. Each is
+/// drawn over the ones before it. Readers look a shading up at some 256 places: a gradient with more to show
+/// than that comes in parts. `len` is how long 0 to 1 is on the page, in points.
+priv fn shadings(mut f: File, g: Gradient, alpha: bool, area: gfx.Rect, len: f32) -> Vec<u32> {
+    if g.kind == gfx.G_SWEEP {
+        let o: Vec<u8> = []
+        // The matrix may be left out, but Ghostscript refuses the page then.
+        o.push_str("<</ShadingType 1 /ColorSpace /DeviceRGB /Matrix [1 0 0 1 0 0] /Domain [")
+        for v in [area.l, area.r, area.t, area.b] { factor(mut o, v) }
+        o.push_str("] /Function ")
+        ref(mut o, sweep_function(mut f, g, alpha, area))
+        o.push_str(">>")
+        return [f.shared(o)]
+    }
+    let q = g.geo
+    let again = g.tile == gfx.TILE_REPEAT || g.tile == gfx.TILE_MIRROR
+    if !again || !varies(g.stops, alpha) {
+        let (from, to, stops) = if g.tile == gfx.TILE_DECAL { (0.0f32, 1.0f32, g.stops.clone()) } else { changing(g, alpha) }
+        if g.tile != gfx.TILE_DECAL && (to - from) * len > PART && has_edges(stops, false, alpha) {
+            for i in 0..stops.len() { stops[i].at = from + (to - from) * stops[i].at }
+            return in_parts(mut f, g.kind, alpha, q, stops, from, to, len)
+        }
+        let one = stops_function(mut f, stops, alpha)
+        return [one_shading(mut f, g.kind, alpha, q, (from, to), (0.0, 1.0), one, g.tile != gfx.TILE_DECAL, g.tile != gfx.TILE_DECAL)]
+    }
+    let stops = g.stops.clone()
+    if g.kind == gfx.G_RADIAL && q[2] < q[5] {
+        q = [q[3], q[4], q[5], q[0], q[1], q[2]]
+        stops = turned(stops)
+    }
+    let (a, b) = reach(g.kind, q, area)
+    // Where the first circle has shrunk to a point there is nothing before it.
+    let lo = if g.kind == gfx.G_RADIAL && q[2] != q[5] { a } else { std.f32.floor(a + 0.0001) }
+    let first = std.f32.floor(lo)
+    let hi = std.f32.max(first + 1.0, std.f32.ceil(b - 0.0001))
+    if !(hi - lo <= MAX_REPEATS) {
+        let k = average(g.stops)
+        let one = stops_function(mut f, [Stop { at: 0.0, color: k }, Stop { at: 1.0, color: k }], alpha)
+        return [one_shading(mut f, g.kind, alpha, q, (0.0, 1.0), (0.0, 1.0), one, true, true)]
+    }
+    let mirror = g.tile == gfx.TILE_MIRROR
+    let edges = has_edges(stops, !mirror, alpha)
+    // Some readers draw an edge inside a shading as a rag, and one between two as it is.
+    let parts = (hi - first) * stops.len().to_f32()
+    if edges && (parts <= 200.0 || (len > PART && parts < 1000.0)) {
+        let all: Vec<Stop> = []
+        for k in first.to_i64()..hi.to_i64() {
+            let way = if mirror && (k & 1) != 0 { turned(stops) } else { stops.clone() }
+            for s in way { all.push(Stop { at: k.to_f32() + s.at, color: s.color }) }
+        }
+        return in_parts(mut f, g.kind, alpha, q, all, lo, hi, len)
+    }
+    let one = stops_function(mut f, stops, alpha)
+    let step = if edges { std.f32.max(1.0, std.f32.floor(PART / len)) } else { 16.0f32 }
+    // Every part of a mirror starts the same way round.
+    if mirror { step = std.f32.max(1.0, std.f32.floor(step / 2.0)) * 2.0 }
+    if hi - first <= step {
+        if lo != 0.0 || hi != 1.0 { one = repeated_function(mut f, one, lo, hi.to_i64(), mirror) }
+        return [one_shading(mut f, g.kind, alpha, q, (lo, hi), (lo, hi), one, true, true)]
+    }
+    if step > 1.0 { one = repeated_function(mut f, one, 0.0, step.to_i64(), mirror) }
+    let out: Vec<u32> = []
+    let at = if mirror { std.f32.floor(first / 2.0) * 2.0 } else { first }
+    while at < hi {
+        let from = std.f32.max(at, lo)
+        if from < at + step { out.push(one_shading(mut f, g.kind, alpha, q, (from, at + step), (from - at, step), one, out.is_empty(), true)) }
+        at += step
+    }
+    out
+}
+/// So many points of a gradient are one shading: its 256 places are half a px apart then.
+priv const PART: f32 = 64.0
+/// Two colours that follow each other this fast make an edge.
+priv const FAST: f32 = 0.0625
+
+priv fn varies(stops: [Stop], alpha: bool) -> bool {
+    for i in 1..stops.len() { if differ(stops[0], stops[i], alpha) { return true } }
+    false
+}
+priv fn differ(a: Stop, b: Stop, alpha: bool) -> bool {
+    let (x, y) = (a.color, b.color)
+    if alpha { x.a != y.a } else { x.r != y.r || x.g != y.g || x.b != y.b }
+}
+/// `wraps`: after the last colour comes the first.
+priv fn has_edges(stops: [Stop], wraps: bool, alpha: bool) -> bool {
+    for i in 1..stops.len() { if stops[i].at - stops[i - 1].at < FAST && differ(stops[i - 1], stops[i], alpha) { return true } }
+    wraps && differ(stops[stops.len() - 1], stops[0], alpha)
+}
+/// A gradient from `lo` to `hi` cut at its edges: they are where a part starts, not between two places.
+priv fn in_parts(mut f: File, kind: u8, alpha: bool, q: [f32; 6], all: [Stop], lo: f32, hi: f32, len: f32) -> Vec<u32> {
+    let cuts: Vec<f32> = [lo]
+    for i in 1..all.len() {
+        if all[i].at - all[i - 1].at >= FAST || !differ(all[i - 1], all[i], alpha) { continue }
+        for at in [all[i - 1].at, all[i].at] { if at > cuts[cuts.len() - 1] && at < hi { cuts.push(at) } }
+    }
+    cuts.push(hi)
+    // The ends go on for ever, but to do so they have to be there.
+    let room = 2.0 / len
+    if cuts.len() > 2 && cuts[1] - lo < room { cuts[0] = cuts[1] - room }
+    let n = cuts.len()
+    if n > 2 && hi - cuts[n - 2] < room { cuts[n - 1] = cuts[n - 2] + room }
+    let out: Vec<u32> = []
+    for i in 1..n {
+        let (s, e) = (cuts[i - 1], cuts[i])
+        let one = stops_function(mut f, stretch(all, s, e), alpha)
+        out.push(one_shading(mut f, kind, alpha, q, (s, e), (0.0, 1.0), one, i == 1, true))
+    }
+    out
+}
+/// What the stops say from `s` to `e`, spread over 0..1.
+priv fn stretch(all: [Stop], s: f32, e: f32) -> Vec<Stop> {
+    let o: Vec<Stop> = []
+    for i in 1..all.len() {
+        let (x, y) = (all[i - 1], all[i])
+        let (a, b) = (std.f32.max(x.at, s), std.f32.min(y.at, e))
+        if b <= a { continue }
+        for t in [a, b] {
+            let k = (t - x.at) / (y.at - x.at)
+            let (p, r) = (x.color, y.color)
+            let c = if k <= 0.0 { p } else if k >= 1.0 { r } else { gfx.Color { r: p.r + (r.r - p.r) * k, g: p.g + (r.g - p.g) * k, b: p.b + (r.b - p.b) * k, a: p.a + (r.a - p.a) * k } }
+            o.push(Stop { at: (t - s) / (e - s), color: c })
+        }
+    }
+    if o.is_empty() {
+        let k = if s >= all[all.len() - 1].at { all[all.len() - 1].color } else { all[0].color }
+        return [Stop { at: 0.0, color: k }, Stop { at: 1.0, color: k }]
+    }
+    o
+}
+/// The part of a gradient from `at.0` to `at.1`, for which the function is asked from `domain.0` to `domain.1`.
+/// `before` and `after`: whether it goes on at its ends.
+priv fn one_shading(mut f: File, kind: u8, alpha: bool, q: [f32; 6], at: (f32, f32), domain: (f32, f32), one: u32, before: bool, after: bool) -> u32 {
+    let o: Vec<u8> = []
+    o.push_str(if kind == gfx.G_LINEAR { "<</ShadingType 2" } else { "<</ShadingType 3" })
+    o.push_str(if alpha { " /ColorSpace /DeviceGray /Coords [" } else { " /ColorSpace /DeviceRGB /Coords [" })
+    for t in [at.0, at.1] {
+        if kind == gfx.G_LINEAR {
+            factor(mut o, q[0] + (q[2] - q[0]) * t)
+            factor(mut o, q[1] + (q[3] - q[1]) * t)
+        } else {
+            factor(mut o, q[3] + (q[0] - q[3]) * t)
+            factor(mut o, q[4] + (q[1] - q[4]) * t)
+            factor(mut o, std.f32.max(0.0, q[5] + (q[2] - q[5]) * t))
+        }
+    }
+    o.push_str("]")
+    if domain.0 != 0.0 || domain.1 != 1.0 {
+        o.push_str(" /Domain [")
+        factor(mut o, domain.0)
+        factor(mut o, domain.1)
+        o.push(']')
+    }
+    o.push_str(" /Function ")
+    ref(mut o, one)
+    if before || after {
+        o.push_str(if before { " /Extend [true " } else { " /Extend [false " })
+        o.push_str(if after { "true]" } else { "false]" })
+    }
+    o.push_str(">>")
+    f.shared(o)
+}
+/// The part of a gradient where something changes, and its stops spread over 0..1. Readers look a gradient
+/// up at some 256 places: an edge 2 px wide in one of 2000 px would fall between two of them.
+priv fn changing(g: Gradient, alpha: bool) -> (f32, f32, Vec<Stop>) {
+    let stops = g.stops.view_of()
+    let (a, b) = (2.0f32, -1.0f32)
+    let before: f32 = 0.0
+    // Hard edges at either end.
+    let (starts, ends) = (false, false)
+    for i in 1..stops.len() {
+        let (x, y) = (stops[i - 1].color, stops[i].color)
+        if if alpha { x.a == y.a } else { x.r == y.r && x.g == y.g && x.b == y.b } { continue }
+        let hard = stops[i].at <= stops[i - 1].at
+        if a > 1.0 { starts = hard }
+        a = std.f32.min(a, stops[i - 1].at)
+        ends = hard
+        before = stops[i - 1].at
+        b = std.f32.max(b, stops[i].at)
+    }
+    if a > b { return (0.0, 1.0, stops.to_vec()) }
+    let (first, last) = (a, b)
+    let whole = b - a > 0.75
+    if whole { a = 0.0; b = 1.0; first = 0.0 }
+    // An edge gets a little room for the colour on its other side.
+    if starts && !whole { a = std.f32.max(0.0, a - EDGE) }
+    if ends && !whole { b = std.f32.min(1.0, b + EDGE) }
+    // PDFium leaves out the px in the middle of circles that do not start there; 256 places are enough for
+    // those that are not wide.
+    if g.kind != gfx.G_LINEAR && b * std.f32.max(g.geo[2], g.geo[5]) * std.f32.sqrt(std.f32.abs(g.m.sx * g.m.sy - g.m.kx * g.m.ky)) < 300.0 { a = 0.0 }
+    // PDFium never gets to the last of its 256 places: a colour reached only there would go on as a mix.
+    let grows = g.kind == gfx.G_LINEAR || g.geo[2] >= g.geo[5]
+    if grows && last - before < (b - a) * 0.25 && last > a + (b - a) * 0.992 { b = a + (last - a) / 0.992 } else if whole { return (0.0, 1.0, stops.to_vec()) }
+    let out: Vec<Stop> = []
+    for s in stops {
+        if s.at < first || s.at > last { continue }
+        let at = (s.at - a) / (b - a)
+        if out.is_empty() && at > 0.0 { out.push(Stop { at: 0.0, color: s.color }) }
+        out.push(Stop { at, color: s.color })
+    }
+    let end = out[out.len() - 1]
+    if end.at < 1.0 { out.push(Stop { at: 1.0, color: end.color }) }
+    (a, b, out)
+}
+priv const EDGE: f32 = 0.00005
+priv fn turned(stops: [Stop]) -> Vec<Stop> {
+    let o: Vec<Stop> = Vec.with_capacity(stops.len())
+    for i in 0..stops.len() { let s = stops[stops.len() - 1 - i]; o.push(Stop { at: 1.0 - s.at, color: s.color }) }
+    o
+}
+priv fn average(stops: [Stop]) -> gfx.Color {
+    let k = gfx.Color { a: 0.0, ..gfx.BLACK }
+    for i in 1..stops.len() {
+        let (a, b) = (stops[i - 1], stops[i])
+        let w = (b.at - a.at) * 0.5
+        k.r += (a.color.r + b.color.r) * w
+        k.g += (a.color.g + b.color.g) * w
+        k.b += (a.color.b + b.color.b) * w
+        k.a += (a.color.a + b.color.a) * w
+    }
+    k
+}
+/// From where to where the gradient runs inside a rect, 0 to 1 being its own length.
+priv fn reach(kind: u8, q: [f32; 6], r: gfx.Rect) -> (f32, f32) {
+    if kind == gfx.G_SWEEP { return ((0.0 - q[2]) / (q[3] - q[2]), (360.0 - q[2]) / (q[3] - q[2])) }
+    let lo: f32 = 3.0e30
+    let hi: f32 = -3.0e30
+    for p in [(r.l, r.t), (r.r, r.t), (r.r, r.b), (r.l, r.b)] {
+        let t: f32 = 0.0
+        if kind == gfx.G_LINEAR {
+            let (dx, dy) = (q[2] - q[0], q[3] - q[1])
+            t = ((p.0 - q[0]) * dx + (p.1 - q[1]) * dy) / (dx * dx + dy * dy)
+        } else { t = circle_at(q, p.0, p.1) }
+        if t != t { t = 0.0 }
+        lo = std.f32.min(lo, t)
+        hi = std.f32.max(hi, t)
+    }
+    if kind == gfx.G_RADIAL {
+        let grows = q[2] - q[5]
+        let along = std.f32.hypot(q[0] - q[3], q[1] - q[4])
+        if along >= grows {
+            // They leave a cone or a strip, and corners beside it say nothing.
+            let far: f32 = 0.0
+            for p in [(r.l, r.t), (r.r, r.t), (r.r, r.b), (r.l, r.b)] { far = std.f32.max(far, std.f32.hypot(p.0 - q[3], p.1 - q[4])) }
+            hi = std.f32.min((far + q[5]) / (along - grows), MAX_REPEATS / 2.0 - 1.0)
+            lo = -hi
+        }
+        // Circles grow outwards from a point.
+        if grows > 0.0 { lo = -q[5] / grows }
+    }
+    (lo, hi)
+}
+/// Which circle of a radial gradient a point is on, the largest there is.
+priv fn circle_at(q: [f32; 6], x: f32, y: f32) -> f32 {
+    let (cx, cy, dr) = ((q[0] - q[3]).to_f64(), (q[1] - q[4]).to_f64(), (q[2] - q[5]).to_f64())
+    let (px, py, r0) = ((x - q[3]).to_f64(), (y - q[4]).to_f64(), q[5].to_f64())
+    let a = cx * cx + cy * cy - dr * dr
+    let b = px * cx + py * cy + r0 * dr
+    let k = px * px + py * py - r0 * r0
+    if std.f64.abs(a) < 1.0e-9 { return if b == 0.0 { 0.0 } else { (k / (2.0 * b)).to_f32() } }
+    let d = b * b - a * k
+    if d < 0.0 { return 0.0 }
+    let s = d.sqrt()
+    std.f64.max((b + s) / a, (b - s) / a).to_f32()
+}
+
+/// A program that finds the angle of a point and its colour: PDF has no gradient of this kind.
+priv fn sweep_function(mut f: File, g: Gradient, alpha: bool, area: gfx.Rect) -> u32 {
+    let o: Vec<u8> = []
+    let q = g.geo
+    o.push('{')
+    put_places(mut o, q[1].to_f64(), 4)
+    o.push_str(" sub exch ")
+    // The angle of nothing at all is an error to some readers, and Quartz loses its way in a test
+    // for it: a centre no pixel is at does without.
+    put_places(mut o, q[0].to_f64() + 0.00001, 5)
+    o.push_str(" sub atan ")
+    let span = q[3] - q[2]
+    if q[2] != 0.0 {
+        put_places(mut o, q[2].to_f64(), 4)
+        o.push_str(" sub ")
+    }
+    put_places(mut o, 1.0 / (if span == 0.0 { 1.0 } else { span }).to_f64(), 9)
+    o.push_str(" mul ")
+    if g.tile == gfx.TILE_REPEAT { o.push_str("dup floor sub ") }
+    if g.tile == gfx.TILE_MIRROR { o.push_str("2 div dup floor sub 2 mul dup 1 gt {2 exch sub} if ") }
+    let parts: Vec<(Stop, Stop)> = []
+    let s = g.stops.view_of()
+    parts.push((Stop { at: -1.0, color: s[0].color }, Stop { at: 0.0, color: s[0].color }))
+    for i in 1..s.len() { if s[i].at > s[i - 1].at { parts.push((s[i - 1], s[i])) } }
+    parts.push((Stop { at: 1.0, color: s[s.len() - 1].color }, Stop { at: 2.0, color: s[s.len() - 1].color }))
+    choose(mut o, parts, alpha)
+    o.push('}')
+    let d: Vec<u8> = []
+    d.push_str("/FunctionType 4 /Domain [")
+    for v in [area.l, area.r, area.t, area.b] { factor(mut d, v) }
+    d.push_str("] /Range [0 1 0 1 0 1]\n")
+    f.shared_stream(d, o, false)
+}
+priv fn choose(mut o: Vec<u8>, parts: [(Stop, Stop)], alpha: bool) {
+    let n = parts.len()
+    if n > 1 {
+        let mid = n / 2
+        o.push_str("dup ")
+        put_places(mut o, parts[mid].0.at.to_f64(), 6)
+        o.push_str(" lt {")
+        choose(mut o, parts[0..mid], alpha)
+        o.push_str("} {")
+        choose(mut o, parts[mid..n], alpha)
+        o.push_str("} ifelse ")
+        return
+    }
+    let (a, b) = parts[0]
+    let span = b.at - a.at
+    let (p, q) = if alpha { ([a.color.a; 3], [b.color.a; 3]) } else { ([a.color.r, a.color.g, a.color.b], [b.color.r, b.color.g, b.color.b]) }
+    if p[0] == q[0] && p[1] == q[1] && p[2] == q[2] {
+        o.push_str("pop ")
+        for v in p { put_places(mut o, v.to_f64(), 4); o.push(' ') }
+        return
+    }
+    for i in 0..3u64 {
+        let k = (q[i] - p[i]) / span
+        o.push_str(if i < 2 { "dup " } else { "" })
+        put_places(mut o, k.to_f64(), 6)
+        o.push_str(" mul ")
+        put_places(mut o, (p[i] - k * a.at).to_f64(), 6)
+        o.push_str(if i < 2 { " add exch " } else { " add " })
+    }
+}
+
+// ---- filling
+
+priv fn fill_ink(mut c: Canvas, p: gfx.Path, at: u64, paint: Paint, box: gfx.Rect, seen: gfx.Rect) {
+    let shape = Shape { path: .Some(p.transformed(gfx.IDENTITY)), text: [], fonts: [] }
+    fill_with(mut c, shape, at, paint, box, seen)
+}
+/// What is to be filled: a path, or text that is already written out.
+priv struct Shape { path: Option<gfx.Path>, text: Vec<u8>, fonts: Vec<u32> }
+
+/// Clips to the shape, inside a `q` that is already there.
+priv fn put_shape_clip(mut c: Canvas, s: Shape) {
+    if s.path is .Some(p) {
+        put_path(mut c.top.body, p, c.to_unit.concat(c.m))
+        c.top.body.push_str(if p.even_odd { "W* n\n" } else { "W n\n" })
+        return
+    }
+    c.top.body.push_str("BT\n7 Tr\n")
+    c.top.body.append_copy(s.text)
+    c.top.body.push_str("ET\n")
+    for f in s.fonts { note_resource(mut c.top, R_FONT, f) }
+}
+priv fn note_resource(mut l: Layer, kind: u32, id: u32) { if !l.res.contains(kind << 28 | id) { l.res.push(kind << 28 | id) } }
+
+priv fn fill_with(mut c: Canvas, shape: Shape, at: u64, paint: Paint, box: gfx.Rect, seen: gfx.Rect) {
+    let kind = match c.shaders[at] { .Gradient(_) => 0u8, .Image { .. } => 1u8, .Tiles { .. } => 2u8 }
+    if kind == 0 { fill_gradient(mut c, shape, at, paint, box, seen) }
+    if kind == 1 { fill_image(mut c, shape, at, paint, box, seen) }
+    if kind == 2 { fill_tiles(mut c, shape, at, paint, box, seen) }
+}
+priv fn fill_gradient(mut c: Canvas, shape: Shape, at: u64, paint: Paint, box: gfx.Rect, seen: gfx.Rect) {
+    let g = Gradient { kind: 0, geo: [0.0; 6], stops: [], tile: 0, m: gfx.IDENTITY }
+    if c.shaders[at] is .Gradient(have) { g = have.clone() } else { return }
+    for i in 0..g.stops.len() { g.stops[i].color = toned(c, g.stops[i].color) }
+    let whole = c.m.concat(g.m)
+    let .Some(back) = whole.invert() else { return }
+    let area = back.map_rect(grown(seen, 1.0))
+    if !area.is_finite() { return }
+    // The same alpha everywhere goes with the paint's.
+    let alpha = g.stops[0].color.a
+    let even = true
+    for s in g.stops { if s.color.a != alpha { even = false } }
+    if even && alpha * paint.color.a <= 0.0 { return }
+    // How long it is on the page.
+    let q = g.geo
+    let len = if g.kind == gfx.G_LINEAR {
+        let v = (q[2] - q[0], q[3] - q[1])
+        std.f32.hypot(whole.sx * v.0 + whole.kx * v.1, whole.ky * v.0 + whole.sy * v.1)
+    } else if g.kind == gfx.G_SWEEP {
+        // Where it is longest.
+        far_from(q[0], q[1], area) * (q[3] - q[2]) * 0.0174533 * std.f32.sqrt(std.f32.abs(whole.sx * whole.sy - whole.kx * whole.ky))
+    } else { (std.f32.hypot(q[0] - q[3], q[1] - q[4]) + std.f32.abs(q[2] - q[5])) * std.f32.sqrt(std.f32.abs(whole.sx * whole.sy - whole.kx * whole.ky)) }
+    if !even { hide_clear(mut g.stops) }
+    let bands = bands_of(g, area, len)
+    if bands.len() > 0 && one_ink(bands) is .Some(ink) {
+        sync_clips(mut c, box)
+        set_state(mut c.top, mut c.f, ink.a * paint.color.a, paint.blend)
+        leave_text(mut c.top)
+        c.top.body.push_str("q ")
+        put_shape_clip(mut c, shape)
+        put_matrix(mut c.top.body, c.to_unit.concat(whole))
+        c.top.body.push_str("cm ")
+        put_rgb(mut c.top.body, ink)
+        c.top.body.push_str("rg\n")
+        for b in bands { if b.color.a > 0.0 { put_band(mut c.top.body, g, b, area) } }
+        c.top.body.push_str("f*\nQ\n")
+        note_ink(mut c, box, seen)
+        return
+    }
+    if bands.len() > 0 {
+        sync_clips(mut c, box)
+        leave_text(mut c.top)
+        let color = put_bands(g, bands, false, area)
+        if even && paint.blend == gfx.SRC_OVER && alpha * paint.color.a >= 1.0 && !has_soft_edge(c, shape) {
+            set_state(mut c.top, mut c.f, 1.0, paint.blend)
+            c.top.body.push_str("q ")
+            put_shape_clip(mut c, shape)
+            put_matrix(mut c.top.body, c.to_unit.concat(whole))
+            c.top.body.push_str("cm ")
+            c.top.body.append_copy(color)
+            c.top.body.push_str("Q\n")
+        } else {
+            let place = to_page(c).concat(g.m)
+            let dict: Vec<u8> = []
+            if !even {
+                let mask = ink_form(mut c, put_bands(g, bands, true, area), [], place, seen, "/DeviceGray")
+                dict = mask_dict(mut c.f, mask, true, false)
+            }
+            let all = ink_form(mut c, color, [], place, seen, "/DeviceRGB")
+            let state = state_object(mut c.f, (if even { alpha } else { 1.0f32 }) * paint.color.a, paint.blend, dict)
+            put_shaped_form(mut c, shape, all, state)
+            if mixes(paint.blend) { c.top.mixes = true }
+        }
+        note_ink(mut c, box, seen)
+        return
+    }
+    let color = shadings(mut c.f, g, false, area, len)
+    sync_clips(mut c, box)
+    leave_text(mut c.top)
+    let plain = paint.blend == gfx.SRC_OVER && alpha * paint.color.a >= 1.0
+    if even && (color.len() == 1 || (plain && !has_soft_edge(c, shape))) {
+        set_state(mut c.top, mut c.f, alpha * paint.color.a, paint.blend)
+        c.top.body.push_str("q ")
+        put_shape_clip(mut c, shape)
+        put_matrix(mut c.top.body, c.to_unit.concat(whole))
+        c.top.body.push_str("cm ")
+        for id in color {
+            put_name(mut c.top, R_SHADING, id)
+            c.top.body.push_str("sh ")
+        }
+        c.top.body.push_str("Q\n")
+        note_ink(mut c, box, seen)
+        return
+    }
+    let place = to_page(c).concat(g.m)
+    let dict: Vec<u8> = []
+    if !even {
+        let gray = shadings(mut c.f, g, true, area, len)
+        let mask = ink_form(mut c, shading_calls(gray), gray, place, seen, "/DeviceGray")
+        dict = mask_dict(mut c.f, mask, true, false)
+    }
+    let state = state_object(mut c.f, (if even { alpha } else { 1.0f32 }) * paint.color.a, paint.blend, dict)
+    c.top.body.push_str("q ")
+    put_shape_clip(mut c, shape)
+    let leave: Vec<u8> = []
+    put_leave(mut leave, c)
+    c.top.body.append_copy(leave)
+    put_name(mut c.top, R_STATE, state)
+    c.top.body.push_str("gs ")
+    if color.len() == 1 {
+        put_matrix(mut c.top.body, place)
+        c.top.body.push_str("cm ")
+        put_name(mut c.top, R_SHADING, color[0])
+        c.top.body.push_str("sh Q\n")
+    } else {
+        // Its parts lie over each other: together first, then through the mask.
+        let all = ink_form(mut c, shading_calls(color), color, place, seen, "/DeviceRGB")
+        put_name(mut c.top, R_FORM, all)
+        c.top.body.push_str("Do Q\n")
+    }
+    if mixes(paint.blend) { c.top.mixes = true }
+    note_ink(mut c, box, seen)
+}
+/// Whether pixels at the edge are covered in part. Things that lie over each other must be put together before they are
+/// cut there: one by one, each would let less of the page through, and what is below it would show as a rim.
+priv fn has_soft_edge(c: Canvas, s: Shape) -> bool {
+    for i in c.top.first..c.clips.len() { if !c.clips[i].plain { return true } }
+    let .Some(p) = s.path else { return true }
+    p.as_rect().is_none() || !c.to_unit.concat(c.m).keeps_rects()
+}
+/// Draws a form that is in the page's coordinates, cut to a shape.
+priv fn put_shaped_form(mut c: Canvas, shape: Shape, form: u32, state: u32) {
+    c.top.body.push_str("q ")
+    put_shape_clip(mut c, shape)
+    let leave: Vec<u8> = []
+    put_leave(mut leave, c)
+    c.top.body.append_copy(leave)
+    put_name(mut c.top, R_STATE, state)
+    c.top.body.push_str("gs ")
+    put_name(mut c.top, R_FORM, form)
+    c.top.body.push_str("Do Q\n")
+}
+priv fn shading_calls(ids: [u32]) -> Vec<u8> {
+    let o: Vec<u8> = []
+    for id in ids {
+        o.push_str("/S")
+        o.push_u64(id.to_u64())
+        o.push_str(" sh ")
+    }
+    o
+}
+/// What `body` draws, one thing over the other, as a group of its own. It may use the shadings `ids`.
+priv fn ink_form(mut c: Canvas, body: [u8], ids: [u32], place: gfx.Matrix, seen: gfx.Rect, space: str) -> u32 {
+    let form: Vec<u8> = []
+    form.push_str("/Type /XObject\n/Subtype /Form\n/BBox ")
+    put_box(mut form, c, seen)
+    form.push_str("\n/Resources <<")
+    if ids.len() > 0 {
+        form.push_str("/Shading <<")
+        for id in ids {
+            form.push_str("/S")
+            form.push_u64(id.to_u64())
+            form.push(' ')
+            ref(mut form, id)
+        }
+        form.push_str(">>")
+    }
+    form.push_str(">>\n/Group <</S /Transparency /I true /CS ")
+    form.push_str(space)
+    form.push_str(">>\n")
+    let all: Vec<u8> = []
+    put_matrix(mut all, place)
+    all.push_str("cm ")
+    all.push_bytes(body)
+    c.f.shared_stream(form, all, false)
+}
+
+// ---- gradients that are bands of plain colours
+
+/// From `from` to `to`, which is `ENDLESS` where a gradient goes on.
+@derive(Copy)
+priv struct Band { from: f32, to: f32, color: gfx.Color }
+priv const ENDLESS: f32 = 1.0e9
+priv const MAX_BANDS: u64 = 3000
+
+/// The bands of a gradient of nothing but plain colours, in order; none for any other. They are drawn as
+/// shapes: sharp at any size, where readers make rags of the edges of a shading.
+priv fn bands_of(g: Gradient, area: gfx.Rect, len: f32) -> Vec<Band> {
+    if g.tile == gfx.TILE_DECAL || !(len > 0.0) { return [] }
+    let q = g.geo
+    // Circles that do not lie in one another leave a cone.
+    if g.kind == gfx.G_RADIAL && (q[2] < q[5] || std.f32.hypot(q[0] - q[3], q[1] - q[4]) > (q[2] - q[5]) * 0.999) { return [] }
+    for i in 1..g.stops.len() { if (g.stops[i].at - g.stops[i - 1].at) * len > EDGE_WIDTH && !same_color(g.stops[i].color, g.stops[i - 1].color) { return [] } }
+    let out: Vec<Band> = []
+    if g.tile == gfx.TILE_CLAMP {
+        add_bands(mut out, g.stops, 0.0, len)
+        out[0].from = -ENDLESS
+        let n = out.len()
+        out[n - 1].to = ENDLESS
+        return out
+    }
+    let (a, b) = reach(g.kind, q, area)
+    let (lo, hi) = (std.f32.floor(a), std.f32.ceil(b))
+    if !(hi - lo < MAX_BANDS.to_f32()) || (hi - lo).to_u64() * g.stops.len() > MAX_BANDS { return [] }
+    let back = if g.tile == gfx.TILE_MIRROR { turned(g.stops) } else { [] }
+    for k in lo.to_i64()..std.num.max(hi.to_i64(), lo.to_i64() + 1) { add_bands(mut out, if g.tile == gfx.TILE_MIRROR && (k & 1) != 0 { back.view_of() } else { g.stops.view_of() }, k.to_f32(), len) }
+    out
+}
+/// This many points or less from one colour to the next are an edge.
+priv const EDGE_WIDTH: f32 = 0.55
+priv fn add_bands(mut o: Vec<Band>, stops: [Stop], at: f32, len: f32) {
+    let from = stops[0].at
+    for i in 1..stops.len() {
+        if same_color(stops[i].color, stops[i - 1].color) { continue }
+        let mid = (stops[i].at + stops[i - 1].at) / 2.0
+        add_band(mut o, at + from, at + mid, stops[i - 1].color)
+        from = mid
+    }
+    add_band(mut o, at + from, at + stops[stops.len() - 1].at, stops[stops.len() - 1].color)
+}
+priv fn add_band(mut o: Vec<Band>, from: f32, to: f32, color: gfx.Color) {
+    let n = o.len()
+    if n > 0 && same_color(o[n - 1].color, color) { o[n - 1].to = to } else if n == 0 { o.push(Band { from, to, color }) } else if to > from { o.push(Band { from: o[n - 1].to, to, color }) }
+}
+/// The colour of the bands if all that can be seen have the same.
+priv fn one_ink(bands: [Band]) -> Option<gfx.Color> {
+    let ink: Option<gfx.Color> = .None
+    for b in bands {
+        if b.color.a <= 0.0 { continue }
+        if ink is .Some(k) { if !same_color(k, b.color) { return .None } } else { ink = .Some(b.color) }
+    }
+    ink
+}
+/// Bands over each other, so that nothing shows between two of them: as they are, or how opaque they are.
+priv fn put_bands(g: Gradient, bands: [Band], alpha: bool, area: gfx.Rect) -> Vec<u8> {
+    let o: Vec<u8> = []
+    let n = bands.len()
+    // Whether a second colour is all there is besides the first.
+    let other = bands[0].color
+    let two = true
+    for b in bands {
+        if same_ink(b.color, bands[0].color, alpha) { continue }
+        if same_ink(other, bands[0].color, alpha) { other = b.color } else if !same_ink(b.color, other, alpha) { two = false }
+    }
+    if two {
+        // All of it in one, and what is left in the other.
+        put_ink(mut o, bands[0].color, alpha)
+        put_band(mut o, g, Band { from: -ENDLESS, to: ENDLESS, color: bands[0].color }, area)
+        o.push_str("f\n")
+        let first = true
+        for b in bands {
+            if same_ink(b.color, bands[0].color, alpha) { continue }
+            if first { put_ink(mut o, b.color, alpha) }
+            first = false
+            put_band(mut o, g, b, area)
+        }
+        if !first { o.push_str("f*\n") }
+        return o
+    }
+    for i in 0..n {
+        // Circles from the outside in.
+        let b = bands[if g.kind == gfx.G_RADIAL { n - 1 - i } else { i }]
+        put_ink(mut o, b.color, alpha)
+        let all = if g.kind == gfx.G_RADIAL { Band { from: -ENDLESS, to: if i == 0 { ENDLESS } else { b.to }, color: b.color } } else { Band { from: if i == 0 { -ENDLESS } else { b.from }, to: ENDLESS, color: b.color } }
+        put_band(mut o, g, all, area)
+        o.push_str("f\n")
+    }
+    o
+}
+priv fn put_ink(mut o: Vec<u8>, k: gfx.Color, alpha: bool) {
+    if alpha { put_places(mut o, k.a.to_f64(), 4) } else { put_rgb(mut o, k) }
+    o.push_str(if alpha { " g\n" } else { "rg\n" })
+}
+priv fn same_ink(a: gfx.Color, b: gfx.Color, alpha: bool) -> bool { if alpha { a.a == b.a } else { same_rgb(a, b) } }
+/// The outline of a band inside `area`, in the gradient's own px; a ring is two circles.
+priv fn put_band(mut o: Vec<u8>, g: Gradient, b: Band, area: gfx.Rect) {
+    let q = g.geo
+    if g.kind == gfx.G_RADIAL {
+        if b.to >= ENDLESS { put_box_of(mut o, area.outset(1.0, 1.0)) } else { put_circle(mut o, q, b.to) }
+        if b.from > -ENDLESS { put_circle(mut o, q, b.from) }
+        return
+    }
+    let (dx, dy) = (q[2] - q[0], q[3] - q[1])
+    let r = area.outset(1.0, 1.0)
+    let (from, to) = reach(g.kind, q, r)
+    let (s, e) = (std.f32.max(b.from, from), std.f32.min(b.to, to))
+    if !(e > s) { return }
+    if g.kind == gfx.G_SWEEP {
+        if s <= from && e >= to { put_box_of(mut o, r) } else { put_ray(mut o, q, s, e, r) }
+        return
+    }
+    if dy == 0.0 || dx == 0.0 {
+        let (x, y) = if dy == 0.0 { ((q[0] + dx * s, q[0] + dx * e), (r.t, r.b)) } else { ((r.l, r.r), (q[1] + dy * s, q[1] + dy * e)) }
+        put_box_of(mut o, gfx.Rect { l: std.f32.min(x.0, x.1), t: std.f32.min(y.0, y.1), r: std.f32.max(x.0, x.1), b: std.f32.max(y.0, y.1) })
+        return
+    }
+    // As far to both sides of the line as the area goes.
+    let (low, high) = (3.0e30f32, -3.0e30f32)
+    let whole = dx * dx + dy * dy
+    for p in [(r.l, r.t), (r.r, r.t), (r.r, r.b), (r.l, r.b)] {
+        let v = ((p.1 - q[1]) * dx - (p.0 - q[0]) * dy) / whole
+        low = std.f32.min(low, v)
+        high = std.f32.max(high, v)
+    }
+    let first = true
+    for (t, v) in [(s, low), (e, low), (e, high), (s, high)] {
+        factor(mut o, q[0] + dx * t - dy * v)
+        factor(mut o, q[1] + dy * t + dx * v)
+        o.push_str(if first { "m " } else { "l " })
+        first = false
+    }
+    o.push_str("h\n")
+}
+/// All between two angles of a sweep, as far as the area goes.
+priv fn put_ray(mut o: Vec<u8>, q: [f32; 6], s: f32, e: f32, area: gfx.Rect) {
+    let far = far_from(q[0], q[1], area) * 1.2
+    let (a, b) = (q[2] + (q[3] - q[2]) * s, q[2] + (q[3] - q[2]) * e)
+    factor(mut o, q[0])
+    factor(mut o, q[1])
+    o.push_str("m ")
+    // Corners at most 60 degrees from each other: the lines between them stay outside the area.
+    let n = std.f32.max(1.0, std.f32.ceil((b - a) / 60.0)).to_u64()
+    for i in 0..n + 1 {
+        let t = (a + (b - a) * i.to_f32() / n.to_f32()).to_f64() * 0.017453292519943295
+        factor(mut o, q[0] + (std.f64.cos(t) * far.to_f64()).to_f32())
+        factor(mut o, q[1] + (std.f64.sin(t) * far.to_f64()).to_f32())
+        o.push_str("l ")
+    }
+    o.push_str("h\n")
+}
+priv fn far_from(x: f32, y: f32, r: gfx.Rect) -> f32 { std.f32.hypot(std.f32.max(std.f32.abs(r.l - x), std.f32.abs(r.r - x)), std.f32.max(std.f32.abs(r.t - y), std.f32.abs(r.b - y))) }
+/// With as many digits as a matrix that makes it large asks for.
+priv fn put_box_of(mut o: Vec<u8>, r: gfx.Rect) {
+    for v in [r.l, r.t, r.width(), r.height()] { factor(mut o, v) }
+    o.push_str("re\n")
+}
+priv fn put_circle(mut o: Vec<u8>, q: [f32; 6], t: f32) {
+    let r = q[5] + (q[2] - q[5]) * t
+    if !(r > 0.0) { return }
+    let (x, y, k) = (q[3] + (q[0] - q[3]) * t, q[4] + (q[1] - q[4]) * t, r * 0.55228475)
+    factor(mut o, x + r)
+    factor(mut o, y)
+    o.push_str("m ")
+    for v in [[r, k, k, r, 0.0, r], [-k, r, -r, k, -r, 0.0], [-r, -k, -k, -r, 0.0, -r], [k, -r, r, -k, r, 0.0]] {
+        for i in 0..3u64 {
+            factor(mut o, x + v[i * 2])
+            factor(mut o, y + v[i * 2 + 1])
+        }
+        o.push_str("c ")
+    }
+    o.push_str("h\n")
+}
+/// Gives stops that no one sees the colour of one beside them: an edge of the colour would only be in the way
+/// of the one of the mask.
+priv fn hide_clear(mut stops: Vec<Stop>) {
+    let n = stops.len()
+    let seen: Vec<bool> = Vec.filled(n, false)
+    for i in 0..n {
+        let (l, r) = (if i > 0 { i - 1 } else { i }, if i + 1 < n { i + 1 } else { i })
+        seen[i] = stops[i].color.a > 0.0 || (stops[l].color.a > 0.0 && stops[l].at < stops[i].at) || (stops[r].color.a > 0.0 && stops[r].at > stops[i].at)
+    }
+    let last: Option<u64> = .None
+    for i in 0..n {
+        if seen[i] { last = .Some(i); continue }
+        let from = i
+        if last is .Some(k) { from = k } else { while from + 1 < n && !seen[from] { from += 1 } }
+        stops[i].color = gfx.Color { a: stops[i].color.a, ..stops[from].color }
+    }
+}
+
+/// Images are repeated one by one up to this many times: it leaves no seams.
+priv const MAX_COPIES: f32 = 64.0
+
+priv fn fill_image(mut c: Canvas, shape: Shape, at: u64, paint: Paint, box: gfx.Rect, seen: gfx.Rect) {
+    let .Image { image, tile_x, tile_y, sampling, m } = c.shaders[at] else { return }
+    let .Some(pic) = picture_of(c, image) else { return }
+    let whole = c.m.concat(m)
+    let .Some(back) = whole.invert() else { return }
+    let area = back.map_rect(seen)
+    if !area.is_finite() || area.is_empty() { return }
+    let (w, h) = (pic.w.to_f32(), pic.h.to_f32())
+    // A single row or column that goes on forever is one that is stretched.
+    if tile_x == gfx.TILE_CLAMP && pic.w == 1 {
+        whole = whole.concat(gfx.Matrix { sx: area.width(), tx: area.l })
+        area = gfx.Rect { l: 0.0, t: area.t, r: 1.0, b: area.b }
+    }
+    if tile_y == gfx.TILE_CLAMP && pic.h == 1 {
+        whole = whole.concat(gfx.Matrix { sy: area.height(), ty: area.t })
+        area = gfx.Rect { l: area.l, t: 0.0, r: area.r, b: 1.0 }
+    }
+    let (x0, x1) = copies(tile_x, area.l, area.r, w)
+    let (y0, y1) = copies(tile_y, area.t, area.b, h)
+    if x1 <= x0 || y1 <= y0 { return }
+    pic = written(mut c, image, sampling != gfx.NEAREST && enlarges(c.m.concat(m))) ?? pic
+    sync_clips(mut c, box)
+    if (x1 - x0) * (y1 - y0) > MAX_COPIES {
+        // One cell holds the image, or the four ways round a mirror shows it.
+        let (nx, ny) = (if tile_x == gfx.TILE_MIRROR { 2.0f32 } else { 1.0f32 }, if tile_y == gfx.TILE_MIRROR { 2.0f32 } else { 1.0f32 })
+        let cell: Vec<u8> = []
+        for i in 0..nx.to_u64() {
+            for k in 0..ny.to_u64() {
+                cell.push_str("q ")
+                put_matrix(mut cell, within_place(whole, copy_place(i.to_f32(), k.to_f32(), w, h, tile_x, tile_y)).concat(turn(pic.way)))
+                cell.push_str("cm /X")
+                cell.push_u64(pic.id.to_u64())
+                cell.push_str(" Do Q\n")
+            }
+        }
+        let d: Vec<u8> = []
+        d.push_str("/Resources <</XObject <</X")
+        d.push_u64(pic.id.to_u64())
+        d.push(' ')
+        ref(mut d, pic.id)
+        d.push_str(">>>>")
+        let id = tile_pattern(mut c.f, w * nx, h * ny, to_page(c).concat(m), d, cell)
+        fill_pattern(mut c, shape, id, paint)
+        note_ink(mut c, box, seen)
+        return
+    }
+    leave_text(mut c.top)
+    set_state(mut c.top, mut c.f, paint.color.a, paint.blend)
+    c.top.body.push_str("q ")
+    put_shape_clip(mut c, shape)
+    put_matrix(mut c.top.body, c.to_unit.concat(whole))
+    c.top.body.push_str("cm\n")
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 {
+            c.top.body.push_str("q ")
+            put_matrix(mut c.top.body, within_place(whole, copy_place(x, y, w, h, tile_x, tile_y)).concat(turn(pic.way)))
+            c.top.body.push_str("cm ")
+            put_name(mut c.top, R_FORM, pic.id)
+            c.top.body.push_str("Do Q\n")
+            x += 1.0
+        }
+        y += 1.0
+    }
+    c.top.body.push_str("Q\n")
+    note_ink(mut c, box, seen)
+}
+/// Which copies of an image of that size are needed from `a` to `b`.
+priv fn copies(tile: i32, a: f32, b: f32, size: f32) -> (f32, f32) {
+    if tile != gfx.TILE_REPEAT && tile != gfx.TILE_MIRROR { return if b <= 0.0 || a >= size { (0.0, 0.0) } else { (0.0, 1.0) } }
+    (std.f32.floor(a / size + 0.0001), std.f32.ceil(b / size - 0.0001))
+}
+/// Takes the unit square an image is drawn in to copy `x, y`, one unit per pixel, y downwards.
+priv fn copy_place(x: f32, y: f32, w: f32, h: f32, tile_x: i32, tile_y: i32) -> gfx.Matrix {
+    let flip_x = tile_x == gfx.TILE_MIRROR && std.f32.rem_euclid(x, 2.0) == 1.0
+    let flip_y = tile_y == gfx.TILE_MIRROR && std.f32.rem_euclid(y, 2.0) == 1.0
+    gfx.Matrix {
+        sx: if flip_x { -w } else { w }, tx: if flip_x { (x + 1.0) * w } else { x * w },
+        sy: if flip_y { h } else { -h }, ty: if flip_y { y * h } else { (y + 1.0) * h },
+    }
+}
+priv fn tile_pattern(mut f: File, w: f32, h: f32, m: gfx.Matrix, resources: [u8], body: [u8]) -> u32 {
+    let d: Vec<u8> = []
+    d.push_str("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1\n/BBox [0 0 ")
+    factor(mut d, w)
+    factor(mut d, h)
+    d.push_str("] /XStep ")
+    factor(mut d, w)
+    d.push_str("/YStep ")
+    factor(mut d, h)
+    d.push_str("/Matrix [")
+    put_matrix(mut d, m)
+    d.push_str("]\n")
+    d.push_bytes(resources)
+    f.shared_stream(d, body, false)
+}
+priv fn fill_pattern(mut c: Canvas, shape: Shape, id: u32, paint: Paint) {
+    set_state(mut c.top, mut c.f, paint.color.a, paint.blend)
+    leave_text(mut c.top)
+    c.top.body.push_str("q ")
+    put_shape_clip(mut c, shape)
+    c.top.body.push_str("/Pattern cs ")
+    put_name(mut c.top, R_PATTERN, id)
+    c.top.body.push_str("scn\n")
+    put_rect(mut c.top.body, c.to_unit.map_rect(gfx.Rect { l: 0.0, t: 0.0, r: c.w, b: c.h }))
+    c.top.body.push_str("f Q\n")
+}
+priv fn fill_tiles(mut c: Canvas, shape: Shape, at: u64, paint: Paint, box: gfx.Rect, seen: gfx.Rect) {
+    let .Tiles { form, w, h, m } = c.shaders[at] else { return }
+    let whole = c.m.concat(m)
+    if whole.invert().is_none() { return }
+    let d: Vec<u8> = []
+    d.push_str("/Resources <</XObject <</X")
+    d.push_u64(form.to_u64())
+    d.push(' ')
+    ref(mut d, form)
+    d.push_str(">>>>")
+    let body: Vec<u8> = []
+    body.push_str("/X")
+    body.push_u64(form.to_u64())
+    body.push_str(" Do")
+    // The cell is a page of its own, y upwards.
+    let id = tile_pattern(mut c.f, w, h, to_page(c).concat(m).concat(gfx.Matrix { sy: -1.0, ty: h }), d, body)
+    sync_clips(mut c, box)
+    fill_pattern(mut c, shape, id, paint)
+    note_ink(mut c, box, seen)
+}
+
+/// Starts a picture to repeat, `w` by `h` px; what is drawn until `end_tile` is in it.
+priv fn begin_tile(mut c: Canvas, w: f32, h: f32) {
+    let l = new_layer(0, faded(1.0))
+    std.mem.swap(mut l, mut c.top)
+    let t = Tile { top: l, below: [], saved: [], m: c.m, clips: [], box: c.box, unit: c.unit, to_unit: c.to_unit, settled: c.settled, w: c.w, h: c.h }
+    std.mem.swap(mut t.below, mut c.below)
+    std.mem.swap(mut t.saved, mut c.saved)
+    std.mem.swap(mut t.clips, mut c.clips)
+    c.w = w
+    c.h = h
+    c.m = gfx.IDENTITY
+    c.box = gfx.Rect { l: 0.0, t: 0.0, r: w, b: h }
+    c.unit = gfx.IDENTITY
+    c.to_unit = gfx.IDENTITY
+    c.settled = true
+    c.tiles.push(t)
+}
+/// Ends the picture: `m` places the first copy.
+priv fn end_tile(mut c: Canvas, m: gfx.Matrix) -> Shader {
+    if c.tiles.is_empty() { return NO_SHADER }
+    c.restore_to(1)
+    let t = std.Vec.pop(mut c.tiles) catch { _ => return NO_SHADER }
+    leave_levels(mut c.top, 0)
+    let l = new_layer(0, faded(1.0))
+    std.mem.swap(mut l, mut c.top)
+    let empty = nothing_in(l)
+    let form = if empty { 0 } else { form_of(mut c, l) }
+    let (w, h) = (c.w, c.h)
+    std.mem.swap(mut t.top, mut c.top)
+    std.mem.swap(mut t.below, mut c.below)
+    std.mem.swap(mut t.saved, mut c.saved)
+    std.mem.swap(mut t.clips, mut c.clips)
+    c.w = t.w
+    c.h = t.h
+    c.m = t.m
+    c.box = t.box
+    c.unit = t.unit
+    c.to_unit = t.to_unit
+    c.settled = t.settled
+    if empty || !(w > 0.0 && h > 0.0) || !m.is_finite() { return NO_SHADER }
+    add_ink(mut c, .Tiles { form, w, h, m })
+}
+/// The page, put away while a tile is drawn.
+priv struct Tile {
+    top: Layer
+    below: Vec<Layer>
+    saved: Vec<Saved>
+    m: gfx.Matrix
+    clips: Vec<Clip>
+    box: gfx.Rect
+    unit: gfx.Matrix
+    to_unit: gfx.Matrix
+    settled: bool
+    w: f32
+    h: f32
+}

@@ -1,0 +1,482 @@
+namespace css
+
+// CSS Syntax 3, section 4. Tokens are written once per sheet; brackets know their closer.
+
+priv struct Lexer {
+    at: u64
+    /// Where the text being read stops.
+    end: u64
+    /// Openers without a closer so far.
+    open: Vec<u32>
+}
+
+@inline
+priv fn is_name_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 128
+}
+@inline
+priv fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+@inline
+priv fn is_name(c: u8) -> bool {
+    is_name_start(c) || is_digit(c) || c == '-'
+}
+@inline
+priv fn is_blank(c: u8) -> bool {
+    c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == 12
+}
+priv fn hex_digit(c: u8) -> Option<u32> {
+    if is_digit(c) {
+        .Some((c - '0').to_u32())
+    } else if c >= 'a' && c <= 'f' {
+        .Some((c - 'a').to_u32() + 10)
+    } else if c >= 'A' && c <= 'F' {
+        .Some((c - 'A').to_u32() + 10)
+    } else {
+        .None
+    }
+}
+
+@inline
+priv fn byte_at(d: Db, l: Lexer, at: u64) -> u8 {
+    if at < l.end { d.src[at] } else { 0 }
+}
+
+@inline
+priv fn valid_escape(d: Db, l: Lexer, at: u64) -> bool {
+    if byte_at(d, l, at) != '\\' {
+        return false
+    }
+    let n = byte_at(d, l, at + 1)
+    n != '\n' && n != '\r' && n != 12
+}
+
+priv fn starts_ident(d: Db, l: Lexer, at: u64) -> bool {
+    let c = byte_at(d, l, at)
+    if c == '-' {
+        let n = byte_at(d, l, at + 1)
+        return is_name_start(n) || n == '-' || valid_escape(d, l, at + 1)
+    }
+    is_name_start(c) || valid_escape(d, l, at)
+}
+
+priv fn starts_number(d: Db, l: Lexer, at: u64) -> bool {
+    let i = at
+    let c = byte_at(d, l, i)
+    if c == '+' || c == '-' {
+        i += 1
+        c = byte_at(d, l, i)
+    }
+    is_digit(c) || (c == '.' && is_digit(byte_at(d, l, i + 1)))
+}
+
+/// Reads the escape whose backslash is behind `l.at`.
+priv fn escape(d: Db, mut l: Lexer) -> u32 {
+    if l.at >= l.end {
+        return 0xfffd
+    }
+    let code: u32 = 0
+    let n: u64 = 0
+    while n < 6 && hex_digit(byte_at(d, l, l.at)) is .Some(x) {
+        code = code * 16 + x
+        l.at += 1
+        n += 1
+    }
+    if n > 0 {
+        if byte_at(d, l, l.at) == '\r' && byte_at(d, l, l.at + 1) == '\n' {
+            l.at += 2
+        } else if is_blank(byte_at(d, l, l.at)) {
+            l.at += 1
+        }
+        return if code == 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) { 0xfffd } else { code }
+    }
+    let c = d.src[l.at]
+    l.at += 1
+    if c < 128 {
+        return c.to_u32()
+    }
+    let more: u64 = if c >= 240 { 3 } else if c >= 224 { 2 } else { 1 }
+    code = c.to_u32() & (0x3f >> more.to_u32())
+    for _ in 0..more {
+        code = (code << 6) | (byte_at(d, l, l.at) & 63).to_u32()
+        l.at += 1
+    }
+    code
+}
+
+/// A name from `l.at`: its bytes in `src`, copied to the end of it when it has escapes.
+priv fn name(mut d: Db, mut l: Lexer) -> (u32, u32) {
+    let from = l.at
+    while l.at < l.end && is_name(d.src[l.at]) {
+        l.at += 1
+    }
+    if !valid_escape(d, l, l.at) {
+        return (from.to_u32(), l.at.to_u32())
+    }
+    let out = std.slice.to_vec(d.src.view_of()[from..l.at])
+    while l.at < l.end {
+        if is_name(d.src[l.at]) {
+            out.push(d.src[l.at])
+            l.at += 1
+        } else if valid_escape(d, l, l.at) {
+            l.at += 1
+            let _ = out.push_scalar(escape(d, mut l))
+        } else {
+            break
+        }
+    }
+    stash(mut d, out)
+}
+
+/// Copies text behind everything read so far and answers where it is.
+priv fn stash(mut d: Db, text: [u8]) -> (u32, u32) {
+    let from = d.src.len().to_u32()
+    d.src.push_bytes(text)
+    (from, d.src.len().to_u32())
+}
+
+priv const POW10: [f64; 23] = [
+    1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0, 100000000.0, 1000000000.0,
+    10000000000.0, 100000000000.0, 1000000000000.0, 10000000000000.0, 100000000000000.0,
+    1000000000000000.0, 10000000000000000.0, 100000000000000000.0, 1000000000000000000.0,
+    10000000000000000000.0, 100000000000000000000.0, 1000000000000000000000.0, 10000000000000000000000.0,
+]
+
+/// A number at `at`; the caller checked that one starts there.
+priv fn read_number(s: [u8], mut at: u64, mut flags: u8) -> f64 {
+    let end = s.len()
+    let neg = false
+    if s[at] == '-' || s[at] == '+' {
+        neg = s[at] == '-'
+        flags |= F_SIGN
+        at += 1
+    }
+    let mantissa: u64 = 0
+    let exp: i64 = 0
+    while at < end && is_digit(s[at]) {
+        if mantissa < 100000000000000000 {
+            mantissa = mantissa * 10 + (s[at] - '0').to_u64()
+        } else {
+            exp += 1
+        }
+        at += 1
+    }
+    let whole = true
+    if at + 1 < end && s[at] == '.' && is_digit(s[at + 1]) {
+        whole = false
+        at += 1
+        while at < end && is_digit(s[at]) {
+            if mantissa < 100000000000000000 {
+                mantissa = mantissa * 10 + (s[at] - '0').to_u64()
+                exp -= 1
+            }
+            at += 1
+        }
+    }
+    if at < end && (s[at] == 'e' || s[at] == 'E') {
+        let i = at + 1
+        let down = false
+        if i < end && (s[i] == '+' || s[i] == '-') {
+            down = s[i] == '-'
+            i += 1
+        }
+        if i < end && is_digit(s[i]) {
+            whole = false
+            let e: i64 = 0
+            while i < end && is_digit(s[i]) {
+                if e < 10000 {
+                    e = e * 10 + (s[i] - '0').to_i64()
+                }
+                i += 1
+            }
+            exp += if down { 0 - e } else { e }
+            at = i
+        }
+    }
+    if whole {
+        flags |= F_INT
+    }
+    let v = mantissa.to_f64()
+    while exp > 0 && v != 0.0 {
+        let step = std.num.min(exp, 22)
+        v *= POW10[step.to_u64()]
+        exp -= step
+        if v > 1.0e300 {
+            break
+        }
+    }
+    while exp < 0 && v != 0.0 {
+        let step = std.num.min(0 - exp, 22)
+        v /= POW10[step.to_u64()]
+        exp += step
+    }
+    if neg { 0.0 - v } else { v }
+}
+
+/// f32 within its range: CSS clamps what it cannot hold.
+priv fn to_f32(v: f64) -> f32 {
+    if v > 3.4e38 {
+        std.f32.MAX
+    } else if v < -3.4e38 {
+        std.f32.MIN
+    } else {
+        v.to_f32()
+    }
+}
+
+priv fn string_tok(mut d: Db, mut l: Lexer, quote: u8, flags: u8) -> Tok {
+    let from = l.at
+    let t = Tok { kind: .Str, flags, ch: 0, word: .Nil, start: from.to_u32(), end: 0, num: 0.0, skip: 0 }
+    while l.at < l.end && d.src[l.at] != quote && d.src[l.at] != '\\' && d.src[l.at] != '\n' && d.src[l.at] != '\r' && d.src[l.at] != 12 {
+        l.at += 1
+    }
+    let c = byte_at(d, l, l.at)
+    if c != '\\' || l.at >= l.end {
+        t.end = l.at.to_u32()
+        if l.at < l.end && c != quote {
+            t.kind = .BadStr
+        } else {
+            l.at = std.num.min(l.at + 1, l.end)
+        }
+        return t
+    }
+    let out = std.slice.to_vec(d.src.view_of()[from..l.at])
+    while l.at < l.end {
+        let b = d.src[l.at]
+        if b == quote {
+            l.at += 1
+            break
+        }
+        if b == '\n' || b == '\r' || b == 12 {
+            t.kind = .BadStr
+            break
+        }
+        l.at += 1
+        if b != '\\' {
+            out.push(b)
+        } else if l.at < l.end {
+            let n = d.src[l.at]
+            if n == '\r' && byte_at(d, l, l.at + 1) == '\n' {
+                l.at += 2
+            } else if n == '\n' || n == '\r' || n == 12 {
+                l.at += 1
+            } else {
+                let _ = out.push_scalar(escape(d, mut l))
+            }
+        }
+    }
+    let at = stash(mut d, out)
+    t.start = at.0
+    t.end = at.1
+    t
+}
+
+/// What follows `url(` when it is not a quoted string.
+priv fn url_tok(mut d: Db, mut l: Lexer, flags: u8) -> Tok {
+    while l.at < l.end && is_blank(d.src[l.at]) {
+        l.at += 1
+    }
+    let out: Vec<u8> = []
+    let bad = false
+    while l.at < l.end {
+        let b = d.src[l.at]
+        if b == ')' {
+            l.at += 1
+            break
+        }
+        if is_blank(b) {
+            while l.at < l.end && is_blank(d.src[l.at]) {
+                l.at += 1
+            }
+            if l.at < l.end && d.src[l.at] != ')' {
+                bad = true
+                break
+            }
+        } else if b == '"' || b == '\'' || b == '(' || b < 32 || b == 127 {
+            bad = true
+            break
+        } else if b == '\\' {
+            if !valid_escape(d, l, l.at) {
+                bad = true
+                break
+            }
+            l.at += 1
+            let _ = out.push_scalar(escape(d, mut l))
+        } else {
+            out.push(b)
+            l.at += 1
+        }
+    }
+    if bad {
+        while l.at < l.end && d.src[l.at] != ')' {
+            l.at += if valid_escape(d, l, l.at) { 2 } else { 1 }
+        }
+        l.at = std.num.min(l.at + 1, l.end)
+    }
+    let at = stash(mut d, out)
+    Tok { kind: if bad { .BadUrl } else { .Url }, flags, ch: 0, word: .Url, start: at.0, end: at.1, num: 0.0, skip: 0 }
+}
+
+priv fn push_open(mut d: Db, mut l: Lexer, t: Tok) {
+    l.open.push(d.toks.len().to_u32())
+    d.toks.push(t)
+}
+
+/// Tokenizes `text` behind what is already there and answers its tokens.
+priv fn tokenize(mut d: Db, text: [u8]) -> (u32, u32) {
+    let first = d.toks.len().to_u32()
+    let at = stash(mut d, text)
+    d.toks.reserve(text.len() / 3)
+    let l = Lexer { at: at.0.to_u64(), end: at.1.to_u64(), open: [] }
+    let space: u8 = 0
+    while l.at < l.end {
+        let c = d.src[l.at]
+        if is_blank(c) {
+            space = F_SPACE
+            l.at += 1
+            continue
+        }
+        if c == '/' && byte_at(d, l, l.at + 1) == '*' {
+            l.at += 2
+            while l.at < l.end && !(d.src[l.at] == '*' && byte_at(d, l, l.at + 1) == '/') {
+                l.at += 1
+            }
+            l.at = std.num.min(l.at + 2, l.end)
+            continue
+        }
+        one_token(mut d, mut l, c, space)
+        space = 0
+    }
+    let last = d.toks.len().to_u32()
+    // What was never closed runs to the end.
+    while l.open.try_pop() is .Some(i) {
+        d.toks[i.to_u64()].skip = last - i
+    }
+    (first, last)
+}
+
+priv fn one_token(mut d: Db, mut l: Lexer, c: u8, flags: u8) {
+    let t = Tok { kind: .Delim, flags, ch: c, word: .Nil, start: l.at.to_u32(), end: l.at.to_u32() + 1, num: 0.0, skip: 0 }
+    if starts_ident(d, l, l.at) && !(c == '-' && byte_at(d, l, l.at + 1) == '-' && byte_at(d, l, l.at + 2) == '>') {
+        let n = name(mut d, mut l)
+        t.start = n.0
+        t.end = n.1
+        t.word = word_of(tok_text(d, t))
+        if byte_at(d, l, l.at) != '(' {
+            t.kind = .Ident
+            d.toks.push(t)
+            return
+        }
+        l.at += 1
+        if t.word == .Url {
+            let i = l.at
+            while i < l.end && is_blank(d.src[i]) {
+                i += 1
+            }
+            let q = byte_at(d, l, i)
+            if q != '"' && q != '\'' {
+                let u = url_tok(mut d, mut l, flags)
+                d.toks.push(u)
+                return
+            }
+        }
+        t.kind = .Function
+        if is_custom_name(tok_text(d, t)) { t.word = .DashedFunction }
+        t.ch = '('
+        push_open(mut d, mut l, t)
+        return
+    }
+    if (is_digit(c) || c == '+' || c == '-' || c == '.') && starts_number(d, l, l.at) {
+        let from = l.at
+        let num = read_number(d.src.view_of()[0..l.end], mut l.at, mut t.flags)
+        t.num = to_f32(num)
+        t.end = l.at.to_u32()
+        if starts_ident(d, l, l.at) {
+            let n = name(mut d, mut l)
+            t.kind = .Dimension
+            t.start = n.0
+            t.end = n.1
+            t.word = word_of(tok_text(d, t))
+        } else if byte_at(d, l, l.at) == '%' {
+            l.at += 1
+            t.kind = .Percent
+            t.num = to_f32(num / 100.0)
+        } else {
+            t.kind = .Number
+            t.start = from.to_u32()
+        }
+        d.toks.push(t)
+        return
+    }
+    match c {
+        '"' | '\'' => {
+            l.at += 1
+            t = string_tok(mut d, mut l, c, flags)
+        }
+        '#' => {
+            l.at += 1
+            if is_name(byte_at(d, l, l.at)) || valid_escape(d, l, l.at) {
+                if starts_ident(d, l, l.at) {
+                    t.flags |= F_ID
+                }
+                let n = name(mut d, mut l)
+                t.kind = .Hash
+                t.start = n.0
+                t.end = n.1
+            }
+        }
+        '@' => {
+            l.at += 1
+            if starts_ident(d, l, l.at) {
+                let n = name(mut d, mut l)
+                t.kind = .At
+                t.start = n.0
+                t.end = n.1
+                t.word = word_of(tok_text(d, t))
+            }
+        }
+        '(' | '[' | '{' => {
+            l.at += 1
+            t.kind = .Open
+            push_open(mut d, mut l, t)
+            return
+        }
+        ')' | ']' | '}' => {
+            l.at += 1
+            t.kind = .Close
+            if l.open.len() > 0 {
+                let i = l.open[l.open.len() - 1].to_u64()
+                let o = d.toks[i].ch
+                if (o == '(' && c == ')') || (o == '[' && c == ']') || (o == '{' && c == '}') {
+                    d.toks[i].skip = (d.toks.len() - i).to_u32()
+                    let _ = l.open.try_pop()
+                }
+            }
+        }
+        ':' => {
+            l.at += 1
+            t.kind = .Colon
+        }
+        ';' => {
+            l.at += 1
+            t.kind = .Semi
+        }
+        ',' => {
+            l.at += 1
+            t.kind = .Comma
+        }
+        _ => {
+            if c == '<' && byte_at(d, l, l.at + 1) == '!' && byte_at(d, l, l.at + 2) == '-' && byte_at(d, l, l.at + 3) == '-' {
+                l.at += 4
+                t.kind = .Cdo
+            } else if c == '-' && byte_at(d, l, l.at + 1) == '-' && byte_at(d, l, l.at + 2) == '>' {
+                l.at += 3
+                t.kind = .Cdc
+            } else {
+                l.at += 1
+            }
+        }
+    }
+    d.toks.push(t)
+}

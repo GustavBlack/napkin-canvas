@@ -1,0 +1,263 @@
+/// Pixels without loss, as small as they go: gray or a palette when that says all colours there are, with as few
+/// bits as that takes, and the row filters of PNG where they help.
+namespace pdfw
+
+priv struct Packed {
+    /// The colour space, bits and filters, as an image's dictionary says them.
+    dict: Vec<u8>
+    data: Vec<u8>
+}
+
+/// `rgb` is three bytes a pixel.
+priv fn packed_colors(mut f: File, w: u32, h: u32, rgb: [u8]) -> Packed {
+    let n = w.to_u64() * h.to_u64()
+    let gray = true
+    let i: u64 = 0
+    while gray && i < n {
+        gray = rgb[i * 3] == rgb[i * 3 + 1] && rgb[i * 3] == rgb[i * 3 + 2]
+        i += 1
+    }
+    let list = palette_of(rgb)
+    if gray {
+        let one = Vec.zeroed_u8(n)
+        for i in 0..n { one[i] = rgb[i * 3] }
+        // Sixteen grays that are not evenly spread are a palette.
+        let bits = gray_bits(one)
+        if bits < 8 || list.is_empty() || list.len() > 16 { return packed_gray(mut f, w, h, one) }
+    }
+    if list.is_empty() { return with_filters(mut f, b"/ColorSpace /DeviceRGB\n", rgb, w, 3, 8) }
+    let bits: u64 = if list.len() <= 2 { 1 } else if list.len() <= 4 { 2 } else if list.len() <= 16 { 4 } else { 8 }
+    let numbers = Vec.zeroed_u8(n)
+    let table = Colors.new()
+    for i in 0..list.len() { let _ = table.number(list[i], i.to_u32()) }
+    for i in 0..n { numbers[i] = table.number(rgb_word(rgb, i), 0).to_u8() }
+    let space: Vec<u8> = []
+    space.push_str("/ColorSpace [/Indexed /DeviceRGB ")
+    space.push_u64(list.len() - 1)
+    space.push_str(" <")
+    for v in list { space.push_hex(v.to_u64(), 6, .Lower) }
+    space.push_str(">]\n")
+    let least = with_filters(mut f, space, in_bits(numbers, w.to_u64(), bits), w, 1, bits)
+    if list.len() <= 16 { return least }
+    // A slope of few colours can be smaller as it is.
+    let plain = with_filters(mut f, b"/ColorSpace /DeviceRGB\n", rgb, w, 3, 8)
+    if packed_size(mut f, plain.data) < packed_size(mut f, least.data) + space.len() { plain } else { least }
+}
+/// One byte a pixel: gray, or how much of each pixel is seen.
+priv fn packed_gray(mut f: File, w: u32, h: u32, a: [u8], quick: bool = false) -> Packed {
+    let bits = gray_bits(a)
+    let n = w.to_u64() * h.to_u64()
+    if bits == 8 { return with_filters(mut f, b"/ColorSpace /DeviceGray\n", a[0..n], w, 1, 8, quick) }
+    let step: u8 = 255 / ((1u32 << bits.to_u32()) - 1).to_u8()
+    let numbers = Vec.zeroed_u8(n)
+    for i in 0..n { numbers[i] = a[i] / step }
+    with_filters(mut f, b"/ColorSpace /DeviceGray\n", in_bits(numbers, w.to_u64(), bits), w, 1, bits, quick)
+}
+/// The fewest bits that say all these grays.
+priv fn gray_bits(a: [u8]) -> u64 {
+    let seen: [bool; 256] = [false; 256]
+    for v in a { seen[v.to_u64()] = true }
+    for (bits, step) in [(1u64, 255u64), (2, 85), (4, 17)] {
+        let all = true
+        for v in 0..256u64 { if seen[v] && v % step != 0 { all = false } }
+        if all { return bits }
+    }
+    8
+}
+/// Numbers of a byte each as so many bits each; every row begins with a new byte.
+priv fn in_bits(numbers: [u8], w: u64, bits: u64) -> Vec<u8> {
+    if bits == 8 { return numbers.to_vec() }
+    let row = (w * bits + 7) / 8
+    let o = Vec.zeroed_u8(numbers.len() / w * row)
+    for y in 0..numbers.len() / w {
+        for x in 0..w { o[y * row + x * bits / 8] |= numbers[y * w + x] << (8 - bits - x * bits % 8).to_u8() }
+    }
+    o
+}
+
+@inline
+priv fn rgb_word(d: [u8], i: u64) -> u32 { d[i * 3].to_u32() << 16 | d[i * 3 + 1].to_u32() << 8 | d[i * 3 + 2].to_u32() }
+/// The colours there are, dark ones first; none when there are more than 256.
+priv fn palette_of(rgb: [u8]) -> Vec<u32> {
+    let table = Colors.new()
+    let list: Vec<u32> = []
+    let before: u32 = 0xffff_ffff
+    for i in 0..rgb.len() / 3 {
+        let v = rgb_word(rgb, i)
+        if v == before { continue }
+        before = v
+        if table.number(v, list.len().to_u32()) == list.len().to_u32() {
+            if list.len() == 256 { return [] }
+            list.push(v)
+        }
+    }
+    list.sort_by { a, b => light(a).cmp(light(b)) }
+    list
+}
+priv fn light(v: u32) -> u64 { ((v >> 16) * 54 + (v >> 8 & 255) * 183 + (v & 255) * 19).to_u64() << 24 | v.to_u64() }
+/// Numbers for up to 257 colours.
+priv struct Colors { keys: Vec<u32>, numbers: Vec<u32> }
+priv fn Colors.new() -> Colors { Colors { keys: Vec.filled(1024, 0xffff_ffffu32), numbers: Vec.filled(1024, 0u32) } }
+/// The number of a colour, which is `next` if it is new.
+@inline
+@overflow(wrap)
+priv fn Colors.number(mut t: Colors, v: u32, next: u32) -> u32 {
+    let at = (v * 0x9e37_79b1 >> 22).to_u64()
+    while t.keys[at] != v {
+        if t.keys[at] == 0xffff_ffff {
+            t.keys[at] = v
+            t.numbers[at] = next
+            return next
+        }
+        at = (at + 1) & 1023
+    }
+    t.numbers[at]
+}
+
+/// Up to this many bytes every way to filter is tried on all of it; of more, on some of its rows.
+priv const TRIED: u64 = 524288
+priv const NO_FILTERS: u8 = 255
+priv const BEST_FILTERS: u8 = 5
+/// Rows of `parts` numbers a pixel, `bits` each, filtered in the way that packs best; with `quick` in the one that mostly does.
+priv fn with_filters(mut f: File, space: [u8], rows: [u8], w: u32, parts: u64, bits: u64, quick: bool = false) -> Packed {
+    let row = (w.to_u64() * parts * bits + 7) / 8
+    let step = std.num.max(parts * bits / 8, 1)
+    let dict = space.to_vec()
+    dict.push_str("/BitsPerComponent ")
+    dict.push_u64(bits)
+    dict.push('\n')
+    let h = rows.len() / row
+    let some: Vec<u8> = []
+    if rows.len() > TRIED && !quick {
+        // Eight pieces of neighbouring rows
+        let tall = std.num.max(TRIED / 8 / row, 1)
+        let k: u64 = 0
+        while k < 8 {
+            let y = std.num.min((h - std.num.min(tall, h)) * k / 7, h - 1)
+            some.push_bytes(rows[y * row..std.num.min(y + tall, h) * row])
+            k += 1
+        }
+    }
+    let part: [u8] = if some.is_empty() { rows } else { some.view_of() }
+    let how = NO_FILTERS
+    let least = if quick { 0 } else { packed_size(mut f, part) }
+    // All rows filtered in the best way so far, when that was tried on all of them.
+    let done: Vec<u8> = []
+    if quick { if bits == 8 { how = BEST_FILTERS } } else if rows.len() > 64 {
+        for k in [BEST_FILTERS, 4u8, 2, 1, 3] {
+            let tried = filtered(part, row, step, k)
+            let size = packed_size(mut f, tried) + 60
+            if size < least {
+                how = k
+                least = size
+                if some.is_empty() { done = tried }
+            }
+        }
+    }
+    if how == NO_FILTERS { return Packed { dict, data: rows.to_vec() } }
+    dict.push_str("/DecodeParms <</Predictor 15 /Colors ")
+    dict.push_u64(parts)
+    dict.push_str(" /BitsPerComponent ")
+    dict.push_u64(bits)
+    dict.push_str(" /Columns ")
+    dict.push_u64(w.to_u64())
+    dict.push_str(">>\n")
+    Packed { dict, data: if done.is_empty() { filtered(rows, row, step, how) } else { done } }
+}
+priv fn packed_size(mut f: File, d: [u8]) -> u64 {
+    f.packed.clear()
+    let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(d, f.level, mut f.scratch, mut f.packed)
+    f.packed.len()
+}
+/// Every row behind the number of its filter: one for all, or for each the one that leaves the smallest numbers.
+@overflow(wrap)
+priv fn filtered(d: [u8], row: u64, step: u64, how: u8) -> Vec<u8> {
+    let rows = d.len() / row
+    let o: Vec<u8> = Vec.with_capacity(rows * (row + 1))
+    let nothing = Vec.zeroed_u8(row)
+    let tries: Vec<Vec<u8>> = []
+    for _ in 0..5u64 { tries.push(Vec.zeroed_u8(row)) }
+    for y in 0..rows {
+        let r = d[y * row..y * row + row]
+        let up: [u8] = if y == 0 { nothing.view_of() } else { d[(y - 1) * row..y * row] }
+        let best = how
+        if how == BEST_FILTERS {
+            let least: u64 = 0xffff_ffff_ffff
+            for k in [0u8, 1, 2, 3, 4] {
+                let sum = filter_row(r, up, step, k, mut tries[k.to_u64()])
+                if sum < least {
+                    best = k
+                    least = sum
+                }
+            }
+        } else { let _ = filter_row(r, up, step, how, mut tries[how.to_u64()]) }
+        o.push(best)
+        o.push_bytes(tries[best.to_u64()])
+    }
+    o
+}
+/// PNG's filters: nothing, less the one before, less the one above, less the half of both, less the nearest of three.
+/// Answers how far from nothing all of it is.
+@overflow(wrap)
+priv fn filter_row(r: [u8], up: [u8], step: u64, how: u8, mut o: [u8]) -> u64 {
+    let n = r.len()
+    let head = std.num.min(step, n)
+    // Before the first pixel there is nothing.
+    for x in 0..head { o[x] = r[x] - (if how == 2 || how == 4 { up[x] } else if how == 3 { up[x] / 2 } else { 0 }) }
+    less(r[head..n], r[0..n - head], up[head..n], up[0..n - head], how, mut o[head..n])
+    let sum: u32 = 0
+    for x in 0..n { sum += size_of_step(o[x]) }
+    sum.to_u64()
+}
+/// A loop for each filter, over slices of one length, so that they become vectors.
+@overflow(wrap)
+priv fn less(now: [u8], left: [u8], above: [u8], corner: [u8], how: u8, mut o: [u8]) {
+    let n = now.len()
+    match how {
+        0 => { for x in 0..n { o[x] = now[x] } }
+        1 => { for x in 0..n { o[x] = now[x] - left[x] } }
+        2 => { for x in 0..n { o[x] = now[x] - above[x] } }
+        3 => { for x in 0..n { o[x] = now[x] - ((left[x].to_u32() + above[x].to_u32()) / 2).to_u8() } }
+        _ => { for x in 0..n { o[x] = now[x] - nearest(left[x].to_u32(), above[x].to_u32(), corner[x].to_u32()).to_u8() } }
+    }
+}
+@inline
+@overflow(wrap)
+priv fn nearest(a: u32, b: u32, c: u32) -> u32 {
+    let (i, j, k) = (a.to_i32(), b.to_i32(), c.to_i32())
+    let (x, y, z) = ((j - k).abs(), (i - k).abs(), (i + j - k - k).abs())
+    if x <= y && x <= z { a } else if y <= z { b } else { c }
+}
+@inline
+@overflow(wrap)
+priv fn size_of_step(v: u8) -> u32 { if v < 128 { v.to_u32() } else { 256 - v.to_u32() } }
+
+/// Gives pixels no one sees a colour that is seen beside them, or the one before them: readers mix neighbours before
+/// they look at the mask, and black would show as a dark edge. No colour is added to those there are.
+priv fn bleed(mut rgb: Vec<u8>, px: [u8], w: u64, h: u64) {
+    let last: u64 = 0
+    let all = w * h
+    while last < all && px[last * 4 + 3] == 0 { last += 1 }
+    if last == all {
+        for i in 0..all * 3 { rgb[i] = 0 }
+        return
+    }
+    for y in 0..h {
+        if y > 0 { last = (y - 1) * w }
+        for x in 0..w {
+            let i = y * w + x
+            if px[i * 4 + 3] != 0 {
+                last = i
+                continue
+            }
+            let from = last
+            if x > 0 && px[(i - 1) * 4 + 3] != 0 { from = i - 1 } else if y > 0 && px[(i - w) * 4 + 3] != 0 { from = i - w } else {
+                for v in (if y > 0 { y - 1 } else { y })..std.num.min(y + 2, h) {
+                    for u in (if x > 0 { x - 1 } else { x })..std.num.min(x + 2, w) { if px[(v * w + u) * 4 + 3] != 0 { from = v * w + u } }
+                }
+            }
+            for n in 0..3u64 { rgb[i * 3 + n] = rgb[from * 3 + n] }
+            last = i
+        }
+    }
+}

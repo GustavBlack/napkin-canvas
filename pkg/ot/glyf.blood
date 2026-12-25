@@ -1,0 +1,597 @@
+/// TrueType outlines: `glyf` with composites, moved by `gvar`.
+namespace ot
+
+/// A point of a contour; `on` when the curve goes through it, `end` when it closes the contour.
+@derive(Copy)
+pub struct Pt { x: f32, y: f32, on: bool, end: bool }
+const NO_PT: Pt = Pt { x: 0.0, y: 0.0, on: false, end: false }
+
+/// What moving points by `gvar` needs in passing.
+struct Moves { orig: Vec<Pt>, deltas: Vec<Pt>, shared: Vec<u32>, own: Vec<u32>, xs: Vec<i32>, ys: Vec<i32>, budget: i64 }
+
+/// Room for reading glyphs, kept between them. With `whole`, glyphs are put
+/// where CoreText puts them: each part at its side bearing, and in a varied glyph on whole units.
+/// `again` are the points of glyph `same`, which the next part is too. With `once` it is done as FreeType does it: the parts are
+/// scaled by `sx` and `sy`, in 65536ths, when they are not 0, then put together, and the whole glyph goes to its side bearing.
+/// `moved` says that the font has axes: FreeType then rounds twice, also where they are all at rest.
+struct Points { whole: bool, all: Vec<Pt>, parts: Vec<Pt>, moves: Moves, chain: Vec<u32>, edges: u32, same: u32, again: Vec<Pt>, once: bool, sx: f64, sy: f64, moved: bool }
+fn Points.new() -> Points {
+    Points { whole: false, all: [], parts: [], moves: Moves { orig: [], deltas: [], shared: [], own: [], xs: [], ys: [], budget: 0 }, chain: [], edges: 0, same: NO_GLYPH, again: [], once: false, sx: 0.0, sy: 0.0, moved: false }
+}
+
+priv const NO_GLYPH: u32 = 0xffff_ffff
+priv const MAX_POINTS: u64 = 200000
+priv const GLYPH_BUDGET: i64 = 16777216
+
+@overflow(wrap)
+fn Face.glyf_count(f: Face) -> u32 {
+    let h = f.t(T_HEAD)
+    if r16(h, 50) > 1 || r16(h, 52) > 1 { return 0 }
+    let n = f.t(T_LOCA).len() / (if r16(h, 50) == 0 { 2 } else { 4 })
+    std.num.min(std.num.max(n, 1) - 1, f.glyph_count.to_u64()).to_u32()
+}
+/// The bytes of one glyph, empty when it has no outline.
+@overflow(wrap)
+fn Face.glyf_bytes(f: Face, all: [u8], g: u32) -> [u8] {
+    let d = f.bulk(all, T_GLYF)
+    if g >= f.glyf_count() { return d[0..0] }
+    let l = f.t(T_LOCA)
+    let i = g.to_u64()
+    let short = r16(f.t(T_HEAD), 50) == 0
+    let a = if short { r16l(l, i * 2) * 2 } else { r32l(l, i * 4) }
+    let b = if short { r16l(l, i * 2 + 2) * 2 } else { r32l(l, i * 4 + 4) }
+    if a > b || b > d.len() { return d[0..0] }
+    d[a..b]
+}
+
+@overflow(wrap)
+priv fn spend(mut m: Moves, n: u64) -> bool { m.budget -= n.to_i64(); m.budget > 0 }
+
+@overflow(wrap)
+priv fn axis_values(d: [u8], from: u64, mut out: Vec<Pt>, start: u64, short: u32, same: u32, flags: Vec<u32>, is_x: bool) -> u64 {
+    let p = from
+    let v: i32 = 0
+    for i in start..out.len() {
+        let g = flags[i - start]
+        if (g & short) != 0 {
+            if p >= d.len() { return NIL }
+            let b = d[p].to_i32()
+            p += 1
+            if (g & same) != 0 { v += b } else { v -= b }
+        } else if (g & same) == 0 {
+            if p + 2 > d.len() { return NIL }
+            v += i16_at(d, p)
+            p += 2
+        }
+        if is_x { out[i].x = v.to_f32() } else { out[i].y = v.to_f32() }
+    }
+    p
+}
+
+/// Adds the points of a glyph drawn from contours; with `bare`, only as many empty ones.
+@overflow(wrap)
+priv fn simple_points(d: [u8], contours: u64, mut out: Vec<Pt>, mut m: Moves, bare: bool) -> bool {
+    let stop = 10 + contours * 2
+    if stop + 2 > d.len() { return false }
+    let n = r16l(d, stop - 2) + 1
+    if n < contours || !spend(mut m, n) { return false }
+    let start = out.len()
+    out.reserve(n + 4)
+    for _ in 0..n { out.push(NO_PT) }
+    if bare { return true }
+    for i in 0..contours {
+        let k = r16l(d, 10 + i * 2)
+        if k < n { out[start + k].end = true }
+    }
+    let p = stop + 2 + r16l(d, stop)
+    if p >= d.len() { return false }
+    m.own.clear()
+    m.own.reserve(n)
+    while m.own.len() < n {
+        if p >= d.len() { return false }
+        let g = d[p].to_u32()
+        p += 1
+        m.own.push(g)
+        if (g & 8) != 0 {
+            if p >= d.len() { return false }
+            let more = std.num.min(d[p].to_u64(), n - m.own.len())
+            p += 1
+            for _ in 0..more { m.own.push(g) }
+        }
+    }
+    for i in 0..n { out[start + i].on = (m.own[i] & 1) != 0 }
+    p = axis_values(d, p, mut out, start, 2, 16, m.own, true)
+    p != NIL && axis_values(d, p, mut out, start, 4, 32, m.own, false) != NIL
+}
+
+/// The four points a glyph's metrics count as: left, right, top, bottom.
+@overflow(wrap)
+priv fn metric_points(f: Face, g: u32, d: [u8]) -> [Pt; 4] {
+    let left = i16_at(d, 2) - bearing_of(f.t(T_HMTX), f.h, g)
+    let top = i16_at(d, 8) + bearing_of(f.t(T_VMTX), f.v, g)
+    let w = advance_of(f.t(T_HMTX), f.h, g).to_i32()
+    let h = advance_of(f.t(T_VMTX), f.v, g).to_i32()
+    [
+        Pt { x: left.to_f32(), ..NO_PT }, Pt { x: (left + w).to_f32(), ..NO_PT }, Pt { y: top.to_f32(), ..NO_PT }, Pt { y: (top - h).to_f32(), ..NO_PT },
+    ]
+}
+
+/// One part of a composite glyph.
+@derive(Copy)
+struct Part { flags: u32, glyph: u32, x: i32, y: i32, a: f32, b: f32, c: f32, d: f32, next: u64 }
+@overflow(wrap)
+priv fn part_at(d: [u8], at: u64) -> Option<Part> {
+    if at + 4 > d.len() { return .None }
+    let flags = r16(d, at)
+    let p = at + 4
+    let out = Part { flags, glyph: r16(d, at + 2), x: 0, y: 0, a: 1.0, b: 0.0, c: 0.0, d: 1.0, next: NIL }
+    let anchored = (flags & 2) == 0
+    if (flags & 1) != 0 {
+        out.x = if anchored { r16(d, p).to_i32() } else { i16_at(d, p) }
+        out.y = if anchored { r16(d, p + 2).to_i32() } else { i16_at(d, p + 2) }
+        p += 4
+    } else {
+        out.x = if anchored { r8(d, p).to_i32() } else { i8_at(d, p) }
+        out.y = if anchored { r8(d, p + 1).to_i32() } else { i8_at(d, p + 1) }
+        p += 2
+    }
+    if (flags & 8) != 0 {
+        out.a = f2dot14(i16_at(d, p))
+        out.d = out.a
+        p += 2
+    } else if (flags & 0x40) != 0 {
+        out.a = f2dot14(i16_at(d, p))
+        out.d = f2dot14(i16_at(d, p + 2))
+        p += 4
+    } else if (flags & 0x80) != 0 {
+        out.a = f2dot14(i16_at(d, p))
+        out.b = f2dot14(i16_at(d, p + 2))
+        out.c = f2dot14(i16_at(d, p + 4))
+        out.d = f2dot14(i16_at(d, p + 6))
+        p += 8
+    }
+    if p > d.len() { return .None }
+    if (flags & 0x20) != 0 { out.next = p }
+    .Some(out)
+}
+priv fn shift(mut v: Vec<Pt>, from: u64, x: f32, y: f32) {
+    if x == 0.0 && y == 0.0 { return }
+    for i in from..v.len() { v[i].x += x; v[i].y += y }
+}
+priv fn bend(mut v: Vec<Pt>, from: u64, p: Part) {
+    if p.a == 1.0 && p.b == 0.0 && p.c == 0.0 && p.d == 1.0 { return }
+    for i in from..v.len() {
+        let x = v[i].x
+        let y = v[i].y
+        v[i].x = x * p.a + y * p.c
+        v[i].y = x * p.b + y * p.d
+    }
+}
+
+/// A point where FreeType's scale puts it, on whole numbers.
+priv fn at_scale(s: Points, p: Pt) -> Pt {
+    if !s.moved { return by_scale(s, p) }
+    if s.sx == 0.0 { return Pt { x: (p.x + 0.5).floor(), y: (p.y + 0.5).floor(), ..p } }
+    // Points that may move are kept in 64ths until they are scaled
+    let u = std.f64.round(std.f64.round(p.x.to_f64() * 64.0) * s.sx / 65536.0)
+    let v = std.f64.round(std.f64.round(p.y.to_f64() * 64.0) * s.sy / 65536.0)
+    Pt { x: std.f64.floor((u + 32.0) / 64.0).to_f32(), y: std.f64.floor((v + 32.0) / 64.0).to_f32(), ..p }
+}
+priv fn by_scale(s: Points, p: Pt) -> Pt {
+    if s.sx == 0.0 { return p }
+    Pt { x: std.f64.round(p.x.to_f64() * s.sx / 65536.0).to_f32(), y: std.f64.round(p.y.to_f64() * s.sy / 65536.0).to_f32(), ..p }
+}
+
+/// Adds the points of a glyph and its four metric points to `s.all`. With `bare` only the metric
+/// points are right.
+@overflow(wrap)
+priv fn glyph_points(f: Face, all: [u8], at: Instance, g: u32, mut s: Points, bare: bool, depth: u32) -> bool {
+    if depth > 64 || s.edges > 2048 { return false }
+    s.edges += 1
+    if !spend(mut s.moves, 16) { return false }
+    let d = f.glyf_bytes(all, g)
+    let contours = i16_at(d, 0)
+    let ends = metric_points(f, g, d)
+    if contours >= 0 {
+        let start = s.all.len()
+        if contours > 0 && !simple_points(d, contours.to_u64(), mut s.all, mut s.moves, bare) { return false }
+        for i in 0..4u64 { s.all.push(ends[i]) }
+        if at.varied && !move_points(f, all, at, g, mut s.all, start, mut s.moves, bare && contours > 0) { return false }
+        if s.once { for i in start..s.all.len() { s.all[i] = at_scale(s, s.all[i]) } } else if s.whole { let left = s.all[s.all.len() - 4].x; shift(mut s.all, start, -left, 0.0) }
+        return true
+    }
+    let start = s.parts.len()
+    let p: u64 = 10
+    while p != NIL {
+        match part_at(d, p) {
+            .None => { p = NIL },
+            .Some(c) => {
+                let anchored = (c.flags & 2) == 0
+                s.parts.push(Pt { x: if anchored { 0.0 } else { c.x.to_f32() }, y: if anchored { 0.0 } else { c.y.to_f32() }, on: false, end: true })
+                p = c.next
+            },
+        }
+    }
+    for i in 0..4u64 { s.parts.push(ends[i]) }
+    if at.varied && !move_points(f, all, at, g, mut s.parts, start, mut s.moves, false) { return false }
+    if s.once { for i in (s.parts.len() - 4)..s.parts.len() { s.parts[i] = at_scale(s, s.parts[i]) } }
+    let k = start
+    p = 10
+    while p != NIL {
+        let c = match part_at(d, p) { .Some(c) => c, .None => break }
+        p = c.next
+        let seen = false
+        for x in s.chain { if x == c.glyph { seen = true } }
+        if seen { k += 1; continue }
+        let mine = (c.flags & 0x200) != 0
+        let from = s.all.len()
+        if s.same == c.glyph && !bare {
+            if s.edges > 2048 { return false }
+            s.edges += 1
+            for x in s.again { s.all.push(x) }
+        } else if !bare || mine {
+            s.chain.push(c.glyph)
+            let ok = glyph_points(f, all, at, c.glyph, mut s, bare, depth + 1)
+            s.chain.truncate(s.chain.len() - 1)
+            if !ok { return false }
+        }
+        let n = s.all.len()
+        // Some fonts draw letters with many copies of one dot.
+        if p == NIL || r16(d, p + 2) != c.glyph { s.same = NO_GLYPH } else if s.same != c.glyph && !bare {
+            s.same = c.glyph
+            s.again.clear()
+            for i in from..n { s.again.push(s.all[i]) }
+        }
+        if mine && n - from >= 4 { for i in 0..4u64 { s.parts[s.parts.len() - 4 + i] = s.all[n - 4 + i] } }
+        if !spend(mut s.moves, n - from) { return false }
+        let by = s.parts[k]
+        if s.once {
+            if (c.flags & 0x800) != 0 && (c.flags & 0xc8) != 0 {
+                by.x = (by.x * (c.a * c.a + c.c * c.c).sqrt()).round()
+                by.y = (by.y * (c.d * c.d + c.b * c.b).sqrt()).round()
+            }
+            if at.varied { by = Pt { x: (by.x + 0.5).floor(), y: (by.y + 0.5).floor(), ..by } }
+            by = by_scale(s, by)
+            if (c.flags & 0xc8) != 0 {
+                for i in from..n {
+                    let (x, y) = (s.all[i].x, s.all[i].y)
+                    s.all[i].x = (x * c.a).round() + (y * c.c).round()
+                    s.all[i].y = (x * c.b).round() + (y * c.d).round()
+                }
+            }
+            shift(mut s.all, from, by.x, by.y)
+        } else if s.whole && at.varied {
+            by.x = (by.x + 0.5).floor()
+            by.y = (by.y + 0.5).floor()
+            for i in from..n { s.all[i].x = (s.all[i].x + 0.5).floor(); s.all[i].y = (s.all[i].y + 0.5).floor() }
+        }
+        if s.once {} else if (c.flags & 0x1800) == 0x800 {
+            shift(mut s.all, from, by.x, by.y)
+            bend(mut s.all, from, c)
+        } else {
+            bend(mut s.all, from, c)
+            shift(mut s.all, from, by.x, by.y)
+        }
+        if (c.flags & 2) == 0 && !bare {
+            let a = c.x.to_u32().to_u64()
+            let b = from + c.y.to_u32().to_u64()
+            if a < n && b < n { let dx = s.all[a].x - s.all[b].x; let dy = s.all[a].y - s.all[b].y; shift(mut s.all, from, dx, dy) }
+        }
+        if n - from >= 4 { s.all.truncate(n - 4) }
+        if s.all.len() > MAX_POINTS { return false }
+        k += 1
+    }
+    let n = s.parts.len()
+    for i in 0..4u64 { s.all.push(s.parts[n - 4 + i]) }
+    s.parts.truncate(start)
+    true
+}
+/// Reads a whole glyph into `s.all`, the metric points last.
+priv fn read_points(f: Face, all: [u8], at: Instance, g: u32, mut s: Points, bare: bool) -> bool {
+    s.all.clear()
+    s.parts.clear()
+    s.chain.clear()
+    s.edges = 0
+    s.same = NO_GLYPH
+    s.moves.budget = GLYPH_BUDGET
+    if g >= f.glyf_count() { return false }
+    if !glyph_points(f, all, at, g, mut s, bare, 0) { return false }
+    if s.once && s.all.len() >= 4 { let left = s.all[s.all.len() - 4].x; shift(mut s.all, 0, -left, 0.0) }
+    true
+}
+
+fn Face.points(f: Face, at: Instance, g: u32, mut s: Points) -> bool {
+    if f.file == 0 { return read_points(f, f.data.view_of(), at, g, mut s, false) }
+    loop { if std.hot.try_with_box<std.ReadMap, bool>(f.file, |m: std.ReadMap| -> bool { read_points(f, m.view_of(), at, g, mut s, false) }) is .Some(v) { return v } }
+}
+
+// ---- gvar
+
+/// Reads a packed list of point numbers; `NIL` when it is broken.
+@overflow(wrap)
+priv fn read_numbers(d: [u8], at: u64, end: u64, mut out: Vec<u32>) -> u64 {
+    out.clear()
+    let p = at
+    if p >= end { return NIL }
+    let n = r8(d, p).to_u64()
+    p += 1
+    if n >= 128 {
+        if p >= end { return NIL }
+        n = ((n & 127) << 8) | r8(d, p).to_u64()
+        p += 1
+    }
+    let v: u32 = 0
+    while out.len() < n {
+        if p >= end { return NIL }
+        let c = r8(d, p)
+        p += 1
+        let run = (c & 127).to_u64() + 1
+        if out.len() + run > n { return NIL }
+        let w: u64 = if c >= 128 { 2 } else { 1 }
+        if p + run * w > end { return NIL }
+        for _ in 0..run {
+            v += if w == 2 { r16(d, p) } else { r8(d, p) }
+            p += w
+            out.push(v)
+        }
+    }
+    p
+}
+/// Reads `n` packed deltas; `NIL` when they are broken.
+@overflow(wrap)
+priv fn read_deltas(d: [u8], at: u64, end: u64, n: u64, mut out: Vec<i32>) -> u64 {
+    out.clear()
+    out.reserve(n)
+    let p = at
+    while out.len() < n {
+        if p >= end { return NIL }
+        let c = r8(d, p)
+        p += 1
+        let run = (c & 63).to_u64() + 1
+        if out.len() + run > n { return NIL }
+        match c >> 6 {
+            2 => { for _ in 0..run { out.push(0) } },
+            1 => {
+                if p + run * 2 > end { return NIL }
+                for _ in 0..run { out.push(i16_at(d, p)); p += 2 }
+            },
+            3 => {
+                if p + run * 4 > end { return NIL }
+                for _ in 0..run { out.push(i32_at(d, p)); p += 4 }
+            },
+            _ => {
+                if p + run > end { return NIL }
+                for _ in 0..run { out.push(i8_at(d, p)); p += 1 }
+            },
+        }
+    }
+    p
+}
+
+/// How much a tuple counts at the instance's coordinates. `start` and `end` are `NIL` for a tuple
+/// that peaks at `peak` and fades to the default.
+@overflow(wrap)
+priv fn tuple_scalar(d: [u8], coords: [i32], n: u64, peak: u64, start: u64, end: u64) -> f32 {
+    let out: f64 = 1.0
+    for i in 0..n {
+        let p = i16_at(d, peak + i * 2)
+        if p == 0 { continue }
+        let v = if i < coords.len() { coords[i] } else { 0 }
+        if v == 0 { return 0.0 }
+        if v == p { continue }
+        if start != NIL {
+            let a = i16_at(d, start + i * 2)
+            let b = i16_at(d, end + i * 2)
+            if a > p || p > b || (a < 0 && b > 0) { continue }
+            if v < a || v > b { return 0.0 }
+            if v < p { if p != a { out *= (v - a).to_f64() / (p - a).to_f64() } } else if p != b { out *= (b - v).to_f64() / (b - p).to_f64() }
+        } else if v < std.num.min(0, p) || v > std.num.max(0, p) {
+            return 0.0
+        } else {
+            out *= v.to_f64() / p.to_f64()
+        }
+    }
+    out.to_f32()
+}
+/// How much each tuple the glyphs share counts here.
+@overflow(wrap)
+priv fn shared_scalars(d: [u8], coords: [i32]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    if r32(d, 0) == 0 { return out }
+    let axes = r16l(d, 4)
+    let at = o32(d, 0, 8)
+    for i in 0..r16l(d, 6) {
+        let p = at + i * axes * 2
+        if axes == 0 || p + axes * 2 > d.len() { break }
+        out.push(tuple_scalar(d, coords, axes, p, NIL, NIL))
+    }
+    out
+}
+
+@inline
+priv fn between(v: f32, a: f32, b: f32, da: f32, db: f32) -> f32 {
+    if a == b { return if da == db { da } else { 0.0 } }
+    if v <= std.num.min(a, b) { return if a < b { da } else { db } }
+    if v >= std.num.max(a, b) { return if a > b { da } else { db } }
+    da + (v - a) / (b - a) * (db - da)
+}
+/// Gives the points a tuple does not name the movement of their neighbours. In `deltas`, `on` marks a
+/// named point.
+@overflow(wrap)
+priv fn infer(pts: Vec<Pt>, from: u64, orig: Vec<Pt>, mut deltas: Vec<Pt>) {
+    let n = deltas.len()
+    let start: u64 = 0
+    while true {
+        let end = start
+        while end < n && !pts[from + end].end { end += 1 }
+        if end >= n { return }
+        let named: u64 = 0
+        for i in start..end + 1 { if deltas[i].on { named += 1 } }
+        let left = end - start + 1 - named
+        if named > 0 && left > 0 {
+            let j = start
+            while left > 0 {
+                let i = j
+                while true {
+                    i = j
+                    j = if i >= end { start } else { i + 1 }
+                    if deltas[i].on && !deltas[j].on { break }
+                }
+                let a = i
+                j = i
+                while true {
+                    i = j
+                    j = if i >= end { start } else { i + 1 }
+                    if !deltas[i].on && deltas[j].on { break }
+                }
+                let b = j
+                i = a
+                while left > 0 {
+                    i = if i >= end { start } else { i + 1 }
+                    if i == b { break }
+                    deltas[i].x = between(orig[i].x, orig[a].x, orig[b].x, deltas[a].x, deltas[b].x)
+                    deltas[i].y = between(orig[i].y, orig[a].y, orig[b].y, deltas[a].y, deltas[b].y)
+                    left -= 1
+                }
+            }
+        }
+        start = end + 1
+    }
+}
+
+/// Moves the points `from..` as `gvar` says for this glyph; with `bare` only the last four.
+@overflow(wrap)
+priv fn move_points(f: Face, all: [u8], at: Instance, g: u32, mut pts: Vec<Pt>, from: u64, mut m: Moves, bare: bool) -> bool {
+    let table = f.bulk(all, T_GVAR)
+    if r32(table, 0) == 0 || g >= f.glyph_count { return true }
+    let axes = r16l(table, 4)
+    let i = g.to_u64()
+    let long = (r16(table, 14) & 1) != 0
+    let a = if long { r32l(table, 20 + i * 4) } else { r16l(table, 20 + i * 2) * 2 }
+    let z = if long { r32l(table, 24 + i * 4) } else { r16l(table, 22 + i * 2) * 2 }
+    if z < a { return true }
+    let d = cut(table, r32l(table, 16) + a, z - a)
+    if d.len() < 4 { return true }
+    let tuples = r16(d, 0) & 0xfff
+    let body = r16l(d, 2)
+    m.shared.clear()
+    if (r16(d, 0) & 0x8000) != 0 {
+        let p = read_numbers(d, body, d.len(), mut m.shared)
+        if p == NIL { return true }
+        body = p
+    }
+    let count = pts.len() - from
+    let first = if bare && count >= 4 { count - 4 } else { 0 }
+    // Tuples that name all points can be added straight away unless one names its own.
+    let own_points = false
+    let h: u64 = 4
+    for _ in 0..tuples {
+        if h + 4 > d.len() { break }
+        let ix = r16(d, h + 2)
+        if (ix & 0x2000) != 0 { own_points = true; break }
+        h += 4 + (if (ix & 0x8000) != 0 { axes * 2 } else { 0 }) + (if (ix & 0x4000) != 0 { axes * 4 } else { 0 })
+    }
+    let kept = false
+    let pending = false
+    m.deltas.clear()
+    h = 4
+    for _ in 0..tuples {
+        if h + 4 > d.len() { break }
+        let size = r16l(d, h)
+        let ix = r16(d, h + 2)
+        let peak = if (ix & 0x8000) != 0 { h + 4 } else { NIL }
+        let mid = h + 4 + (if peak != NIL { axes * 2 } else { 0 })
+        let ranged = (ix & 0x4000) != 0
+        h = mid + (if ranged { axes * 4 } else { 0 })
+        if h > d.len() { break }
+        let p = body
+        let end = body + size
+        body = end
+        let k = (ix & 0xfff).to_u64()
+        let by: f32 = 0.0
+        if peak != NIL {
+            by = tuple_scalar(d, at.coords.view_of(), axes, peak, if ranged { mid } else { NIL }, mid + axes * 2)
+        } else if !ranged {
+            if k < at.gvar.len() { by = at.gvar[k] }
+        } else if k < at.gvar.len() {
+            by = ranged_scalar(table, at.coords.view_of(), axes, o32(table, 0, 8) + k * axes * 2, d, mid)
+        }
+        if by == 0.0 { continue }
+        if !spend(mut m, count - first) { return false }
+        if end > d.len() { return false }
+        let own = (ix & 0x2000) != 0
+        if own { p = read_numbers(d, p, end, mut m.own); if p == NIL { return false } }
+        let named = if own { m.own.len() } else { m.shared.len() }
+        let all = named == 0
+        let n = if all { count } else { named }
+        p = read_deltas(d, p, end, n, mut m.xs)
+        if p == NIL { return false }
+        p = read_deltas(d, p, end, n, mut m.ys)
+        if p == NIL { return false }
+        if all && !own_points {
+            for i in first..count {
+                pts[from + i].x += m.xs[i].to_f32() * by
+                pts[from + i].y += m.ys[i].to_f32() * by
+            }
+            continue
+        }
+        if m.deltas.is_empty() { for _ in 0..count { m.deltas.push(NO_PT) } }
+        if all {
+            for i in first..count {
+                m.deltas[i].x += m.xs[i].to_f32() * by
+                m.deltas[i].y += m.ys[i].to_f32() * by
+            }
+            pending = true
+            continue
+        }
+        if !kept && !bare {
+            m.orig.clear()
+            for i in 0..count { m.orig.push(pts[from + i]) }
+            kept = true
+        }
+        if pending { for i in first..count { pts[from + i].x += m.deltas[i].x; pts[from + i].y += m.deltas[i].y } }
+        for i in first..count { m.deltas[i] = NO_PT }
+        for i in 0..n {
+            let k = (if own { m.own[i] } else { m.shared[i] }).to_u64()
+            if k >= count || k < first { continue }
+            m.deltas[k].on = true
+            m.deltas[k].x += m.xs[i].to_f32() * by
+            m.deltas[k].y += m.ys[i].to_f32() * by
+        }
+        if !bare { infer(pts, from, m.orig, mut m.deltas) }
+        pending = true
+    }
+    if pending { for i in first..count { pts[from + i].x += m.deltas[i].x; pts[from + i].y += m.deltas[i].y } }
+    true
+}
+/// `tuple_scalar` for a shared peak with a range of the glyph's own.
+@overflow(wrap)
+priv fn ranged_scalar(table: [u8], coords: [i32], n: u64, peak: u64, d: [u8], mid: u64) -> f32 {
+    let out: f64 = 1.0
+    for i in 0..n {
+        let p = i16_at(table, peak + i * 2)
+        if p == 0 { continue }
+        let v = if i < coords.len() { coords[i] } else { 0 }
+        if v == 0 { return 0.0 }
+        if v == p { continue }
+        let a = i16_at(d, mid + i * 2)
+        let b = i16_at(d, mid + (n + i) * 2)
+        if a > p || p > b || (a < 0 && b > 0) { continue }
+        if v < a || v > b { return 0.0 }
+        if v < p { if p != a { out *= (v - a).to_f64() / (p - a).to_f64() } } else if p != b { out *= (b - v).to_f64() / (b - p).to_f64() }
+    }
+    out.to_f32()
+}
+
+fn Face.phantom_advance(f: Face, at: Instance, g: u32, vertical: bool, units: bool) -> i32 {
+    if f.file == 0 { return phantom_in(f, f.data.view_of(), at, g, vertical, units) }
+    loop { if std.hot.try_with_box<std.ReadMap, i32>(f.file, |m: std.ReadMap| -> i32 { phantom_in(f, m.view_of(), at, g, vertical, units) }) is .Some(v) { return v } }
+}
+priv fn phantom_in(f: Face, all: [u8], at: Instance, g: u32, vertical: bool, units: bool) -> i32 {
+    if g >= f.glyf_count() { return 0 }
+    let s = Points.new()
+    if !read_points(f, all, at, g, mut s, true) { return if vertical { f.units_per_em.to_i32() * FINE } else { (f.units_per_em / 2).to_i32() * FINE } }
+    let n = s.all.len()
+    let w = if vertical { s.all[n - 2].y - s.all[n - 1].y } else { s.all[n - 3].x - s.all[n - 4].x }
+    std.num.max(if units { whole(w) * FINE_F } else { whole(w * FINE_F) }, 0.0).to_i32()
+}

@@ -1,0 +1,498 @@
+/// A document being drawn, page after page. The canvas has the methods of `sk.Canvas`, in the same
+/// meaning: px of the current matrix, y downwards, y = 0 at the top of the page.
+///
+/// The images and faces that `gfx` has numbers for are handed over first: `give_jpeg`, `give_pixels`,
+/// `give_face`; `wanted` says which ones a picture needs. What was not given is not drawn.
+///
+/// Every form this writes is drawn in the page's own coordinates. A pattern is placed relative to
+/// the stream that uses it, except by Quartz, which in a transparency group places it relative to the
+/// page; when both are the same place, all readers agree.
+namespace pdfw
+
+// Kinds of resources, in the high bits of an entry
+priv const R_STATE: u32 = 0
+priv const R_FORM: u32 = 1
+priv const R_PATTERN: u32 = 2
+priv const R_SHADING: u32 = 3
+priv const R_FONT: u32 = 4
+priv const R_NAMES: str = "GXPSF"
+priv const R_KINDS: [str; 5] = ["ExtGState", "XObject", "Pattern", "Shading", "Font"]
+
+/// What the content stream has set, so that nothing is said twice.
+@derive(Copy)
+priv struct Pen {
+    fill: gfx.Color = gfx.BLACK
+    stroke: gfx.Color = gfx.BLACK
+    /// The pattern set for filling and stroking, 0 for a plain colour.
+    fill_with: u32 = 0
+    stroke_with: u32 = 0
+    alpha: f32 = 1.0
+    blend: i32 = 3
+    width: f32 = 1.0
+    miter: f32 = 10.0
+    cap: i32 = 0
+    join: i32 = 0
+    /// A hash of the dash pattern.
+    dash: u64 = 0
+    font: u32 = 0
+    size: f32 = 0.0
+    /// Text rendering mode
+    mode: i32 = 0
+}
+/// A `q`: what was set before it, and how many clips were in effect.
+@derive(Copy)
+priv struct Level { pen: Pen, clips: u64 }
+
+/// How far drawing reaches, and the part of it that the clips let through, in points.
+@derive(Copy)
+priv struct Drawn { box: gfx.Rect = gfx.NO_RECT, seen: gfx.Rect = gfx.NO_RECT }
+
+priv struct Layer {
+    body: Vec<u8>
+    res: Vec<u32>
+    pen: Pen
+    levels: Vec<Level>
+    /// The clips in effect in the stream, outermost first.
+    on: Vec<u32>
+    /// Clips of the canvas from here on belong to this layer; the ones before go around it.
+    first: u64
+    in_text: bool
+    /// Something in it looks at the colours below it.
+    mixes: bool
+    drawn: Drawn
+    paint: Paint
+    /// When all there is in it is another layer's luminance as alpha: that layer's form.
+    luma: u32
+    /// Shapes and clips that all of it lies in, and one that it covers, by the hash of how they are written.
+    within: Vec<u64>
+    solid: u64
+    /// Where the body ended after a filled rect that nothing shows through, and how far it and those joined to it go.
+    rects: u64
+    rects_box: gfx.Rect
+}
+/// Nothing is known of what is set where a layer will be drawn: a form begins with the colours, line
+/// and text mode of whatever draws it, so all of that is said before it is used. Only opacity and blend
+/// mode begin anew.
+priv fn new_layer(first: u64, paint: Paint) -> Layer {
+    let none = gfx.Color { r: std.f32.NAN, g: std.f32.NAN, b: std.f32.NAN }
+    let pen = Pen { fill: none, stroke: none, width: std.f32.NAN, miter: std.f32.NAN, cap: -1, join: -1, dash: 1, mode: -1 }
+    Layer { body: [], res: [], pen, levels: [], on: [], first, in_text: false, mixes: false, drawn: Drawn {}, paint, luma: 0, within: [], solid: 0, rects: 0, rects_box: gfx.NO_RECT }
+}
+
+priv struct Clip {
+    id: u32
+    box: gfx.Rect
+    /// Nothing but the box.
+    plain: bool
+    code: Vec<u8>
+}
+@derive(Copy)
+priv struct Saved { m: gfx.Matrix, clips: u64, box: gfx.Rect, layer: bool }
+
+pub struct Canvas {
+    priv f: File
+    priv title: str
+    priv creator: str
+    priv dpi: f32
+    priv root: u32
+    priv tree: u32
+    priv pages: Vec<u32>
+    // The page
+    priv open: bool
+    priv w: f32
+    priv h: f32
+    priv links: Vec<u8>
+    priv top: Layer
+    priv below: Vec<Layer>
+    priv saved: Vec<Saved>
+    /// To points from the top left corner of the page.
+    priv m: gfx.Matrix
+    priv clips: Vec<Clip>
+    /// Bounds of what the clips let through, in points.
+    priv box: gfx.Rect
+    priv clip_count: u32
+    /// The numbers in the streams are in the units of the first matrix that is used, so that they are
+    /// the px of the page and short. `unit` takes these to points, `to_unit` back.
+    priv unit: gfx.Matrix
+    priv to_unit: gfx.Matrix
+    priv settled: bool
+    priv shaders: Vec<Ink>
+    priv dashes: Vec<Vec<f32>>
+    priv tiles: Vec<Tile>
+    /// How many of the open layers are to be read for their luminance: colours in them are written as
+    /// the gray they come to, as readers do not agree on how bright a colour is.
+    priv gray: u32
+    /// The shape that is being filled, and whether nothing shows through it.
+    priv shape: u64
+    priv opaque: bool
+    // The document
+    priv images: Vec<Waiting>
+    /// By number, and whether as gray as its colours are bright.
+    priv given: Map<(u32, bool), Image>
+    priv fonts: Fonts
+}
+
+/// `raster_dpi` is for the few things that have to become pixels, such as blurs.
+pub fn Canvas.new(title: str, creator: str, raster_dpi: f32) -> Canvas {
+    let f = new_file(6)
+    let root = f.promise()
+    let tree = f.promise()
+    Canvas {
+        f, title: title.clone(), creator: creator.clone(), dpi: if raster_dpi > 0.0 { std.f32.min(raster_dpi, 2400.0) } else { 72.0 }, root, tree, pages: [],
+        open: false, w: 0.0, h: 0.0, links: [], top: new_layer(0, faded(1.0)), below: [], saved: [], m: gfx.IDENTITY, clips: [], box: gfx.NO_RECT,
+        clip_count: 0, unit: gfx.IDENTITY, to_unit: gfx.IDENTITY, settled: false, shaders: [], dashes: [], tiles: [], gray: 0, shape: 0, opaque: false, images: [], given: Map.new(), fonts: Fonts {},
+    }
+}
+/// Begins a page of that many points.
+pub fn Canvas.page(mut c: Canvas, w: f32, h: f32) {
+    c.end_page()
+    c.open = true
+    c.w = sane_side(w)
+    c.h = sane_side(h)
+    c.links = []
+    c.top = new_layer(0, faded(1.0))
+    c.top.pen = Pen {}
+    c.below = []
+    c.saved = []
+    c.m = gfx.IDENTITY
+    c.clips = []
+    c.box = gfx.Rect { l: 0.0, t: 0.0, r: c.w, b: c.h }
+    c.settled = false
+    c.unit = gfx.IDENTITY
+    c.to_unit = gfx.IDENTITY
+    c.shaders = []
+    c.dashes = []
+    c.gray = 0
+}
+priv fn sane_side(v: f32) -> f32 { if v >= 1.0 && v < 1.0e6 { v } else { 1.0 } }
+
+pub fn Canvas.end_page(mut c: Canvas) {
+    if !c.open { return }
+    while !c.tiles.is_empty() { let _ = end_tile(mut c, gfx.IDENTITY) }
+    c.restore_to(1)
+    c.open = false
+    settle(mut c)
+    leave_levels(mut c.top, 0)
+    let content: Vec<u8> = []
+    put_head(mut content, c)
+    content.append_copy(c.top.body)
+    let body = c.f.promise()
+    c.f.stream(body, b"", content, false)
+    let id = c.f.promise()
+    c.pages.push(id)
+    let o: Vec<u8> = []
+    o.push_str("<</Type /Page\n/Parent ")
+    ref(mut o, c.tree)
+    o.push_str("\n/MediaBox [0 0 ")
+    num(mut o, c.w)
+    put_places(mut o, c.h.to_f64(), 3)
+    o.push_str("]\n/Contents ")
+    ref(mut o, body)
+    o.push_str("\n")
+    put_resources(mut o, c.top.res)
+    o.push_str("/Group <</S /Transparency /CS /DeviceRGB>>")
+    if !c.links.is_empty() {
+        o.push_str("\n/Annots [")
+        o.append_copy(c.links)
+        o.push(']')
+    }
+    o.push_str(">>")
+    c.f.object(id, o)
+}
+/// The bytes of the file that are done, for a caller who writes them away: the ones from earlier calls
+/// come before them, and `finish` gives the rest. A long file is never in memory as a whole then.
+pub fn Canvas.drain(mut c: Canvas) -> Vec<u8> {
+    let out: Vec<u8> = []
+    std.mem.swap(mut out, mut c.f.out)
+    c.f.gone += out.len()
+    out
+}
+/// The file, or what `drain` has not given of it. An unfinished page is finished first.
+pub fn Canvas.finish(move c: Canvas) -> Vec<u8> {
+    c.end_page()
+    write_fonts(mut c)
+    let o: Vec<u8> = []
+    o.push_str("<</Type /Pages\n/Kids [")
+    for i in 0..c.pages.len() {
+        if i > 0 { o.push(' ') }
+        ref(mut o, c.pages[i])
+    }
+    o.push_str("]\n/Count ")
+    o.push_u64(c.pages.len())
+    o.push_str(">>")
+    c.f.object(c.tree, o)
+    o.clear()
+    o.push_str("<</Type /Catalog\n/Pages ")
+    ref(mut o, c.tree)
+    // Windows are called what the document is called, not what its file is.
+    if !c.title.is_empty() { o.push_str("\n/ViewerPreferences <</DisplayDocTitle true>>") }
+    o.push_str(">>")
+    c.f.object(c.root, o)
+    let info = c.f.promise()
+    o.clear()
+    o.push_str("<<")
+    if !c.title.is_empty() {
+        o.push_str("/Title ")
+        put_text(mut o, c.title)
+        o.push('\n')
+    }
+    if !c.creator.is_empty() {
+        o.push_str("/Creator ")
+        put_text(mut o, c.creator)
+        o.push('\n')
+    }
+    o.push_str("/Producer (napkin pdfw)>>")
+    c.f.object(info, o)
+    let root = c.root
+    c.f.finish(root, info)
+    c.drain()
+}
+
+// ---- state
+
+pub fn Canvas.save_count(c: Canvas) -> i32 { c.saved.len().to_i32() + 1 }
+/// The count before, for `restore_to`.
+pub fn Canvas.save(mut c: Canvas) -> i32 {
+    let n = c.save_count()
+    c.saved.push(Saved { m: c.m, clips: c.clips.len(), box: c.box, layer: false })
+    n
+}
+pub fn Canvas.restore(mut c: Canvas) {
+    let n = c.saved.len()
+    if n == 0 { return }
+    let s = c.saved[n - 1]
+    c.saved.truncate(n - 1)
+    c.clips.truncate(s.clips)
+    c.m = s.m
+    c.box = s.box
+    if s.layer { close_layer(mut c) }
+}
+pub fn Canvas.restore_to(mut c: Canvas, n: i32) { while c.save_count() > std.num.max(n, 1) { c.restore() } }
+pub fn Canvas.translate(mut c: Canvas, x: f32, y: f32) { c.m = c.m.concat(gfx.Matrix.translate(x, y)) }
+pub fn Canvas.scale(mut c: Canvas, x: f32, y: f32) { c.m = c.m.concat(gfx.Matrix.scale(x, y)) }
+pub fn Canvas.rotate(mut c: Canvas, degrees: f32) { c.m = c.m.concat(gfx.Matrix.rotate(degrees)) }
+pub fn Canvas.concat(mut c: Canvas, m: gfx.Matrix) { c.m = c.m.concat(m) }
+pub fn Canvas.set_matrix(mut c: Canvas, m: gfx.Matrix) { c.m = m }
+pub fn Canvas.matrix(c: Canvas) -> gfx.Matrix { c.m }
+/// The clip in local coordinates; empty when nothing can be drawn.
+pub fn Canvas.clip_bounds(c: Canvas) -> gfx.Rect {
+    if c.box.is_empty() { return gfx.NO_RECT }
+    let .Some(back) = c.m.invert() else { return gfx.NO_RECT }
+    back.map_rect(c.box)
+}
+
+priv fn settle(mut c: Canvas) {
+    if c.settled { return }
+    c.settled = true
+    let m = c.m
+    if m.is_scale_translate() && m.is_finite() && m.sx > 0.0001 && m.sy > 0.0001 && m.sx < 10000.0 && m.sy < 10000.0 {
+        if m.invert() is .Some(back) {
+            c.unit = m
+            c.to_unit = back
+        }
+    }
+}
+/// From the units of the streams to the page as PDF counts it, y upwards.
+priv fn unit_to_page(c: Canvas) -> gfx.Matrix { gfx.Matrix { sy: -1.0, ty: c.h }.concat(c.unit) }
+/// The matrix into the units of the streams.
+priv fn here(c: Canvas) -> gfx.Matrix { c.to_unit.concat(c.m) }
+priv fn to_page(c: Canvas) -> gfx.Matrix { gfx.Matrix { sy: -1.0, ty: c.h }.concat(c.m) }
+priv fn put_head(mut o: Vec<u8>, c: Canvas) {
+    put_matrix(mut o, unit_to_page(c))
+    o.push_str("cm\n")
+}
+/// Back to the page's own coordinates.
+priv fn put_leave(mut o: Vec<u8>, c: Canvas) {
+    let back = unit_to_page(c).invert() ?? gfx.IDENTITY
+    put_matrix(mut o, back)
+    o.push_str("cm ")
+}
+/// `[l b r t]` in the page's coordinates, a little larger so that soft edges fit.
+priv fn put_box(mut o: Vec<u8>, c: Canvas, r: gfx.Rect) {
+    o.push('[')
+    let x = page_box(c, r)
+    for v in [x.l, x.t, x.r, x.b] { put_places(mut o, v.to_f64(), 2); o.push(' ') }
+    o.push(']')
+}
+priv fn page_box(c: Canvas, r: gfx.Rect) -> gfx.Rect {
+    let l = std.f32.max(0.0, std.f32.floor(r.l - 1.0))
+    let t = std.f32.min(c.h, std.f32.ceil(c.h - r.t + 1.0))
+    let x = std.f32.min(c.w, std.f32.ceil(r.r + 1.0))
+    let b = std.f32.max(0.0, std.f32.floor(c.h - r.b - 1.0))
+    gfx.Rect { l, t: b, r: std.f32.max(l, x), b: std.f32.max(b, t) }
+}
+priv fn put_resources(mut o: Vec<u8>, res: [u32]) {
+    o.push_str("/Resources <<")
+    let letters: [u8] = R_NAMES
+    for kind in 0..5u32 {
+        let any = false
+        for r in res {
+            if r >> 28 != kind { continue }
+            if !any {
+                o.push('/')
+                o.push_str(R_KINDS[kind.to_u64()])
+                o.push_str(" <<")
+                any = true
+            }
+            o.push('/')
+            o.push(letters[kind.to_u64()])
+            o.push_u64((r & 0xfffffff).to_u64())
+            o.push(' ')
+            ref(mut o, r & 0xfffffff)
+        }
+        if any { o.push_str(">>") }
+    }
+    o.push_str(">>\n")
+}
+/// Writes the name of a resource and notes that the stream uses it.
+priv fn put_name(mut l: Layer, kind: u32, id: u32) {
+    let r = kind << 28 | id
+    if !l.res.contains(r) { l.res.push(r) }
+    let letters: [u8] = R_NAMES
+    l.body.push('/')
+    l.body.push(letters[kind.to_u64()])
+    l.body.push_u64(id.to_u64())
+    l.body.push(' ')
+}
+priv fn leave_text(mut l: Layer) {
+    if l.in_text {
+        l.body.push_str("ET\n")
+        l.in_text = false
+    }
+}
+/// Takes back `q`s until at most `n` clips are in effect.
+priv fn leave_levels(mut l: Layer, n: u64) {
+    leave_text(mut l)
+    while l.levels.len() > 0 && l.on.len() > n {
+        let v = l.levels[l.levels.len() - 1]
+        l.levels.truncate(l.levels.len() - 1)
+        l.pen = v.pen
+        l.on.truncate(v.clips)
+        l.body.push_str("Q\n")
+    }
+}
+
+// ---- clips
+
+/// Whether `i` is in `o`, but for what no one can see.
+priv fn covers(o: gfx.Rect, i: gfx.Rect) -> bool { i.l >= o.l - 0.002 && i.t >= o.t - 0.002 && i.r <= o.r + 0.002 && i.b <= o.b + 0.002 }
+
+/// Puts the canvas's clips in effect in the stream, as far as something in `r` can tell.
+priv fn sync_clips(mut c: Canvas, r: gfx.Rect) {
+    for _ in 0..2 {
+        let k: u64 = 0
+        let i = c.top.first
+        while i < c.clips.len() {
+            if k < c.top.on.len() && c.top.on[k] == c.clips[i].id { k += 1 } else if !(c.clips[i].plain && covers(c.clips[i].box, r)) { break }
+            i += 1
+        }
+        if k < c.top.on.len() {
+            leave_levels(mut c.top, k)
+            // Taking back a `q` may have taken more clips with it than wanted.
+            if c.top.on.len() < k { continue }
+        }
+        if i == c.clips.len() { return }
+        leave_text(mut c.top)
+        c.top.levels.push(Level { pen: c.top.pen, clips: c.top.on.len() })
+        c.top.body.push_str("q ")
+        while i < c.clips.len() {
+            if !(c.clips[i].plain && covers(c.clips[i].box, r)) {
+                c.top.body.append_copy(c.clips[i].code)
+                c.top.on.push(c.clips[i].id)
+            }
+            i += 1
+        }
+        return
+    }
+}
+priv fn add_clip(mut c: Canvas, box: gfx.Rect, plain: bool, move code: Vec<u8>) {
+    c.clip_count += 1
+    c.clips.push(Clip { id: c.clip_count, box, plain, code })
+}
+priv fn no_clip_left(mut c: Canvas) { c.box = gfx.NO_RECT }
+priv fn clip_shape(mut c: Canvas, p: gfx.Path, out: bool) {
+    if c.box.is_empty() { return }
+    settle(mut c)
+    let at = here(c)
+    if p.is_empty() {
+        if !out { no_clip_left(mut c) }
+        return
+    }
+    let box = c.m.map_rect(p.bounds())
+    if !box.is_finite() { return }
+    let square = c.m.keeps_rects() && p.as_rect().is_some()
+    if out {
+        // Out of sight: nothing to cut.
+        let .Some(_) = box.intersect(c.box) else { return }
+        if square && covers(box, c.box) {
+            no_clip_left(mut c)
+            return
+        }
+        let code: Vec<u8> = []
+        let around = c.to_unit.map_rect(gfx.Rect { l: -10.0, t: -10.0, r: c.w + 10.0, b: c.h + 10.0 })
+        put_rect(mut code, around)
+        put_path(mut code, p, at)
+        code.push_str("W* n\n")
+        add_clip(mut c, c.box, false, move code)
+        return
+    }
+    if square && covers(box, c.box) { return }
+    let .Some(left) = box.intersect(c.box) else {
+        no_clip_left(mut c)
+        return
+    }
+    let code: Vec<u8> = []
+    if square { put_rect(mut code, c.to_unit.map_rect(box)) } else { put_path(mut code, p, at) }
+    code.push_str(if p.even_odd { "W* n\n" } else { "W n\n" })
+    add_clip(mut c, box, square, move code)
+    c.box = left
+}
+priv fn path_of_rect(x: f32, y: f32, w: f32, h: f32) -> gfx.Path {
+    let p = gfx.Path.new()
+    p.add_rect(x, y, w, h)
+    p
+}
+priv fn path_of_rrect(r: [f32]) -> gfx.Path {
+    let p = gfx.Path.new()
+    p.add_rrect(gfx.RRect.of(r), false)
+    p
+}
+pub fn Canvas.clip_rect(mut c: Canvas, x: f32, y: f32, w: f32, h: f32) { clip_shape(mut c, path_of_rect(x, y, w, h), false) }
+pub fn Canvas.clip_out_rect(mut c: Canvas, x: f32, y: f32, w: f32, h: f32) { clip_shape(mut c, path_of_rect(x, y, w, h), true) }
+pub fn Canvas.clip_rrect(mut c: Canvas, r: [f32]) { clip_shape(mut c, path_of_rrect(r), false) }
+pub fn Canvas.clip_out_rrect(mut c: Canvas, r: [f32]) { clip_shape(mut c, path_of_rrect(r), true) }
+pub fn Canvas.clip_path(mut c: Canvas, p: gfx.Path) { clip_shape(mut c, p, false) }
+pub fn Canvas.clip_path_hard(mut c: Canvas, p: gfx.Path) { clip_shape(mut c, p, false) }
+pub fn Canvas.clip_out_path(mut c: Canvas, p: gfx.Path) { clip_shape(mut c, p, true) }
+
+// ---- links
+
+/// An address in ASCII, which is all a PDF may have there: other bytes and blanks as `%XX`.
+priv fn plain_address(url: str) -> str {
+    let o = ""
+    let raw: [u8] = url
+    for b in raw {
+        if b > 32 && b < 127 { o.push_scalar(b.to_u32()); continue }
+        o.push("%")
+        for d in [b / 16, b % 16] { o.push_scalar((if d < 10 { 48 + d } else { 55 + d }).to_u32()) }
+    }
+    o
+}
+/// Makes the rect a link.
+pub fn Canvas.annotate_url(mut c: Canvas, x: f32, y: f32, w: f32, h: f32, url: str) {
+    if url.is_empty() { return }
+    let .Some(r) = c.m.map_rect(gfx.Rect.xywh(x, y, w, h)).intersect(c.box) else { return }
+    let o: Vec<u8> = []
+    o.push_str("<</Type /Annot\n/Subtype /Link\n/F 4\n/Border [0 0 0]\n/Rect [")
+    num(mut o, r.l)
+    num(mut o, c.h - r.b)
+    num(mut o, r.r)
+    put_places(mut o, (c.h - r.t).to_f64(), 3)
+    o.push_str("]\n/A <</Type /Action\n/S /URI\n/URI ")
+    put_ascii(mut o, plain_address(url))
+    o.push_str(">>>>")
+    let id = c.f.promise()
+    c.f.object(id, o)
+    if !c.links.is_empty() { c.links.push(' ') }
+    ref(mut c.links, id)
+}

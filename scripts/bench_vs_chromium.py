@@ -3,7 +3,7 @@
 
 Compares, on the *same generated HTML slide files*:
 
-  1. napkin-canvas  -- `target/release/napkin` (Rust + Skia + Blitz, no browser engine)
+  1. napkin-canvas  -- `target/release/napkin` (its own engine, no browser)
   2. Chromium DOM -- live HTML/CSS documents in Chromium (the engine Paper's
      Electron shell embeds), driven by Playwright through a throwaway Bun/Node
      script. Playwright is borrowed read-only from an existing node_modules
@@ -28,7 +28,7 @@ Metrics (median / mean / percentiles as labelled in the output):
                                   summed RSS of the Chromium process tree
 
 Usage:
-    cargo build --release -p canvas-cli
+    scripts/build.sh
     python3 scripts/bench_vs_chromium.py --json /tmp/bench_vs_chromium.json
 
 Run `python3 scripts/bench_vs_chromium.py --help` for all options.
@@ -59,6 +59,8 @@ from pathlib import Path
 from typing import Any, Iterable
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "tools"))
+import chrome_guard  # noqa: E402
 DEFAULT_DECK = REPO_ROOT / "examples" / "demo-deck"
 DEFAULT_CANVAS_BIN = REPO_ROOT / "target" / "release" / "napkin"
 DEFAULT_PLAYWRIGHT_DIR = REPO_ROOT / "node_modules"
@@ -171,6 +173,8 @@ def run(cmd: list[str], *, timeout: float, cwd: Path | None = None,
         start_new_session=True, text=True, errors="replace",
     )
     _LIVE.add(proc)
+    # Looks seldom, to leave the times alone.
+    watcher = chrome_guard.watch(proc.pid, every=2.0)
     timed_out = False
     try:
         out, err = proc.communicate(timeout=timeout)
@@ -179,8 +183,10 @@ def run(cmd: list[str], *, timeout: float, cwd: Path | None = None,
         _kill_group(proc)
         out, err = proc.communicate()
     finally:
+        wall_ms = (time.perf_counter() - t0) * 1000.0
         _LIVE.discard(proc)
-    wall_ms = (time.perf_counter() - t0) * 1000.0
+        watcher.kill()
+        watcher.communicate()
     return Run([str(c) for c in cmd], proc.returncode, out or "", err or "", wall_ms, timed_out)
 
 
@@ -1239,7 +1245,7 @@ CAVEATS = [
     "breakdown is reported separately so those costs can be discounted.",
     "Chromium gets its best case by default: --disable-frame-rate-limit and --disable-gpu-vsync, so rAF "
     "cadence measures throughput rather than display refresh. Pass --chromium-vsync for real-world pacing.",
-    "Pan/zoom: napkin-canvas numbers come from `napkin bench` (its own camera path, Skia raster surface). The "
+    "Pan/zoom: napkin-canvas numbers come from `napkin bench` (its own camera path; `panZoom.backend` names what drew it). The "
     "Chromium page sweeps a comparable zoom-fit <-> 0.5x Lissajous path over N live iframes. rAF deltas "
     "reflect main-thread + commit/raster throughput; Chromium may still present low-res or checkerboarded "
     "tiles during motion, which rAF timing cannot see.",
@@ -1305,7 +1311,7 @@ def main(argv: list[str] | None = None) -> int:
     binary = Path(args.canvas_bin).expanduser().resolve()
     if not args.skip_canvas and not binary.exists():
         print(f"error: napkin-canvas binary not found at {binary}\n"
-              f"       build it first:  cd {REPO_ROOT} && cargo build --release -p canvas-cli\n"
+              f"       build it first:  cd {REPO_ROOT} && scripts/build.sh\n"
               f"       (or pass --canvas-bin PATH, or --skip-canvas)", file=sys.stderr)
         return 2
     deck_src = Path(args.deck).expanduser().resolve()

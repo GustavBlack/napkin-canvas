@@ -1,0 +1,852 @@
+/// Text: glyphs of embedded fonts, each with the characters it stands for.
+///
+/// A font is written with only the glyphs that were used, numbered in the order they came up. The
+/// same glyph gets a number of its own for each text it stands for, so what is copied out is what
+/// was typed, whatever the font did with it.
+namespace pdfw
+
+/// A font file, which several faces may be made of.
+@derive(Copy, Eq, Show)
+pub struct FontFile { priv at: u32 }
+pub const NO_FONT_FILE: FontFile = FontFile { at: 0 }
+// What a face is written as
+/// Outlines of the font itself, as TrueType or CFF, whichever it has.
+priv const F_OWN: u8 = 0
+/// Outlines the caller gives.
+priv const F_GIVEN: u8 = 1
+/// Pictures the caller gives, or outlines.
+priv const F_PICTURES: u8 = 2
+
+/// What the caller gives for a glyph, in ems, y upwards.
+priv enum Given {
+    Shape(gfx.Path)
+    Picture { image: Image, box: gfx.Rect }
+}
+@derive(Copy)
+priv struct Used { gid: u32, text: u64, width: f32 }
+
+priv struct FaceEntry {
+    kind: u8
+    name: str
+    /// Which file.
+    file: u64
+    at: ot.Instance
+    units: f32
+    upem: f32
+    /// Glyphs by code, from code 1.
+    used: Vec<Used>
+    texts: Vec<str>
+    /// The first code of each glyph, 0 for none.
+    first: Vec<u16>
+    /// Codes of glyphs that stand for more than one text.
+    more: Map<(u32, u64), u32>
+    given: Map<u32, Given>
+    /// Widths the caller gives, in ems.
+    widths: Map<u32, f32>
+    /// The font objects: one, or one for every 255 pictures.
+    ids: Vec<u32>
+    /// How much its outlines are widened, in ems, and the faces that are this one widened.
+    bold: f32
+    bolder: [u32; 3]
+    /// Characters by glyph, for glyphs nothing is said about; worked out when needed.
+    chars: Vec<u32>
+}
+/// What was said about a face.
+priv struct KnownFace { name: str, file: FontFile, settings: Vec<(u32, f32)>, kind: u8 }
+/// How many px an em of a colour glyph gets, by the size it is used at.
+priv const PICTURE_SIZES: [i32; 3] = [64, 160, 320]
+priv struct Fonts {
+    known: Map<u32, KnownFace> = Map.new()
+    /// Places in `faces` plus 1, by the number of the face and the size of its pictures.
+    by: Map<(u32, i32), u64> = Map.new()
+    files: Vec<ot.Face> = []
+    faces: Vec<FaceEntry> = []
+    /// What is said about the next glyphs.
+    note: str = ""
+    note_at: Vec<u32> = []
+}
+
+/// Takes a font file.
+pub fn Canvas.add_font(mut c: Canvas, move font: ot.Face) -> FontFile {
+    c.fonts.files.push(font)
+    FontFile { at: c.fonts.files.len().to_u32() }
+}
+/// The face is made of that file. `name` is its PostScript name, `settings` are its axes. With
+/// `pictures` the caller draws the glyphs, and the file gives only widths and characters; it also does
+/// when the file has no outlines. `wanted` asks for them.
+pub fn Canvas.give_face(mut c: Canvas, f: gfx.Face, name: str, file: FontFile, settings: [(u32, f32)], pictures: bool) {
+    let known = file.at > 0 && file.at.to_u64() <= c.fonts.files.len()
+    let kind = if pictures { F_PICTURES } else if known && has_outlines(c.fonts.files[file.at.to_u64() - 1]) { F_OWN } else { F_GIVEN }
+    c.fonts.known.insert(f.id, KnownFace { name: name.clone(), file: if known { file } else { NO_FONT_FILE }, settings: settings.to_vec(), kind })
+}
+/// How large the pictures of a face are for glyphs of `size` drawn with `m`; 0 when it has none.
+priv fn picture_size(c: Canvas, f: gfx.Face, size: f32, m: gfx.Matrix) -> i32 {
+    if c.fonts.known.get_view(f.id) is .Some(k) { if k.kind != F_PICTURES { return 0 } }
+    let shown = size * std.f32.hypot(m.sx, m.ky) / 72.0 * c.dpi
+    if shown <= PICTURE_SIZES[0].to_f32() { PICTURE_SIZES[0] } else if shown <= PICTURE_SIZES[1].to_f32() { PICTURE_SIZES[1] } else { PICTURE_SIZES[2] }
+}
+/// Two decimals at most, and none that say nothing.
+priv fn axis_text(v: f32) -> str {
+    let r = (v.to_f64() * 100.0).round() / 100.0
+    if r == std.f64.floor(r) { "${r.to_i64()}" } else { "$r" }
+}
+/// The name `give_face` should get for one place of a variable font.
+pub fn Canvas.name_at(c: Canvas, file: FontFile, name: str, settings: [(u32, f32)]) -> str {
+    let at = file.at.to_u64()
+    if at == 0 || at > c.fonts.files.len() { name.clone() } else { place_name(name, c.fonts.files[at - 1], settings) }
+}
+/// The name for one place of a variable font, like `Inter_850wght`: programs tell by the name what is bold.
+priv fn place_name(name: str, font: ot.Face, settings: [(u32, f32)]) -> str {
+    if name.contains("_") { return name.clone() }
+    let more = ""
+    for a in font.axes() {
+        for s in settings {
+            if s.0 != a.tag || s.1 == a.def { continue }
+            more.push("_")
+            more.push(axis_text(s.1))
+            for i in 0..4u32 { let b = (a.tag >> (24 - i * 8)).to_u8(); if b > 32 && b < 127 { more.push_scalar(b.to_u32()) } }
+        }
+    }
+    if more.is_empty() { return name.clone() }
+    let base = ""
+    for c in name.chars() {
+        if c == '-' { break }
+        base.push_scalar(c)
+    }
+    base.push(given_name(font, settings) ?? more)
+    base
+}
+/// What the font itself calls a place, like `-Semibold`: under that name the installed font is found.
+priv fn given_name(font: ot.Face, settings: [(u32, f32)]) -> Option<str> {
+    let axes = font.axes()
+    for i in 0..font.named_count() {
+        let .Some((id, at)) = font.named(i) else { continue }
+        let same = at.len() == axes.len()
+        for k in 0..std.num.min(at.len(), axes.len()) {
+            let v = axes[k].def
+            for s in settings { if s.0 == axes[k].tag { v = s.1 } }
+            same = same && std.f32.abs(v - at[k]) < 0.01
+        }
+        if !same { continue }
+        let .Some(style) = font.name(id) else { continue }
+        let o = "-"
+        for c in style.chars() { if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { o.push_scalar(c) } }
+        if o.len() > 1 { return .Some(o) }
+    }
+    .None
+}
+/// Its place in the document's fonts plus 1, 0 when nothing is known of it.
+priv fn face_at(mut c: Canvas, f: gfx.Face, px: i32) -> u64 {
+    if c.fonts.by.lookup((f.id, px)) is .Some(at) { return at }
+    let (name, file, kind) = ("", NO_FONT_FILE, F_OWN)
+    let settings: Vec<(u32, f32)> = []
+    if c.fonts.known.get_view(f.id) is .Some(k) {
+        name = k.name.clone()
+        file = k.file
+        kind = k.kind
+        settings = k.settings.clone()
+    }
+    if file.at == 0 { return 0 }
+    let i = file.at.to_u64() - 1
+    // Glyphs that are only there to be copied need no pictures.
+    if px == 0 && kind == F_PICTURES && has_outlines(c.fonts.files[i]) { kind = F_OWN }
+    let at = c.fonts.files[i].instance(settings)
+    let units = std.num.max(c.fonts.files[i].units_per_em, 1).to_f32()
+    let made = push_face(mut c, FaceEntry {
+        kind, name: plain_name(name), file: i, at, units, upem: if kind == F_OWN { units } else { 1000.0 }, used: [], texts: [], first: [], more: Map.new(),
+        given: Map.new(), widths: Map.new(), ids: [], bold: 0.0, bolder: [0, 0, 0], chars: [],
+    })
+    c.fonts.by.insert((f.id, px), made)
+    made
+}
+/// How much Skia widens glyphs for a bold the font does not have, in ems: from a 24th at 9 px to a
+/// 32nd at 36 px.
+priv const BOLDS: [f32; 3] = [0.0416667, 0.0364583, 0.03125]
+priv fn bold_level(size: f32) -> u64 { if size < 14.0 { 0 } else if size < 28.0 { 1 } else { 2 } }
+/// The same face with every glyph widened. The outlines are made once, as a font of their own:
+/// filling and stroking a glyph one after the other darkens its edges.
+priv fn bolder(mut c: Canvas, face: u64, size: f32) -> u64 {
+    if c.fonts.faces[face].kind == F_PICTURES || c.fonts.faces[face].bold > 0.0 { return face }
+    let level = bold_level(size)
+    let have = c.fonts.faces[face].bolder[level].to_u64()
+    if have != 0 { return have - 1 }
+    let design = c.fonts.faces[face].at.design.clone()
+    let file = c.fonts.faces[face].file
+    let given: Map<u32, Given> = Map.new()
+    let widths = c.fonts.faces[face].widths.clone()
+    let made = push_face(mut c, FaceEntry {
+        kind: c.fonts.faces[face].kind, name: "${c.fonts.faces[face].name}-Bolder", file, at: c.fonts.files[file].instance_at(move design), units: c.fonts.faces[face].units,
+        upem: c.fonts.faces[face].upem, used: [], texts: [], first: [], more: Map.new(), given, widths, ids: [], bold: BOLDS[level], bolder: [0, 0, 0], chars: [],
+    })
+    c.fonts.faces[face].bolder[level] = made.to_u32()
+    made - 1
+}
+priv fn push_face(mut c: Canvas, move e: FaceEntry) -> u64 {
+    c.fonts.faces.push(e)
+    c.fonts.faces.len()
+}
+priv fn has_outlines(f: ot.Face) -> bool {
+    (f.has_table(ot.tag("glyf")) && f.has_table(ot.tag("loca"))) || f.has_table(ot.tag("CFF ")) || f.has_table(ot.tag("CFF2"))
+}
+priv fn plain_name(s: str) -> str {
+    let out = ""
+    for ch in s.chars() { if ch > 32 && ch < 127 && ch != '/' && ch != '(' && ch != ')' && ch != '<' && ch != '>' && ch != '[' && ch != ']' && ch != '{' && ch != '}' && ch != '%' && ch != '#' { out.push_scalar(ch) } }
+    if out.is_empty() { "Font".clone() } else { out }
+}
+/// Answers `Want.Glyph` with an outline. `p` is for a font size of 1, y downwards as a canvas has it;
+/// `width` is the advance.
+pub fn Canvas.give_glyph_path(mut c: Canvas, f: gfx.Face, px: i32, id: u16, p: gfx.Path, width: f32) {
+    give(mut c, f, px, id, .Shape(p.transformed(gfx.Matrix.scale(1.0, -1.0))), width)
+}
+/// Answers `Want.Glyph` with a picture of `w` by `h` pixels; `box` is where it goes at a font size of 1, y
+/// downwards.
+pub fn Canvas.give_glyph_picture(mut c: Canvas, f: gfx.Face, px: i32, id: u16, w: u32, h: u32, rgba: [u8], box: gfx.Rect, width: f32) {
+    let image = pixels(mut c, w, h, rgba, true)
+    give(mut c, f, px, id, .Picture { image, box: gfx.Rect { l: box.l, t: -box.b, r: box.r, b: -box.t } }, width)
+}
+priv fn give(mut c: Canvas, f: gfx.Face, px: i32, id: u16, move g: Given, width: f32) {
+    let at = face_at(mut c, f, px)
+    if at == 0 { return }
+    c.fonts.faces[at - 1].given.insert(id.to_u32(), g)
+    c.fonts.faces[at - 1].widths.insert(id.to_u32(), if width.is_finite() { width } else { 0.0 })
+}
+
+/// Says which characters the next `draw_glyphs` stands for: `at` is the byte of `text` each glyph
+/// begins at, and glyphs with the same byte show the same characters together.
+pub fn Canvas.glyph_text(mut c: Canvas, text: view str, at: [u32]) {
+    c.fonts.note = text.to_owned()
+    c.fonts.note_at.clear()
+    for v in at { c.fonts.note_at.push(v) }
+}
+
+/// A glyph no font has: nothing to see, and no width.
+priv const NO_GLYPH: u32 = 0xffff
+/// The code of a glyph in its font, which stands for `text`; `.None` leaves it to the font to say.
+priv fn code_of(mut e: FaceEntry, font: ot.Face, mut f: File, gid: u32, text: Option<view str>) -> u32 {
+    let g = gid.to_u64()
+    while e.first.len() <= g { e.first.push(0) }
+    let have = e.first[g].to_u32()
+    // Most glyphs always stand for the same.
+    if have != 0 {
+        if text is .Some(t) { if e.texts[have.to_u64() - 1] == t { return have } } else { return have }
+    }
+    let own = ""
+    if text is .Some(t) { own = t.to_owned() } else { own = known_text(mut e, font, gid) }
+    let key = (gid, std.hash.xxh64(own, 9))
+    if have != 0 && e.more.lookup(key) is .Some(code) { return code }
+    if e.used.len() >= 65000 { return have }
+    if e.ids.is_empty() || (e.kind == F_PICTURES && e.used.len() / 255 >= e.ids.len()) { e.ids.push(f.promise()) }
+    let width = if gid == NO_GLYPH { 0.0f32 } else if e.widths.lookup(gid) is .Some(w) { w } else { font.advance(e.at, gid) / e.units }
+    // Quartz drops what comes after the point: whole widths leave no reader another choice.
+    e.used.push(Used { gid, text: key.1, width: (width * 1000.0).round() })
+    e.texts.push(own)
+    let code = e.used.len().to_u32()
+    if have == 0 { e.first[g] = code.to_u16() } else { e.more.insert(key, code) }
+    code
+}
+/// What the font's character map says a glyph is.
+priv fn known_text(mut e: FaceEntry, font: ot.Face, gid: u32) -> str {
+    if e.chars.is_empty() {
+        e.chars = Vec.filled(65536, 0u32)
+        // Latin first, then the rest, so that a glyph gets its plainest name.
+        for r in [(0x20u32, 0x250u32), (0x2010, 0x2028), (0x250, 0xd800), (0xf900, 0x10000), (0x1f000, 0x20000)] {
+            for ch in r.0..r.1 {
+                let g = font.glyph(ch).to_u64()
+                if g != 0 && g < 65536 && e.chars[g] == 0 { e.chars[g] = ch }
+            }
+        }
+    }
+    let s = ""
+    if gid < 65536 && e.chars[gid.to_u64()] != 0 { s.push_scalar(e.chars[gid.to_u64()]) }
+    s
+}
+
+/// The text of every glyph of a run: the first of a cluster has all of it, the others nothing.
+priv struct Said { from: u32, to: u32, first: bool }
+priv fn said(text: str, at: [u32], widths: [f32]) -> Vec<Said> {
+    let out: Vec<Said> = []
+    let n = at.len()
+    let places: Vec<u32> = []
+    for v in at { if v.to_u64() <= text.len() { places.push(v) } }
+    places.sort()
+    let i: u64 = 0
+    while i < n {
+        let end = i + 1
+        while end < n && at[end] == at[i] { end += 1 }
+        let from = at[i]
+        // Where the next cluster begins.
+        let lo: u64 = 0
+        let hi = places.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if places[mid] <= from { lo = mid + 1 } else { hi = mid }
+        }
+        let to = if lo < places.len() { places[lo] } else { text.len().to_u32() }
+        let known = from.to_u64() < text.len() && text.is_char_boundary(from.to_u64()) && text.is_char_boundary(to.to_u64())
+        let main = i
+        for k in i..end { if widths[k] > widths[main] { main = k } }
+        for k in i..end { out.push(Said { from: if known { from } else { NOTHING }, to, first: k == main }) }
+        i = end
+    }
+    out
+}
+priv const NOTHING: u32 = 0xffff_ffff
+
+/// For every glyph of `from..to`: behind the last one of the words that begin there, or 0. Only for more than
+/// one letter, read from left to right, glyph after glyph; blanks at either end stay outside.
+priv fn word_ends(note: str, words: [Said], from: u64, to: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(to - from, 0u64)
+    let i = from
+    while i < to {
+        let end = i
+        let last = i
+        while end < to && end - i < 250 {
+            let w = words[end]
+            if w.from == NOTHING || (end > i && w.from < words[end - 1].from) { break }
+            // The next cluster has to go on where this one ends.
+            if end > i && w.from != words[end - 1].from && w.from != words[end - 1].to { break }
+            end += 1
+            if !is_blank(note[w.from.to_u64()..w.to.to_u64()]) { last = end } else if last == i { break }
+        }
+        if last > i + 1 { out[i - from] = last }
+        i = std.num.max(last, i + 1)
+    }
+    out
+}
+priv fn is_blank(s: view str) -> bool {
+    for ch in s.chars() { if ch > 32 && ch != 0xa0 && ch != 0x3000 && !(ch >= 0x2000 && ch <= 0x200b) { return false } }
+    true
+}
+priv fn one_line(xy: [f32], a: u64, b: u64) -> bool {
+    for i in a..b { if xy[i * 2 + 1] != xy[a * 2 + 1] { return false } }
+    true
+}
+
+/// For every glyph of `from..to`: behind the last one of the marks and dots that begin there, which belong to a letter
+/// that has the text of all; or 0. Many readers copy a glyph without text as the number it has in the file.
+priv fn mark_ends(words: [Said], from: u64, to: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i = from
+    while i < to {
+        let end = i
+        while end < to && words[end].from != NOTHING && !words[end].first { end += 1 }
+        if end > i {
+            if out.is_empty() { out = Vec.filled(to - from, 0u64) }
+            out[i - from] = end
+        }
+        i = std.num.max(end, i + 1)
+    }
+    out
+}
+/// Whether there is a letter of Hebrew, Arabic or another script written from right to left in it.
+priv fn runs_left(s: view str) -> bool {
+    for ch in s.chars() { if (ch >= 0x590 && ch < 0x900) || (ch >= 0xfb1d && ch < 0xfe00) || (ch >= 0xfe70 && ch < 0xff00) || (ch >= 0x10800 && ch < 0x11000) || (ch >= 0x1e800 && ch < 0x1f000) { return true } }
+    false
+}
+/// Several letters written from right to left, and nothing else.
+priv fn is_joined(s: view str) -> bool {
+    let n: u64 = 0
+    for ch in s.chars() {
+        let letter = (ch >= 0x5d0 && ch < 0x5f3) || (ch >= 0x620 && ch < 0x64b) || (ch >= 0x66e && ch < 0x6d4 && ch != 0x670) || (ch >= 0x6fa && ch < 0x700) || (ch >= 0x750 && ch < 0x780)
+        if !letter { return false }
+        n += 1
+    }
+    n > 1
+}
+/// Characters that only steer the direction of text: whoever copies or searches it cannot see them.
+priv fn is_order_mark(ch: u32) -> bool { ch == 0x61c || ch == 0x200e || ch == 0x200f || (ch >= 0x202a && ch <= 0x202e) || (ch >= 0x2066 && ch <= 0x2069) }
+priv fn has_order_marks(s: str) -> bool {
+    for ch in s.chars() { if is_order_mark(ch) { return true } }
+    false
+}
+priv fn without_order_marks(s: view str) -> str {
+    let o = ""
+    for ch in s.chars() { if !is_order_mark(ch) { o.push_scalar(ch) } }
+    o
+}
+
+/// `xy` holds the origin of every glyph, relative to `x, y`.
+/// Text without a colour cannot be seen but can be found and copied, if its characters are known: put it
+/// over something that shows them.
+pub fn Canvas.draw_glyphs(mut c: Canvas, ids: [u16], xy: [f32], x: f32, y: f32, f: gfx.Font, given: gfx.Paint) {
+    let p = taken(mut c, given)
+    if given.shader.is_none() && unseen(p) && !c.fonts.note.is_empty() { p = Paint { style: HIDDEN, ..colored(gfx.BLACK) } }
+    put_glyphs(mut c, ids, xy, x, y, f, p)
+}
+priv fn put_glyphs(mut c: Canvas, ids: [u16], xy: [f32], x: f32, y: f32, f: gfx.Font, given: Paint) {
+    let p = given
+    let note = ""
+    let note_at: Vec<u32> = []
+    std.mem.swap(mut note, mut c.fonts.note)
+    std.mem.swap(mut note_at, mut c.fonts.note_at)
+    let n = ids.len()
+    if n == 0 || xy.len() != n * 2 || !(f.size > 0.0) || !(f.scale_x > 0.0) { return }
+    if c.box.is_empty() || !c.m.is_finite() || unseen(p) { return }
+    if is_exotic(p.blend) {
+        open_layer(mut c, Paint { blend: p.blend, ..faded(1.0) })
+        c.fonts.note = note
+        c.fonts.note_at = note_at
+        put_glyphs(mut c, ids, xy, x, y, f, Paint { blend: gfx.SRC_OVER, ..p })
+        c.restore()
+        return
+    }
+    settle(mut c)
+    // Where it can reach: glyphs keep within an em or two of their origin.
+    let px = if p.style == HIDDEN { 0 } else { picture_size(c, f.face, f.size, c.m) }
+    let own = face_at(mut c, f.face, px)
+    if own == 0 { return }
+    own -= 1
+    let bold = f.embolden != 0
+    let at = if bold && p.style == gfx.FILL { bolder(mut c, own, f.size) } else { own }
+    // A line around the letter grows by as much as the letter would.
+    if bold && (p.style == gfx.STROKE || p.style == gfx.FILL_AND_STROKE) { p.width += f.size * BOLDS[bold_level(f.size)] }
+    if at != own && c.fonts.faces[at].kind == F_GIVEN {
+        for g in ids {
+            let id = g.to_u32()
+            if c.fonts.faces[at].given.contains(id) { continue }
+            if c.fonts.faces[own].given.get_view(id) is .Some(.Shape(p)) {
+                let copy = p.transformed(gfx.IDENTITY)
+                c.fonts.faces[at].given.insert(id, .Shape(copy))
+            }
+        }
+    }
+    let room = gfx.Rect { l: xy[0], t: xy[1], r: xy[0], b: xy[1] }
+    for i in 0..n {
+        if !xy[i * 2].is_finite() || !xy[i * 2 + 1].is_finite() { return }
+        room = gfx.Rect { l: std.f32.min(room.l, xy[i * 2]), t: std.f32.min(room.t, xy[i * 2 + 1]), r: std.f32.max(room.r, xy[i * 2]), b: std.f32.max(room.b, xy[i * 2 + 1]) }
+    }
+    if p.blur > 0.0 {
+        // As shapes: a blur has no use for letters, and nobody copies a shadow.
+        let all = letters(c, at, ids, xy, gfx.Matrix { sx: f.scale_x * f.size, kx: -f.skew_x * f.size, sy: -f.size, tx: x, ty: y })
+        draw_shape(mut c, all, p)
+        return
+    }
+    let file = c.fonts.faces[at].file
+    let (over, under) = height_of(c.fonts.files[file])
+    let wide = f.size * std.f32.max(1.0, f.scale_x)
+    let more = if p.style == gfx.FILL { 0.0 } else { p.width }
+    let local = gfx.Rect { l: room.l + x - wide * 1.0 - more, t: room.t + y - f.size * over - more, r: room.r + x + wide * 2.5 + more, b: room.b + y + f.size * under + more }
+    let box = c.m.map_rect(local)
+    if !box.is_finite() { return }
+    let .Some(seen) = box.intersect(c.box) else { return }
+    // Close to an edge the letters themselves decide: hidden ones could still be copied.
+    let (from, to) = (0u64, n)
+    if !covers(c.box, box) && c.fonts.faces[own].kind != F_PICTURES {
+        let wider = more + (if bold { f.size * 0.1 } else { 0.0 })
+        let (a, b) = shown_part(c, own, ids, xy, gfx.Matrix { sx: f.scale_x * f.size, kx: -f.skew_x * f.size, sy: -f.size, tx: x, ty: y }, wider)
+        from = a
+        to = b
+        if from >= to { return }
+    }
+
+    let codes: Vec<u32> = Vec.with_capacity(n)
+    let widths: Vec<f32> = Vec.with_capacity(n)
+    // Glyphs without ink that go before one.
+    let ahead: Map<u64, Vec<u32>> = Map.new()
+    let noted = note_at.len() == n
+    let words: Vec<Said> = []
+    let marked = false
+    if noted {
+        marked = has_order_marks(note)
+        for g in ids { widths.push(c.fonts.files[file].advance(c.fonts.faces[at].at, g.to_u32())) }
+        words = said(note, note_at, widths)
+        widths.clear()
+    }
+    for i in 0..n {
+        if i < from || i >= to {
+            codes.push(0)
+            widths.push(0.0)
+            continue
+        }
+        let text: Option<view str> = .None
+        if noted && words[i].from != NOTHING {
+            let (a, b) = (words[i].from.to_u64(), words[i].to.to_u64())
+            // A mark beside its letter. Preview splits Arabic words at any mark that stands for something, and
+            // PDFium copies one that stands for nothing as a number.
+            text = .Some(if words[i].first { note[a..b] } else if runs_left(note[a..b]) { "" } else { "\u{200c}" })
+        }
+        let bare = ""
+        if marked {
+            if text is .Some(t) {
+                bare = without_order_marks(t)
+                text = .Some(bare)
+            }
+        }
+        let alone = ""
+        if text is .Some(t) {
+            if c.fonts.faces[at].kind != F_PICTURES && is_joined(t) {
+                // Readers turn such words round letter by letter: two in one glyph would come out in the wrong order.
+                let more: Vec<u32> = []
+                for ch in t.chars() {
+                    let one = ""
+                    one.push_scalar(ch)
+                    if alone.is_empty() { alone = one } else { more.push(code_of(mut c.fonts.faces[at], c.fonts.files[file], mut c.f, NO_GLYPH, .Some(one))) }
+                }
+                more.reverse()
+                ahead.insert(i, more)
+                text = .Some(alone)
+            }
+        }
+        let code = code_of(mut c.fonts.faces[at], c.fonts.files[file], mut c.f, ids[i].to_u32(), text)
+        if code == 0 { return }
+        codes.push(code)
+        widths.push(c.fonts.faces[at].used[code.to_u64() - 1].width)
+    }
+
+    let pictures = c.fonts.faces[at].kind == F_PICTURES
+    if p.style == HIDDEN && pictures { return }
+    let out: Vec<u8> = []
+    let fonts: Vec<u32> = []
+    let lean = gfx.Matrix { sx: f.scale_x, kx: -f.skew_x, sy: -1.0 }
+    let m = here(c).concat(gfx.Matrix.translate(x, y))
+    let flat = m.kx == 0.0 && m.ky == 0.0
+    let size = f.size
+    // Small numbers come out of the size, not of the matrix.
+    let k = if flat && m.sx > 0.0 && m.sx == m.sy { m.sx } else { 1.0 }
+    let turn = gfx.Matrix { sx: m.sx / k, kx: m.kx / k, ky: m.ky / k, sy: m.sy / k }.concat(lean)
+    // Readers find words, and their order, by how glyphs follow each other along a level line. Where they do
+    // not, the text is given for the stretch as a whole.
+    // `m` lacks what stands in the file already.
+    let on = c.m
+    let (along, up) = (std.f32.hypot(on.sx, on.ky) * f.scale_x, std.f32.hypot(on.kx, on.sy))
+    let level = ((on.kx == 0.0 && on.ky == 0.0) || (on.sx == 0.0 && on.sy == 0.0)) && along < up * 1.6 && up < along * 1.6
+    let named: Vec<u64> = if noted && (!level || p.style == HIDDEN) { word_ends(note, words, from, to) } else { [] }
+    let marks: Vec<u64> = if noted && named.is_empty() && !pictures { mark_ends(words, from, to) } else { [] }
+    let i = from
+    let font: u32 = 0
+    // Behind the marks that are being written.
+    let silent: u64 = 0
+    while i < to {
+        if silent == 0 && !marks.is_empty() && marks[i - from] > i {
+            silent = marks[i - from]
+            out.push_str("/Span <</ActualText ()>> BDC\n")
+        }
+        let id = c.fonts.faces[at].ids[if pictures { (codes[i].to_u64() - 1) / 255 } else { 0 }]
+        if id != font {
+            font = id
+            if !fonts.contains(id) { fonts.push(id) }
+            out.push_str("/F")
+            out.push_u64(id.to_u64())
+            out.push(' ')
+            factor(mut out, size * k)
+            out.push_str("Tf\n")
+        }
+        // As many glyphs as sit on one line.
+        let o = m.map(gfx.Point { x: xy[i * 2], y: xy[i * 2 + 1] })
+        for v in [turn.sx, turn.ky, turn.kx, turn.sy] { factor(mut out, v) }
+        num(mut out, o.x)
+        num(mut out, o.y)
+        out.push_str("Tm [<")
+        let pen: f32 = 0.0
+        let start = i
+        // Behind the word that is being written.
+        let stop: u64 = 0
+        let ended = false
+        while i < to && xy[i * 2 + 1] == xy[start * 2 + 1] {
+            if (silent > 0 && i == silent) || (silent == 0 && !marks.is_empty() && marks[i - from] > i) { break }
+            if pictures && c.fonts.faces[at].ids[(codes[i].to_u64() - 1) / 255] != font { break }
+            if !pictures && !named.is_empty() && named[i - from] > i && one_line(xy, i, named[i - from]) {
+                stop = named[i - from]
+                if i > start { out.push_str(">] TJ\n") } else { out.truncate(out.len() - 2) }
+                out.push_str("/Span <</ActualText ")
+                put_text(mut out, without_order_marks(note[words[i].from.to_u64()..words[stop - 1].to.to_u64()]))
+                out.push_str(">> BDC\n[<")
+            }
+            let want = (xy[i * 2] - xy[start * 2]) / (f.size * f.scale_x) * 1000.0
+            let off = (pen - want).round()
+            if off != 0.0 {
+                out.push('>')
+                out.push_i64(off.to_i64())
+                out.push('<')
+                pen -= off
+            }
+            if ahead.get_view(i) is .Some(more) { for k in 0..more.len() { out.push_hex(more[k].to_u64(), 4, .Lower) } }
+            if pictures { out.push_hex(((codes[i] - 1) % 255 + 1).to_u64(), 2, .Lower) } else { out.push_hex(codes[i].to_u64(), 4, .Lower) }
+            pen += widths[i]
+            i += 1
+            if i == stop {
+                out.push_str(">] TJ\nEMC\n")
+                if i < to && xy[i * 2 + 1] == xy[start * 2 + 1] { out.push_str("[<") } else { ended = true }
+            }
+        }
+        if !ended { out.push_str(">] TJ\n") }
+        if silent > 0 && i >= silent {
+            out.push_str("EMC\n")
+            silent = 0
+        }
+    }
+    if ink_of(c, p.shader) is .Some(ink) {
+        if p.style == gfx.FILL && !pictures {
+            fill_with(mut c, Shape { path: .None, text: out, fonts }, ink, p, box, seen)
+            return
+        }
+    }
+    sync_clips(mut c, box)
+    set_state(mut c.top, mut c.f, p.color.a, p.blend)
+    let mode: i32 = if pictures { 0 } else if p.style == gfx.STROKE { 1 } else if p.style == gfx.FILL_AND_STROKE { 2 } else if p.style == HIDDEN { 3 } else { 0 }
+    if mode != 1 && mode != 3 { set_fill(mut c.top, p.color) }
+    if mode == 1 || mode == 2 {
+        let whole = even_scale(here(c)) ?? std.f32.sqrt(std.f32.abs(m.sx * m.sy - m.kx * m.ky))
+        set_stroke(mut c.top, p.color)
+        let dash = dash_list(c, p)
+        let phase = dash_phase(c, p)
+        set_pen(mut c.top, p, whole, dash, phase)
+    }
+    if !c.top.in_text {
+        c.top.body.push_str("BT\n")
+        c.top.in_text = true
+    }
+    if c.top.pen.mode != mode {
+        c.top.pen.mode = mode
+        c.top.body.push_i64(mode.to_i64())
+        c.top.body.push_str(" Tr\n")
+    }
+    c.top.body.append_copy(out)
+    for id in fonts { note_resource(mut c.top, R_FONT, id) }
+    note_ink(mut c, box, seen)
+}
+/// How far glyphs may reach above and below the line, in ems.
+/// Their outlines; `m` is for one at the origin, in ems. Pictures have none.
+priv fn letters(c: Canvas, at: u64, ids: [u16], xy: [f32], m: gfx.Matrix) -> gfx.Path {
+    let all = gfx.Path.new()
+    let shape = ot.Outline.new()
+    let e = c.fonts.faces[at]
+    for i in 0..ids.len() {
+        let id = ids[i].to_u32()
+        let place = gfx.Matrix { tx: m.tx + xy[i * 2], ty: m.ty + xy[i * 2 + 1], ..m }
+        if e.kind == F_OWN {
+            if !c.fonts.files[e.file].outline(e.at, id, mut shape) { continue }
+            let p = path_of(shape, 1.0 / e.upem)
+            if e.bold > 0.0 { all.add(widened(p, e.bold), place) } else { all.add(p, place) }
+        } else if e.given.get_view(id) is .Some(.Shape(p)) {
+            if e.bold > 0.0 { all.add(widened(p, e.bold), place) } else { all.add(p, place) }
+        }
+    }
+    all
+}
+/// From the first glyph that the clip shows a part of to behind the last. What has no ink counts by its origin.
+priv fn shown_part(c: Canvas, at: u64, ids: [u16], xy: [f32], m: gfx.Matrix, more: f32) -> (u64, u64) {
+    let (from, to) = (ids.len(), 0u64)
+    for i in 0..ids.len() {
+        let ink = letters(c, at, ids[i..i + 1], xy[i * 2..i * 2 + 2], m).bounds()
+        let (x, y) = (m.tx + xy[i * 2], m.ty + xy[i * 2 + 1])
+        let r = if ink.l < ink.r || ink.t < ink.b { ink.outset(more, more) } else { gfx.Rect { l: x, t: y, r: x, b: y } }
+        // Half a point more, for the soft edge.
+        if c.m.map_rect(r).outset(0.5, 0.5).intersect(c.box) is .None { continue }
+        if i < from { from = i }
+        to = i + 1
+    }
+    (from, to)
+}
+priv fn height_of(f: ot.Face) -> (f32, f32) {
+    let h = f.table(ot.tag("head"))
+    let u = std.num.max(f.units_per_em, 1).to_f32()
+    if h.len() < 54 { return (2.0, 1.0) }
+    let up = i16_of(h, 42).to_f32() / u
+    let down = -i16_of(h, 38).to_f32() / u
+    (std.f32.max(1.2, std.f32.min(8.0, up)) + 0.1, std.f32.max(0.5, std.f32.min(8.0, down)) + 0.1)
+}
+@overflow(wrap)
+priv fn u16_of(d: [u8], at: u64) -> u32 { if at + 2 > d.len() { 0 } else { d[at].to_u32() << 8 | d[at + 1].to_u32() } }
+@overflow(wrap)
+priv fn i16_of(d: [u8], at: u64) -> i32 {
+    let v = u16_of(d, at).to_i32()
+    if v >= 0x8000 { v - 0x10000 } else { v }
+}
+priv fn u32_of(d: [u8], at: u64) -> u64 { if at + 4 > d.len() { 0 } else { u16_of(d, at).to_u64() << 16 | u16_of(d, at + 2).to_u64() } }
+
+// ---- writing
+
+priv fn write_fonts(mut c: Canvas) {
+    let faces: Vec<FaceEntry> = []
+    std.mem.swap(mut faces, mut c.fonts.faces)
+    let files: Vec<ot.Face> = []
+    std.mem.swap(mut files, mut c.fonts.files)
+    for i in 0..faces.len() {
+        if faces[i].used.is_empty() { continue }
+        if faces[i].kind == F_PICTURES { write_pictures(mut c, faces[i]) } else { write_outlines(mut c.f, faces[i], files[faces[i].file]) }
+    }
+}
+/// Six letters that tell this subset from others of the same font.
+priv fn put_tagged_name(mut o: Vec<u8>, e: FaceEntry) {
+    let all: Vec<u8> = []
+    for u in e.used {
+        all.push_u64(u.gid.to_u64())
+        all.push(' ')
+        all.push_u64(u.text)
+    }
+    for v in e.at.design { put_places(mut all, v.to_f64(), 3) }
+    let h = std.hash.xxh64(all, 0)
+    for _ in 0..6 {
+        let a: u8 = 'A'
+        o.push(a + (h % 26).to_u8())
+        h /= 26
+    }
+    o.push('+')
+    o.push_str(e.name)
+}
+priv fn write_outlines(mut f: File, e: FaceEntry, font: ot.Face) {
+    let whole_font = font.has_table(ot.tag("glyf")) && font.has_table(ot.tag("loca"))
+    let made = e.kind == F_GIVEN || e.bold > 0.0 || (!whole_font && font.has_table(ot.tag("CFF2")))
+    let glyf = made || whole_font
+    let box: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let data = if made { made_subset(e, font, mut box) } else if glyf { truetype_subset(e, font, mut box) } else { cff_subset(e, font, mut box) }
+    let d: Vec<u8> = []
+    if glyf {
+        d.push_str("/Length1 ")
+        d.push_u64(data.len())
+        d.push('\n')
+    } else { d.push_str("/Subtype /CIDFontType0C\n") }
+    let file = f.shared_stream(d, data, false)
+
+    let k = 1000.0 / e.units
+    let hhea = font.table(ot.tag("hhea"))
+    let o: Vec<u8> = []
+    o.push_str("<</Type /FontDescriptor\n/FontName /")
+    put_tagged_name(mut o, e)
+    // Its characters are its own.
+    o.push_str("\n/Flags 4\n/FontBBox [")
+    for v in box { put_places(mut o, (v * 1000.0 / e.upem).round().to_f64(), 0); o.push(' ') }
+    o.push_str("]\n/ItalicAngle ")
+    put_places(mut o, i16_of(font.table(ot.tag("post")), 4).to_f64(), 0)
+    o.push_str("\n/Ascent ")
+    put_places(mut o, (i16_of(hhea, 4).to_f32() * k).to_f64(), 0)
+    o.push_str("\n/Descent ")
+    put_places(mut o, (i16_of(hhea, 6).to_f32() * k).to_f64(), 0)
+    o.push_str("\n/CapHeight ")
+    let os2 = font.table(ot.tag("OS/2"))
+    put_places(mut o, (if u16_of(os2, 0) >= 2 && i16_of(os2, 88) > 0 { i16_of(os2, 88).to_f32() * k } else { 700.0 }).to_f64(), 0)
+    o.push_str(if glyf { "\n/StemV 80\n/FontFile2 " } else { "\n/StemV 80\n/FontFile3 " })
+    ref(mut o, file)
+    o.push_str(">>")
+    let descriptor = f.shared(o)
+
+    o.clear()
+    o.push_str("<</Type /Font\n/Subtype ")
+    o.push_str(if glyf { "/CIDFontType2" } else { "/CIDFontType0" })
+    o.push_str("\n/BaseFont /")
+    put_tagged_name(mut o, e)
+    o.push_str("\n/CIDSystemInfo <</Registry (Adobe)\n/Ordering (Identity)\n/Supplement 0>>\n/FontDescriptor ")
+    ref(mut o, descriptor)
+    if glyf { o.push_str("\n/CIDToGIDMap /Identity") }
+    o.push_str("\n/DW 0\n/W [1 [")
+    for u in e.used { put_places(mut o, u.width.to_f64(), 0); o.push(' ') }
+    o.push_str("]]>>")
+    let inner = f.shared(o)
+
+    let words = f.shared_stream(b"", to_unicode(e, 0, e.used.len(), 4), false)
+    o.clear()
+    o.push_str("<</Type /Font\n/Subtype /Type0\n/BaseFont /")
+    put_tagged_name(mut o, e)
+    o.push_str("\n/Encoding /Identity-H\n/DescendantFonts [")
+    ref(mut o, inner)
+    o.push_str("]\n/ToUnicode ")
+    ref(mut o, words)
+    o.push_str(">>")
+    f.object(e.ids[0], o)
+}
+
+/// Says what the codes of glyphs `from..to` stand for; codes have that many hex digits.
+priv fn to_unicode(e: FaceEntry, from: u64, to: u64, digits: u64) -> Vec<u8> {
+    let o: Vec<u8> = []
+    o.push_str("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo\n<< /Registry (Adobe)\n/Ordering (UCS)\n/Supplement 0\n>> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n")
+    o.push_str(if digits == 4 { "<0000> <FFFF>\n" } else { "<00> <FF>\n" })
+    o.push_str("endcodespacerange\n")
+    let lines: Vec<u8> = []
+    let count: u64 = 0
+    for i in from..to {
+        lines.push('<')
+        lines.push_hex(i - from + 1, digits, .Lower)
+        lines.push_str("> <")
+        for ch in e.texts[i].chars() { put_utf16(mut lines, ch) }
+        lines.push_str(">\n")
+        count += 1
+        if count == 100 {
+            flush_chars(mut o, mut lines, count)
+            count = 0
+        }
+    }
+    if count > 0 { flush_chars(mut o, mut lines, count) }
+    o.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend")
+    o
+}
+priv fn flush_chars(mut o: Vec<u8>, mut lines: Vec<u8>, count: u64) {
+    o.push_u64(count)
+    o.push_str(" beginbfchar\n")
+    o.append_copy(lines)
+    o.push_str("endbfchar\n")
+    lines.clear()
+}
+
+/// Glyphs that are pictures: every one a little page of its own.
+priv fn write_pictures(mut c: Canvas, e: FaceEntry) {
+    for part in 0..e.ids.len() {
+        let from = part * 255
+        let to = std.num.min(e.used.len(), from + 255)
+        let procs: Vec<u8> = []
+        let names: Vec<u8> = []
+        let widths: Vec<u8> = []
+        let res: Vec<u32> = []
+        let box = gfx.NO_RECT
+        for i in from..to {
+            let w = e.used[i].width
+            let body: Vec<u8> = []
+            num(mut body, w)
+            if e.given.get_view(e.used[i].gid) is .Some(g) {
+                match g {
+                    .Picture { image, box: at } => {
+                        body.push_str("0 d0\n")
+                        if written(mut c, image, false) is .Some(pic) {
+                            put_matrix(mut body, gfx.Matrix { sx: at.width() * 1000.0, sy: at.height() * 1000.0, tx: at.l * 1000.0, ty: at.t * 1000.0 })
+                            body.push_str("cm /X")
+                            body.push_u64(pic.id.to_u64())
+                            body.push_str(" Do")
+                            if !res.contains(R_FORM << 28 | pic.id) { res.push(R_FORM << 28 | pic.id) }
+                            let b = gfx.Rect { l: at.l * 1000.0, t: at.t * 1000.0, r: at.r * 1000.0, b: at.b * 1000.0 }
+                            box = if box.is_empty() { b } else { box.join(b) }
+                        }
+                    }
+                    .Shape(p) => {
+                        let q = p.transformed(gfx.Matrix.scale(1000.0, 1000.0))
+                        let b = q.bounds()
+                        body.push_str("0 ")
+                        for v in [b.l - 1.0, b.t - 1.0, b.r + 1.0, b.b + 1.0] { put_places(mut body, v.to_f64(), 0); body.push(' ') }
+                        body.push_str("d1\n")
+                        put_path(mut body, q, gfx.IDENTITY)
+                        body.push_str(if p.even_odd { "f*" } else { "f" })
+                        if !b.is_empty() { box = if box.is_empty() { b } else { box.join(b) } }
+                    }
+                }
+            } else { body.push_str("0 d0") }
+            let id = c.f.shared_stream(b"", body, false)
+            names.push_str("/g")
+            names.push_u64(i - from + 1)
+            names.push(' ')
+            procs.push_str("/g")
+            procs.push_u64(i - from + 1)
+            procs.push(' ')
+            ref(mut procs, id)
+            procs.push('\n')
+            put_places(mut widths, w.to_f64(), 0)
+            widths.push(' ')
+        }
+        let words = c.f.shared_stream(b"", to_unicode(e, from, to, 2), false)
+        let o: Vec<u8> = []
+        o.push_str("<</Type /Font\n/Subtype /Type3\n/FontMatrix [.001 0 0 .001 0 0]\n/FontBBox [")
+        for v in [box.l - 1.0, box.t - 1.0, box.r + 1.0, box.b + 1.0] { put_places(mut o, v.to_f64(), 0); o.push(' ') }
+        o.push_str("]\n/FirstChar 1\n/LastChar ")
+        o.push_u64(to - from)
+        o.push_str("\n/Widths [")
+        o.append_copy(widths)
+        o.push_str("]\n/Encoding <</Type /Encoding\n/Differences [1 ")
+        o.append_copy(names)
+        o.push_str("]>>\n/CharProcs <<")
+        o.append_copy(procs)
+        o.push_str(">>\n")
+        put_resources(mut o, res)
+        o.push_str("/ToUnicode ")
+        ref(mut o, words)
+        o.push_str(">>")
+        c.f.object(e.ids[part], o)
+    }
+}

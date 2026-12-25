@@ -1,0 +1,399 @@
+/// The state behind the window, the queue of events, and when a frame is due.
+///
+/// Blood owns the loop: `next_event` runs the AppKit run loop until there is something to report.
+/// Live resize and menu tracking run their own loops inside AppKit and do not return to the
+/// caller, so there the registered live handler is called instead.
+namespace mac
+
+/// A link that has had nothing to draw for this many refreshes is paused.
+const IDLE_TICKS: u32 = 30
+/// A requested frame is delivered anyway after this long: the link does not fire for a window
+/// that is off screen.
+const REDRAW_FALLBACK_NS: u64 = 50_000_000
+/// Input delivered ahead of a due frame before the frame goes first.
+const MAX_AHEAD: u32 = 64
+
+struct Queued {
+    event: Event,
+    /// A wake-up the live handler has had already.
+    seen: bool = false
+}
+
+@derive(Copy, Eq)
+enum ImeState { Disabled, Ground, Preedit, Committed }
+
+/// Main thread only. An `Obj` here has a count of its own, from `keep`.
+struct Shell {
+    queue: Vec<Queued> = []
+
+    window: Option<Obj> = .None
+    view: Option<Obj> = .None
+    layer: Option<Obj> = .None
+    device: Option<Obj> = .None
+    commands: Option<Obj> = .None
+    drawable: Option<Obj> = .None
+    app_delegate: Option<Obj> = .None
+    window_delegate: Option<Obj> = .None
+    started: bool = false
+    /// The signals watched, with their dispatch sources.
+    ends: Vec<(i32, Obj)> = []
+
+    link: Option<Obj> = .None
+    /// Where there is no display link (before macOS 14).
+    timer: Option<Obj> = .None
+    link_running: bool = false
+    idle_ticks: u32 = 0
+    redraw_pending: bool = false
+    redraw_due: bool = false
+    redraw_requested_ns: u64 = 0
+    last_frame_ns: u64 = 0
+    delivered_ahead: u32 = 0
+
+    poke_posted: bool = false
+    live: Option<(std.ffi.CFn<fn(u64) -> ()>, u64)> = .None
+    in_poll: u32 = 0
+    in_live: bool = false
+    frame_pool: Option<Addr> = .None
+
+    mods: u32 = 0
+    cursor: CursorIcon = .Default
+    move_cursor: Option<Obj> = .None
+    /// Of the panel that is up, or the last one.
+    token: u64 = 0
+    pasteboard: Option<str> = .None
+    panel: Option<Obj> = .None
+
+    ime: ImeState = .Disabled
+    ime_allowed: bool = false
+    pending_commit: bool = false
+    interpreting: bool = false
+    forward_key: bool = false
+    activation_click: bool = false
+    /// Length of the text being composed, in UTF-16 units.
+    marked: u64 = 0
+    input_source: str = ""
+    ime_rect: Rect = Rect { origin: Point { x: 0.0, y: 0.0 }, size: Size { width: 0.0, height: 0.0 } }
+}
+
+// -- where it is ------------------------------------------------------------------------------
+
+// Blood has no global variables, and the callbacks AppKit makes bring nothing of ours along. The
+// Objective-C runtime keeps this for us: extra bytes behind a class of our own, found by its name.
+// `wake` reads and writes source, loop and woken from any thread.
+const PLACE_SHELL: u64 = 0
+const PLACE_SOURCE: u64 = 8
+const PLACE_LOOP: u64 = 16
+const PLACE_WOKEN: u64 = 24
+/// The block in `panels.blood`.
+const PLACE_BLOCK: u64 = 32
+const PLACE_BYTES: u64 = 88
+
+/// The first caller makes it, on whatever thread; a `wake` can come before the window is open.
+@target(os: "macos")
+@export("bmac_make_place")
+pub fn make_place() -> Addr {
+    provide { Kit } {
+        let _ = Kit.lock(Kit.ns_object())
+        let made = match Kit.class(c"BmacState") {
+            .Some(c) => c
+            .None => new_place()
+        }
+        let _ = Kit.unlock(Kit.ns_object())
+        Kit.extra(made)
+    }
+}
+
+priv fn new_place() -> Obj needs { Kit } {
+    let c = Kit.new_class(Kit.ns_object(), c"BmacState", PLACE_BYTES)
+    Kit.register_class(c)
+    c
+}
+
+fn place() -> Addr needs { Kit } {
+    match Kit.class(c"BmacState") {
+        .Some(c) => Kit.extra(c)
+        .None => {
+            // An exported function is linked only when something takes its address.
+            let _ = Kit.make_place_symbol()
+            Kit.make_place()
+        }
+    }
+}
+
+fn word_in(at: Addr, offset: u64) -> u64 needs { Kit } {
+    let word: [u64; 1] = [0]
+    let _ = Kit.load(mut word, Addr { raw: at.raw + offset }, 8)
+    word[0]
+}
+
+fn set_word_in(at: Addr, offset: u64, value: u64) needs { Kit } {
+    let word: [u64; 1] = [value]
+    let _ = Kit.store(Addr { raw: at.raw + offset }, word, 8)
+}
+
+/// Lends the state to `f`. AppKit calls back into this package from inside almost anything it is
+/// asked, so nothing may be asked of it while the state is lent. The compiler sees to that: `f` has
+/// no `needs`, and so cannot reach a service.
+fn with_shell<R>(f: (mut Shell) -> R from { f }) -> R needs { Kit } {
+    let at = place()
+    let handle = word_in(at, PLACE_SHELL)
+    if handle == 0 {
+        handle = std.hot.box_new<Shell>(Shell {})
+        set_word_in(at, PLACE_SHELL, handle)
+    }
+    std.hot.with_box_mut<Shell, R>(handle, f)
+}
+
+fn uptime_ns() -> u64 needs { Kit } { Kit.uptime(CLOCK_UPTIME_RAW) }
+
+const CLOCK_UPTIME_RAW: u32 = 8
+
+fn the_app() -> Obj needs { Kit } { Kit.get(Kit.ns_application(), sel(c"sharedApplication")) }
+
+fn the_window() -> Option<Obj> needs { Kit } { with_shell({ s => s.window }) }
+
+// -- the queue --------------------------------------------------------------------------------
+
+/// Ends a wait in `nextEventMatchingMask:`.
+fn poke() needs { Sys } {
+    if with_shell({ s => s.poke_posted || !s.started }) { return }
+    with_shell { s => s.poke_posted = true }
+    let e = Kit.other_event(
+        Kit.ns_event(),
+        sel(c"otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:"),
+        EVENT_APPLICATION_DEFINED, Point { x: 0.0, y: 0.0 }, 0, Real { it: 0.0 }, 0, .None, 0, 0, 0,
+    )
+    if e is .Some(event) { Kit.send_obj_bool(the_app(), sel(c"postEvent:atStart:"), event, false) }
+}
+
+fn push(move event: Event) needs { Sys } {
+    let held: Option<Event> = .Some(move event)
+    with_shell { s => if held.take() is .Some(e) { s.queue.push(Queued { event: move e }) } }
+    poke()
+}
+
+/// Whether one of AppKit's own loops is running.
+priv fn nested() -> bool needs { Sys } {
+    if the_window() is .Some(w) { if Kit.ask(w, sel(c"inLiveResize")) { return true } }
+    match Kit.find(Kit.get(Kit.ns_run_loop(), sel(c"currentRunLoop")), sel(c"currentMode")) {
+        .Some(mode) => !Kit.ask_obj(mode, sel(c"isEqualToString:"), constant(Kit.default_mode()))
+        .None => false
+    }
+}
+
+/// What the live handler is given: what drawing needs.
+priv fn is_live_event(event: Event) -> bool {
+    match event {
+        .SurfaceResized { .. } => true
+        .ScaleFactorChanged { .. } => true
+        .Woken => true
+        _ => false
+    }
+}
+
+priv fn Shell.has_live_work(s: Shell) -> bool {
+    if s.redraw_due { return true }
+    for q in s.queue { if is_live_event(q.event) && !q.seen { return true } }
+    false
+}
+
+/// Only while `next_event` is on the stack: the caller then holds none of its own state, so its
+/// handler can take it.
+fn run_live() needs { Sys } {
+    let (ready, handler) = with_shell({ s => (!s.in_live && s.in_poll > 0 && s.has_live_work(), s.live) })
+    if !ready { return }
+    let Some(live) = handler else { return }
+    if !nested() { return }
+    with_shell { s => s.in_live = true }
+    let pool = Kit.pool_push()
+    // Blood calls an address it was given only outside callbacks, and this is inside one. Told that
+    // it never did before, `dispatch_once_f` calls it here and now, on this thread.
+    let never_before: u64 = 0
+    Kit.call_once(mut never_before, live.1, live.0)
+    Kit.pool_pop(pool)
+    with_shell { s => s.in_live = false }
+}
+
+fn take_wake() needs { Sys } {
+    let was = Kit.clear_bits(0, Addr { raw: place().raw + PLACE_WOKEN })
+    if was == 0 { return }
+    let waiting = with_shell { s =>
+        for q in s.queue { if q.event is .Woken && !q.seen { break true } } else { false }
+    }
+    if !waiting { push(.Woken) }
+}
+
+@target(os: "macos")
+@c_fn("bmac_on_wake")
+pub fn on_wake(info: u64) needs { Sys } {
+    if word_in(place(), PLACE_WOKEN) & 0xFFFF_FFFF == 0 { return }
+    take_wake()
+    run_live()
+}
+
+/// Makes a waiting `next_event` return `Woken`. Callable from any thread; several calls before it
+/// is read make one event.
+pub fn wake() needs { Waker } {
+    if std.os.target() is .MacOs {
+        let at = match Waker.class(c"BmacState") {
+            .Some(c) => Waker.extra(c)
+            .None => {
+                let _ = Waker.make_place_symbol()
+                Waker.make_place()
+            }
+        }
+        let _ = Waker.set_bits(1, Addr { raw: at.raw + PLACE_WOKEN })
+        // Both are written once, before the first window opens.
+        let words: [u64; 2] = [0, 0]
+        let _ = Waker.load(mut words, Addr { raw: at.raw + PLACE_SOURCE }, 16)
+        if words[0] != 0 {
+            Waker.signal_source(Addr { raw: words[0] })
+            Waker.wake_loop(Addr { raw: words[1] })
+        }
+    }
+}
+
+/// Nanoseconds on a clock that never goes back and does not run while the machine sleeps.
+pub fn now_ns() -> u64 needs { Waker } {
+    if std.os.target() is .MacOs {
+        Waker.uptime(CLOCK_UPTIME_RAW)
+    } else {
+        let t = TimeSpec { seconds: 0, nanos: 0 }
+        let _ = Waker.clock(1, mut t)
+        t.seconds.to_u64() * 1_000_000_000 + t.nanos.to_u64()
+    }
+}
+
+// -- frames -----------------------------------------------------------------------------------
+
+/// Frames per second of the screen the window is on.
+pub fn refresh_rate() -> f64 needs { Sys } {
+    if std.os.target() is .MacOs { screen_rate() } else { 60.0 }
+}
+
+priv fn screen_rate() -> f64 needs { Sys } {
+    let own: Option<Obj> = match the_window() {
+        .Some(w) => Kit.find(w, sel(c"screen"))
+        .None => .None
+    }
+    let screen = if own is .Some(_) { own } else { Kit.find(Kit.ns_screen(), sel(c"mainScreen")) }
+    let fps: i64 = match screen {
+        .Some(s) => Kit.i64_of(s, sel(c"maximumFramesPerSecond"))
+        .None => 0
+    }
+    if fps > 0 { fps.to_f64() } else { 60.0 }
+}
+
+/// Starts or stops what paces the frames.
+fn run_link(run: bool) needs { Sys } {
+    if with_shell({ s => s.link_running }) == run { return }
+    let (link, timer, view) = with_shell({ s =>
+        s.link_running = run
+        s.idle_ticks = 0
+        (s.link, s.timer, s.view)
+    })
+    if link is .Some(l) {
+        Kit.send_bool(l, sel(c"setPaused:"), !run)
+        return
+    }
+    if timer is .Some(t) { Kit.send(t, sel(c"invalidate")) }
+    let_go(timer)
+    with_shell { s => s.timer = .None }
+    if !run { return }
+    let Some(target) = view else { return }
+    let started = Kit.timer(
+        Kit.ns_timer(),
+        sel(c"timerWithTimeInterval:target:selector:userInfo:repeats:"),
+        Real { it: 1.0 / screen_rate() },
+        target,
+        sel(c"bmacTick:"),
+        .None,
+        true,
+    )
+    let kept = keep(move Kit.retain(started))
+    with_shell { s => s.timer = .Some(kept) }
+    Kit.send_obj_obj(
+        Kit.get(Kit.ns_run_loop(), sel(c"mainRunLoop")),
+        sel(c"addTimer:forMode:"),
+        started,
+        constant(Kit.common_modes()),
+    )
+}
+
+@target(os: "macos")
+@c_fn("bmac_on_tick")
+pub fn on_tick(this: Obj, cmd: Sel, sender: Obj) needs { Sys } {
+    let (due, idle) = with_shell({ s =>
+        if s.redraw_pending {
+            s.idle_ticks = 0
+            let first = !s.redraw_due
+            s.redraw_due = true
+            (first, false)
+        } else {
+            s.idle_ticks += 1
+            (false, s.idle_ticks > IDLE_TICKS)
+        }
+    })
+    if due { poke() }
+    if idle { run_link(false) }
+    run_live()
+}
+
+/// Asks for one `RedrawRequested`, at the pace of the display.
+pub fn request_redraw() needs { Sys } { if std.os.target() is .MacOs { ask_redraw() } }
+
+fn ask_redraw() needs { Sys } {
+    if with_shell({ s => s.window is .None || s.redraw_pending }) { return }
+    let now = uptime_ns()
+    let frame = (1e9 / screen_rate()).to_u64()
+    // From rest the first frame goes at once; after that the display sets the pace.
+    let at_once = with_shell { s =>
+        s.redraw_pending = true
+        s.redraw_requested_ns = now
+        let rested = !s.link_running || now - s.last_frame_ns > frame * 3 / 2
+        if rested { s.redraw_due = true }
+        rested
+    }
+    if at_once { poke() }
+    run_link(true)
+}
+
+// -- geometry ---------------------------------------------------------------------------------
+
+fn metrics() -> Metrics needs { Sys } {
+    let (window, view) = with_shell({ s => (s.window, s.view) })
+    let Some(v) = view else { return Metrics { width: 0, height: 0, scale: 1.0 } }
+    let pixels = Kit.rect_of_rect(v, sel(c"convertRectToBacking:"), Kit.rect_of(v, sel(c"bounds"))).size
+    Metrics {
+        width: pixels.width.round().max(0.0).to_u32()
+        height: pixels.height.round().max(0.0).to_u32()
+        scale: match window {
+            .Some(w) => Kit.real_of(w, sel(c"backingScaleFactor")).it
+            .None => 0.0
+        }
+    }
+}
+
+fn resized() needs { Sys } {
+    let (window, layer) = with_shell({ s => (s.window, s.layer) })
+    let Some(w) = window else { return }
+    let Some(l) = layer else { return }
+    let m = metrics()
+    Kit.send_real(l, sel(c"setContentsScale:"), Real { it: m.scale })
+    if m.width > 0 && m.height > 0 {
+        Kit.send_size(l, sel(c"setDrawableSize:"), Size { width: m.width.to_f64(), height: m.height.to_f64() })
+    }
+    push(.SurfaceResized { width: m.width, height: m.height, scale_factor: m.scale })
+    if Kit.ask(w, sel(c"inLiveResize")) {
+        // A frame now, before AppKit stretches the old one.
+        let now = uptime_ns()
+        with_shell { s =>
+            s.redraw_pending = true
+            s.redraw_due = true
+            s.redraw_requested_ns = now
+        }
+        run_live()
+    } else {
+        ask_redraw()
+    }
+}

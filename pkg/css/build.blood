@@ -1,0 +1,859 @@
+namespace css
+
+// One style out of the declarations that apply to an element.
+
+/// Declarations of one source, all important or all not. Levels: 0 is the user agent's, 1 the
+/// presentational attributes, 2 and up the author's layers with the `style` attribute last.
+@derive(Copy)
+priv struct Run {
+    from: u32
+    to: u32
+    level: u32
+    important: bool
+    /// Of a link that was visited: from a selector with `:visited`, which may set nothing but colours,
+    /// or with `:link`, whose colours do not count.
+    only: Only = .All
+}
+
+@derive(Copy, Eq)
+priv enum Only { All, Colors, Others }
+priv fn is_left_out(o: Only, p: u16) -> bool {
+    o != .All && is_visited_color(p & ~FLOW) != (o == .Colors)
+}
+
+/// The element a style is for, as far as its style depends on it.
+@derive(Copy)
+priv struct Target {
+    /// Style of the parent, or `NONE`.
+    parent: u32
+    svg: bool = false
+    /// An `<svg>` in HTML, which lays out like a box.
+    outer: bool = false
+    pseudo: Pseudo = .None
+    /// Name of its own language, or `NONE`.
+    lang: u32 = NONE
+    kind: TagKind = .Plain
+    /// Style of the box it is in, when that is not its parent's.
+    around: u32 = NONE
+    /// A `<select>` with `appearance: base-select`, by the style sheet for that.
+    based: bool = false
+}
+/// Elements whose `display` is not free.
+@derive(Copy, Eq)
+priv enum TagKind { Plain, Button, Control, Checkbox, Radio, Area, Replaced, Body, Fieldset, Legend, Math }
+
+
+/// What `:visited` may set.
+priv fn is_visited_color(p: u16) -> bool {
+    is_box_color(p) || p == P_COLOR || p == P_FILL || p == P_STROKE || p == P_WEBKIT_TEXT_FILL_COLOR || p == P_WEBKIT_TEXT_STROKE_COLOR
+}
+
+priv fn text_color(dark: bool) -> Color {
+    if dark { Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 } } else { BLACK_TEXT }
+}
+
+/// The value that wins for `p` when `v` is `revert` or `revert-layer` in declaration `i`.
+priv fn below(e: Eng, runs: Vec<Run>, p: u16, way: u8, i: u32, w: W) -> u32 {
+    let at = runs.len()
+    let level: u32 = 0
+    let important = false
+    for r in 0..runs.len() {
+        let x = runs[r]
+        if i >= x.from && i < x.to && e.d.decls[i.to_u64()].important == x.important {
+            at = r
+            level = x.level
+            // A `style` attribute is above all layers either way.
+            important = x.important && x.level != 3 + e.d.layers[0].rank
+        }
+    }
+    while at > 0 {
+        at -= 1
+        let x = runs[at]
+        // An important declaration takes everything down to its layer's normal ones along.
+        if (w == .Revert && x.level > 0) || x.level == level || (important && (x.important || x.level > level)) {
+            continue
+        }
+        let k = x.to
+        while k > x.from {
+            k -= 1
+            let c = e.d.decls[k.to_u64()]
+            if c.important == x.important && !is_left_out(x.only, c.prop) && (c.prop == p || physical(c.prop, way) == p) {
+                return k
+            }
+        }
+    }
+    NONE
+}
+
+/// The value of declaration `i` for `p`, with references and `revert` out of the way.
+priv fn winner(mut e: Eng, runs: Vec<Run>, p: u16, way: u8, i: u32) -> V {
+    let k = i
+    loop {
+        let v = e.d.decls[k.to_u64()].v
+        if v is .Pending(q) {
+            v = settle_pending(mut e, q, p, way)
+            if v is .Nil {
+                return .Wide(.Unset)
+            }
+        }
+        let .Wide(w) = v else { return v }
+        if !(w is .Revert | .RevertLayer) {
+            return v
+        }
+        k = below(e, runs, p, way, k, w)
+        if k == NONE {
+            return .Wide(.Unset)
+        }
+    }
+}
+
+/// What `:visited` shows of itself, if declaration `i` is from it: the value for `p`, with how far one
+/// can see through the colour the link has without it.
+priv fn unseen(mut e: Eng, runs: Vec<Run>, p: u16, way: u8, i: u32, v: V, above: Color, cur: Color) -> V {
+    let k = NONE
+    let mine = false
+    for r in runs {
+        if r.only == .Colors && i >= r.from && i < r.to { mine = true }
+        if r.only == .Colors { continue }
+        for j in r.from..r.to {
+            let c = e.d.decls[j.to_u64()]
+            if c.important == r.important && (c.prop == p || physical(c.prop, way) == p) { k = j }
+        }
+    }
+    if !mine { return v }
+    let was = if k == NONE { V.Nil } else { winner(mut e, runs, p, way, k) }
+    if was is .Nil | .Wide(_) {
+        e.veil = .Some(if p == P_COLOR { above.a } else if p == P_BACKGROUND_COLOR { 0.0 } else { cur.a })
+        return v
+    }
+    // As in Chrome, nothing at all stands for a colour that was not set.
+    if v is .Color(_) && rgba(mut e, v, cur).a == 0.0 { return was }
+    let one = if was is .List { at: _, n } && n > 0 { item(e.d, was, 0) } else { was }
+    if one is .Color(_) { e.veil = .Some(rgba(mut e, one, cur).a) }
+    v
+}
+
+priv fn wide(mut e: Eng, mut s: Style, mut x: Aux, p: u16, w: W, parent: u32) {
+    if parent != NONE && (w == .Inherit || (w != .Initial && is_inherited(p))) {
+        if e.grown != 1.0 {
+            let from = e.out.all[parent.to_u64()].clone()
+            let more = e.aux[parent.to_u64()]
+            zoom_style(mut from, e.grown)
+            for i in 0..5 { more.widths[i] = more.widths[i] * e.grown }
+            copy_prop(p, from, more, mut s, mut x)
+            return
+        }
+        copy_prop(p, e.out.all[parent.to_u64()], e.aux[parent.to_u64()], mut s, mut x)
+        return
+    }
+    let b = blank_style(blank_text(if p == P_COLOR { text_color(e.dark) } else { s.text.color }))
+    if p == P_FONT_SIZE {
+        b.text.size = size_of_word(4, x.mono) * e.zoom
+    }
+    let medium = b.outline.width * e.zoom
+    let bx = Aux { size_word: 4, current: CUR_FILL | CUR_STROKE, widths: [medium, medium, medium, medium, medium] }
+    copy_prop(p, b, bx, mut s, mut x)
+}
+
+/// Works out a style and stores it.
+priv fn build(mut e: Eng, runs: Vec<Run>, t: Target) -> u32 {
+    let slots: [u32; 360] = [0; 360]
+    let rtl = false
+    let mode = WritingMode.Horizontal
+    let parent = t.parent
+    let pi = parent.to_u64()
+    if parent != NONE {
+        rtl = e.out.all[pi].text.rtl
+        mode = e.out.all[pi].text.mode
+    }
+    if e.d.any_direction {
+        // Which side a logical property is on has to be known first.
+        for r in runs {
+            for i in r.from..r.to {
+                if r.only != .All && is_left_out(r.only, e.d.decls[i.to_u64()].prop) {
+                    continue
+                }
+                let c = e.d.decls[i.to_u64()]
+                if c.prop is P_DIRECTION | P_WRITING_MODE && c.important == r.important {
+                    slots[c.prop.to_u64()] = i + 1
+                }
+            }
+        }
+    }
+    let first = t.pseudo is .FirstLine | .FirstLetter
+    // The way a placeholder runs is that of its field.
+    let hint = t.pseudo is .Placeholder
+    if hint {
+        slots[P_DIRECTION.to_u64()] = 0
+        slots[P_WRITING_MODE.to_u64()] = 0
+    }
+    let own: Vec<u32> = []
+    for r in runs {
+        for i in r.from..r.to {
+            if r.only != .All && is_left_out(r.only, e.d.decls[i.to_u64()].prop) {
+                continue
+            }
+            let c = e.d.decls[i.to_u64()]
+            if c.prop == P_CUSTOM && c.important == r.important {
+                add_custom(e.d, mut own, c.v)
+            }
+        }
+    }
+    let up: u32 = if parent == NONE { 0 } else { e.aux[pi].env }
+    e.env = make_env(mut e, up, own)
+
+    let x = Aux { env: e.env, size_word: 4, current: CUR_FILL | CUR_STROKE }
+    if parent != NONE {
+        let a = e.aux[pi]
+        x = Aux { env: e.env, scheme: a.scheme, dark: a.dark, size_word: a.size_word, size_fixed: a.size_fixed, mono: a.mono, current: a.current, svg: a.svg, quotes: a.quotes, features: a.features }
+    } else if e.page_scheme != .Normal {
+        x.scheme = e.page_scheme
+        x.dark = e.page_scheme == .Dark || (e.page_scheme == .Auto && e.d.env.dark)
+    }
+    if e.d.any_direction && slots[P_DIRECTION.to_u64()] != 0 {
+        let v = winner(mut e, runs, P_DIRECTION, 0, slots[P_DIRECTION.to_u64()] - 1)
+        match v {
+            .Kw(w) => { rtl = w == .Rtl }
+            .Wide(.Initial) => { rtl = false }
+            _ => {}
+        }
+    }
+    if e.d.any_direction && slots[P_WRITING_MODE.to_u64()] != 0 {
+        match winner(mut e, runs, P_WRITING_MODE, 0, slots[P_WRITING_MODE.to_u64()] - 1) {
+            .Kw(w) => { mode = mode_of(w) }
+            .Wide(.Initial) => { mode = .Horizontal }
+            _ => {}
+        }
+    }
+    let way = way(rtl, mode)
+    let control = t.kind is .Button | .Control | .Area
+    // By property, whether the page itself has the last word on a border or background.
+    let restyled: u64 = 0
+    for r in runs {
+        for i in r.from..r.to {
+            if r.only != .All && is_left_out(r.only, e.d.decls[i.to_u64()].prop) {
+                continue
+            }
+            let c = e.d.decls[i.to_u64()]
+            let prop = c.prop & ~FLOW
+            if control && c.important == r.important && (prop is P_BACKGROUND_COLOR | P_BACKGROUND_IMAGE || prop >= P_BORDER_TOP_WIDTH && prop <= P_BORDER_END_START_RADIUS) {
+                let bit: u64 = 1 << (if prop >= P_BACKGROUND_COLOR { 60 + prop - P_BACKGROUND_COLOR } else { physical(c.prop, way) - P_BORDER_TOP_WIDTH }).to_u64()
+                restyled = if r.level >= 2 && !(c.v is .Wide(.Revert | .RevertLayer)) { restyled | bit } else { restyled & ~bit }
+            }
+            if hint && prop is P_DIRECTION | P_WRITING_MODE | P_TEXT_ORIENTATION { continue }
+            if c.important == r.important && (!first || applies_to(t.pseudo, c.prop & ~FLOW)) {
+                slots[physical(c.prop, way).to_u64()] = i + 1
+            }
+        }
+    }
+
+    if slots[P_COLOR_SCHEME.to_u64()] != 0 {
+        match winner(mut e, runs, P_COLOR_SCHEME, way, slots[P_COLOR_SCHEME.to_u64()] - 1) {
+            .Kw(w) => {
+                x.scheme = w
+                x.dark = w == .Dark || (w == .Auto && e.d.env.dark)
+            }
+            .Wide(.Initial) => {
+                x.scheme = .Normal
+                x.dark = false
+            }
+            _ => {}
+        }
+    }
+    e.dark = x.dark
+    if parent == NONE && x.dark {
+        e.out.canvas = Color { r: 0.07058824, g: 0.07058824, b: 0.07058824, a: 1.0 }
+    }
+
+    if e.d.any_font_math { e.font = if parent == NONE { blank_text(BLACK) } else { e.out.all[pi].text.clone() } }
+    let around = if parent == NONE { 1.0f32 } else { e.aux[pi].zoom }
+    let zoom = around
+    if t.svg && !t.outer {
+        // The whole drawing is scaled at its root.
+        zoom = 1.0
+    } else if slots[P_ZOOM.to_u64()] != 0 {
+        match winner(mut e, runs, P_ZOOM, way, slots[P_ZOOM.to_u64()] - 1) {
+            .Num(n) => { zoom = std.f32.clamp(around * n, 0.001, 1000.0) }
+            _ => {}
+        }
+    }
+    e.zoom = zoom
+    e.grown = zoom / around
+    x.zoom = zoom
+    let above = if parent == NONE { blank_text(text_color(x.dark)) } else { e.out.all[pi].text.clone() }
+    zoom_text(mut above, e.grown)
+    // `vi` and `vb` go by the element's own lines, in `font-size` too.
+    above.mode = mode
+    let s = blank_style(above.clone())
+    s.restyled = restyled != 0
+    s.dark = x.dark
+    s.zoom = zoom
+    if zoom != 1.0 {
+        for i in 0..4 { s.border[i].width = s.border[i].width * zoom }
+        s.outline.width = s.outline.width * zoom
+    }
+    s.text.rtl = rtl
+    // Lengths go by this too.
+    if slots[P_TEXT_ORIENTATION.to_u64()] != 0 {
+        match winner(mut e, runs, P_TEXT_ORIENTATION, way, slots[P_TEXT_ORIENTATION.to_u64()] - 1) {
+            .Wide(w) => wide(mut e, mut s, mut x, P_TEXT_ORIENTATION, w, parent)
+            v => set_placing(mut e, mut s, P_TEXT_ORIENTATION, v)
+        }
+    }
+    if parent != NONE {
+        s.caption_bottom = e.out.all[pi].caption_bottom
+        s.hides_empty = e.out.all[pi].hides_empty
+        s.pointer_events = e.out.all[pi].pointer_events
+        s.antialiased = e.out.all[pi].antialiased
+        s.rendering = e.out.all[pi].rendering
+        s.upright = e.out.all[pi].upright
+        s.accent = e.out.all[pi].accent
+        s.decoration.offset = e.out.all[pi].decoration.offset
+        if s.decoration.offset is .Some(v) { s.decoration.offset = .Some(v * e.grown) }
+        s.decoration.skip_ink = e.out.all[pi].decoration.skip_ink
+        s.decoration.skip_all = e.out.all[pi].decoration.skip_all
+    }
+    if t.lang != NONE {
+        s.text.lang = e.d.names[t.lang.to_u64()].clone()
+    }
+
+    // The font comes first: other lengths are measured in it.
+    let was_mono = x.mono
+    for p in P_FONT_FAMILY..P_COLOR {
+        let i = slots[p.to_u64()]
+        if i != 0 {
+            if e.d.any_font_math { e.font = s.text.clone() }
+            let v = winner(mut e, runs, p, way, i - 1)
+            if v is .Wide(w) {
+                wide(mut e, mut s, mut x, p, w, parent)
+            } else {
+                set_font(mut e, mut s, mut x, p, v, above)
+            }
+        }
+        if p == P_FONT_SIZE && x.mono != was_mono && !x.size_fixed {
+            s.text.size = if x.size_word > 0 { size_of_word(x.size_word, x.mono) * e.zoom } else if x.mono { s.text.size * 0.8125 } else { s.text.size / 0.8125 }
+        }
+    }
+    // As in Chrome, units in `color` are those of the parent's font.
+    if e.d.any_font_math { e.font = above.clone() }
+    if slots[P_COLOR.to_u64()] != 0 {
+        let v = winner(mut e, runs, P_COLOR, way, slots[P_COLOR.to_u64()] - 1)
+        if e.d.any_visited { v = unseen(mut e, runs, P_COLOR, way, slots[P_COLOR.to_u64()] - 1, v, above.color, above.color) }
+        match v {
+            .Wide(w) => wide(mut e, mut s, mut x, P_COLOR, w, parent)
+            _ => { s.text.color = rgba(mut e, v, above.color) }
+        }
+        e.veil = .None
+    }
+    if e.d.any_font_math { e.font = s.text.clone() }
+    if e.env != up && !e.d.registered.is_empty() { fix_lengths(mut e, s.text) }
+    let cur = s.text.color
+    for i in 0..4 {
+        s.border[i].color = cur
+    }
+    s.outline.color = cur
+    s.decoration.color = cur
+    follow_color(mut s, x)
+
+    let back: [V; 9] = [.Nil, .Nil, .Nil, .Nil, .Nil, .Nil, .Nil, .Nil, .Nil]
+    let mask: [V; 9] = back
+    let moves: [V; 4] = [.Nil, .Nil, .Nil, .Nil]
+    let layered = false
+    let shadow: V = .Nil
+    let above_layers = if parent == NONE { NONE } else { e.aux[pi].layers }
+    let masked = false
+    let moved = false
+    let featured = false
+    let svg = false
+    let legacy = false
+    let anims: [V; 9] = [.Nil, .Nil, .Nil, .Nil, .Nil, .Nil, .Nil, .Nil, .Nil]
+    let moving = false
+    let vertical = false
+    let box_align: W = .Nil
+    let box_pack: W = .Nil
+    let backwards = false
+    let group: i32 = 1
+    for p in P_LETTER_SPACING..P_FILL {
+        let i = slots[p.to_u64()]
+        if i == 0 {
+            continue
+        }
+        let v = winner(mut e, runs, p, way, i - 1)
+        if p >= P_BACKGROUND_IMAGE && p <= P_MASK_COMPOSITE {
+            let of_mask = p >= P_MASK_IMAGE
+            let k = (p - (if of_mask { P_MASK_IMAGE } else { P_BACKGROUND_IMAGE })).to_u64()
+            if v is .Wide(w) {
+                // Read again: `currentcolor` is the own one.
+                if w == .Inherit && above_layers != NONE {
+                    if of_mask {
+                        mask[k] = e.layers[above_layers.to_u64()].mask[k]
+                        masked = true
+                    } else {
+                        back[k] = e.layers[above_layers.to_u64()].back[k]
+                        layered = true
+                    }
+                }
+                continue
+            }
+            if of_mask {
+                mask[k] = v
+                masked = true
+            } else {
+                back[k] = v
+                layered = true
+            }
+            continue
+        }
+        if p >= P_TRANSLATE && p <= P_TRANSFORM {
+            if v is .Wide(w) {
+                if w == .Inherit {
+                    wide(mut e, mut s, mut x, p, w, parent)
+                }
+            } else {
+                moves[(p - P_TRANSLATE).to_u64()] = v
+                moved = true
+            }
+            continue
+        }
+        if p >= P_ANIMATION_NAME {
+            anims[(p - P_ANIMATION_NAME).to_u64()] = v
+            moving = true
+            continue
+        }
+        if p >= P_WEBKIT_BOX_ORIENT {
+            match p {
+                P_WEBKIT_BOX_ORIENT => { vertical = kw_of(v) is .Vertical | .BlockAxis }
+                P_WEBKIT_BOX_ALIGN => { box_align = kw_of(v) }
+                P_WEBKIT_BOX_DIRECTION => { backwards = kw_of(v) == .Reverse }
+                P_WEBKIT_BOX_ORDINAL_GROUP => { if v is .Num(x) { group = x.to_i32() } }
+                _ => { box_pack = kw_of(v) }
+            }
+            continue
+        }
+        if is_box_color(p) {
+            if v is .Wide(.Inherit) && parent != NONE {
+                let a = e.aux[pi]
+                for k in a.tied..a.tied + a.ties {
+                    if e.tied[k.to_u64()].0 == p {
+                        v = e.tied[k.to_u64()].1
+                    }
+                }
+            }
+            if leans(e.d, v) {
+                if x.ties == 0 {
+                    x.tied = e.tied.len().to_u32()
+                }
+                e.tied.push((p, v))
+                x.ties += 1
+            }
+        }
+        if p == P_BOX_SHADOW {
+            if v is .Wide(w) {
+                v = if w == .Inherit && above_layers != NONE { e.layers[above_layers.to_u64()].shadow } else { .Nil }
+            }
+            shadow = v
+            set_prop(mut e, mut s, mut x, p, v)
+            continue
+        }
+        featured = featured || (p == P_FONT_FAMILY && e.d.feature_values.len() > 0) || (p >= P_FONT_FEATURE_SETTINGS && p <= P_FONT_VARIANT_POSITION)
+        if v is .Wide(w) {
+            wide(mut e, mut s, mut x, p, w, parent)
+        } else {
+            if e.d.any_visited && is_box_color(p) { v = unseen(mut e, runs, p, way, i - 1, v, above.color, cur) }
+            set_prop(mut e, mut s, mut x, p, v)
+            e.veil = .None
+            legacy = legacy || (p == P_DISPLAY && (kw_of(v) is .WebkitBox | .WebkitInlineBox))
+        }
+    }
+    for p in P_FILL..P_CUSTOM {
+        svg = svg || slots[p.to_u64()] != 0
+    }
+    let order = slots[P_PAINT_ORDER.to_u64()]
+    if order != 0 {
+        // Letters outside of drawings have an order too.
+        let v = winner(mut e, runs, P_PAINT_ORDER, way, order - 1)
+        if v is .Wide(w) {
+            s.text.stroke_first = w != .Initial && parent != NONE && e.out.all[pi].text.stroke_first
+        } else {
+            s.text.stroke_first = false
+            for i in 0..count(v) {
+                let first = kw_of(item(e.d, v, i))
+                if first is .Fill { break }
+                if first is .Stroke {
+                    s.text.stroke_first = true
+                    break
+                }
+            }
+        }
+    }
+
+    // An explicit `inherit` brought the parent's color along.
+    if x.current != 0 { follow_color(mut s, x) }
+    if moving && !(anims[0] is .Nil) {
+        x.anims = e.anims.len().to_u32()
+        e.anims.push(anims)
+    }
+    if layered || masked || !(shadow is .Nil) {
+        x.layers = e.layers.len().to_u32()
+        e.layers.push(Layered { back, mask, shadow })
+    }
+    if layered {
+        if !(back[0] is .Nil) {
+            s.backgrounds = layers_of(mut e, back, false, s.text)
+        }
+        if !(back[6] is .Nil) {
+            s.background_clip = area_of(kw_of(item(e.d, back[6], (count(back[0]) - 1) % count(back[6]))))
+        }
+    }
+    // What scrolls with the content stays inside the borders, the colour too.
+    if !(back[7] is .Nil) && kw_of(item(e.d, back[7], (std.num.max(count(back[0]), 1) - 1) % count(back[7]))) == .Local && !(s.overflow_x is .Visible | .Clip && s.overflow_y is .Visible | .Clip) && s.background_clip == .Border {
+        s.background_clip = .Padding
+    }
+    if masked {
+        s.masks = layers_of(mut e, mask, true, s.text)
+    }
+    if !(s.motion.path is .None) {
+        if !moved && !s.transforms.is_empty() { s.transforms.push(.Offset) }
+        moved = moved || s.transforms.is_empty()
+    }
+    if moved {
+        let out: Vec<TransformOp> = []
+        for i in 0..moves.len() {
+            let v = moves[i]
+            if i == moves.len() - 1 && !(s.motion.path is .None) { out.push(.Offset) }
+            add_transforms(mut e, mut out, v, s.text)
+        }
+        s.transforms = move out
+    }
+    if !e.d.palettes.is_empty() || !s.text.palettes.is_empty() { s.text.palettes = palettes_of(e.d, s.text) }
+    if featured {
+        s.text.features = merge_features(e.d, x.features, s.text.families)
+        s.text.caps = caps_of(e.d, x.features)
+    }
+    if t.svg && !t.outer && slots[P_TRANSFORM_ORIGIN.to_u64()] == 0 {
+        s.transform_origin = Pair { x: .Px(0.0), y: .Px(0.0) }
+    }
+    if legacy && s.outside != .None {
+        legacy_box(mut s, vertical, box_align, box_pack)
+        if backwards && s.old_box { s.flex_dir = if vertical { .ColumnReverse } else { .RowReverse } }
+    } else {
+        s.line_clamp = 0
+    }
+    // Text without an element is in the first group.
+    if parent != NONE && e.out.all[pi].old_box { s.order = group - 1 }
+    adjust(mut e, mut s, mut x, t)
+    e.zoom = 1.0
+    svg_style(mut e, mut s, mut x, t, runs, slots, svg, way)
+    e.zoom = zoom
+
+    let id = e.out.all.len().to_u32()
+    e.out.all.push(move s)
+    e.aux.push(x)
+    id
+}
+
+/// Colours that are not inherited by themselves.
+priv fn is_box_color(p: u16) -> bool {
+    p is P_BACKGROUND_COLOR | P_BORDER_TOP_COLOR | P_BORDER_RIGHT_COLOR | P_BORDER_BOTTOM_COLOR | P_BORDER_LEFT_COLOR | P_OUTLINE_COLOR | P_TEXT_DECORATION_COLOR | P_COLUMN_RULE_COLOR | P_ROW_RULE_COLOR
+}
+
+priv fn add_custom(d: Db, mut own: Vec<u32>, v: V) {
+    let .Custom(i) = v else { return }
+    for k in 0..own.len() {
+        if d.customs[own[k].to_u64()].name == d.customs[i.to_u64()].name {
+            own[k] = i
+            return
+        }
+    }
+    own.push(i)
+}
+
+/// `display: -webkit-box`: the old flexbox, or with `-webkit-line-clamp` a block cut short.
+priv fn legacy_box(mut s: Style, vertical: bool, align: W, pack: W) {
+    if vertical && s.line_clamp > 0 {
+        s.inside = .FlowRoot
+        return
+    }
+    s.line_clamp = 0
+    s.old_box = true
+    s.flex_wrap = .NoWrap
+    s.flex_dir = if vertical { .Column } else { .Row }
+    s.align_items = match align {
+        .Start => .FlexStart
+        .End => .FlexEnd
+        .Center => .Center
+        .Baseline => .Baseline
+        _ => .Stretch
+    }
+    s.justify_content = match pack {
+        .End => .FlexEnd
+        .Center => .Center
+        .Justify => .SpaceBetween
+        _ => .FlexStart
+    }
+}
+
+/// Gives the inherited properties that say `currentcolor` this element's color.
+priv fn follow_color(mut s: Style, x: Aux) {
+    let cur = s.text.color
+    if x.current & CUR_FILL != 0 {
+        s.text.fill = cur
+    }
+    if x.current & CUR_STROKE != 0 {
+        s.text.stroke_color = cur
+    }
+    if x.current > 0xff {
+        for i in 0..s.text.shadows.len() {
+            if x.current & shadow_bit(i.to_u32()) != 0 {
+                s.text.shadows[i].color = cur
+            }
+        }
+    }
+}
+
+/// What computed values change in the light of each other and of the parent.
+priv fn adjust(mut e: Eng, mut s: Style, mut x: Aux, t: Target) {
+    if t.based { s.native = false }
+    if s.text.orientation is .Upright && s.text.mode is .VerticalRl | .VerticalLr {
+        // Upright letters go down the line whatever their script.
+        s.text.rtl = false
+    }
+    // Only MathML has a layout for it.
+    if s.inside == .Math && t.kind != .Math { s.inside = .Flow }
+    if t.kind is .Checkbox | .Radio && s.native {
+        // The page's border and padding are for one it draws itself.
+        for i in 0..4 {
+            s.border[i].width = 0.0
+            s.border[i].style = .None
+            s.border[i].color = s.text.color
+            if t.kind == .Radio { s.radius[i] = Pair { x: .Pct(0.5), y: .Pct(0.5) } }
+            s.padding[i] = .Px(0.0)
+        }
+    }
+    if t.kind is .Button | .Control | .Checkbox | .Radio | .Area {
+        if s.inside == .Table {
+            s.inside = if s.outside == .Block { .Flow } else { .FlowRoot }
+        } else if !(s.outside is .Block | .Inline | .None | .Contents | .ListItem) {
+            s.outside = .Inline
+            s.inside = .FlowRoot
+        }
+    }
+    if (t.kind is .Button | .Control | .Area || t.kind is .Checkbox | .Radio && s.native) && s.outside == .Inline && s.inside == .Flow {
+        s.inside = .FlowRoot
+        s.was_inline = true
+    }
+    if t.kind is .Control | .Checkbox | .Radio | .Area | .Replaced && s.outside == .Contents {
+        s.outside = .None
+    }
+    if t.kind == .Replaced && !(s.outside is .Block | .Inline | .None | .ListItem) {
+        s.outside = if s.outside is .TableRowGroup | .TableHeaderGroup | .TableFooterGroup | .TableRow | .TableCell | .TableColumn | .TableColumnGroup | .TableCaption { .Block } else { .Inline }
+        s.inside = .Flow
+    }
+    if t.kind == .Fieldset && !(s.outside is .None | .Contents) {
+        // Always a block container, or one with flex or grid content.
+        if !(s.outside is .Block | .Inline) || s.inside == .Table {
+            s.outside = if s.inside == .Table && s.outside == .Inline { .Inline } else { .Block }
+            if s.inside == .Table { s.inside = .FlowRoot }
+        }
+        if s.outside == .Inline && s.inside == .Flow { s.inside = .FlowRoot }
+    }
+    if t.kind == .Legend && !(s.outside is .None | .Contents | .Block | .ListItem) {
+        s.outside = .Block
+        if s.inside == .FlowRoot { s.inside = .Flow }
+    }
+    if t.parent != NONE && s.text.mode != e.out.all[t.parent.to_u64()].text.mode {
+        match s.outside {
+            // Lines that run another way need a box of their own.
+            .Inline => if s.inside == .Flow && t.kind != .Replaced { s.inside = .FlowRoot }
+            .TableRowGroup | .TableHeaderGroup | .TableFooterGroup | .TableRow | .TableColumn | .TableColumnGroup => { s.text.mode = e.out.all[t.parent.to_u64()].text.mode }
+            _ => {}
+        }
+    }
+    // A text area shows its text as typed.
+    if t.kind == .Area && (s.text.collapse is .Collapse | .PreserveBreaks) {
+        s.text.collapse = .Preserve
+    }
+    let around = if t.around == NONE { t.parent } else { t.around }
+    let item = around != NONE && e.aux[around.to_u64()].items
+    let out_of_flow = s.position is .Absolute | .Fixed
+    if out_of_flow || item {
+        s.float = .None
+    }
+    if (out_of_flow || item || s.float != .None || (t.parent == NONE && t.pseudo == .None)) && t.pseudo != .Marker {
+        match s.outside {
+            .Inline => {
+                s.was_inline = true
+                s.outside = .Block
+                if s.inside == .FlowRoot {
+                    s.inside = .Flow
+                }
+            }
+            .Block | .None | .Contents | .ListItem => {}
+            _ => {
+                s.outside = .Block
+                s.inside = .Flow
+            }
+        }
+        if t.parent == NONE && s.outside == .Contents {
+            s.outside = .Block
+        }
+    }
+    if s.item_in_line && !(s.outside is .Inline) {
+        s.item_in_line = false
+        if s.outside is .Block { s.outside = .ListItem }
+    }
+    contained(mut s, mut x, t)
+    s.bare_edges = (~x.fixed & 15).to_u8()
+    x.widths = [s.border[0].width, s.border[1].width, s.border[2].width, s.border[3].width, s.outline.width]
+    for i in 0..4 {
+        if s.border[i].style is .None | .Hidden {
+            s.border[i].width = 0.0
+        }
+    }
+    if s.outline.style is .None | .Hidden {
+        s.outline.width = 0.0
+    }
+    if x.menu {
+        s.text.line_height = .Normal
+    }
+    let free_x = s.overflow_x is .Visible | .Clip
+    let free_y = s.overflow_y is .Visible | .Clip
+    if free_x && !free_y {
+        s.overflow_x = if s.overflow_x == .Visible { .Auto } else { .Clip }
+    } else if free_y && !free_x {
+        s.overflow_y = if s.overflow_y == .Visible { .Auto } else { .Clip }
+    }
+    // The overflow of `<body>` is the viewport's, unless the root has some of its own.
+    if t.kind == .Body && t.parent == e.root && s.contain == 0 {
+        let up = e.out.all[t.parent.to_u64()]
+        if up.overflow_x == .Visible && up.overflow_y == .Visible && up.contain == 0 {
+            e.out.page_crops = !(s.overflow_x is .Visible)
+            s.overflow_x = .Visible
+            s.overflow_y = .Visible
+        }
+    }
+    if s.outside is .TableRow | .TableRowGroup | .TableHeaderGroup | .TableFooterGroup | .TableColumn | .TableColumnGroup {
+        s.overflow_x = .Visible
+        s.overflow_y = .Visible
+    }
+    x.items = match s.outside {
+        .Contents => item
+        .None => false
+        // What is in an old flexible box stays inline.
+        _ => s.inside is .Flex | .Grid | .Math && !s.old_box
+    }
+}
+
+/// Which kinds of containment there are, and whether the box can have them.
+priv fn contained(mut s: Style, mut x: Aux, t: Target) {
+    x.contain = s.contain
+    s.contain |= match s.container {
+        .Size => CONTAIN_STYLE | CONTAIN_SIZE
+        .InlineSize => CONTAIN_STYLE | CONTAIN_WIDTH
+        .None => 0
+    }
+    // Everything on a canvas is near enough for `auto` to show it.
+    if x.shown is .Auto | .Hidden {
+        s.contain |= CONTAIN_LAYOUT | CONTAIN_STYLE | CONTAIN_PAINT
+        if x.shown == .Hidden {
+            s.contain |= CONTAIN_SIZE
+        }
+    }
+    if s.contain == 0 {
+        return
+    }
+    if s.outside is .None | .Contents {
+        s.contain = 0
+        return
+    }
+    if s.inside == .Table {
+        // A table is never narrower than its cells.
+        s.contain &= CONTAIN_STYLE | CONTAIN_LAYOUT | CONTAIN_PAINT
+    }
+    let line = s.outside == .Inline && s.inside == .Flow && t.kind == .Plain
+    if line || s.outside is .TableRowGroup | .TableHeaderGroup | .TableFooterGroup | .TableRow | .TableColumn | .TableColumnGroup || (t.svg && !t.outer) {
+        s.contain &= CONTAIN_STYLE
+    } else if s.outside == .TableCell {
+        s.contain &= CONTAIN_STYLE | CONTAIN_LAYOUT | CONTAIN_PAINT
+    }
+    s.skipped = x.shown == .Hidden && s.contain & CONTAIN_SIZE != 0
+    s.isolate = s.isolate || s.contain & (CONTAIN_LAYOUT | CONTAIN_PAINT) != 0
+}
+
+/// Finds or makes the SVG style that goes with a style.
+priv fn svg_style(mut e: Eng, mut s: Style, mut x: Aux, t: Target, runs: Vec<Run>, slots: [u32; 360], set: bool, way: u8) {
+    let old = x.svg
+    let old_own = t.parent != NONE && e.aux[t.parent.to_u64()].svg_own
+    let recolor = old != NONE && x.current & (CUR_SVG_FILL | CUR_SVG_STROKE) != 0 && e.out.all[t.parent.to_u64()].text.color != s.text.color
+    if t.svg && !t.outer && s.masks.len() > 0 && !(s.masks.len() == 1 && s.masks[0].image is .Url(u) && u.starts_with("#")) { e.out.svg_masks = true }
+    let refers = t.svg && (s.masks.len() > 0 || !(s.clip_path is .None))
+    if !set && !recolor && !refers && !(t.svg && (old == NONE || old_own)) {
+        x.svg_own = old_own && old != NONE
+        return
+    }
+    for p in [P_COLOR, P_VISIBILITY] {
+        let i = slots[p.to_u64()]
+        if t.svg && i != 0 && !(e.d.decls[(i - 1).to_u64()].v is .Wide(_)) {
+            x.own |= own_bit(p)
+        }
+    }
+    let g = if old == NONE { blank_svg() } else if old_own { inherited_svg(e.out.svg[old.to_u64()]) } else { e.out.svg[old.to_u64()].clone() }
+    if x.current & CUR_SVG_FILL != 0 {
+        g.fill = .Color(s.text.color)
+    }
+    if x.current & CUR_SVG_STROKE != 0 {
+        g.stroke = .Color(s.text.color)
+    }
+    let own = refers
+    if set {
+        for p in P_FILL..P_CUSTOM {
+            let i = slots[p.to_u64()]
+            if i == 0 {
+                continue
+            }
+            own = own || p >= P_STOP_COLOR
+            let v = winner(mut e, runs, p, way, i - 1)
+            if !(v is .Wide(w) && (w == .Inherit || (w != .Initial && is_inherited(p)))) {
+                x.own |= own_bit(p)
+                if is_current(e.d, v) && (p == P_FILL || p == P_STROKE) {
+                    x.own |= if p == P_FILL { OWN_FILL_CURRENT } else { OWN_STROKE_CURRENT }
+                }
+            }
+            if v is .Wide(w) {
+                if w == .Inherit || (w != .Initial && is_inherited(p)) {
+                    if old != NONE {
+                        copy_svg(p, e.out.svg[old.to_u64()], mut g)
+                    }
+                    if p == P_FILL || p == P_STROKE {
+                        let bit = if p == P_FILL { CUR_SVG_FILL } else { CUR_SVG_STROKE }
+                        let from: u32 = if t.parent == NONE { 0 } else { e.aux[t.parent.to_u64()].current }
+                        copy_bit(from, mut x.current, bit)
+                    }
+                } else {
+                    copy_svg(p, blank_svg(), mut g)
+                    if p == P_FILL || p == P_STROKE {
+                        copy_bit(0, mut x.current, if p == P_FILL { CUR_SVG_FILL } else { CUR_SVG_STROKE })
+                    }
+                }
+            } else {
+                if s.zoom != 1.0 {
+                    let tx = s.text.clone()
+                    zoom_text(mut tx, 1.0 / s.zoom)
+                    set_svg(mut e, mut g, mut x, p, v, tx)
+                } else {
+                    set_svg(mut e, mut g, mut x, p, v, s.text)
+                }
+                if p == P_TRANSFORM_BOX { s.transform_box = area_of(kw_of(v)) }
+            }
+        }
+    }
+    if s.masks.len() == 1 && s.masks[0].image is .Url(u) && u.starts_with("#") {
+        g.mask = u[1..u.len()].clone()
+    }
+    if s.clip_path is .Url(u) && u.starts_with("#") {
+        g.clip_path = u[1..u.len()].clone()
+    }
+    x.svg = e.out.svg.len().to_u32()
+    x.svg_own = own
+    e.out.svg.push(move g)
+}

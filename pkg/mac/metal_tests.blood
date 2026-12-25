@@ -1,0 +1,131 @@
+namespace mac.metal
+
+const TWO_QUADS: str = r###"
+#include <metal_stdlib>
+using namespace metal;
+struct Item { float4 box; float4 color; };
+struct Corner { float4 at [[position]]; float4 color; };
+vertex Corner corner(uint v [[vertex_id]], uint i [[instance_id]], constant float2& view [[buffer(0)]],
+                     constant Item* items [[buffer(1)]]) {
+    float2 p = mix(items[i].box.xy, items[i].box.zw, float2(v & 1, v >> 1));
+    return { float4(p.x / view.x * 2 - 1, 1 - p.y / view.y * 2, 0, 1), items[i].color };
+}
+fragment float4 pixel(Corner in [[stage_in]], constant float2& view [[buffer(0)]]) { return view.x > 0 ? in.color : 0; }
+"###
+
+priv fn floats(numbers: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for n in numbers {
+        let bits = n.to_bits()
+        for shift in [0u32, 8, 16, 24] { out.push(((bits >> shift) & 255).to_u8()) }
+    }
+    out
+}
+
+priv fn all_refused() needs { mac.Metal } {
+    let why = ""
+    let out: [u8; 4] = [7; 4]
+    assert new_device() == 0 && new_queue(1) == 0 && new_library(1, TWO_QUADS, mut why) == 0 && new_buffer(1, 16) == 0
+    assert new_texture(1, mac.PX_COLOR, 1, 1, 0, 0) == 0 && read_texture(1, 0, 0, 1, 1, mut out) == 0 && room(1) is .None
+    assert max_size(1) == 0 && state(1) == 2
+    free(1)
+}
+
+test "Metal draws quads, copies pixels and refuses what does not fit" {
+    provide { mac.Metal } {
+        if !(std.os.target() is .MacOs) {
+            all_refused()
+            return
+        }
+        let device = new_device()
+        assert device != 0
+        let queue = new_queue(device)
+        assert queue != 0
+        let most = max_size(device)
+        assert most >= 8192
+
+        let why = ""
+        assert new_library(device, "fragment float4 broken() { return nonsense; }", mut why) == 0
+        assert why.contains("nonsense")
+        let library = new_library(device, TWO_QUADS, mut why)
+        assert library != 0
+        assert new_pipeline(library, "corner", "missing", mac.PX_COLOR, mac.DRAW_OVER) == 0
+        let quads_over = new_pipeline(library, "corner", "pixel", mac.PX_COLOR, mac.DRAW_OVER)
+        let quads_most = new_pipeline(library, "corner", "pixel", mac.PX_SUMS, mac.DRAW_MAX)
+        assert quads_over != 0 && quads_most != 0
+        free(quads_most)
+        free(library)
+
+        // The second of two items: the left half, in blue
+        let items = floats([
+            0.0, 0.0, 8.0, 8.0, 0.0, 1.0, 0.0, 1.0,
+            0.0, 0.0, 4.0, 8.0, 0.0, 0.0, 1.0, 1.0,
+        ])
+        let from: u64 = 256
+        let memory_of_items = new_buffer(device, 1024)
+        let .Some(there) = room(memory_of_items) else { assert false; return }
+        assert there.at(1024, 0) is .Some(_) && there.at(1000, 25) is .None && there.at(1025, 0) is .None
+        let .Some(at) = there.at(from, items.len()) else { assert false; return }
+        let _ = mac.Metal.store_bytes(at, items, items.len())
+
+        let target = new_texture(device, mac.PX_COLOR, 8, 8, 0, 1)
+        let photo = new_texture(device, mac.PX_COLOR, 4, 4, 1, 0)
+        assert target != 0 && photo != 0
+        assert new_texture(device, mac.PX_COLOR, 0, 8, 0, 0) == 0 && new_texture(device, mac.PX_COLOR, most + 1, 8, 0, 0) == 0
+        let square: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        assert write_texture(photo, 2, 1, 2, 2, square) == 1
+        assert write_texture(photo, 3, 1, 2, 2, square) == 0 && write_texture(photo, 0, 0, 2, 3, square) == 0
+        assert write_texture(target, 0, 0, 2, 2, square) == 0
+        let four = new_texture(device, mac.PX_COLOR, 2, 2, 0, 0)
+        let words: [u32; 4] = [0x04030201, 0x08070605, 0x0c0b0a09, 0x100f0e0d]
+        assert write_words(four, 2, 2, words) == 1 && write_words(four, 2, 3, words) == 0 && write_words(target, 2, 2, words) == 0
+        let back: [u8; 16] = [0; 16]
+        assert read_texture(four, 0, 0, 2, 2, mut back) == 1 && back == square
+        free(four)
+
+        let commands = new_commands(queue)
+        assert commands != 0
+        make_mips(commands, photo)
+        let pass = new_pass(commands, target, 1, 1.0, 0.0, 0.0, 1.0)
+        assert pass != 0
+        small(pass, floats([8.0, 8.0]), 0)
+        pipeline(pass, quads_over)
+        buffer(pass, memory_of_items, from, 1)
+        texture(pass, photo, 0)
+        quads(pass, 1, 1)
+        quads(pass, 0, 0)
+        end_pass(pass)
+        commit(commands)
+        wait(commands)
+        assert state(commands) == 1
+        assert time_ns(commands) < 10_000_000_000
+
+        // Blue, green, red, alpha, on both sides of the edge
+        let edge: [u8; 16] = [0; 16]
+        assert read_texture(target, 3, 6, 2, 2, mut edge) == 1
+        assert edge.to_vec() == [255u8, 0, 0, 255, 0, 0, 255, 255, 255, 0, 0, 255, 0, 0, 255, 255]
+        let back: [u8; 16] = [0; 16]
+        assert read_texture(photo, 2, 1, 2, 2, mut back) == 1
+        assert back.to_vec() == square.to_vec()
+        assert read_texture(photo, 2, 1, 2, 3, mut back) == 0
+
+        assert memory(device) > 0
+        for o in [commands, target, photo, memory_of_items, quads_over, queue, device, 0] { free(o) }
+    }
+}
+
+// See `Real`. Whether a release build reads the wrong register depends on what else is in the program.
+test "no message has a bare float" {
+    provide { std.sys.Host } {
+        for file in std.sys.Fs.list("pkg/mac")? {
+            if file.name.ends_with("_tests.blood") || !file.name.ends_with(".blood") { continue }
+            // From one declaration to the next
+            for part in std.sys.Fs.read_text("pkg/mac/${file.name}")?.split("    fn ") {
+                if !part.contains("= \"objc_msgSend") { continue }
+                let shape = part.split("= \"objc_msgSend")[0]
+                assert !shape.contains("f64,") && !shape.contains("f64)") && !shape.contains("f64 ")
+                assert !shape.contains("f32,") && !shape.contains("f32)") && !shape.contains("f32 ")
+            }
+        }
+    }
+}

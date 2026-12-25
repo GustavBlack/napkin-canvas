@@ -1,0 +1,206 @@
+/// How paints become programs for the pipeline, and what they point at.
+namespace ras
+
+/// Keeps the pixels that `gfx.Image`s name and the fonts that `gfx.Face`s do. Any number of canvases may
+/// read one at a time.
+pub struct Store {
+    images: Vec<ImageRec>
+    /// The images by the numbers others gave them.
+    priv names: Map<u32, u32>
+    priv fonts: Vec<ot.Face>
+    priv faces: Vec<FaceRec>
+    /// Places in `faces` by `gfx.Face.id`.
+    priv by: Map<u32, u32>
+}
+pub fn Store.new() -> Store { Store { images: [], names: Map.new(), fonts: [], faces: [], by: Map.new() } }
+
+const H_NONE: u8 = 0
+const H_COLOR: u8 = 1
+/// Draws nothing at all.
+const H_EMPTY: u8 = 2
+/// A place on the canvas, through stages, becomes a colour.
+const H_STAGES: u8 = 3
+
+/// A shader worked out as far as it goes without the canvas's matrix.
+priv struct Plan {
+    kind: u8
+    color: gfx.Color = gfx.TRANSPARENT
+    /// From the shader's units to where the stages begin.
+    unit: gfx.Matrix = gfx.IDENTITY
+    code: Code
+    opaque: bool = false
+}
+priv fn no_plan() -> Plan { Plan { kind: H_NONE, code: new_code() } }
+/// One colour everywhere.
+priv fn one_color(c: gfx.Color) -> Plan {
+    if !c.is_finite() { return no_plan() }
+    let q = gfx.Color { a: fpin(c.a, 0.0, 1.0), ..c }
+    Plan { kind: H_COLOR, color: q, code: new_code(), opaque: q.a == 1.0 }
+}
+
+@inline
+priv fn to_byte(x: f32) -> u32 { fmin(fmax(x * 255.0 + 0.5, 0.0), 255.0).to_u32() }
+/// 0xAARRGGBB, not premultiplied.
+priv fn color_u32(c: gfx.Color) -> u32 { to_byte(c.a) << 24 | to_byte(c.r) << 16 | to_byte(c.g) << 8 | to_byte(c.b) }
+
+/// Decides how `p` is put into pixels: SkBlitter::Choose and SkRasterPipelineBlitter::Create. `area` is
+/// what will be drawn, in pixels, and `look` an image that takes the shader's place.
+priv fn set_ink(mut b: Blitter, st: Store, p: gfx.Paint, m: gfx.Matrix, area: gfx.Rect, look0: Look) {
+    b.kind = B_NONE
+    // Clips of many pieces are looked through again by every shape
+    charge(mut b, 200 + (b.rc.rects.len() + b.rc.rows.len()).to_i64(), 1)
+    if spent(b) { return }
+    let look = look0
+    let mode = p.blend
+    // Skia dithers one colour too when it is blurred, to no effect but the way it takes
+    let plain = p.dither == 0 || p.blur <= 0.0
+    let tint = !p.color_filter.is_none()
+    if mode == 3 && look.image.id == 0 && p.shader is .None && !tint && plain { return set_solid(mut b, p.color) }
+    let plan = no_plan()
+    let own = false
+    if look.image.id == 0 {
+        match p.shader {
+            .None => {}
+            .Gradient(g) => plan = plan_gradient(g.view())
+            .Image { image, tile_x, tile_y, sampling, m: local } => look = shader_look(st, image, tile_x, tile_y, sampling, local)
+            .Noise { fractal, fx, fy, octaves, seed, tile_w, tile_h } => plan = noise_plan(fractal, fx, fy, octaves, seed, tile_w, tile_h)
+            .Picture { picture, tile, m: local } => {
+                look = tile_look(mut b.pipe.own, mut b.pipe.tile, picture.view(), tile, local, m.concat(local), st, mut b.work, b.most)
+                own = true
+                if look.image.id == 0 { plan.kind = H_EMPTY }
+            }
+        }
+    }
+    let has = look.image.id != 0 || plan.kind != H_NONE
+    let fades = tint && !tint_keeps(p.color_filter)
+    if mode == 3 && !has && !tint && plain { return set_solid(mut b, p.color) }
+    let a = fpin(p.color.a, 0.0, 1.0)
+    b.kind = B_NONE
+    if to_byte(a) == 0 && !fades && (mode == 3 || mode == 4 || mode == 8 || mode == 9 || mode == 12) { return }
+    if mode == 2 { return }
+    if !has && !tint && to_byte(a) == 255 {
+        if mode == 6 { return }
+        if mode == 1 && plain { return set_solid(mut b, p.color) }
+    }
+    if mode == 0 {
+        start_pipe(mut b)
+        return end_flat(mut b, gfx.TRANSPARENT, false, 1)
+    }
+    if !has {
+        if tint {
+            let q = tinted(mut b.pipe, p.color_filter, gfx.Color { a, ..p.color })
+            if mode == 3 && plain { return set_solid(mut b, q) }
+            start_pipe(mut b)
+            return end_flat(mut b, gfx.Color { r: q.r * q.a, g: q.g * q.a, b: q.b * q.a, a: q.a }, q.a == 1.0, mode)
+        }
+        start_pipe(mut b)
+        return end_flat(mut b, gfx.Color { r: p.color.r * a, g: p.color.g * a, b: p.color.b * a, a }, a == 1.0, mode)
+    }
+    if own && look.image.id != 0 {
+        let .Some(i) = m.concat(look.local).invert() else { return }
+        start_pipe(mut b)
+        put_stage(mut b.pipe.code, S_SEED, [])
+        put_image(mut b.pipe.code, b.pipe.own, look, i, area, true)
+        for k in 0..b.pipe.code.levels.len() { b.pipe.code.levels[k].own = true }
+        return end_pipe(mut b, p, a, false)
+    }
+    if look.image.id != 0 {
+        if !has_image(st, look.image) { return }
+        if look.framed {
+            let .Some(i) = m.concat(look.post).invert() else { return }
+            start_pipe(mut b)
+            put_stage(mut b.pipe.code, S_SEED, [])
+            put_matrix(mut b.pipe.code, i)
+            put_framed(mut b.pipe.code, st, look, area)
+            return end_pipe(mut b, p, a, false)
+        }
+        let .Some(i) = m.concat(look.local).invert() else { return }
+        let alpha = st.images[look.image.id.to_u64() - 1].alpha
+        start_pipe(mut b)
+        put_stage(mut b.pipe.code, S_SEED, [])
+        put_image(mut b.pipe.code, st, look, i, area, true)
+        return end_pipe(mut b, p, a, alpha == OPAQUE && look.tx != gfx.TILE_DECAL && look.ty != gfx.TILE_DECAL)
+    }
+    if plan.kind == H_EMPTY { return }
+    start_pipe(mut b)
+    if plan.kind == H_COLOR {
+        let s = plan.color
+        let c = gfx.Color { r: s.r * s.a, g: s.g * s.a, b: s.b * s.a, a: s.a }
+        if tint {
+            put_stage(mut b.pipe.code, S_WILD_COLOR, [c.r, c.g, c.b, c.a])
+            return end_pipe(mut b, p, a, plan.opaque)
+        }
+        if a != 1.0 { c = gfx.Color { r: c.r * a, g: c.g * a, b: c.b * a, a: c.a * a } }
+        return end_flat(mut b, c, false, mode)
+    }
+    let local = if p.shader is .Gradient(g) { g.view().stops.matrix } else { gfx.IDENTITY }
+    let .Some(i) = m.concat(local).invert() else { return }
+    put_stage(mut b.pipe.code, S_SEED, [])
+    put_matrix(mut b.pipe.code, plan.unit.concat(i))
+    put_code(mut b.pipe.code, plan.code)
+    end_pipe(mut b, p, a, plan.opaque)
+}
+/// An image pixel on pixel, for paints that need the pipeline.
+priv fn set_sprite(mut b: Blitter, st: Store, l: Level, opaque: bool, p: gfx.Paint) -> bool {
+    b.kind = B_NONE
+    if p.blend == 2 { return false }
+    start_pipe(mut b)
+    b.pipe.up = l
+    put_sampler(mut b.pipe.code, S_LOAD, 0)
+    end_pipe(mut b, p, fpin(p.color.a, 0.0, 1.0), opaque)
+    true
+}
+/// An image that fades out around its edges: sk_decal.
+priv fn put_framed(mut c: Code, st: Store, k: Look, area: gfx.Rect) {
+    c.ops.push(Stage { op: S_HOLD, n: 2 })
+    put_image(mut c, st, k, k.local.invert() ?? gfx.IDENTITY, area, false)
+    put_stage(mut c, S_FRAME, [k.frame.l, k.frame.t, k.frame.r, k.frame.b])
+}
+priv fn start_pipe(mut b: Blitter) {
+    clear_code(mut b.pipe.code)
+    b.pipe.dither = false
+    b.pipe.plain = false
+    b.pipe.near = false
+}
+/// After the stages of a shader.
+priv fn end_pipe(mut b: Blitter, p: gfx.Paint, a: f32, opaque0: bool) {
+    let opaque = opaque0
+    if a != 1.0 { put_stage(mut b.pipe.code, S_FADE, [a]) }
+    if !p.color_filter.is_none() {
+        put_tint(mut b.pipe.code, p.color_filter, opaque && a == 1.0)
+        opaque = opaque && tint_keeps(p.color_filter)
+    }
+    if p.dither != 0 {
+        put_stage(mut b.pipe.code, S_DITHER, [])
+        b.pipe.dither = true
+    }
+    b.pipe.blend = if opaque && a == 1.0 && p.blend == 3 { 1 } else { p.blend }
+    b.pipe.low = blends_low(b.pipe.blend)
+    b.each = 1 + b.pipe.code.ops.len().to_i64() / 2
+    for s in b.pipe.code.ops {
+        if s.op >= S_FLOATS { b.pipe.low = false }
+        if s.op == S_NOISE { b.each += 25 * b.pipe.code.k[s.at.to_u64() + 3].to_i64() }
+    }
+    b.pipe.near = b.pipe.low && is_near(b.pipe)
+    // In floats everything takes twice as long
+    if !b.pipe.low { b.each *= 2 }
+    b.kind = B_PIPE
+}
+/// One premultiplied colour everywhere.
+priv fn end_flat(mut b: Blitter, c0: gfx.Color, opaque0: bool, mode0: i32) {
+    let c = gfx.Color { r: fpin(c0.r, 0.0, 1.0), g: fpin(c0.g, 0.0, 1.0), b: fpin(c0.b, 0.0, 1.0), a: fpin(c0.a, 0.0, 1.0) }
+    // More colour than alpha is beyond integers
+    let fits = c.r <= c.a && c.g <= c.a && c.b <= c.a
+    put_stage(mut b.pipe.code, if fits { S_COLOR } else { S_WILD_COLOR }, [c.r, c.g, c.b, c.a])
+    let mode = if (opaque0 || c.a == 1.0) && mode0 == 3 { 1 } else { mode0 }
+    if mode == 1 {
+        b.pipe.plain = true
+        b.pipe.plain_px = if fits { to_byte(c.a) << 24 | to_byte(c.b) << 16 | to_byte(c.g) << 8 | to_byte(c.r) } else {
+            near_byte(c.a) << 24 | near_byte(c.b) << 16 | near_byte(c.g) << 8 | near_byte(c.r)
+        }
+    }
+    b.pipe.blend = mode
+    b.pipe.low = fits && blends_low(mode)
+    b.each = 2
+    b.kind = B_PIPE
+}

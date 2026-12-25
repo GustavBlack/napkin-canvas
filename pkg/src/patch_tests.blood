@@ -1,0 +1,477 @@
+namespace src;
+
+priv fn elem(map: SourceMap, selector: str) -> view SourceElement from { map } {
+    match map.find_by_selector(selector) {
+        .Some(e) => e,
+        .None => {
+            let _ = dbg(selector.clone())
+            assert false
+            map.elements[0]
+        },
+    }
+}
+
+priv fn text_span_of(map: SourceMap, selector: str) -> model.ByteSpan {
+    match elem(map, selector).text_span {
+        .Some(span) => span,
+        .None => {
+            let _ = dbg(selector.clone())
+            assert false
+            model.ByteSpan.new(0, 0)
+        },
+    }
+}
+
+/// Lines that differ between two documents with the same line count.
+priv fn changed_lines(a: str, b: str) -> Vec<(str, str)> {
+    let old: Vec<str> = a.lines()
+    let new: Vec<str> = b.lines()
+    assert old.len() == new.len()
+    let out: Vec<(str, str)> = []
+    for i in 0..old.len() {
+        if old[i] != new[i] { out.push((old[i].clone(), new[i].clone())) }
+    }
+    out
+}
+
+priv fn first_new_line(a: str, b: str) -> str {
+    let diff: Vec<(str, str)> = changed_lines(a, b)
+    assert diff.len() >= 1
+    trim_unicode(diff[0].1)
+}
+
+/// Asserts that `r.html` equals `old` outside `old_span` / `new_span`.
+priv fn assert_only_span_changed(old: str, r: PatchResult) {
+    assert old[..r.old_span.start] == r.html[..r.new_span.start]
+    assert old[r.old_span.end..] == r.html[r.new_span.end..]
+}
+
+priv fn replacement(r: PatchResult) -> str { r.html[r.new_span.start..r.new_span.end].clone() }
+
+test "cyrillic text patch is a one line diff" {
+    provide { std.sys.Host } {
+        let overview: str = fixture("02-overview.html")?
+        let map = SourceMap.parse(overview)
+        let span: model.ByteSpan = text_span_of(map, "h1.h2")
+        let r = patch_text(overview, span, "Napkin Canvas — одна доска для вас и ваших агентов")?
+        assert r.changed
+        assert_only_span_changed(overview, r)
+        assert r.old_span == span
+        assert replacement(r) == "Napkin Canvas — одна доска для вас и ваших агентов"
+        let diff: Vec<(str, str)> = changed_lines(overview, r.html)
+        assert diff.len() == 1
+        assert trim_unicode(diff[0].1) == "<h1 class=\"h2\">Napkin Canvas — одна доска для вас и ваших агентов</h1>"
+
+        // Re-parse: the new text is found at the new span, everything else is identical.
+        let map2 = SourceMap.parse(r.html)
+        assert text_span_of(map2, "h1.h2") == r.new_span
+        assert map2.len() == map.len()
+
+        // Round trip back restores the original bytes exactly.
+        let back = patch_text(r.html, r.new_span, "Napkin Canvas — one board for you and your agents")?
+        assert back.html == overview
+    }
+}
+
+test "text is escaped and entities are preserved" {
+    provide { std.sys.Host } {
+        let html: str = "<p>x</p>"
+        let r = patch_text(html, model.ByteSpan.new(3, 4), "a < b & c > d\u{a0}е")?
+        assert r.html == "<p>a &lt; b &amp; c &gt; d&nbsp;е</p>"
+
+        // Existing entities outside the edited run keep their spelling.
+        let cover: str = fixture("01-cover.html")?
+        let map = SourceMap.parse(cover)
+        assert is_some_text(elem(map, ".hero-tag:last-child").text_preview, "Mac & iPad")
+        let r2 = patch_text(cover, text_span_of(map, ".hero-tag:last-child"), "Mac & iPhone")?
+        let diff: Vec<(str, str)> = changed_lines(cover, r2.html)
+        assert diff.len() == 1
+        assert diff[0].1.contains("Mac &amp; iPhone</span>")
+        assert r2.html.len() == cover.len() + 2
+
+        let metric: u64 = std.u64.MAX
+        for i in map.select_all(".metric-val") {
+            if is_some_text(map.elements[i].text_preview, "< 20 ms") {
+                metric = i
+                break
+            }
+        }
+        assert metric != std.u64.MAX
+        assert map.elements[metric].text_span.is_some()
+        if map.elements[metric].text_span is .Some(span) {
+            let r3 = patch_text(cover, span, "< 10 ms")?
+            assert first_new_line(cover, r3.html).contains("&lt; 10 ms")
+        }
+    }
+}
+
+test "multiline text keeps untouched line breaks" {
+    let html: str = "<p>\n  Первая строка\n  вторая строка\n</p>"
+    let map = SourceMap.parse(html)
+    assert is_some_text(elem(map, "p").text_preview, "Первая строка вторая строка")
+    let r = patch_text(html, text_span_of(map, "p"), "Первая строка вторая СТРОКА")?
+    assert r.html == "<p>\n  Первая строка\n  вторая СТРОКА\n</p>"
+}
+
+test "ambiguous ampersands never merge into entities" {
+    let html: str = "<p>R&D</p>"
+    let r = patch_text(html, model.ByteSpan.new(3, 6), "R&lt;")?
+    let map = SourceMap.parse(r.html)
+    assert is_some_text(elem(map, "p").text_preview, "R&lt;")
+}
+
+test "text patch rejects bad spans" {
+    provide { std.sys.Host } {
+        let overview: str = fixture("02-overview.html")?
+        let map = SourceMap.parse(overview)
+        let span: model.ByteSpan = text_span_of(map, "h1")
+        // "Napkin Canvas — o": byte 15 sits inside the 3-byte em dash.
+        let inside = try patch_text(overview, model.ByteSpan.new(span.start + 15, span.end), "x")
+        assert inside is .Err(.NotCharBoundary { .. })
+        let past = try patch_text(overview, model.ByteSpan.new(0, overview.len() + 1), "x")
+        assert past is .Err(.OutOfBounds { .. })
+        let markup = try patch_text(overview, elem(map, "h1").byte_span, "x")
+        assert markup is .Err(.SpanContainsMarkup { .. })
+    }
+}
+
+test "style update append and remove with gradients" {
+    provide { std.sys.Host } {
+        let overview: str = fixture("02-overview.html")?
+        let map = SourceMap.parse(overview)
+        let thumb: str = ".step-card:nth-of-type(2) .step-thumb"
+        let original_line: str = "<div class=\"step-thumb\" style=\"background: linear-gradient(135deg, #93c5fd, #1d4ed8);\"></div>"
+
+        let r = patch_inline_style(overview, elem(map, thumb), [("opacity", .Some("0.5"))])?
+        assert_only_span_changed(overview, r)
+        let diff: Vec<(str, str)> = changed_lines(overview, r.html)
+        assert diff.len() == 1
+        assert trim_unicode(diff[0].0) == original_line
+        assert trim_unicode(diff[0].1) == "<div class=\"step-thumb\" style=\"background: linear-gradient(135deg, #93c5fd, #1d4ed8); opacity: 0.5;\"></div>"
+
+        let r2 = patch_inline_style(overview, elem(map, thumb), [("BACKGROUND", .Some("rgba(0, 0, 0, 0.5)"))])?
+        assert first_new_line(overview, r2.html) == "<div class=\"step-thumb\" style=\"background: rgba(0, 0, 0, 0.5);\"></div>"
+
+        let r3 = patch_inline_style(overview, elem(map, thumb), [("background", .None)])?
+        assert first_new_line(overview, r3.html) == "<div class=\"step-thumb\"></div>"
+        let map2 = SourceMap.parse(r3.html)
+        assert elem(map2, thumb).style_attr_span.is_none()
+
+        let same = patch_inline_style(overview, elem(map, thumb), [("color", .None)])?
+        assert !same.changed
+        assert same.html == overview
+    }
+}
+
+test "style insert when absent including self closing svg" {
+    provide { std.sys.Host } {
+        let overview: str = fixture("02-overview.html")?
+        let map = SourceMap.parse(overview)
+        let r = patch_inline_style(overview, elem(map, "h1"), [("color", .Some("#ff0000")), ("font-size", .Some("64px"))])?
+        assert first_new_line(overview, r.html) == "<h1 class=\"h2\" style=\"color: #ff0000; font-size: 64px;\">Napkin Canvas — one board for you and your agents</h1>"
+        let r2 = patch_inline_style(overview, elem(map, "svg > rect:nth-of-type(2)"), [("opacity", .Some("0.5"))])?
+        assert first_new_line(overview, r2.html) == "<rect x=\"40\" y=\"70\" width=\"256\" height=\"144\" rx=\"10\" fill=\"#334155\" style=\"opacity: 0.5;\"/>"
+
+        let html: str = "<p>a<br />b</p>"
+        let small = SourceMap.parse(html)
+        let r3 = patch_inline_style(html, elem(small, "br"), [("display", .Some("none"))])?
+        assert r3.html == "<p>a<br style=\"display: none;\" />b</p>"
+        let again = SourceMap.parse(r3.html)
+        let back = patch_inline_style(r3.html, elem(again, "br"), [("display", .None)])?
+        assert back.html == html
+    }
+}
+
+test "style parser respects quotes comments and entities" {
+    let html: str = r#"<div style="background: url(&quot;a;b.png&quot;) no-repeat; /* c;d */ color: red;font-family: 'A;B', serif">x</div>"#
+    let map = SourceMap.parse(html)
+    assert is_some_text(inline_style_value(html, elem(map, "div"), "background"), "url(\"a;b.png\") no-repeat")
+    assert is_some_text(inline_style_value(html, elem(map, "div"), "color"), "red")
+    assert is_some_text(inline_style_value(html, elem(map, "div"), "font-family"), "'A;B', serif")
+    let r = patch_inline_style(html, elem(map, "div"), [("color", .Some("blue")), ("font-family", .Some("\"Inter\", sans-serif"))])?
+    assert r.html == r#"<div style="background: url(&quot;a;b.png&quot;) no-repeat; /* c;d */ color: blue;font-family: 'Inter', sans-serif">x</div>"#
+    let r2 = patch_inline_style(html, elem(map, "div"), [("color", .None)])?
+    assert r2.html == r#"<div style="background: url(&quot;a;b.png&quot;) no-repeat; font-family: 'A;B', serif">x</div>"#
+    let r3 = patch_inline_style(html, elem(map, "div"), [("background", .None), ("opacity", .Some("1"))])?
+    assert r3.html == r#"<div style="/* c;d */ color: red;font-family: 'A;B', serif; opacity: 1">x</div>"#
+    assert inline_styles(html, elem(map, "div")).len() == 3
+}
+
+test "style handles single quotes unquoted and valueless attributes" {
+    let html: str = "<a style='color: red'>x</a><b style=color:red>y</b><i style>z</i>"
+    let map = SourceMap.parse(html)
+    let r = patch_inline_style(html, elem(map, "a"), [("font-family", .Some("'Inter'"))])?
+    assert r.html.starts_with("<a style='color: red; font-family: \"Inter\"'>")
+    let r2 = patch_inline_style(html, elem(map, "b"), [("opacity", .Some("1"))])?
+    assert r2.html.contains("<b style=\"color:red; opacity: 1\">y</b>")
+    let r3 = patch_inline_style(html, elem(map, "i"), [("opacity", .Some("1"))])?
+    assert r3.html.contains("<i style=\"opacity: 1;\">z</i>")
+}
+
+test "invalid properties and values are rejected" {
+    provide { std.sys.Host } {
+        let overview: str = fixture("02-overview.html")?
+        let map = SourceMap.parse(overview)
+        let spaced = try patch_inline_style(overview, elem(map, "h1"), [("col or", .Some("red"))])
+        assert spaced is .Err(.InvalidProperty(_))
+        let two = try patch_inline_style(overview, elem(map, "h1"), [("color", .Some("red; x: y"))])
+        assert two is .Err(.InvalidValue { .. })
+        let open = try patch_inline_style(overview, elem(map, "h1"), [("content", .Some("\"open"))])
+        assert open is .Err(.InvalidValue { .. })
+        let paren = try patch_inline_style(overview, elem(map, "h1"), [("width", .Some("calc(1px"))])
+        assert paren is .Err(.InvalidValue { .. })
+        let fine = try patch_inline_style(overview, elem(map, "h1"), [("--brand-color", .Some("#fff")), ("-webkit-line-clamp", .Some("2"))])
+        assert fine.is_ok()
+    }
+}
+
+test "stale elements are rejected" {
+    provide { std.sys.Host } {
+        let overview: str = fixture("02-overview.html")?
+        let map = SourceMap.parse(overview)
+        let shifted: str = " $overview"
+        let moved = try patch_inline_style(shifted, elem(map, "h1"), [("color", .Some("red"))])
+        assert moved is .Err(.StaleElement(_))
+        let other = try delete_element("<p>tiny</p>", elem(map, "h1"))
+        assert other is .Err(.StaleElement(_))
+    }
+}
+
+test "nudge accumulates and round trips" {
+    provide { std.sys.Host } {
+        let overview: str = fixture("02-overview.html")?
+        let map = SourceMap.parse(overview)
+        let r1 = nudge_element(overview, elem(map, "h1"), 10.0, 5.0)?
+        assert first_new_line(overview, r1.html).contains("style=\"transform: translate(10px, 5px);\"")
+        let m1 = SourceMap.parse(r1.html)
+        let r2 = nudge_element(r1.html, elem(m1, "h1"), 5.5, -10.0)?
+        assert r2.html.contains("style=\"transform: translate(15.5px, -5px);\"")
+        let m2 = SourceMap.parse(r2.html)
+        let back = nudge_element(r2.html, elem(m2, "h1"), -15.5, 5.0)?
+        // Nudging back to zero restores the original bytes.
+        assert back.html == overview
+
+        let r = nudge_element(overview, elem(map, ".step-thumb"), 0.1 + 0.2, 0.0)?
+        assert r.html.contains("linear-gradient(135deg, #cbd5e1, #64748b); transform: translate(0.3px, 0px);\"")
+        let m3 = SourceMap.parse(r.html)
+        let undone = nudge_element(r.html, elem(m3, ".step-thumb"), -0.3, 0.0)?
+        assert undone.html == overview
+
+        assert !nudge_element(overview, elem(map, "h1"), 0.0, 0.0)?.changed
+        let nan: f64 = 0.0 / 0.0
+        let bad = try nudge_element(overview, elem(map, "h1"), nan, 0.0)
+        assert bad is .Err(.InvalidValue { .. })
+    }
+}
+
+test "nudge preserves other transform functions" {
+    let html: str = "<div style=\"transform: translate(-50%, -50%) rotate(3deg)\">x</div>"
+    let map = SourceMap.parse(html)
+    let r = nudge_element(html, elem(map, "div"), 10.0, 0.0)?
+    assert r.html == "<div style=\"transform: translate(10px, 0px) translate(-50%, -50%) rotate(3deg)\">x</div>"
+    let m1 = SourceMap.parse(r.html)
+    let r2 = nudge_element(r.html, elem(m1, "div"), 2.0, 3.0)?
+    assert r2.html == "<div style=\"transform: translate(12px, 3px) translate(-50%, -50%) rotate(3deg)\">x</div>"
+    let m2 = SourceMap.parse(r2.html)
+    let r3 = nudge_element(r2.html, elem(m2, "div"), -12.0, -3.0)?
+    assert r3.html == html
+    assert is_some_text(accumulate_translate(.Some("none"), 1.0, 2.0), "translate(1px, 2px)")
+    assert is_some_text(accumulate_translate(.Some("translateX(4px)"), 1.0, 2.0), "translate(1px, 2px) translateX(4px)")
+    assert is_some_text(accumulate_translate(.Some("translate(4px)"), 1.0, 2.0), "translate(5px, 2px)")
+}
+
+test "resize and visibility" {
+    provide { std.sys.Host } {
+        let overview: str = fixture("02-overview.html")?
+        let map = SourceMap.parse(overview)
+        let r = resize_element(overview, elem(map, ".step-thumb"), .Some(120.0), .None)?
+        assert r.html.contains("#64748b); width: 120px;\"")
+        let m1 = SourceMap.parse(r.html)
+        let r2 = resize_element(r.html, elem(m1, ".step-thumb"), .Some(64.25), .Some(48.0))?
+        assert r2.html.contains("#64748b); width: 64.25px; height: 48px;\"")
+        assert !resize_element(overview, elem(map, ".step-thumb"), .None, .None)?.changed
+        let negative = try resize_element(overview, elem(map, ".step-thumb"), .Some(-1.0), .None)
+        assert negative is .Err(.InvalidValue { .. })
+
+        let hidden = set_element_visibility(overview, elem(map, "h1"), false)?
+        assert hidden.html.contains("<h1 class=\"h2\" style=\"visibility: hidden;\">")
+        let m2 = SourceMap.parse(hidden.html)
+        let shown = set_element_visibility(hidden.html, elem(m2, "h1"), true)?
+        assert shown.html == overview
+        assert !set_element_visibility(overview, elem(map, "h1"), true)?.changed
+        let html: str = "<p style=\"display: none; color: red\">x</p>"
+        let m3 = SourceMap.parse(html)
+        let back = set_element_visibility(html, elem(m3, "p"), true)?
+        assert back.html == "<p style=\"color: red\">x</p>"
+    }
+}
+
+test "delete removes whole line or inline span" {
+    provide { std.sys.Host } {
+        let overview: str = fixture("02-overview.html")?
+        let map = SourceMap.parse(overview)
+        let r = delete_element(overview, elem(map, ".step-card:nth-of-type(3) .step-title"))?
+        assert r.html.lines().len() == overview.lines().len() - 1
+        assert !r.html.contains("<div class=\"step-title\">Point</div>")
+        let removed: str = overview[r.old_span.start..r.old_span.end].clone()
+        assert trim_unicode(removed) == "<div class=\"step-title\">Point</div>"
+        assert removed.ends_with("\n")
+        let map2 = SourceMap.parse(r.html)
+        assert map2.len() == map.len() - 1
+
+        let html: str = "<p>a <b>x</b> c</p>"
+        let small = SourceMap.parse(html)
+        let inline_delete = delete_element(html, elem(small, "b"))?
+        assert inline_delete.html == "<p>a  c</p>"
+        let body = try delete_element(overview, elem(map, "body"))
+        assert body is .Err(.InvalidPatch(_))
+    }
+}
+
+test "apply patch chains text styles and nudge" {
+    provide { std.sys.Host } {
+        let overview: str = fixture("02-overview.html")?
+        let json: str = r##"{
+            "selector": "div.step-card:nth-of-type(2) > div > div.step-title",
+            "text": "Смотри «Look»",
+            "styles": { "color": "#1d4ed8", "font-weight": null },
+            "nudge": [4, -2]
+        }"##
+        let patch: StylePatch = std.json.decode<StylePatch>(json)?
+        let r = apply_patch(overview, patch)?
+        assert r.changed
+        assert_only_span_changed(overview, r)
+        let diff: Vec<(str, str)> = changed_lines(overview, r.html)
+        assert diff.len() == 1
+        assert trim_unicode(diff[0].1) == "<div class=\"step-title\" style=\"color: #1d4ed8; transform: translate(4px, -2px);\">Смотри «Look»</div>"
+
+        // Byte-span targeting with a single op returns the precise text span.
+        let map = SourceMap.parse(overview)
+        let desc: model.ByteSpan = text_span_of(map, ".step-card:nth-of-type(4) .step-desc")
+        let by_span = apply_patch(overview, StylePatch { byte_span: .Some(desc), text: .Some("Одна строка в диффе") })?
+        assert by_span.old_span == desc
+        assert replacement(by_span) == "Одна строка в диффе"
+
+        // Filling an empty element.
+        let html: str = "<div class=\"a\"></div>"
+        let filled = apply_patch(html, StylePatch { selector: .Some(".a"), text: .Some("Новый") })?
+        assert filled.html == "<div class=\"a\">Новый</div>"
+
+        let gone = apply_patch(overview, StylePatch { selector: .Some(".folio"), delete: .Some(true), text: .Some("ignored") })?
+        assert !gone.html.contains("02 / HOW IT WORKS")
+
+        let missing = try apply_patch(overview, StylePatch { selector: .Some(".nope") })
+        assert missing is .Err(.ElementNotFound(_))
+        let empty = try apply_patch(overview, StylePatch {})
+        assert empty is .Err(.InvalidPatch(_))
+        let no_text = try apply_patch(overview, StylePatch { selector: .Some(".steps"), text: .Some("x") })
+        assert no_text is .Err(.NoTextSpan(_))
+        let noop = apply_patch(overview, StylePatch { selector: .Some("h1"), text: .Some("Napkin Canvas — one board for you and your agents") })?
+        assert !noop.changed
+    }
+}
+
+test "patch result and style patch serde are camel case" {
+    let r = PatchResult.unchanged("<p></p>", model.ByteSpan.new(1, 2))
+    let v: str = std.json.encode(r)
+    assert v.contains("\"oldSpan\":") && v.contains("\"newSpan\":")
+    let p: StylePatch = std.json.decode<StylePatch>(r#"{"byteSpan":{"start":1,"end":2},"resize":[100,null],"visible":false}"#)?
+    assert p.byte_span == .Some(model.ByteSpan.new(1, 2))
+    assert p.resize == .Some([.Some(100.0), .None])
+}
+
+test "a nudge or resize of the wrong length is refused" {
+    let html: str = "<p>x</p>"
+    let short = try apply_patch(html, StylePatch { selector: .Some("p"), nudge: .Some([1.0]) })
+    assert short is .Err(.InvalidPatch(_))
+    let long = try apply_patch(html, StylePatch { selector: .Some("p"), resize: .Some([.None, .None, .None]) })
+    assert long is .Err(.InvalidPatch(_))
+}
+
+priv fn message(r: Result<PatchResult, PatchError>) -> str {
+    match r {
+        .Ok(_) => "",
+        .Err(e) => "$e",
+    }
+}
+
+test "error texts" {
+    let html: str = "<p>й</p>"
+    assert message(try patch_text(html, model.ByteSpan.new(0, 99), "x")) == "byte span 0..99 is out of bounds for a 9-byte document"
+    assert message(try patch_text(html, model.ByteSpan.new(4, 5), "x")) == "byte offset 4 is not on a UTF-8 character boundary"
+    assert message(try patch_text(html, model.ByteSpan.new(0, 5), "x")) == "text span 0..5 contains markup and cannot be replaced as plain text"
+    assert message(try apply_patch(html, StylePatch {})) == "invalid patch: a patch needs a `selector` or a `byteSpan`"
+    assert message(try apply_patch(html, StylePatch { selector: .Some("b") })) == "no element matches b"
+    let map = SourceMap.parse(html)
+    assert message(try patch_inline_style(html, elem(map, "p"), [("a b", .Some("1"))])) == "invalid CSS property name \"a b\""
+    assert message(try patch_inline_style(html, elem(map, "p"), [("color", .Some("\"o\n"))])) == "invalid value \"\\\"o\" for `color`: has an unterminated string"
+    assert message(try resize_element(html, elem(map, "p"), .Some(-1.0), .None)) == "invalid value \"-1\" for `width`: must not be negative"
+    assert message(try delete_element("<q>й</q>", elem(map, "p"))) == "element no longer matches the document (re-parse the source map): p (opening tag moved)"
+}
+
+test "numbers are written as Rust writes them" {
+    assert fmt_num(0.1 + 0.2) == "0.3"
+    assert fmt_num(-0.0) == "0"
+    assert fmt_num(-0.001) == "0"
+    assert fmt_num(64.25) == "64.25"
+    assert fmt_num(1.005) == "1"
+    assert fmt_num(-12.5) == "-12.5"
+    assert fmt_num(1000000000000000.0) == "1000000000000000"
+    assert plain_f64(1e21) == "1000000000000000000000"
+    assert plain_f64(1.5e-7) == "0.00000015"
+}
+
+test "write atomic replaces the file and returns sha256" {
+    provide { std.sys.Host } {
+        let overview: str = fixture("02-overview.html")?
+        let dir = std.r#test.TempDir.with_prefix("blood-src-patch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("slide.html")?
+        std.sys.write_text(path, "old")?
+        let rev: str = write_atomic(path, "hello")?
+        assert rev == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        assert std.sys.Fs.read_text(path)? == "hello"
+        let rev2: str = write_atomic(path, overview)?
+        assert rev2 == sha256_hex(overview)
+        assert std.sys.Fs.read_text(path)? == overview
+        // No temp file is left beside it.
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+    }
+}
+
+priv fn set_mode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+test "write atomic follows a symlink, keeps permissions and reports a missing folder" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("blood-src-link")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let real: str = dir.join("real.html")?
+        let link: str = dir.join("link.html")?
+        std.sys.write_text(real, "old")?
+        set_mode(real, 0x1A0)?
+        std.sys.Fs.symlink(real, link)?
+        let _ = write_atomic(link, "new")?
+        assert std.sys.Fs.read_text(real)? == "new"
+        assert std.sys.Fs.read_link(link)? == real
+        assert std.sys.Fs.stat(real)?.mode.to_u32() & 0x1FF == 0x1A0
+        assert std.sys.Fs.list(dir.path())?.len() == 2
+
+        let lost = try write_atomic(dir.join("no/such.html")?, "x")
+        assert lost is .Err(.Io(_))
+        if lost is .Err(e) {
+            assert "$e" == "I/O error: No such file or directory (os error 2)"
+        }
+    }
+}
+
+test "envelope respects char boundaries" {
+    // 'д' (D0 B4) and 'е' (D0 B5) share their first byte.
+    let r = envelope("абвд", "абве")
+    assert r.old_span == model.ByteSpan.new(6, 8)
+    assert r.new_span == model.ByteSpan.new(6, 8)
+    assert r.changed
+}

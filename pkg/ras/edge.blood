@@ -1,0 +1,767 @@
+/// Edges for the analytic scan converter: SkAnalyticEdge, the edge builder and its clippers.
+/// Everything is 16.16 or 26.6 fixed point and wraps where Skia's integers do.
+namespace ras
+
+const E_LINE: u8 = 0
+const E_CURVE: u8 = 1
+const HEAD: u32 = 0
+const TAIL: u32 = 1
+const NIL: u32 = 4294967295
+const FIX1: i32 = 65536
+
+/// One line, or a curve that turns into its next line on `update`. Quads count down from 2^shift,
+/// cubics up from -2^shift.
+@derive(Copy)
+priv struct Edge {
+    next: u32 = NIL
+    prev: u32 = NIL
+    x: i32 = 0
+    dx: i32 = 0
+    upper_x: i32 = 0
+    y: i32 = 0
+    upper_y: i32 = 0
+    lower_y: i32 = 0
+    dy: i32 = 0
+    winding: i32 = 1
+    kind: u8 = E_LINE
+    shift: u8 = 0
+    fixed_shift: u8 = 0
+    count: i32 = 0
+    cx: i32 = 0
+    cy: i32 = 0
+    cdx: i32 = 0
+    cdy: i32 = 0
+    cddx: i32 = 0
+    cddy: i32 = 0
+    cdddx: i32 = 0
+    cdddy: i32 = 0
+    last_x: i32 = 0
+    last_y: i32 = 0
+    snap_x: i32 = 0
+    snap_y: i32 = 0
+}
+const NEW_EDGE: Edge = Edge {}
+
+@inline(always)
+priv fn fix_floor(x: i32) -> i32 { x >> 16 }
+@inline(always)
+@overflow(wrap)
+priv fn fix_ceil(x: i32) -> i32 { (x + 65535) >> 16 }
+@inline(always)
+@overflow(wrap)
+priv fn fix_ceil_fix(x: i32) -> i32 { (x + 65535) & -65536 }
+@inline(always)
+@overflow(wrap)
+priv fn fix_round_fix(x: i32) -> i32 { (x + 32768) & -65536 }
+@inline(always)
+priv fn fix_mul(a: i32, b: i32) -> i32 { (a.to_i64() * b.to_i64() >> 16).to_i32() }
+@inline(always)
+@overflow(wrap)
+priv fn wabs(x: i32) -> i32 { if x < 0 { -x } else { x } }
+/// To a quarter of a row.
+@inline(always)
+@overflow(wrap)
+priv fn snap_y(y: i32) -> i32 { (y + 8192) & -16384 }
+/// 2^22 / x, for |x| up to 1024; Skia keeps these in a table.
+@inline(always)
+priv fn quick_inverse(x: i32) -> i32 { if x == 0 { 0 } else { 4194304 / x } }
+@inline(always)
+priv fn dot6_div(a: i32, b: i32) -> i32 { pin_i64((a.to_i64() << 16) / b.to_i64()) }
+@inline
+@overflow(wrap)
+priv fn quick_div(a: i32, b: i32) -> i32 {
+    let ab = wabs(b)
+    if ab >= 8 && ab < 1024 && wabs(a) < 4096 { return (a * quick_inverse(b)) >> 6 }
+    dot6_div(a, b)
+}
+@inline(always)
+@overflow(wrap)
+priv fn inverse_slope(dx: i32, dy: i32, slope: i32, size: i32) -> i32 {
+    if dx == 0 || slope == 0 { S32_MAX } else if size < 1024 { quick_inverse(size) } else { wabs(quick_div(dy, dx)) }
+}
+
+@overflow(wrap)
+priv fn set_line(mut e: Edge, a: gfx.Point, b: gfx.Point) -> bool {
+    let x0 = ((a.x * 256.0).to_i32() << 10) >> 2
+    let y0 = snap_y(((a.y * 256.0).to_i32() << 10) >> 2)
+    let x1 = ((b.x * 256.0).to_i32() << 10) >> 2
+    let y1 = snap_y(((b.y * 256.0).to_i32() << 10) >> 2)
+    e.winding = 1
+    if y0 > y1 {
+        std.mem.swap(mut x0, mut x1)
+        std.mem.swap(mut y0, mut y1)
+        e.winding = -1
+    }
+    let dy = (y1 - y0) >> 10
+    if dy == 0 { return false }
+    let dx = (x1 - x0) >> 10
+    let slope = quick_div(dx, dy)
+    e.x = x0
+    e.dx = slope
+    e.upper_x = x0
+    e.y = y0
+    e.upper_y = y0
+    e.lower_y = y1
+    e.dy = inverse_slope(dx, dy, slope, wabs(slope))
+    e.kind = E_LINE
+    e.count = 0
+    e.shift = 0
+    true
+}
+@inline
+@overflow(wrap)
+priv fn next_line(mut e: Edge, ax: i32, ay: i32, bx: i32, by: i32, slope: i32) -> bool {
+    let x0 = ax
+    let y0 = ay
+    let x1 = bx
+    let y1 = by
+    if y0 > y1 {
+        std.mem.swap(mut x0, mut x1)
+        std.mem.swap(mut y0, mut y1)
+        e.winding = -e.winding
+    }
+    let dx = (x1 - x0) >> 10
+    let dy = (y1 - y0) >> 10
+    if dy == 0 { return false }
+    e.x = x0
+    e.dx = slope
+    e.upper_x = x0
+    e.y = y0
+    e.upper_y = y0
+    e.lower_y = y1
+    e.dy = inverse_slope(dx, dy, slope, wabs(slope >> 10))
+    true
+}
+@inline
+priv fn edge_update(mut e: Edge) -> bool {
+    if e.count < 0 { next_cubic(mut e) } else if e.count > 0 { next_quad(mut e) } else { false }
+}
+@inline(always)
+@overflow(wrap)
+priv fn edge_go(mut e: Edge, y: i32) {
+    if y == e.y + FIX1 {
+        e.x += e.dx
+        e.y = y
+    } else if y != e.y {
+        e.x = e.upper_x + fix_mul(e.dx, y - e.upper_y)
+        e.y = y
+    }
+}
+
+/// How often to halve a curve that leaves its chord by so much.
+@overflow(wrap)
+priv fn diff_to_shift(dx: i32, dy: i32, aa: i32) -> i32 {
+    let a = wabs(dx)
+    let b = wabs(dy)
+    let d = if a > b { a + (b >> 1) } else { b + (a >> 1) }
+    d = (d + (1i32 << (2 + aa))) >> (3 + aa)
+    (32 - d.to_u32().leading_zeros().to_i32()) >> 1
+}
+@overflow(wrap)
+priv fn set_quad(mut e: Edge, p: [gfx.Point; 3]) -> bool {
+    let x0 = (p[0].x * 256.0).to_i32()
+    let y0 = (p[0].y * 256.0).to_i32()
+    let x1 = (p[1].x * 256.0).to_i32()
+    let y1 = (p[1].y * 256.0).to_i32()
+    let x2 = (p[2].x * 256.0).to_i32()
+    let y2 = (p[2].y * 256.0).to_i32()
+    e.winding = 1
+    if y0 > y2 {
+        std.mem.swap(mut x0, mut x2)
+        std.mem.swap(mut y0, mut y2)
+        e.winding = -1
+    }
+    if (y0 + 32) >> 6 == (y2 + 32) >> 6 { return false }
+    let n = diff_to_shift(((x1 << 1) - x0 - x2) >> 2, ((y1 << 1) - y0 - y2) >> 2, 2)
+    let shift = iclamp(n, 1, 6)
+    e.kind = E_CURVE
+    e.count = 1i32 << shift
+    e.shift = (shift - 1).to_u8()
+    let a = (x0 - x1 - x1 + x2) << 9
+    let b = (x1 - x0) << 10
+    e.cx = (x0 << 10) >> 2
+    e.cdx = (b + (a >> shift)) >> 2
+    e.cddx = (a >> (shift - 1)) >> 2
+    a = (y0 - y1 - y1 + y2) << 9
+    b = (y1 - y0) << 10
+    e.cy = snap_y((y0 << 10) >> 2)
+    e.cdy = (b + (a >> shift)) >> 2
+    e.cddy = (a >> (shift - 1)) >> 2
+    e.last_x = (x2 << 10) >> 2
+    e.last_y = snap_y((y2 << 10) >> 2)
+    e.snap_x = e.cx
+    e.snap_y = e.cy
+    next_quad(mut e)
+}
+@overflow(wrap)
+priv fn next_quad(mut e: Edge) -> bool {
+    let ok = false
+    let count = e.count
+    let ox = e.cx
+    let oy = e.cy
+    let dx = e.cdx
+    let dy = e.cdy
+    let shift = e.shift.to_i32()
+    while true {
+        count -= 1
+        let nx = e.last_x
+        let ny = e.last_y
+        let sx = nx
+        let sy = ny
+        let slope = S32_MAX
+        if count > 0 {
+            nx = ox + (dx >> shift)
+            ny = oy + (dy >> shift)
+            if wabs(dy >> shift) >= FIX1 * 2 && wabs(dy).to_i64() << 6 > wabs(dx).to_i64() {
+                let d = (ny - e.snap_y) >> 10
+                if d != 0 { slope = quick_div((nx - e.snap_x) >> 10, d) }
+                sy = imin(e.last_y, fix_round_fix(ny))
+                sx = nx - fix_mul(slope, ny - sy)
+            } else {
+                sy = imin(e.last_y, snap_y(ny))
+                sx = nx
+                let d = (sy - e.snap_y) >> 10
+                if d != 0 { slope = quick_div((nx - e.snap_x) >> 10, d) }
+            }
+            dx += e.cddx
+            dy += e.cddy
+        } else {
+            let d = (ny - e.snap_y) >> 10
+            if d != 0 { slope = quick_div((nx - e.snap_x) >> 10, d) }
+        }
+        if slope < S32_MAX { ok = next_line(mut e, e.snap_x, e.snap_y, sx, sy, slope) }
+        ox = nx
+        oy = ny
+        if !(count > 0 && !ok) {
+            e.snap_x = sx
+            e.snap_y = sy
+            break
+        }
+    }
+    e.cx = ox
+    e.cy = oy
+    e.cdx = dx
+    e.cdy = dy
+    e.count = count
+    ok
+}
+
+@overflow(wrap)
+priv fn cubic_off_chord(a: i32, b: i32, c: i32, d: i32) -> i32 {
+    let third = (a * 8 - b * 15 + 6 * c + d) * 19 >> 9
+    let two = (a + 6 * b - c * 15 + d * 8) * 19 >> 9
+    imax(wabs(third), wabs(two))
+}
+@overflow(wrap)
+priv fn set_cubic(mut e: Edge, p: [gfx.Point; 4]) -> bool {
+    let x: [i32; 4] = [0; 4]
+    let y: [i32; 4] = [0; 4]
+    for i in 0..4 {
+        x[i] = (p[i].x * 256.0).to_i32()
+        y[i] = (p[i].y * 256.0).to_i32()
+    }
+    e.winding = 1
+    if y[0] > y[3] {
+        x = [x[3], x[2], x[1], x[0]]
+        y = [y[3], y[2], y[1], y[0]]
+        e.winding = -1
+    }
+    if (y[0] + 32) >> 6 == (y[3] + 32) >> 6 { return false }
+    let shift = imin(diff_to_shift(cubic_off_chord(x[0], x[1], x[2], x[3]), cubic_off_chord(y[0], y[1], y[2], y[3]), 2) + 1, 6)
+    let up: i32 = 6
+    let down: i32 = 0
+    if shift + up < 10 { up = 10 - shift } else { down = shift + up - 10 }
+    e.kind = E_CURVE
+    e.count = -(1i32 << shift)
+    e.shift = shift.to_u8()
+    e.fixed_shift = down.to_u8()
+    let b = (3 * (x[1] - x[0])) << up
+    let c = (3 * (x[0] - x[1] - x[1] + x[2])) << up
+    let d = (x[3] + 3 * (x[1] - x[2]) - x[0]) << up
+    let k = (3 * d.to_i64()) >> (shift - 1).to_i64()
+    e.cx = (x[0] << 10) >> 2
+    e.cdx = (b + (c >> shift) + (d >> (2 * shift))) >> 2
+    e.cddx = (2 * c.to_i64() + k).to_i32() >> 2
+    e.cdddx = k.to_i32() >> 2
+    b = (3 * (y[1] - y[0])) << up
+    c = (3 * (y[0] - y[1] - y[1] + y[2])) << up
+    d = (y[3] + 3 * (y[1] - y[2]) - y[0]) << up
+    k = (3 * d.to_i64()) >> (shift - 1).to_i64()
+    e.cy = snap_y((y[0] << 10) >> 2)
+    e.cdy = (b + (c >> shift) + (d >> (2 * shift))) >> 2
+    e.cddy = (2 * c.to_i64() + k).to_i32() >> 2
+    e.cdddy = k.to_i32() >> 2
+    e.last_x = (x[3] << 10) >> 2
+    e.last_y = snap_y((y[3] << 10) >> 2)
+    e.snap_y = e.cy
+    next_cubic(mut e)
+}
+@overflow(wrap)
+priv fn next_cubic(mut e: Edge) -> bool {
+    let count = e.count
+    let ox = e.cx
+    let oy = e.cy
+    let dd = e.shift.to_i32()
+    let ds = e.fixed_shift.to_i32()
+    let ok = false
+    while true {
+        count += 1
+        let nx = e.last_x
+        let ny = e.last_y
+        if count < 0 {
+            nx = ox + (e.cdx >> ds)
+            e.cdx += e.cddx >> dd
+            e.cddx += e.cdddx
+            ny = oy + (e.cdy >> ds)
+            e.cdy += e.cddy >> dd
+            e.cddy += e.cdddy
+        }
+        if ny < oy { ny = oy }
+        let sy = snap_y(ny)
+        if e.last_y < sy {
+            sy = e.last_y
+            count = 0
+        }
+        let d = (sy - e.snap_y) >> 10
+        let slope = if d == 0 { S32_MAX } else { dot6_div((nx - ox) >> 10, d) }
+        ok = next_line(mut e, ox, e.snap_y, nx, sy, slope)
+        ox = nx
+        oy = ny
+        e.snap_y = sy
+        if !(count < 0 && !ok) { break }
+    }
+    e.cx = ox
+    e.cy = oy
+    e.count = count
+    ok
+}
+
+// Collecting edges. Slots 0 and 1 are the ends of the list the scan converter threads through them.
+
+const C_NONE: u8 = 0
+const C_PART: u8 = 1
+const C_ALL: u8 = 2
+
+@overflow(wrap)
+priv fn about_y(a: i32, b: i32) -> bool { wabs(a - b) < 256 }
+/// Joins an upright edge with the upright one before it, or cancels both.
+priv fn combine(e: Edge, mut l: Edge) -> u8 {
+    if l.kind != E_LINE || l.dx != 0 || e.x != l.x { return C_NONE }
+    if e.winding == l.winding {
+        if e.lower_y == l.upper_y {
+            l.upper_y = e.upper_y
+            l.y = l.upper_y
+            return C_PART
+        }
+        if about_y(e.upper_y, l.lower_y) {
+            l.lower_y = e.lower_y
+            return C_PART
+        }
+        return C_NONE
+    }
+    if about_y(e.upper_y, l.upper_y) {
+        if about_y(e.lower_y, l.lower_y) { return C_ALL }
+        if e.lower_y < l.lower_y {
+            l.upper_y = e.lower_y
+            l.y = l.upper_y
+            return C_PART
+        }
+        l.upper_y = l.lower_y
+        l.y = l.upper_y
+        l.lower_y = e.lower_y
+        l.winding = e.winding
+        return C_PART
+    }
+    if about_y(e.lower_y, l.lower_y) {
+        if e.upper_y > l.upper_y {
+            l.lower_y = e.upper_y
+            return C_PART
+        }
+        l.lower_y = l.upper_y
+        l.upper_y = e.upper_y
+        l.y = l.upper_y
+        l.winding = e.winding
+        return C_PART
+    }
+    C_NONE
+}
+
+priv struct EdgeList {
+    /// Edges for the converter without antialiasing instead.
+    plain: bool = false
+    cull_right: bool = false
+    bad: bool = false
+    e: Vec<Edge>
+    b: Vec<PlainEdge>
+    keys: Vec<EdgeKey>
+}
+@derive(Copy)
+priv struct EdgeKey {
+    y: i32
+    x: i32
+    dx: i32
+    id: u32
+}
+priv fn new_edges() -> EdgeList { EdgeList { e: [], b: [], keys: [] } }
+
+priv fn emit_line(mut l: EdgeList, a: gfx.Point, b: gfx.Point) {
+    if l.plain { return plain_line(mut l.b, a, b) }
+    let e = NEW_EDGE
+    if !set_line(mut e, a, b) { return }
+    let n = l.e.len()
+    if e.dx == 0 && n > 2 {
+        let how = combine(e, mut l.e[n - 1])
+        if how == C_ALL { l.e.truncate(n - 1) }
+        if how != C_NONE { return }
+    }
+    l.e.push(e)
+}
+priv fn emit_quad(mut l: EdgeList, p: [gfx.Point; 3]) {
+    if l.plain { return plain_quad(mut l.b, p) }
+    let e = NEW_EDGE
+    if set_quad(mut e, p) { l.e.push(e) }
+}
+priv fn emit_cubic(mut l: EdgeList, p: [gfx.Point; 4]) {
+    if l.plain { return plain_cubic(mut l.b, p) }
+    let e = NEW_EDGE
+    if set_cubic(mut e, p) { l.e.push(e) }
+}
+
+// The clippers
+
+priv fn y_at_x(a: gfx.Point, b: gfx.Point, x: f32) -> f32 {
+    if near_zero(b.x - a.x) { return midpoint(a.y, b.y) }
+    let x0 = a.x.to_f64()
+    let y0 = a.y.to_f64()
+    (y0 + (x.to_f64() - x0) * (b.y.to_f64() - y0) / (b.x.to_f64() - x0)).to_f32()
+}
+priv fn y_at_x_pinned(a: gfx.Point, b: gfx.Point, x: f32) -> f32 {
+    gfx.pin_between(y_at_x(a, b, x).to_f64(), a.y.to_f64(), b.y.to_f64()).to_f32()
+}
+/// SkLineClipper::IntersectLine: the part of a line inside, nothing when it only touches.
+priv fn cut_line(a: gfx.Point, b: gfx.Point, c: gfx.Rect) -> Option<(gfx.Point, gfx.Point)> {
+    let r = gfx.Rect { l: fmin(a.x, b.x), t: fmin(a.y, b.y), r: fmax(a.x, b.x), b: fmax(a.y, b.y) }
+    if c.l <= r.l && c.t <= r.t && c.r >= r.r && c.b >= r.b { return .Some((a, b)) }
+    let w = r.width()
+    let h = r.height()
+    if nested_lt(r.r, c.l, w) || nested_lt(c.r, r.l, w) || nested_lt(r.b, c.t, h) || nested_lt(c.b, r.t, h) { return .None }
+    let p = [a, b]
+    let i: u64 = if a.y < b.y { 0 } else { 1 }
+    if p[i].y < c.t { p[i] = pt(gfx.x_at_y(a, b, c.t), c.t) }
+    if p[1 - i].y > c.b { p[1 - i] = pt(gfx.x_at_y(a, b, c.b), c.b) }
+    i = if p[0].x < p[1].x { 0 } else { 1 }
+    if p[1 - i].x <= c.l || p[i].x >= c.r {
+        if p[0].x != p[1].x || p[0].x < c.l || p[0].x > c.r { return .None }
+    }
+    if p[i].x < c.l { p[i] = pt(c.l, y_at_x(p[0], p[1], c.l)) }
+    if p[1 - i].x > c.r { p[1 - i] = pt(c.r, y_at_x(p[0], p[1], c.r)) }
+    .Some((p[0], p[1]))
+}
+priv fn nested_lt(a: f32, b: f32, size: f32) -> bool { a <= b && (a < b || size > 0.0) }
+
+/// SkLineClipper::ClipLine: what sticks out to the sides runs down the side instead.
+priv fn clip_line(mut l: EdgeList, a: gfx.Point, b: gfx.Point, c: gfx.Rect) {
+    let p = [a, b]
+    let i: u64 = if a.y < b.y { 0 } else { 1 }
+    if p[1 - i].y <= c.t || p[i].y >= c.b { return }
+    if p[i].y < c.t { p[i] = pt(gfx.x_at_y(a, b, c.t), c.t) }
+    if p[1 - i].y > c.b { p[1 - i] = pt(gfx.x_at_y(a, b, c.b), c.b) }
+    i = if a.x < b.x { 0 } else { 1 }
+    let o: [gfx.Point; 4] = [p[0], p[1], ORIGIN, ORIGIN]
+    let n: u64 = 1
+    if p[1 - i].x <= c.l {
+        o[0].x = c.l
+        o[1].x = c.l
+        i = 0
+    } else if p[i].x >= c.r {
+        if l.cull_right { return }
+        o[0].x = c.r
+        o[1].x = c.r
+        i = 0
+    } else {
+        n = 0
+        if p[i].x < c.l {
+            o[0] = pt(c.l, p[i].y)
+            o[1] = pt(c.l, y_at_x_pinned(p[0], p[1], c.l))
+            n = 2
+        } else {
+            o[0] = p[i]
+            n = 1
+        }
+        if p[1 - i].x > c.r {
+            o[n] = pt(c.r, y_at_x_pinned(p[0], p[1], c.r))
+            o[n + 1] = pt(c.r, p[1 - i].y)
+            n += 1
+        } else { o[n] = p[1 - i] }
+    }
+    for k in 0..n {
+        let s = if i == 0 { o[k] } else { o[n - k] }
+        let e = if i == 0 { o[k + 1] } else { o[n - k - 1] }
+        clipped_line(mut l, s, e)
+    }
+}
+@inline
+priv fn clipped_line(mut l: EdgeList, a: gfx.Point, b: gfx.Point) {
+    if !pfinite(a) || !pfinite(b) { l.bad = true } else { emit_line(mut l, a, b) }
+}
+priv fn side_line(mut l: EdgeList, x: f32, y0: f32, y1: f32, back: bool) {
+    if back { clipped_line(mut l, pt(x, y1), pt(x, y0)) } else { clipped_line(mut l, pt(x, y0), pt(x, y1)) }
+}
+priv fn clipped_quad(mut l: EdgeList, p: [gfx.Point; 3], back: bool) {
+    if !gfx.all_finite(p) { l.bad = true } else { emit_quad(mut l, if back { [p[2], p[1], p[0]] } else { p }) }
+}
+priv fn clipped_cubic(mut l: EdgeList, p: [gfx.Point; 4], back: bool) {
+    if !gfx.all_finite(p) { l.bad = true } else { emit_cubic(mut l, if back { [p[3], p[2], p[1], p[0]] } else { p }) }
+}
+priv fn clip_mono_quad(mut l: EdgeList, s: [gfx.Point; 3], c: gfx.Rect) {
+    let p = s
+    let back = s[0].y > s[2].y
+    if back { p = [s[2], s[1], s[0]] }
+    if p[2].y <= c.t || p[0].y >= c.b { return }
+    if p[0].y < c.t {
+        if gfx.mono_quad_t(p[0].y, p[1].y, p[2].y, c.t) is .Some(t) {
+            let d = gfx.chop_quad(p, t)
+            p[0] = pt(d[2].x, c.t)
+            p[1] = pt(d[3].x, if d[3].y < c.t { c.t } else { d[3].y })
+        } else { for i in 0..3 { if p[i].y < c.t { p[i].y = c.t } } }
+    }
+    if p[2].y > c.b {
+        if gfx.mono_quad_t(p[0].y, p[1].y, p[2].y, c.b) is .Some(t) {
+            let d = gfx.chop_quad(p, t)
+            p[1] = pt(d[1].x, if d[1].y > c.b { c.b } else { d[1].y })
+            p[2] = pt(d[2].x, c.b)
+        } else { for i in 0..3 { if p[i].y > c.b { p[i].y = c.b } } }
+    }
+    if p[0].x > p[2].x {
+        p = [p[2], p[1], p[0]]
+        back = !back
+    }
+    if p[2].x <= c.l { return side_line(mut l, c.l, p[0].y, p[2].y, back) }
+    if p[0].x >= c.r {
+        if !l.cull_right { side_line(mut l, c.r, p[0].y, p[2].y, back) }
+        return
+    }
+    if p[0].x < c.l {
+        let .Some(t) = gfx.mono_quad_t(p[0].x, p[1].x, p[2].x, c.l) else { return side_line(mut l, c.l, p[0].y, p[2].y, back) }
+        let d = gfx.chop_quad(p, t)
+        side_line(mut l, c.l, d[0].y, d[2].y, back)
+        p[0] = pt(c.l, d[2].y)
+        p[1] = pt(if d[3].x < c.l { c.l } else { d[3].x }, d[3].y)
+    }
+    if p[2].x > c.r {
+        if gfx.mono_quad_t(p[0].x, p[1].x, p[2].x, c.r) is .Some(t) {
+            let d = gfx.chop_quad(p, t)
+            clipped_quad(mut l, [d[0], pt(if d[1].x > c.r { c.r } else { d[1].x }, d[1].y), pt(c.r, d[2].y)], back)
+            return side_line(mut l, c.r, d[2].y, d[4].y, back)
+        }
+        p[1].x = fmin(p[1].x, c.r)
+        p[2].x = fmin(p[2].x, c.r)
+    }
+    clipped_quad(mut l, p, back)
+}
+priv fn clip_quad(mut l: EdgeList, p: [gfx.Point; 3], c: gfx.Rect) {
+    let b = gfx.bounds_or_empty(p)
+    if b.t >= c.b || b.b <= c.t { return }
+    let (y, ny) = gfx.chop_quad_y(p)
+    for i in 0..(ny + 1) {
+        let (x, nx) = gfx.chop_quad_x([y[2 * i], y[2 * i + 1], y[2 * i + 2]])
+        for k in 0..(nx + 1) { clip_mono_quad(mut l, [x[2 * k], x[2 * k + 1], x[2 * k + 2]], c) }
+    }
+}
+priv fn chop_cubic_at_x(p: [gfx.Point; 4], x: f32) -> [gfx.Point; 7] {
+    if gfx.cubic_crossing(p[0].x, p[1].x, p[2].x, p[3].x, x) is .Some(t) { return gfx.chop_cubic64(p, t) }
+    gfx.chop_cubic(p, gfx.closest_cubic_t(p[0].x, p[1].x, p[2].x, p[3].x, x))
+}
+priv fn clip_mono_cubic(mut l: EdgeList, s: [gfx.Point; 4], c: gfx.Rect) {
+    let p = s
+    let back = s[0].y > s[3].y
+    if back { p = [s[3], s[2], s[1], s[0]] }
+    if p[3].y <= c.t || p[0].y >= c.b { return }
+    if p[0].y < c.t {
+        let d = gfx.chop_cubic_at_y(p, c.t)
+        if d[3].y < c.t && d[4].y < c.t && d[5].y < c.t { d = gfx.chop_cubic_at_y([d[3], d[4], d[5], d[6]], c.t) }
+        p[0] = pt(d[3].x, c.t)
+        p[1] = pt(d[4].x, if d[4].y < c.t { c.t } else { d[4].y })
+        p[2] = d[5]
+    }
+    if p[3].y > c.b {
+        let d = gfx.chop_cubic_at_y(p, c.b)
+        p[1] = d[1]
+        p[2] = pt(d[2].x, if d[2].y > c.b { c.b } else { d[2].y })
+        p[3] = pt(d[3].x, c.b)
+    }
+    if p[0].x > p[3].x {
+        p = [p[3], p[2], p[1], p[0]]
+        back = !back
+    }
+    if p[3].x <= c.l { return side_line(mut l, c.l, p[0].y, p[3].y, back) }
+    if p[0].x >= c.r {
+        if !l.cull_right { side_line(mut l, c.r, p[0].y, p[3].y, back) }
+        return
+    }
+    if p[0].x < c.l {
+        let d = chop_cubic_at_x(p, c.l)
+        side_line(mut l, c.l, d[0].y, d[3].y, back)
+        p[0] = pt(c.l, d[3].y)
+        p[1] = pt(if d[4].x < c.l { c.l } else { d[4].x }, d[4].y)
+        p[2] = d[5]
+    }
+    if p[3].x > c.r {
+        let d = chop_cubic_at_x(p, c.r)
+        clipped_cubic(mut l, [d[0], d[1], pt(if d[2].x > c.r { c.r } else { d[2].x }, d[2].y), pt(c.r, d[3].y)], back)
+        return side_line(mut l, c.r, d[3].y, d[6].y, back)
+    }
+    clipped_cubic(mut l, p, back)
+}
+priv fn clip_cubic(mut l: EdgeList, p: [gfx.Point; 4], c: gfx.Rect) {
+    let b = gfx.bounds_or_empty(p)
+    if !(b.b > c.t && b.t < c.b) { return }
+    let big: f32 = 4194304.0
+    if b.l < -big || b.t < -big || b.r > big || b.b > big { return clip_line(mut l, p[0], p[3], c) }
+    let (y, ny) = gfx.chop_cubic_y(p)
+    for i in 0..(ny + 1) {
+        let (x, nx) = gfx.chop_cubic_x([y[3 * i], y[3 * i + 1], y[3 * i + 2], y[3 * i + 3]])
+        for k in 0..(nx + 1) { clip_mono_cubic(mut l, [x[3 * k], x[3 * k + 1], x[3 * k + 2], x[3 * k + 3]], c) }
+    }
+}
+
+/// Fills `l` with the outline's edges, cut to `clip` when there is one; how many there are.
+priv fn build_edges(mut l: EdgeList, p: gfx.Path, convex: bool, clip: Option<gfx.Rect>) -> u64 {
+    l.e.clear()
+    l.b.clear()
+    l.bad = false
+    l.cull_right = !convex
+    if l.plain {
+        l.b.push(NEW_PLAIN)
+        l.b.push(NEW_PLAIN)
+    } else {
+        l.e.push(NEW_EDGE)
+        l.e.push(NEW_EDGE)
+    }
+    let it = gfx.Edges {}
+    if clip is .Some(c) {
+        while !l.bad {
+            let k = gfx.next_edge(mut it, p)
+            if k == gfx.V_DONE { break }
+            let q = it.pts
+            if k == gfx.V_LINE { clip_line(mut l, q[0], q[1], c) } else if k == gfx.V_QUAD { clip_quad(mut l, [q[0], q[1], q[2]], c) } else if k == gfx.V_CONIC {
+                let d: [gfx.Point; 65] = [ORIGIN; 65]
+                let n = gfx.quads_of_conic(gfx.Conic { p: [q[0], q[1], q[2]], w: it.weight }, 0.25, mut d)
+                for i in 0..n { clip_quad(mut l, [d[2 * i], d[2 * i + 1], d[2 * i + 2]], c) }
+            } else { clip_cubic(mut l, q, c) }
+        }
+        if l.bad { return 0 }
+    } else {
+        while true {
+            let k = gfx.next_edge(mut it, p)
+            if k == gfx.V_DONE { break }
+            let q = it.pts
+            if k == gfx.V_LINE { emit_line(mut l, q[0], q[1]) } else if k == gfx.V_QUAD { mono_quads(mut l, [q[0], q[1], q[2]]) } else if k == gfx.V_CONIC {
+                let d: [gfx.Point; 65] = [ORIGIN; 65]
+                let n = gfx.quads_of_conic(gfx.Conic { p: [q[0], q[1], q[2]], w: it.weight }, 0.25, mut d)
+                for i in 0..n { mono_quads(mut l, [d[2 * i], d[2 * i + 1], d[2 * i + 2]]) }
+            } else {
+                let (y, n) = gfx.chop_cubic_y(q)
+                for i in 0..(n + 1) { emit_cubic(mut l, [y[3 * i], y[3 * i + 1], y[3 * i + 2], y[3 * i + 3]]) }
+            }
+        }
+    }
+    if l.plain { l.b.len() - 2 } else { l.e.len() - 2 }
+}
+priv fn mono_quads(mut l: EdgeList, p: [gfx.Point; 3]) {
+    let (y, n) = gfx.chop_quad_y(p)
+    for i in 0..(n + 1) { emit_quad(mut l, [y[2 * i], y[2 * i + 1], y[2 * i + 2]]) }
+}
+
+// Skia's own introsort, step for step: which of two equal edges comes first shows in the picture.
+
+@inline(always)
+priv fn key_less(a: EdgeKey, b: EdgeKey) -> bool {
+    if a.y != b.y { return a.y < b.y }
+    if a.x != b.x { return a.x < b.x }
+    a.dx < b.dx
+}
+priv fn sort_keys(mut v: [EdgeKey]) {
+    let n = v.len()
+    if n <= 1 { return }
+    intro_sort(mut v, 0, n, 2 * (64 - (n - 2).leading_zeros().to_u32()))
+}
+priv fn intro_sort(mut v: [EdgeKey], from: u64, len: u64, limit: u32) {
+    let at = from
+    let n = len
+    let depth = limit
+    while true {
+        if n <= 32 {
+            for i in (at + 1)..(at + n) {
+                let x = v[i]
+                let h = i
+                while h > at && key_less(x, v[h - 1]) {
+                    v[h] = v[h - 1]
+                    h -= 1
+                }
+                v[h] = x
+            }
+            return
+        }
+        if depth == 0 { return heap_sort(mut v, at, n) }
+        depth -= 1
+        let mid = at + ((n - 1) >> 1)
+        let last = at + n - 1
+        let x = v[mid]
+        v[mid] = v[last]
+        v[last] = x
+        let to = at
+        for i in at..last {
+            if key_less(v[i], x) {
+                let t = v[i]
+                v[i] = v[to]
+                v[to] = t
+                to += 1
+            }
+        }
+        let t = v[to]
+        v[to] = v[last]
+        v[last] = t
+        intro_sort(mut v, at, to - at, depth)
+        n -= to - at + 1
+        at = to + 1
+    }
+}
+priv fn heap_sort(mut v: [EdgeKey], at: u64, n: u64) {
+    let b = at
+    for k in 0..(n >> 1) {
+        let root = (n >> 1) - k
+        let x = v[b + root - 1]
+        let c = root << 1
+        while c <= n {
+            if c < n && key_less(v[b + c - 1], v[b + c]) { c += 1 }
+            if !key_less(x, v[b + c - 1]) { break }
+            v[b + root - 1] = v[b + c - 1]
+            root = c
+            c = root << 1
+        }
+        v[b + root - 1] = x
+    }
+    for k in 1..n {
+        let i = n - k
+        let t = v[b]
+        v[b] = v[b + i]
+        v[b + i] = t
+        let x = v[b]
+        let root: u64 = 1
+        let j: u64 = 2
+        while j <= i {
+            if j < i && key_less(v[b + j - 1], v[b + j]) { j += 1 }
+            v[b + root - 1] = v[b + j - 1]
+            root = j
+            j = root << 1
+        }
+        j = root >> 1
+        while j >= 1 && key_less(v[b + j - 1], x) {
+            v[b + root - 1] = v[b + j - 1]
+            root = j
+            j = root >> 1
+        }
+        v[b + root - 1] = x
+    }
+}

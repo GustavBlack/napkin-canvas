@@ -1,0 +1,116 @@
+/// What `gpu` asks the CPU for.
+namespace render
+
+/// `handles` says which images the numbers in the pictures are.
+pub layer CpuPixels(handles: view sk.Handles): gpu.Cpu needs { sk.Lib } {
+    fn glyph(font: gfx.Font, id: u16, m: [f32; 4], sub: (u32, u32), p: gfx.Paint) -> gpu.Strike { strike_of(handles, font, id, m, sub, p) }
+    fn outline(font: gfx.Font, id: u16) -> Option<gfx.Path> {
+        let .Some(l) = txt.Letters.open(font) else { return .None }
+        let p = gfx.Path.new()
+        let (made, pictures) = (l.add(id, 0.0, 0.0, mut p), l.has_pictures())
+        l.done()
+        if !made { return if pictures { .None } else { .Some(gfx.Path.new()) } }
+        // Parts of a letter lie over each other in variable fonts, and where their edges meet they would count
+        // twice
+        .Some(p.union(gfx.Path.new()) ?? p)
+    }
+    fn draw(p: gfx.Picture, m: gfx.Matrix, w: i32, h: i32) -> Vec<u8> {
+        if w <= 0 || h <= 0 { return [] }
+        let c = gfx.Canvas.new(gfx.Rect.xywh(0.0, 0.0, w.to_f32(), h.to_f32()))
+        c.set_matrix(m)
+        c.draw_picture(p)
+        let i = shot.image_of_picture(c.finish(), handles, w, h)
+        if i.is_none() { return [] }
+        defer i.free()
+        i.bgra()
+    }
+    fn image(i: gfx.Image, most: i32) -> Option<gpu.Pixels> { pixels_of(handles.image_of(i), most) }
+}
+
+/// The pixels of an image for the graphics card, scaled down when a side is longer than `most`.
+pub fn pixels_of(i: sk.Image, most: i32) -> Option<gpu.Pixels> needs { sk.Lib } {
+    if i.is_none() { return .None }
+    if i.photo().is_none() && i.width() <= most && i.height() <= most {
+        let bytes = i.bgra()
+        return if bytes.is_empty() { .None } else { .Some(gpu.Pixels { w: i.width(), h: i.height(), bytes }) }
+    }
+    let .Some(p) = i.fitted(most.to_u32()) else { return .None }
+    .Some(gpu.Pixels { w: p.w.to_i32(), h: p.h.to_i32(), bytes: p.into_bgra() })
+}
+
+/// Whether some of its glyphs are pictures.
+priv fn has_colors(f: gfx.Face) -> bool needs { sk.Lib } {
+    let .Some(l) = txt.Letters.open(gfx.Font { face: f, size: 1.0 }) else { return false }
+    let yes = l.has_pictures()
+    l.done()
+    yes
+}
+
+/// Drawn on pixels of its own a letter takes three times as long, and at a new size a frame has hundreds of new ones.
+fn strike_of(handles: sk.Handles, font: gfx.Font, id: u16, m: [f32; 4], sub: (u32, u32), p: gfx.Paint) -> gpu.Strike needs { sk.Lib } {
+    let .Some((box, cover)) = shot.glyph_cover(font, id, m, sub, p) else { return drawn_strike(handles, font, id, m, sub, p) }
+    if box.is_empty() { return gpu.NO_STRIKE }
+    let (w, h) = (box.width(), box.height())
+    // Only the part with ink
+    let (x0, y0, x1, y1) = (w, h, 0i32, 0i32)
+    for y in 0..h {
+        for x in 0..w {
+            if cover[(y * w + x).to_u64()] == 0 { continue }
+            x0 = std.num.min(x0, x)
+            x1 = std.num.max(x1, x + 1)
+            y0 = std.num.min(y0, y)
+            y1 = y + 1
+        }
+    }
+    if x0 >= x1 { return gpu.NO_STRIKE }
+    let bytes: Vec<u8> = Vec.with_capacity(((x1 - x0) * (y1 - y0)).to_u64())
+    for y in y0..y1 { for v in cover[(y * w + x0).to_u64()..(y * w + x1).to_u64()] { bytes.push(v) } }
+    gpu.Strike { left: box.l + x0, top: box.t + y0, w: x1 - x0, h: y1 - y0, colored: false, bytes }
+}
+fn drawn_strike(handles: sk.Handles, font: gfx.Font, id: u16, m: [f32; 4], sub: (u32, u32), p: gfx.Paint) -> gpu.Strike needs { sk.Lib } {
+    let .Some(l) = txt.Letters.open(font) else { return gpu.NO_STRIKE }
+    let b = l.room(id)
+    let pictures = l.has_pictures()
+    let shaped = !pictures || l.add(id, 0.0, 0.0, mut gfx.Path.new())
+    l.done()
+    if !(b.width() > 0.0 || b.height() > 0.0) { return gpu.NO_STRIKE }
+    let to = gfx.Matrix.css([m[0], m[1], m[2], m[3], 0.0, 0.0])
+    let far = if p.style == gfx.FILL { 0.0 } else { p.width * std.f32.max(p.miter, 1.5) * 0.5 }
+    // Edges and hinting may put ink a little outside
+    let r = to.map_rect(b.outset(far, far)).outset(3.0, 3.0).round_out()
+    if r.is_empty() { return gpu.NO_STRIKE }
+    let (w, h) = (r.width(), r.height())
+    if w > 4096 || h > 4096 { return gpu.NO_STRIKE }
+    let d = gfx.Canvas.new(gfx.Rect.xywh(0.0, 0.0, w.to_f32(), h.to_f32()))
+    d.set_matrix(gfx.Matrix.css([m[0], m[1], m[2], m[3], sub.0.to_f32() * 0.25 - r.l.to_f32(), sub.1.to_f32() * 0.25 - r.t.to_f32()]))
+    d.draw_glyphs([id], [0.0f32, 0.0], 0.0, 0.0, font, p)
+    let shot = shot.image_of_picture(d.finish(), handles, w, h)
+    if shot.is_none() { return gpu.NO_STRIKE }
+    let px = shot.bgra()
+    shot.free()
+    if px.is_empty() { return gpu.NO_STRIKE }
+    // Only the part with ink
+    let (x0, y0, x1, y1) = (w, h, 0i32, 0i32)
+    let tinted = false
+    for y in 0..h {
+        for x in 0..w {
+            let k = ((y * w + x) * 4).to_u64()
+            if px[k + 3] == 0 { continue }
+            if px[k] != px[k + 1] || px[k + 1] != px[k + 2] { tinted = true }
+            x0 = std.num.min(x0, x)
+            x1 = std.num.max(x1, x + 1)
+            y0 = std.num.min(y0, y)
+            y1 = std.num.max(y1, y + 1)
+        }
+    }
+    if x0 >= x1 { return gpu.NO_STRIKE }
+    let colored = pictures && (tinted || !shaped)
+    let bytes: Vec<u8> = Vec.with_capacity(((x1 - x0) * (y1 - y0)).to_u64() * (if colored { 4 } else { 1 }))
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let k = ((y * w + x) * 4).to_u64()
+            if colored { for i in 0..4 { bytes.push(px[k + i]) } } else { bytes.push(px[k + 3]) }
+        }
+    }
+    gpu.Strike { left: r.l + x0, top: r.t + y0, w: x1 - x0, h: y1 - y0, colored, bytes }
+}

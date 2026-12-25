@@ -1,0 +1,1619 @@
+/// Board and Artboard Edit mode: turns decoded input (scroll and pinch deltas, presses in screen
+/// points, shortcut keys) into camera moves, direct board edits (with undo snapshots pushed onto the
+/// caller's history) and `AppCommand`s for the app to carry out. It touches neither the window
+/// nor the HTML engine.
+///
+/// Undo is split. Board edits are applied here and snapshotted onto the `History<Board>` passed in,
+/// followed by `SaveBoard`. HTML source edits are only requested, each group preceded by `PushUndo` so
+/// the app can snapshot the source first; Cmd+Z in Artboard Edit mode becomes `Undo` for the app's
+/// source-level stack.
+///
+/// Hit-testing elements needs the live document, so it is the app's job: this machine emits
+/// `InspectArtboardHover` and `SelectArtboardElement`, and the app answers with `set_hovered_element`
+/// and `set_selected_element`.
+namespace app
+
+/// Two presses closer than this in time (and `DOUBLE_CLICK_SLOP` in space) make a double-click.
+pub const DOUBLE_CLICK_NS: u64 = 500_000_000
+/// Furthest apart (screen points) the two presses of a double-click may be.
+pub const DOUBLE_CLICK_SLOP: f64 = 5.0
+/// Screen distance a press must travel before it counts as a drag rather than a click.
+pub const DRAG_THRESHOLD: f64 = 4.0
+/// Cmd/Ctrl + scroll zoom speed per scroll point.
+pub const WHEEL_ZOOM_SPEED: f64 = 0.01
+/// Largest log-zoom step a single scroll event may take.
+pub const WHEEL_ZOOM_MAX_STEP: f64 = 0.22
+/// Padding (screen points) kept around fitted content.
+pub const FIT_PADDING: f64 = 96.0
+/// `Shift+1` never zooms in past this.
+pub const FIT_ALL_MAX_ZOOM: f64 = 1.0
+/// `Shift+2` on cards never zooms in past this.
+pub const FIT_SELECTION_MAX_ZOOM: f64 = 4.0
+/// Arrow-key nudge (world px for cards, CSS px for elements).
+pub const NUDGE_STEP: f64 = 1.0
+/// `Shift+Arrow` nudge.
+pub const NUDGE_STEP_LARGE: f64 = 10.0
+/// `+` / `-` zoom factor.
+pub const KEY_ZOOM_STEP: f64 = 1.25
+
+/// How far around the pointer the eraser reaches, in screen points.
+priv const ERASER_RADIUS: f64 = 8.0
+/// How tall new text is on screen, in points, at the zoom it is placed at.
+priv const TEXT_SCREEN_SIZE: f64 = 18.0
+/// A text card's line height as a multiple of its type size (the renderer's).
+priv const TEXT_LINE: f64 = 1.38
+/// Momentum keeps this fraction of its speed per 1/120 s frame.
+priv const MOMENTUM_DECAY: f64 = 0.92
+/// Momentum stops below this speed (screen points per frame).
+priv const MOMENTUM_MIN_SPEED: f64 = 0.1
+/// Momentum never flings faster than this (screen points per frame).
+priv const MOMENTUM_MAX_SPEED: f64 = 90.0
+/// A pan released this long after its last move does not fling.
+priv const MOMENTUM_STALE_NS: u64 = 80_000_000
+/// Arrow nudges of the same selection within this window share one undo step.
+priv const NUDGE_COALESCE_NS: u64 = 1_000_000_000
+/// Screen distance a Shape-tool press must travel to draw a shape.
+priv const SHAPE_DRAG_MIN: f64 = 5.0
+/// Screen distance between recorded ink points.
+priv const INK_MIN_STEP: f64 = 2.0
+
+/// The active board tool.
+@derive(Copy, Eq, Show)
+pub enum ToolMode {
+    Select
+    Hand
+    Area
+    Note
+    Idea
+    Text
+    Connect
+    Pen
+    Marker
+    Eraser
+    Shape
+}
+
+/// A card and where it was when a drag began.
+@derive(Eq)
+pub struct Origin {
+    pub id: str
+    pub at: model.Point
+}
+
+/// A pointer drag in progress.
+@derive(Eq)
+pub enum DragAction {
+    /// Hand tool or Space-drag panning.
+    Pan { last_screen: model.Point }
+    /// Rubbing with the eraser; `last_world` is where it was a moment ago.
+    Erase { last_world: model.Point }
+    /// Moving the selected cards and the cards sitting in any selected area.
+    MoveCards { start_world: model.Point, origins: Vec<Origin> }
+    /// Resizing one card by a grip; `orig` is its rect when the drag began.
+    ResizeCard { card_id: str, handle: ResizeHandle, start_world: model.Point, orig: model.Rect }
+    /// Rubber-band selection (world space).
+    Marquee { start_world: model.Point, current_world: model.Point }
+    /// Area tool rubber band.
+    CreateArea { start_world: model.Point, current_world: model.Point }
+    /// Shape tool rubber band (`current_world` is already Shift-constrained).
+    CreateShape { start_world: model.Point, current_world: model.Point, figure: model.Figure }
+    /// Pen or Marker stroke being drawn (world points).
+    DrawInk { points: Vec<model.Point>, style: model.InkStyle }
+    /// Dragging a new wire out of a card.
+    WireConnect { from_card_id: str, current_world: model.Point }
+    /// Dragging the selected element; `dx` and `dy` are the whole-CSS-px offset so far.
+    NudgeElement { card_id: str, selector: str, start: model.Point, dx: f64, dy: f64 }
+    /// Resizing the selected element by a grip, from `start` to `current` in artboard CSS px, as
+    /// `orig` is; `current` is `None` until the pointer moves.
+    ResizeElement {
+        card_id: str
+        selector: str
+        handle: ResizeHandle
+        start: model.Point
+        current: model.Point
+        orig: model.Rect
+    }
+}
+
+/// Work the app carries out on behalf of `CanvasInteraction`.
+@derive(Eq)
+pub enum AppCommand {
+    /// The board changed here (and was snapshotted onto the history): persist it.
+    SaveBoard
+    /// Snapshot the active artboard's source before the HTML patch commands that follow.
+    PushUndo
+    /// Undo the last artboard source patch (board undo is applied here directly).
+    Undo
+    /// Redo the last undone artboard source patch.
+    Redo
+    /// Artboard Edit mode began on this artboard card.
+    EnterArtboardEdit(str)
+    ExitArtboardEdit
+    /// Hit-test the artboard at `at` (CSS px) and answer with `set_hovered_element`.
+    InspectArtboardHover { card_id: str, at: model.Point }
+    /// Hit-test the artboard at `at` and confirm the pick with `set_selected_element` (a hovered
+    /// element is selected ahead of the answer so it can be dragged at once).
+    SelectArtboardElement { card_id: str, at: model.Point }
+    /// Open an inline editor on this element's text run.
+    BeginInlineTextEdit { card_id: str, element: model.ElementHit }
+    /// Write the inline edit back to the source and close the editor.
+    CommitInlineTextEdit
+    /// Discard the inline edit and close the editor.
+    CancelInlineTextEdit
+    /// Open a text editor on this note, sticky or text.
+    BeginCardTextEdit(str)
+    /// Put the typed text into the card and close its editor.
+    CommitCardTextEdit
+    /// Close the card's text editor, dropping what was typed.
+    CancelCardTextEdit
+    /// Move the card text caret to the character at world point `at`; `extend` grows the selection.
+    PlaceCardCaret { at: model.Point, extend: bool }
+    /// Move the inline editor's caret to the glyph at `at` (CSS px); `extend` grows the selection.
+    PlaceInlineCaret { card_id: str, at: model.Point, extend: bool }
+    /// Translate the element by CSS px.
+    PatchElementNudge { card_id: str, selector: str, dx: f64, dy: f64 }
+    /// Set the element's width, height or both in CSS px.
+    PatchElementResize { card_id: str, selector: str, w: Option<f64>, h: Option<f64> }
+    /// Set one inline style property.
+    PatchElementStyle { card_id: str, selector: str, prop: str, value: str }
+    /// Hide the selected element (`visibility: hidden`).
+    HideSelectedElement
+    /// Delete the selected element from the source.
+    DeleteSelectedElement
+    /// Copy `file:line` (and selector) of the pinned element to the clipboard.
+    CopyElementRef(model.ElementPin)
+    /// Drop an `@agent` note pinned to this element.
+    PinAgentMention(model.ElementPin)
+    ExportPdf
+    ToggleTheme
+    /// The person's selection changed: publish it to agents.
+    SyncSelectionToServer
+}
+
+/// Which pointer cursor the app should show.
+@derive(Copy, Eq)
+pub enum CursorHint {
+    Default
+    Pointer
+    Grab
+    Grabbing
+    Crosshair
+    Text
+    Move
+    Resize(ResizeHandle)
+}
+
+/// The press that started the current pointer gesture.
+priv struct Press {
+    screen: model.Point
+    tool: ToolMode
+    card_id: Option<str> = .None
+    was_selected: bool = false
+    additive: bool = false
+    moved: bool = false
+    /// Pressed inside the text run being edited: drags extend the text selection.
+    text_select: bool = false
+}
+
+/// A press remembered for double-click detection.
+priv struct Click {
+    screen: model.Point
+    at_ns: u64
+    card_id: Option<str>
+}
+
+priv struct Nudge {
+    ids: Vec<str>
+    at_ns: u64
+}
+
+@derive(Eq)
+priv struct SelectionSignature {
+    cards: Vec<str>
+    artboard: Option<str>
+    element: Option<(u64, str)>
+}
+
+/// The canvas's whole pointer and keyboard interaction state.
+pub struct CanvasInteraction {
+    pub camera: model.Camera
+    pub tool: ToolMode = .Select
+    pub space_held: bool = false
+    pub shift_held: bool = false
+    pub cmd_held: bool = false
+    pub selected_cards: Vec<str> = []
+    pub hovered_card: Option<str> = .None
+    /// The artboard in Artboard Edit mode (`None` = board mode).
+    pub active_artboard_id: Option<str> = .None
+    pub hovered_element: Option<model.ElementHit> = .None
+    pub selected_element: Option<model.ElementHit> = .None
+    /// An inline text editor is open on `selected_element`; keys belong to it.
+    pub inline_editing: bool = false
+    /// The note or sticky whose text is being typed; keys belong to its editor.
+    pub editing_card: Option<str> = .None
+    /// Resize grip under the pointer (for the cursor).
+    pub hovered_handle: Option<ResizeHandle> = .None
+    pub drag: Option<DragAction> = .None
+    /// Pan fling speed in screen points per 1/120 s frame; see `tick_momentum`.
+    pub velocity: model.Point = model.Point { x: 0.0, y: 0.0 }
+    /// What the Pen, Shape and Text tools draw with.
+    pub ink_color: model.InkColor = .Ink
+    /// What the Marker draws with; a highlighter starts out yellow.
+    pub marker_color: model.InkColor = .Yellow
+    pub shape_figure: model.Figure = .Rect
+    priv press: Option<Press> = .None
+    priv last_click: Option<Click> = .None
+    /// Board as it was before the current drag first changed it.
+    priv pending_undo: Option<model.Board> = .None
+    /// Selection a Shift/Cmd marquee adds to.
+    priv marquee_base: Vec<str> = []
+    priv last_pan_ns: Option<u64> = .None
+    priv last_nudge: Option<Nudge> = .None
+}
+
+pub fn CanvasInteraction.new() -> CanvasInteraction { CanvasInteraction.with_camera(model.Camera.default()) }
+
+pub fn CanvasInteraction.with_camera(camera: model.Camera) -> CanvasInteraction { CanvasInteraction { camera } }
+
+/// Records the current modifier keys (call on every change).
+pub fn CanvasInteraction.set_modifiers(mut it: CanvasInteraction, shift: bool, cmd: bool) {
+    it.shift_held = shift
+    it.cmd_held = cmd
+}
+
+/// Whether key presses should go to a text editor first (only `Escape` and `Cmd+Enter` are handled
+/// by `on_shortcut` then).
+pub fn CanvasInteraction.wants_text_input(it: CanvasInteraction) -> bool {
+    it.inline_editing || it.editing_card.is_some()
+}
+
+/// The colour the active tool draws with.
+pub fn CanvasInteraction.tool_color(it: CanvasInteraction) -> model.InkColor {
+    if it.tool == .Marker { it.marker_color } else { it.ink_color }
+}
+
+/// Picks the colour for the active tool; the marker keeps its own.
+pub fn CanvasInteraction.set_tool_color(mut it: CanvasInteraction, color: model.InkColor) {
+    if it.tool == .Marker { it.marker_color = color } else { it.ink_color = color }
+}
+
+/// Gives the selected drawings and text `color`, as one undoable step.
+pub fn CanvasInteraction.recolor_selection(
+    mut it: CanvasInteraction,
+    color: model.InkColor,
+    mut board: model.Board,
+    mut history: model.History<model.Board>,
+) -> Vec<AppCommand> {
+    let before = board.clone()
+    let changed = false
+    for card in mut board.cards {
+        if !card.kind.has_ink_color() || !it.selected_cards.contains(card.id) { continue }
+        if (card.color ?? .Ink) != color {
+            card.color = .Some(color)
+            changed = true
+        }
+    }
+    if !changed { return [] }
+    history.push(move before)
+    it.last_nudge = .None
+    [.SaveBoard]
+}
+
+/// Removes what the eraser touches on its way from `from` to `to`: drawings, shapes, text, notes and
+/// stickies, never artboards, images or areas. The board changes at once; the whole rub becomes one
+/// undo step when the pointer lifts.
+priv fn erase_along(mut it: CanvasInteraction, from: model.Point, to: model.Point, mut board: model.Board) {
+    let reach = ERASER_RADIUS / std.f64.max(it.camera.z, 1.0e-6)
+    let steps = std.f64.clamp(std.f64.ceil(dist(from, to) / (reach * 0.5)), 1.0, 400.0).to_u64()
+    let touched: Vec<str> = []
+    for card in board.cards {
+        for i in 0..=steps {
+            let t = i.to_f64() / steps.to_f64()
+            if card_touched(card, model.Point.new(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t), reach) {
+                touched.push(card.id.clone())
+                break
+            }
+        }
+    }
+    if touched.is_empty() { return }
+    begin_board_change(mut it, board)
+    let _ = board.delete_cards(touched, .None)
+    it.selected_cards.retain({ id => !touched.contains(id) })
+    it.hovered_card = .None
+    it.hovered_handle = .None
+}
+
+priv fn begin_card_text(mut it: CanvasInteraction, id: str, mut cmds: Vec<AppCommand>) {
+    it.editing_card = .Some(id.clone())
+    cmds.push(.BeginCardTextEdit(id.clone()))
+}
+
+/// Closes the card text editor, keeping what was typed.
+priv fn end_card_text(mut it: CanvasInteraction, mut cmds: Vec<AppCommand>) {
+    if it.editing_card.take().is_some() { cmds.push(.CommitCardTextEdit) }
+}
+
+pub fn CanvasInteraction.screen_to_world(it: CanvasInteraction, screen: model.Point) -> model.Point {
+    model.to_world(it.camera, screen)
+}
+
+/// Switches tool. Any tool but Select and Hand leaves Artboard Edit mode first.
+pub fn CanvasInteraction.set_tool(mut it: CanvasInteraction, tool: ToolMode) -> Vec<AppCommand> {
+    let before = selection_signature(it)
+    let cmds: Vec<AppCommand> = []
+    switch_tool(mut it, tool, mut cmds)
+    finish(it, mut cmds, before)
+    cmds
+}
+
+priv fn switch_tool(mut it: CanvasInteraction, tool: ToolMode, mut cmds: Vec<AppCommand>) {
+    end_card_text(mut it, mut cmds)
+    if !(tool is .Select | .Hand) { leave_artboard(mut it, mut cmds) }
+    it.tool = tool
+}
+
+/// The app's answer for `SelectArtboardElement` (or any programmatic selection). Retargets a
+/// not-yet-moved element drag to the confirmed element.
+pub fn CanvasInteraction.set_selected_element(mut it: CanvasInteraction, move hit: Option<model.ElementHit>) -> Vec<AppCommand> {
+    let before = selection_signature(it)
+    if it.drag is .Some(.NudgeElement { card_id, start, dx, dy, .. }) && dx == 0.0 && dy == 0.0 {
+        it.drag = if hit is .Some(el) {
+            .Some(.NudgeElement { card_id: card_id.clone(), selector: el.selector.clone(), start, dx, dy })
+        } else {
+            .None
+        }
+    }
+    if hit.is_none() { it.inline_editing = false }
+    it.selected_element = move hit
+    let cmds: Vec<AppCommand> = []
+    finish(it, mut cmds, before)
+    cmds
+}
+
+/// Tells the machine whether the app's inline editor is open (`false` when `BeginInlineTextEdit`
+/// could not open one).
+pub fn CanvasInteraction.set_inline_editing(mut it: CanvasInteraction, editing: bool) {
+    it.inline_editing = editing && it.selected_element.is_some()
+}
+
+/// Enters Artboard Edit mode on an artboard card.
+pub fn CanvasInteraction.enter_artboard_edit(mut it: CanvasInteraction, board: model.Board, card_id: str) -> Vec<AppCommand> {
+    let before = selection_signature(it)
+    let cmds: Vec<AppCommand> = []
+    enter_artboard(mut it, board, card_id, mut cmds)
+    finish(it, mut cmds, before)
+    cmds
+}
+
+/// Leaves Artboard Edit mode (committing any inline edit); the artboard stays selected.
+pub fn CanvasInteraction.exit_artboard_edit(mut it: CanvasInteraction) -> Vec<AppCommand> {
+    let before = selection_signature(it)
+    let cmds: Vec<AppCommand> = []
+    leave_artboard(mut it, mut cmds)
+    finish(it, mut cmds, before)
+    cmds
+}
+
+priv fn enter_artboard(mut it: CanvasInteraction, board: model.Board, card_id: str, mut cmds: Vec<AppCommand>) {
+    let .Some(card) = board.card(card_id) else { return }
+    if card.kind != .Artboard { return }
+    if it.inline_editing { cmds.push(.CommitInlineTextEdit) }
+    it.inline_editing = false
+    it.active_artboard_id = .Some(card.id.clone())
+    it.selected_cards = [card.id.clone()]
+    it.hovered_element = .None
+    it.selected_element = .None
+    it.hovered_handle = .None
+    it.tool = .Select
+    it.drag = .None
+    it.press = .None
+    cmds.push(.EnterArtboardEdit(card.id.clone()))
+}
+
+priv fn leave_artboard(mut it: CanvasInteraction, mut cmds: Vec<AppCommand>) {
+    let .Some(id) = it.active_artboard_id.take() else { return }
+    if it.inline_editing {
+        it.inline_editing = false
+        cmds.push(.CommitInlineTextEdit)
+    }
+    it.hovered_element = .None
+    it.selected_element = .None
+    it.hovered_handle = .None
+    if it.drag is .Some(.NudgeElement { .. }) | .Some(.ResizeElement { .. }) { it.drag = .None }
+    it.selected_cards = [move id]
+    cmds.push(.ExitArtboardEdit)
+}
+
+// Camera.
+
+/// Scroll input. Without Cmd/Ctrl it pans (Shift turns a vertical wheel sideways); with it, zooms
+/// about `cursor`. Positive `dx` and `dy` move the content right and down, in points.
+pub fn CanvasInteraction.on_wheel(mut it: CanvasInteraction, dx: f64, dy: f64, cursor: model.Point, is_cmd_or_ctrl: bool) {
+    if !std.f64.is_finite(dx) || !std.f64.is_finite(dy) { return }
+    // macOS delivers its own momentum phase as more scroll events.
+    it.velocity = model.Point.default()
+    if is_cmd_or_ctrl {
+        let turn = std.f64.clamp(dy * WHEEL_ZOOM_SPEED, -WHEEL_ZOOM_MAX_STEP, WHEEL_ZOOM_MAX_STEP)
+        if turn != 0.0 { it.camera = model.zoom_at(it.camera, cursor, it.camera.z * std.f64.exp(turn)) }
+        return
+    }
+    if it.shift_held && dx == 0.0 {
+        it.camera.x += dy
+    } else {
+        it.camera.x += dx
+        it.camera.y += dy
+    }
+}
+
+/// Trackpad pinch about `cursor`; a positive `delta` zooms in.
+pub fn CanvasInteraction.on_pinch(mut it: CanvasInteraction, delta: f64, cursor: model.Point) {
+    if !std.f64.is_finite(delta) { return }
+    it.velocity = model.Point.default()
+    it.camera = model.zoom_at(it.camera, cursor, it.camera.z * std.f64.max(1.0 + delta, 0.05))
+}
+
+/// Advances a pan fling by `dt_secs`. True while the camera is still gliding.
+pub fn CanvasInteraction.tick_momentum(mut it: CanvasInteraction, dt_secs: f64) -> bool {
+    if it.drag.is_some() || !std.f64.is_finite(dt_secs) || dt_secs <= 0.0 { return false }
+    if speed(it.velocity) < MOMENTUM_MIN_SPEED {
+        it.velocity = model.Point.default()
+        return false
+    }
+    let decay = std.f64.pow(MOMENTUM_DECAY, std.f64.min(dt_secs * 120.0, 12.0))
+    // Distance covered while decaying geometrically over those frames.
+    let travel = (1.0 - decay) / (1.0 - MOMENTUM_DECAY)
+    it.camera.x += it.velocity.x * travel
+    it.camera.y += it.velocity.y * travel
+    it.velocity = model.Point.new(it.velocity.x * decay, it.velocity.y * decay)
+    true
+}
+
+/// Whether a fling is still running.
+pub fn CanvasInteraction.is_animating(it: CanvasInteraction) -> bool {
+    it.drag.is_none() && speed(it.velocity) >= MOMENTUM_MIN_SPEED
+}
+
+/// Frames every card (`Shift+1`). An empty board resets to the default camera.
+pub fn CanvasInteraction.fit_all(mut it: CanvasInteraction, board: model.Board, viewport: (f64, f64)) {
+    let rects: Vec<model.Rect> = board.cards.map({ card => fit_rect(card) })
+    it.camera = if model.bounds(rects) is .Some(all) {
+        model.fit(all, viewport.0, viewport.1, FIT_PADDING, FIT_ALL_MAX_ZOOM)
+    } else {
+        model.Camera.default()
+    }
+    it.velocity = model.Point.default()
+}
+
+/// Frames the selection (`Shift+2`): the selected element in Artboard Edit mode, else the active
+/// artboard, else the selected cards, else everything.
+pub fn CanvasInteraction.fit_selection(mut it: CanvasInteraction, board: model.Board, viewport: (f64, f64)) {
+    it.velocity = model.Point.default()
+    if active_card(it, board) is .Some(i) {
+        let card: view model.Card = board.cards[i]
+        let rect = if it.selected_element is .Some(el) { element_world_rect(card, el.rect) } else { card.rect() }
+        it.camera = model.fit(rect, viewport.0, viewport.1, FIT_PADDING / 2.0, model.MAX_ZOOM)
+        return
+    }
+    let rects: Vec<model.Rect> = []
+    for card in board.cards {
+        if it.selected_cards.contains(card.id) { rects.push(fit_rect(card)) }
+    }
+    if model.bounds(rects) is .Some(rect) {
+        it.camera = model.fit(rect, viewport.0, viewport.1, FIT_PADDING, FIT_SELECTION_MAX_ZOOM)
+    } else {
+        it.fit_all(board, viewport)
+    }
+}
+
+/// `Shift+0`: 100% about the viewport centre. In Artboard Edit mode 100% means one artboard CSS pixel
+/// per screen point.
+pub fn CanvasInteraction.reset_zoom(mut it: CanvasInteraction, board: model.Board, viewport: (f64, f64)) {
+    let z = 1.0
+    if active_card(it, board) is .Some(i) && board.cards[i].w > 0.0 {
+        z = board.cards[i].viewport_or_default()[0].to_f64() / board.cards[i].w
+    }
+    it.camera = model.zoom_at(it.camera, model.Point.new(viewport.0 / 2.0, viewport.1 / 2.0), z)
+    it.velocity = model.Point.default()
+}
+
+/// Multiplies the zoom by `factor` about the viewport centre.
+pub fn CanvasInteraction.zoom_by(mut it: CanvasInteraction, factor: f64, viewport: (f64, f64)) {
+    it.camera = model.zoom_at(it.camera, model.Point.new(viewport.0 / 2.0, viewport.1 / 2.0), it.camera.z * factor)
+}
+
+priv fn speed(v: model.Point) -> f64 { std.f64.hypot(v.x, v.y) }
+
+// Pointer.
+
+/// Primary button pressed at `screen`.
+pub fn CanvasInteraction.on_pointer_down(
+    mut it: CanvasInteraction,
+    screen: model.Point,
+    mut board: model.Board,
+    mut history: model.History<model.Board>,
+) -> Vec<AppCommand> needs { std.sys.Clock, std.sys.Random } {
+    let cmds: Vec<AppCommand> = []
+    // A release went missing (focus loss mid-drag): finish that gesture first.
+    if it.drag.is_some() || it.press.is_some() { cmds = it.on_pointer_up(screen, mut board, mut history) }
+    let before = selection_signature(it)
+    press_at(mut it, screen, mut board, mut cmds)
+    finish(it, mut cmds, before)
+    cmds
+}
+
+priv fn press_at(mut it: CanvasInteraction, screen: model.Point, mut board: model.Board, mut cmds: Vec<AppCommand>) needs { std.sys.Clock } {
+    it.velocity = model.Point.default()
+    it.last_pan_ns = .None
+    let world = model.to_world(it.camera, screen)
+    let press = Press { screen, tool: it.tool }
+
+    if it.tool == .Hand || it.space_held {
+        it.press = .Some(move press)
+        it.drag = .Some(.Pan { last_screen: screen })
+        return
+    }
+
+    if it.editing_card.clone() is .Some(id) {
+        if board.card(id) is .Some(card) && card.rect().contains(world) {
+            cmds.push(.PlaceCardCaret { at: world, extend: it.shift_held })
+            press.card_id = .Some(id.clone())
+            press.text_select = true
+            it.press = .Some(move press)
+            return
+        }
+        // A press anywhere else keeps the text and goes on to do what it would have.
+        end_card_text(mut it, mut cmds)
+    }
+
+    if it.active_artboard_id.clone() is .Some(active) {
+        if board.card(active) is .Some(card) {
+            if card.rect().contains(world) {
+                artboard_press(mut it, card, move press, world, mut cmds)
+                return
+            }
+            // Pressing outside the artboard steps back out to the board.
+            leave_artboard(mut it, mut cmds)
+        } else {
+            // The artboard vanished (deleted by an agent): drop out of edit mode.
+            if it.inline_editing {
+                it.inline_editing = false
+                cmds.push(.CancelInlineTextEdit)
+            }
+            leave_artboard(mut it, mut cmds)
+            it.selected_cards.clear()
+        }
+    }
+
+    match it.tool {
+        .Pen => { it.drag = .Some(.DrawInk { points: [world], style: .Pen }) }
+        .Marker => { it.drag = .Some(.DrawInk { points: [world], style: .Marker }) }
+        .Shape => {
+            it.drag = .Some(.CreateShape { start_world: world, current_world: world, figure: it.shape_figure })
+        }
+        .Eraser => {
+            erase_along(mut it, world, world, mut board)
+            it.drag = .Some(.Erase { last_world: world })
+        }
+        .Area => { it.drag = .Some(.CreateArea { start_world: world, current_world: world }) }
+        // Placed on release, under the pointer.
+        .Note | .Idea | .Text => {}
+        .Connect => {
+            if hit_test_card(board, world) is .Some(i) && is_connectable(board.cards[i]) {
+                press.card_id = .Some(board.cards[i].id.clone())
+                it.drag = .Some(.WireConnect { from_card_id: board.cards[i].id.clone(), current_world: world })
+            }
+        }
+        .Select | .Hand => {
+            if !select_press(mut it, mut press, world, board, mut cmds) { return }
+        }
+    }
+    it.press = .Some(move press)
+}
+
+/// A press with the Select tool. False when it opened an artboard, which ends the gesture.
+priv fn select_press(
+    mut it: CanvasInteraction,
+    mut press: Press,
+    world: model.Point,
+    board: model.Board,
+    mut cmds: Vec<AppCommand>,
+) -> bool needs { std.sys.Clock } {
+    let additive = it.shift_held || it.cmd_held
+    press.additive = additive
+
+    // The grips of a lone selected card win over everything under them.
+    if lone_grip(it, board, world) is .Some(handle) {
+        let id = it.selected_cards[0].clone()
+        let orig = if board.card(id) is .Some(card) { card.rect() } else { model.Rect.default() }
+        press.card_id = .Some(id.clone())
+        press.was_selected = true
+        it.drag = .Some(.ResizeCard { card_id: move id, handle, start_world: world, orig })
+        return true
+    }
+
+    let .Some(i) = pick_card(it, board, world) else {
+        let _ = register_click(mut it, press.screen, .None)
+        it.marquee_base = if additive { it.selected_cards.clone() } else { [] }
+        if !additive { it.selected_cards.clear() }
+        it.drag = .Some(.Marquee { start_world: world, current_world: world })
+        return true
+    }
+    let id = board.cards[i].id.clone()
+    let kind = board.cards[i].kind
+
+    let double = register_click(mut it, press.screen, .Some(id.clone())) && !additive
+    if double && kind == .Artboard {
+        enter_artboard(mut it, board, id, mut cmds)
+        return false
+    }
+    press.card_id = .Some(id.clone())
+    if double && kind is .Note | .Idea | .Text {
+        it.selected_cards = [id.clone()]
+        press.text_select = true
+        begin_card_text(mut it, id, mut cmds)
+        cmds.push(.PlaceCardCaret { at: world, extend: false })
+        return true
+    }
+    press.was_selected = it.selected_cards.contains(id)
+    if additive {
+        if press.was_selected {
+            it.selected_cards.retain({ other => other != id })
+            return true
+        }
+        it.selected_cards.push(move id)
+    } else if !press.was_selected {
+        it.selected_cards = [move id]
+    }
+    it.drag = .Some(.MoveCards { start_world: world, origins: moving_cards(it, board) })
+    true
+}
+
+/// A press inside the artboard being edited.
+priv fn artboard_press(
+    mut it: CanvasInteraction,
+    card: model.Card,
+    move press: Press,
+    world: model.Point,
+    mut cmds: Vec<AppCommand>,
+) needs { std.sys.Clock } {
+    let at = world_to_artboard(card, world)
+    press.card_id = .Some(card.id.clone())
+
+    if it.inline_editing {
+        // A small margin below and right, so clicking a line that grew while typing does not commit
+        // and close the editor.
+        if it.selected_element is .Some(el)
+            && model.Rect.new(el.rect.x - 8.0, el.rect.y - 6.0, el.rect.w + 40.0, el.rect.h + 48.0).contains(at) {
+            cmds.push(.PlaceInlineCaret { card_id: card.id.clone(), at, extend: it.shift_held })
+            press.text_select = true
+            it.press = .Some(move press)
+            return
+        }
+        it.inline_editing = false
+        cmds.push(.CommitInlineTextEdit)
+    }
+
+    if it.selected_element is .Some(el)
+        && hit_test_handle_rect(element_world_rect(card, el.rect), world, it.camera.z) is .Some(handle) {
+        it.drag = .Some(.ResizeElement {
+            card_id: card.id.clone(), selector: el.selector.clone(), handle, start: at, current: at, orig: el.rect,
+        })
+        it.press = .Some(move press)
+        return
+    }
+
+    let double = register_click(mut it, press.screen, .Some(card.id.clone()))
+    // The selected element keeps the press unless a different (deeper) element is hovered right
+    // there, in which case the click picks that one instead.
+    if it.selected_element.clone() is .Some(el) && el.rect.contains(at) && !other_hovered(it, el, at) {
+        if double && el.editable_text {
+            it.inline_editing = true
+            cmds.push(.BeginInlineTextEdit { card_id: card.id.clone(), element: el.clone() })
+            cmds.push(.PlaceInlineCaret { card_id: card.id.clone(), at, extend: false })
+            return
+        }
+        it.drag = .Some(.NudgeElement { card_id: card.id.clone(), selector: el.selector.clone(), start: at, dx: 0.0, dy: 0.0 })
+        it.press = .Some(move press)
+        return
+    }
+
+    cmds.push(.SelectArtboardElement { card_id: card.id.clone(), at })
+    it.selected_element = .None
+    if it.hovered_element.clone() is .Some(el) && el.rect.contains(at) {
+        it.drag = .Some(.NudgeElement { card_id: card.id.clone(), selector: el.selector.clone(), start: at, dx: 0.0, dy: 0.0 })
+        it.selected_element = .Some(el.clone())
+    }
+    it.press = .Some(move press)
+}
+
+priv fn other_hovered(it: CanvasInteraction, selected: model.ElementHit, at: model.Point) -> bool {
+    it.hovered_element is .Some(el) && el.rect.contains(at)
+        && !(el.node_id == selected.node_id && el.selector == selected.selector)
+}
+
+/// Pointer moved (pressed or not) to `screen`.
+pub fn CanvasInteraction.on_pointer_move(mut it: CanvasInteraction, screen: model.Point, mut board: model.Board) -> Vec<AppCommand> needs { std.sys.Clock } {
+    let before = selection_signature(it)
+    let cmds: Vec<AppCommand> = []
+    let world = model.to_world(it.camera, screen)
+    let pressed = it.press.is_some()
+    let moved = false
+    let selecting_text = false
+    if it.press.take() is .Some(press) {
+        press.moved = press.moved || dist(press.screen, screen) >= DRAG_THRESHOLD
+        moved = press.moved
+        selecting_text = press.text_select
+        it.press = .Some(move press)
+    }
+
+    if selecting_text {
+        if it.editing_card.is_some() {
+            if moved { cmds.push(.PlaceCardCaret { at: world, extend: true }) }
+        } else if active_card(it, board) is .Some(i) {
+            let card: view model.Card = board.cards[i]
+            cmds.push(.PlaceInlineCaret { card_id: card.id.clone(), at: world_to_artboard(card, world), extend: true })
+        }
+    } else if it.drag.is_some() {
+        update_drag(mut it, screen, world, moved, mut board)
+    } else if !pressed {
+        update_hover(mut it, world, board, mut cmds)
+    }
+    finish(it, mut cmds, before)
+    cmds
+}
+
+priv fn update_drag(mut it: CanvasInteraction, screen: model.Point, world: model.Point, moved: bool, mut board: model.Board) needs { std.sys.Clock } {
+    let taken = it.drag.take()
+    let .Some(drag) = move taken else { return }
+    let next: DragAction = match move drag {
+        .Pan { last_screen } => {
+            let dx = screen.x - last_screen.x
+            let dy = screen.y - last_screen.y
+            it.camera.x += dx
+            it.camera.y += dy
+            let now = std.sys.Clock.now()
+            let frames = if it.last_pan_ns is .Some(last) { std.f64.max((now - last).to_f64() / 1.0e9 * 120.0, 0.5) } else { 1.0 }
+            it.velocity = clamp_speed(model.Point.new(
+                it.velocity.x * 0.4 + dx / frames * 0.6,
+                it.velocity.y * 0.4 + dy / frames * 0.6,
+            ))
+            it.last_pan_ns = .Some(now)
+            .Pan { last_screen: screen }
+        }
+        .MoveCards { start_world, origins } => {
+            if moved {
+                begin_board_change(mut it, board)
+                for origin in origins {
+                    if board.card_index(origin.id) is .Some(i) {
+                        board.cards[i].x = std.f64.round(origin.at.x + world.x - start_world.x)
+                        board.cards[i].y = std.f64.round(origin.at.y + world.y - start_world.y)
+                    }
+                }
+            }
+            .MoveCards { start_world, origins: move origins }
+        }
+        .ResizeCard { card_id, handle, start_world, orig } => {
+            if moved {
+                begin_board_change(mut it, board)
+                if board.card_index(card_id) is .Some(i) {
+                    let kind = board.cards[i].kind
+                    // Text scales with its card, so its card keeps its shape too.
+                    let keep = it.shift_held || kind is .Artboard | .Image | .Text
+                    let rect = round_rect(resized_rect(
+                        orig, handle, world.x - start_world.x, world.y - start_world.y, keep, min_card_size(kind),
+                    ))
+                    set_rect(mut board.cards[i], rect)
+                }
+            }
+            .ResizeCard { card_id: move card_id, handle, start_world, orig }
+        }
+        .Marquee { start_world, .. } => {
+            if moved {
+                let band = rect_between(start_world, world)
+                let picked = it.marquee_base.clone()
+                for card in board.cards {
+                    let hit = if card.kind == .Area { encloses(band, card.rect()) } else { model.intersects(card.rect(), band) }
+                    if hit && !picked.contains(card.id) { picked.push(card.id.clone()) }
+                }
+                it.selected_cards = move picked
+            }
+            .Marquee { start_world, current_world: world }
+        }
+        .CreateArea { start_world, .. } => .CreateArea { start_world, current_world: world },
+        .CreateShape { start_world, figure, .. } => {
+            let end = if it.shift_held { constrain(start_world, world, figure) } else { world }
+            .CreateShape { start_world, current_world: end, figure }
+        }
+        .Erase { last_world } => {
+            erase_along(mut it, last_world, world, mut board)
+            .Erase { last_world: world }
+        }
+        .DrawInk { points, style } => {
+            add_ink_point(it, mut points, world)
+            .DrawInk { points: move points, style }
+        }
+        .WireConnect { from_card_id, .. } => {
+            it.hovered_card = wire_target(board, world, from_card_id)
+            .WireConnect { from_card_id: move from_card_id, current_world: world }
+        }
+        .NudgeElement { card_id, selector, start, dx, dy } => {
+            let x = dx
+            let y = dy
+            if moved && board.card(card_id) is .Some(card) {
+                let at = world_to_artboard(card, world)
+                x = std.f64.round(at.x - start.x)
+                y = std.f64.round(at.y - start.y)
+                if it.shift_held {
+                    if std.f64.abs(x) >= std.f64.abs(y) { y = 0.0 } else { x = 0.0 }
+                }
+            }
+            .NudgeElement { card_id: move card_id, selector: move selector, start, dx: x, dy: y }
+        }
+        .ResizeElement { card_id, selector, handle, start, current, orig } => {
+            let at = if board.card(card_id) is .Some(card) { world_to_artboard(card, world) } else { current }
+            .ResizeElement { card_id: move card_id, selector: move selector, handle, start, current: at, orig }
+        }
+    }
+    it.drag = .Some(move next)
+}
+
+priv fn set_rect(mut card: model.Card, rect: model.Rect) {
+    card.x = rect.x
+    card.y = rect.y
+    card.w = rect.w
+    card.h = rect.h
+}
+
+priv fn add_ink_point(it: CanvasInteraction, mut points: Vec<model.Point>, world: model.Point) {
+    if points.is_empty() || dist(points[points.len() - 1], world) * it.camera.z >= INK_MIN_STEP { points.push(world) }
+}
+
+/// The card a wire from `from` would join, released at `world`.
+priv fn wire_target(board: model.Board, world: model.Point, from: str) -> Option<str> {
+    let .Some(i) = hit_test_card(board, world) else { return .None }
+    let card = board.cards.get_view(i)
+    if card is .Some(card) && card.id != from && is_connectable(card) { .Some(card.id.clone()) } else { .None }
+}
+
+priv fn update_hover(mut it: CanvasInteraction, world: model.Point, board: model.Board, mut cmds: Vec<AppCommand>) {
+    if active_card(it, board) is .Some(i) && board.cards[i].rect().contains(world) {
+        let card: view model.Card = board.cards[i]
+        it.hovered_card = .Some(card.id.clone())
+        it.hovered_handle = if it.selected_element is .Some(el) {
+            hit_test_handle_rect(element_world_rect(card, el.rect), world, it.camera.z)
+        } else {
+            .None
+        }
+        cmds.push(.InspectArtboardHover { card_id: card.id.clone(), at: world_to_artboard(card, world) })
+        return
+    }
+    it.hovered_element = .None
+    it.hovered_card = if hit_test_card_or_header(board, world, it.camera.z) is .Some(i) {
+        .Some(board.cards[i].id.clone())
+    } else {
+        .None
+    }
+    it.hovered_handle = if it.tool == .Select && it.active_artboard_id.is_none() { lone_grip(it, board, world) } else { .None }
+}
+
+/// The grip under `world` of the one selected card. Ink has none.
+priv fn lone_grip(it: CanvasInteraction, board: model.Board, world: model.Point) -> Option<ResizeHandle> {
+    if it.selected_cards.len() != 1 { return .None }
+    let .Some(card) = board.card(it.selected_cards[0]) else { return .None }
+    if card.kind == .Ink { .None } else { hit_test_resize_handle(card, world, it.camera.z) }
+}
+
+/// Primary button released at `screen`.
+pub fn CanvasInteraction.on_pointer_up(
+    mut it: CanvasInteraction,
+    screen: model.Point,
+    mut board: model.Board,
+    mut history: model.History<model.Board>,
+) -> Vec<AppCommand> needs { std.sys.Clock, std.sys.Random } {
+    let before = selection_signature(it)
+    let cmds: Vec<AppCommand> = []
+    release_at(mut it, screen, mut board, mut history, mut cmds)
+    finish(it, mut cmds, before)
+    cmds
+}
+
+priv fn release_at(
+    mut it: CanvasInteraction,
+    screen: model.Point,
+    mut board: model.Board,
+    mut history: model.History<model.Board>,
+    mut cmds: Vec<AppCommand>,
+) needs { std.sys.Clock, std.sys.Random } {
+    let world = model.to_world(it.camera, screen)
+    let press = it.press.take()
+    let taken = it.drag.take()
+    let .Some(drag) = move taken else {
+        if press is .Some(press) { place_card(mut it, press.tool, world, mut board, mut history, mut cmds) }
+        return
+    }
+    let moved = press is .Some(p) && (p.moved || dist(p.screen, screen) >= DRAG_THRESHOLD)
+    match move drag {
+        .Pan { .. } => {
+            let fresh = it.last_pan_ns is .Some(last) && std.sys.Clock.now() - last <= MOMENTUM_STALE_NS
+            if !fresh { it.velocity = model.Point.default() }
+        }
+        .MoveCards { .. } => {
+            if commit_board_change(mut it, mut history) {
+                cmds.push(.SaveBoard)
+            } else if press is .Some(p) && p.card_id is .Some(id) && p.was_selected && !p.additive && it.selected_cards.len() > 1 {
+                // A click on one card of a multi-selection narrows to that card.
+                it.selected_cards = [id.clone()]
+            }
+        }
+        .ResizeCard { .. } | .Erase { .. } => {
+            if commit_board_change(mut it, mut history) { cmds.push(.SaveBoard) }
+        }
+        .Marquee { .. } => it.marquee_base.clear(),
+        .CreateArea { start_world, .. } => {
+            let rect = rect_between(start_world, world)
+            if rect.w >= MIN_AREA_SIZE.0 && rect.h >= MIN_AREA_SIZE.1 {
+                let number: u64 = 1
+                for card in board.cards {
+                    if card.kind == .Area { number += 1 }
+                }
+                let input = model.CardAddInput.new(.Area)
+                    .at(std.f64.round(rect.x), std.f64.round(rect.y))
+                    .sized(std.f64.round(rect.w), std.f64.round(rect.h))
+                    .exact()
+                    .titled("Area $number")
+                let _ = create_card(mut it, mut board, mut history, input, mut cmds)
+                it.tool = .Select
+            }
+        }
+        .CreateShape { start_world, figure, .. } => {
+            let end = if it.shift_held { constrain(start_world, world, figure) } else { world }
+            if dist(model.to_screen(it.camera, start_world), model.to_screen(it.camera, end)) > SHAPE_DRAG_MIN {
+                let _ = create_card(mut it, mut board, mut history, shape_input(start_world, end, figure, it.ink_color), mut cmds)
+                it.tool = .Select
+            } else {
+                it.selected_cards = if hit_test_card(board, world) is .Some(i) { [board.cards[i].id.clone()] } else { [] }
+            }
+        }
+        .DrawInk { points, style } => {
+            add_ink_point(it, mut points, world)
+            if points.len() >= 2 {
+                let color = if style == .Pen { it.ink_color } else { it.marker_color }
+                // Unlike a shape, a stroke is not selected once drawn: the next one follows it.
+                let selected = it.selected_cards.clone()
+                let _ = create_card(mut it, mut board, mut history, ink_input(points, style, color), mut cmds)
+                it.selected_cards = move selected
+            }
+        }
+        .WireConnect { from_card_id, .. } => {
+            it.hovered_card = .None
+            if wire_target(board, world, from_card_id) is .Some(to) {
+                let earlier = board.clone()
+                if (try board.connect(from_card_id, to)).is_ok() && board.edges.len() > earlier.edges.len() {
+                    history.push(move earlier)
+                    it.last_nudge = .None
+                    cmds.push(.SaveBoard)
+                }
+            }
+        }
+        .NudgeElement { card_id, selector, dx, dy, .. } => {
+            if moved && (dx != 0.0 || dy != 0.0) {
+                cmds.push(.PushUndo)
+                cmds.push(.PatchElementNudge { card_id: move card_id, selector: move selector, dx, dy })
+                shift_selected_element(mut it, dx, dy)
+            }
+        }
+        .ResizeElement { card_id, selector, handle, start, current, orig } => {
+            let at = if board.card(card_id) is .Some(card) { world_to_artboard(card, world) } else { current }
+            let rect = round_rect(resized_rect(orig, handle, at.x - start.x, at.y - start.y, it.shift_held, (1.0, 1.0)))
+            let horizontal = handle.moves_left() || handle.moves_right()
+            let vertical = handle.moves_top() || handle.moves_bottom()
+            let w: Option<f64> = if horizontal || it.shift_held { .Some(rect.w) } else { .None }
+            let h: Option<f64> = if vertical || it.shift_held { .Some(rect.h) } else { .None }
+            let resized = (w is .Some(w) && w != std.f64.round(orig.w)) || (h is .Some(h) && h != std.f64.round(orig.h))
+            if moved && resized {
+                cmds.push(.PushUndo)
+                cmds.push(.PatchElementResize { card_id: card_id.clone(), selector: selector.clone(), w, h })
+                // Left and top grips keep the opposite edge where it was.
+                let dx = rect.x - std.f64.round(orig.x)
+                let dy = rect.y - std.f64.round(orig.y)
+                if dx != 0.0 || dy != 0.0 {
+                    cmds.push(.PatchElementNudge { card_id: move card_id, selector: move selector, dx, dy })
+                }
+                if it.selected_element.take() is .Some(el) {
+                    el.rect = rect
+                    it.selected_element = .Some(move el)
+                }
+            }
+        }
+    }
+}
+
+priv fn shift_selected_element(mut it: CanvasInteraction, dx: f64, dy: f64) {
+    if it.selected_element.take() is .Some(el) {
+        el.rect.x += dx
+        el.rect.y += dy
+        it.selected_element = .Some(move el)
+    }
+}
+
+/// A click with the Note, Idea or Text tool puts a card under the pointer and starts typing in it.
+priv fn place_card(
+    mut it: CanvasInteraction,
+    tool: ToolMode,
+    world: model.Point,
+    mut board: model.Board,
+    mut history: model.History<model.Board>,
+    mut cmds: Vec<AppCommand>,
+) needs { std.sys.Random } {
+    if it.tool != tool || it.active_artboard_id.is_some() { return }
+    let input: model.CardAddInput = match tool {
+        .Note => note_input(.Note, 240.0, world),
+        .Idea => note_input(.Idea, 220.0, world),
+        .Text => {
+            // Text starts 18 px tall on screen whatever the zoom, so it can be read where it is
+            // typed. The card is one empty line until the app fits it.
+            let size = std.f64.clamp(std.f64.round(TEXT_SCREEN_SIZE / std.f64.max(it.camera.z, 1.0e-6)), 6.0, 400.0)
+            let line = size * TEXT_LINE
+            let input = model.CardAddInput.new(.Text)
+                .at(std.f64.round(world.x), std.f64.round(world.y - line / 2.0))
+                .sized(size * 0.4, line)
+                .exact()
+            input.color = .Some(it.ink_color)
+            input
+        }
+        _ => return,
+    }
+    it.tool = .Select
+    if create_card(mut it, mut board, mut history, input, mut cmds) is .Some(id) { begin_card_text(mut it, id, mut cmds) }
+}
+
+priv fn note_input(kind: model.CardKind, w: f64, world: model.Point) -> model.CardAddInput {
+    model.CardAddInput.new(kind).at(std.f64.round(world.x - w / 2.0), std.f64.round(world.y - 20.0)).sized(w, 160.0).exact()
+}
+
+/// Abandons the drag in progress, putting moved and resized cards back.
+priv fn cancel_drag(mut it: CanvasInteraction, mut board: model.Board) {
+    let taken = it.drag.take()
+    match move taken {
+        .Some(.MoveCards { origins, .. }) => {
+            for origin in origins {
+                if board.card_index(origin.id) is .Some(i) {
+                    board.cards[i].x = origin.at.x
+                    board.cards[i].y = origin.at.y
+                }
+            }
+        }
+        .Some(.ResizeCard { card_id, orig, .. }) => {
+            if board.card_index(card_id) is .Some(i) { set_rect(mut board.cards[i], orig) }
+        }
+        .Some(.Marquee { .. }) => { it.selected_cards = std.mem.take(mut it.marquee_base) }
+        .Some(.Erase { .. }) => {
+            // What was rubbed out so far comes back.
+            if it.pending_undo.take() is .Some(earlier) { board = move earlier }
+        }
+        _ => {}
+    }
+    it.pending_undo = .None
+    it.press = .None
+    it.hovered_card = .None
+}
+
+// Keyboard.
+
+/// A key press with its modifiers. `key` is a character (`v`, `!`, Cyrillic `м`) or a named key
+/// (`Escape`, `Enter`, `ArrowLeft`, `Digit1`), any case. `viewport` is the window size in points.
+///
+/// While `wants_text_input` only `Escape` (commit; `Shift+Escape` discards) and `Cmd+Enter` (commit)
+/// are handled; other keys go to the editor.
+pub fn CanvasInteraction.on_shortcut(
+    mut it: CanvasInteraction,
+    key: str,
+    cmd: bool,
+    shift: bool,
+    alt: bool,
+    mut board: model.Board,
+    viewport: (f64, f64),
+    mut history: model.History<model.Board>,
+) -> Vec<AppCommand> needs { std.sys.Clock } {
+    it.set_modifiers(shift, cmd)
+    let before = selection_signature(it)
+    let cmds: Vec<AppCommand> = []
+    let k = normalize_key(key)
+    if k == "escape" {
+        escape(mut it, mut board, shift, mut cmds)
+    } else if it.wants_text_input() {
+        if cmd && k == "enter" {
+            end_card_text(mut it, mut cmds)
+            if it.inline_editing {
+                it.inline_editing = false
+                cmds.push(.CommitInlineTextEdit)
+            }
+        }
+    } else if cmd {
+        command_key(mut it, k, shift, mut board, viewport, mut history, mut cmds)
+    } else if !alt {
+        plain_key(mut it, k, shift, mut board, viewport, mut history, mut cmds)
+    }
+    finish(it, mut cmds, before)
+    cmds
+}
+
+priv fn command_key(
+    mut it: CanvasInteraction,
+    k: str,
+    shift: bool,
+    mut board: model.Board,
+    viewport: (f64, f64),
+    mut history: model.History<model.Board>,
+    mut cmds: Vec<AppCommand>,
+) {
+    let editing = it.active_artboard_id.is_some()
+    if k == "z" && !shift {
+        step_history(mut it, false, mut board, mut history, mut cmds)
+    } else if k == "z" || k == "y" {
+        step_history(mut it, true, mut board, mut history, mut cmds)
+    } else if k == "e" && !shift {
+        cmds.push(.ExportPdf)
+    } else if k == "l" && shift {
+        cmds.push(.ToggleTheme)
+    } else if k == "c" && shift {
+        if it.selected_element_pin(board) is .Some(pin) { cmds.push(.CopyElementRef(pin.clone())) }
+    } else if k == "h" && shift {
+        if editing && it.selected_element.is_some() {
+            cmds.push(.PushUndo)
+            cmds.push(.HideSelectedElement)
+        }
+    } else if k == "a" && !shift {
+        if !editing { it.selected_cards = board.cards.map({ card => card.id.clone() }) }
+    } else if k == "b" && !shift {
+        toggle_style(mut it, board, "font-weight", mut cmds)
+    } else if k == "i" && !shift {
+        toggle_style(mut it, board, "font-style", mut cmds)
+    } else if k == "0" {
+        it.reset_zoom(board, viewport)
+    } else if k == "=" || k == "+" {
+        it.zoom_by(KEY_ZOOM_STEP, viewport)
+    } else if k == "-" {
+        it.zoom_by(1.0 / KEY_ZOOM_STEP, viewport)
+    }
+}
+
+priv fn plain_key(
+    mut it: CanvasInteraction,
+    k: str,
+    shift: bool,
+    mut board: model.Board,
+    viewport: (f64, f64),
+    mut history: model.History<model.Board>,
+    mut cmds: Vec<AppCommand>,
+) needs { std.sys.Clock } {
+    let step = if shift { NUDGE_STEP_LARGE } else { NUDGE_STEP }
+    if shift && k == "1" {
+        it.fit_all(board, viewport)
+    } else if shift && k == "2" {
+        it.fit_selection(board, viewport)
+    } else if shift && k == "0" {
+        it.reset_zoom(board, viewport)
+    } else if k == "enter" {
+        enter_key(mut it, board, mut cmds)
+    } else if k == "delete" || k == "backspace" {
+        delete_selection(mut it, mut board, mut history, mut cmds)
+    } else if k == "arrowleft" {
+        nudge(mut it, -step, 0.0, mut board, mut history, mut cmds)
+    } else if k == "arrowright" {
+        nudge(mut it, step, 0.0, mut board, mut history, mut cmds)
+    } else if k == "arrowup" {
+        nudge(mut it, 0.0, -step, mut board, mut history, mut cmds)
+    } else if k == "arrowdown" {
+        nudge(mut it, 0.0, step, mut board, mut history, mut cmds)
+    } else if k == "=" || k == "+" {
+        it.zoom_by(KEY_ZOOM_STEP, viewport)
+    } else if k == "-" {
+        it.zoom_by(1.0 / KEY_ZOOM_STEP, viewport)
+    } else if k == "m" {
+        if it.selected_element_pin(board) is .Some(pin) {
+            cmds.push(.PinAgentMention(pin.clone()))
+        } else if it.active_artboard_id.is_none() {
+            switch_tool(mut it, .Marker, mut cmds)
+        }
+    } else if tool_for_key(k) is .Some(tool) {
+        switch_tool(mut it, tool, mut cmds)
+    }
+}
+
+/// Esc steps out one level: drag, inline edit, element selection, Artboard Edit mode, card
+/// selection, tool.
+priv fn escape(mut it: CanvasInteraction, mut board: model.Board, discard: bool, mut cmds: Vec<AppCommand>) {
+    if it.drag.is_some() {
+        cancel_drag(mut it, mut board)
+    } else if it.editing_card.take().is_some() {
+        cmds.push(if discard { .CancelCardTextEdit } else { .CommitCardTextEdit })
+    } else if it.inline_editing {
+        it.inline_editing = false
+        cmds.push(if discard { .CancelInlineTextEdit } else { .CommitInlineTextEdit })
+    } else if it.selected_element.is_some() {
+        it.selected_element = .None
+        it.hovered_handle = .None
+    } else if it.active_artboard_id.is_some() {
+        leave_artboard(mut it, mut cmds)
+    } else if !it.selected_cards.is_empty() {
+        it.selected_cards.clear()
+        it.hovered_handle = .None
+    } else {
+        it.tool = .Select
+    }
+}
+
+priv fn enter_key(mut it: CanvasInteraction, board: model.Board, mut cmds: Vec<AppCommand>) {
+    if it.active_artboard_id is .Some(card_id) {
+        if it.selected_element is .Some(el) && el.editable_text {
+            cmds.push(.BeginInlineTextEdit { card_id: card_id.clone(), element: el.clone() })
+            it.inline_editing = true
+        }
+    } else if it.selected_cards.len() == 1 {
+        let id = it.selected_cards[0].clone()
+        enter_artboard(mut it, board, id, mut cmds)
+    }
+}
+
+priv fn delete_selection(
+    mut it: CanvasInteraction,
+    mut board: model.Board,
+    mut history: model.History<model.Board>,
+    mut cmds: Vec<AppCommand>,
+) {
+    if it.active_artboard_id.is_some() {
+        if it.selected_element.take().is_some() {
+            it.hovered_element = .None
+            it.hovered_handle = .None
+            it.drag = .None
+            it.pending_undo = .None
+            cmds.push(.PushUndo)
+            cmds.push(.DeleteSelectedElement)
+        }
+        return
+    }
+    if it.selected_cards.is_empty() { return }
+    let earlier = board.clone()
+    if !board.delete_cards(it.selected_cards, .None).is_empty() {
+        history.push(move earlier)
+        it.last_nudge = .None
+        cmds.push(.SaveBoard)
+    }
+    it.drag = .None
+    it.pending_undo = .None
+    it.selected_cards.clear()
+    it.hovered_card = .None
+    it.hovered_handle = .None
+}
+
+priv fn nudge(
+    mut it: CanvasInteraction,
+    dx: f64,
+    dy: f64,
+    mut board: model.Board,
+    mut history: model.History<model.Board>,
+    mut cmds: Vec<AppCommand>,
+) needs { std.sys.Clock } {
+    if it.active_artboard_id is .Some(card_id) {
+        if it.selected_element is .Some(el) {
+            cmds.push(.PushUndo)
+            cmds.push(.PatchElementNudge { card_id: card_id.clone(), selector: el.selector.clone(), dx, dy })
+        }
+        shift_selected_element(mut it, dx, dy)
+        return
+    }
+    let moving = moving_cards(it, board)
+    if moving.is_empty() { return }
+    let now = std.sys.Clock.now()
+    let same_burst = it.last_nudge is .Some(last) && last.ids == it.selected_cards && now - last.at_ns < NUDGE_COALESCE_NS
+    if !same_burst { history.push(board.clone()) }
+    it.last_nudge = .Some(Nudge { ids: it.selected_cards.clone(), at_ns: now })
+    for card in moving {
+        if board.card_index(card.id) is .Some(i) {
+            board.cards[i].x += dx
+            board.cards[i].y += dy
+        }
+    }
+    cmds.push(.SaveBoard)
+}
+
+/// Undo, or redo when `forward`. With nothing to undo on the board, or an artboard being edited, it
+/// is the app's: artboard sources have their own history.
+priv fn step_history(
+    mut it: CanvasInteraction,
+    forward: bool,
+    mut board: model.Board,
+    mut history: model.History<model.Board>,
+    mut cmds: Vec<AppCommand>,
+) {
+    if it.active_artboard_id.is_none() {
+        if (if forward { history.redo(board) } else { history.undo(board) }) is .Some(other) {
+            board = move other
+            after_history_jump(mut it, board)
+            cmds.push(.SaveBoard)
+            return
+        }
+    }
+    cmds.push(if forward { .Redo } else { .Undo })
+}
+
+priv fn after_history_jump(mut it: CanvasInteraction, board: model.Board) {
+    it.last_nudge = .None
+    it.drag = .None
+    it.pending_undo = .None
+    it.selected_cards.retain({ id => board.card_index(id).is_some() })
+    if it.hovered_card is .Some(id) && board.card_index(id).is_none() { it.hovered_card = .None }
+}
+
+/// Cmd+B and Cmd+I on the selected element: flips bold or italic as an inline style.
+priv fn toggle_style(mut it: CanvasInteraction, board: model.Board, prop: str, mut cmds: Vec<AppCommand>) {
+    let .Some(i) = active_card(it, board) else { return }
+    let taken = it.selected_element.take()
+    let .Some(el) = move taken else { return }
+    let current = std.text.ascii_lower_str((el.styles.lookup(prop) ?? "").trim())
+    let value = if prop == "font-weight" {
+        let bold = current == "bold" || current == "bolder" || (std.num.parse_f64(current) ?? 0.0) >= 600.0
+        if bold { "400" } else { "700" }
+    } else if current.starts_with("italic") || current.starts_with("oblique") {
+        "normal"
+    } else {
+        "italic"
+    }
+    el.styles.insert(prop.clone(), value.clone())
+    cmds.push(.PushUndo)
+    cmds.push(.PatchElementStyle {
+        card_id: board.cards[i].id.clone(), selector: el.selector.clone(), prop: prop.clone(), value: value.clone(),
+    })
+    it.selected_element = .Some(move el)
+}
+
+// What the renderer asks.
+
+/// The selected element as a pin (for `Cmd+Shift+C`, `M`, and publishing the selection).
+pub fn CanvasInteraction.selected_element_pin(it: CanvasInteraction, board: model.Board) -> Option<model.ElementPin> {
+    let .Some(i) = active_card(it, board) else { return .None }
+    let card: view model.Card = board.cards[i]
+    let .Some(el) = it.selected_element else { return .None }
+    .Some(model.ElementPin {
+        artboard_id: card.id.clone(),
+        file: card.html_path.clone() ?? "",
+        selector: el.selector.clone(),
+        tag: el.tag.clone(),
+        line: el.line,
+        byte_span: el.byte_span,
+        text_span: el.text_span,
+        rect: el.rect,
+    })
+}
+
+/// World-space rubber band of a marquee or Area-tool drag.
+pub fn CanvasInteraction.marquee_rect(it: CanvasInteraction) -> Option<model.Rect> {
+    match it.drag {
+        .Some(.Marquee { start_world, current_world }) => .Some(rect_between(start_world, current_world)),
+        .Some(.CreateArea { start_world, current_world }) => .Some(rect_between(start_world, current_world)),
+        _ => .None,
+    }
+}
+
+/// Live box (artboard CSS px) of the element being dragged or resized, for the overlay.
+pub fn CanvasInteraction.element_drag_preview(it: CanvasInteraction) -> Option<model.Rect> {
+    match it.drag {
+        .Some(.NudgeElement { dx, dy, .. }) => {
+            let .Some(el) = it.selected_element else { return .None }
+            .Some(model.Rect.new(el.rect.x + dx, el.rect.y + dy, el.rect.w, el.rect.h))
+        }
+        .Some(.ResizeElement { handle, start, current, orig, .. }) => .Some(round_rect(resized_rect(
+            orig, handle, current.x - start.x, current.y - start.y, it.shift_held, (1.0, 1.0),
+        ))),
+        _ => .None,
+    }
+}
+
+/// Cursor to show for the current state.
+pub fn CanvasInteraction.cursor_hint(it: CanvasInteraction) -> CursorHint {
+    if it.drag is .Some(drag) {
+        return match drag {
+            .Pan { .. } => .Grabbing,
+            .MoveCards { .. } | .NudgeElement { .. } => .Move,
+            .ResizeCard { handle, .. } => .Resize(handle),
+            .ResizeElement { handle, .. } => .Resize(handle),
+            _ => .Crosshair,
+        }
+    }
+    if it.space_held || it.tool == .Hand { return .Grab }
+    if it.inline_editing { return .Text }
+    if it.hovered_handle is .Some(handle) { return .Resize(handle) }
+    match it.tool {
+        .Select | .Hand => .Default,
+        .Text => .Text,
+        .Connect => if it.hovered_card.is_some() { .Pointer } else { .Crosshair },
+        _ => .Crosshair,
+    }
+}
+
+// Internals.
+
+/// Where the artboard being edited sits in `board.cards`.
+priv fn active_card(it: CanvasInteraction, board: model.Board) -> Option<u64> {
+    if it.active_artboard_id is .Some(id) { board.card_index(id) } else { .None }
+}
+
+/// `hit_test_card_or_header`, except a selected drawing stays grabbable over a card beneath.
+priv fn pick_card(it: CanvasInteraction, board: model.Board, world: model.Point) -> Option<u64> {
+    let own = last_card(board.cards, { card =>
+        is_drawing(card) && it.selected_cards.contains(card.id) && drawing_rect(card).contains(world)
+    })
+    if own.is_some() { own } else { hit_test_card_or_header(board, world, it.camera.z) }
+}
+
+/// The selected cards, then every other card sitting in a selected area, each once.
+priv fn moving_cards(it: CanvasInteraction, board: model.Board) -> Vec<Origin> {
+    let out: Vec<Origin> = []
+    let held: Set<str> = Set.new()
+    for card in board.cards {
+        if it.selected_cards.contains(card.id) {
+            out.push(Origin { id: card.id.clone(), at: model.Point.new(card.x, card.y) })
+            let _ = held.insert(card.id.clone())
+        }
+    }
+    for area in model.areas(board) {
+        if !it.selected_cards.contains(area.id) { continue }
+        for id in area.cards {
+            if held.insert(id.clone()) && board.card(id) is .Some(card) {
+                out.push(Origin { id: id.clone(), at: model.Point.new(card.x, card.y) })
+            }
+        }
+    }
+    out
+}
+
+/// Remembers a press. True when it makes a double-click with the one before it.
+priv fn register_click(mut it: CanvasInteraction, screen: model.Point, move card_id: Option<str>) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let double = it.last_click is .Some(last) && last.card_id == card_id
+        && now - last.at_ns <= DOUBLE_CLICK_NS && dist(last.screen, screen) <= DOUBLE_CLICK_SLOP
+    it.last_click = if double { .None } else { .Some(Click { screen, at_ns: now, card_id: move card_id }) }
+    double
+}
+
+priv fn begin_board_change(mut it: CanvasInteraction, board: model.Board) {
+    if it.pending_undo.is_none() { it.pending_undo = .Some(board.clone()) }
+}
+
+priv fn commit_board_change(mut it: CanvasInteraction, mut history: model.History<model.Board>) -> bool {
+    let taken = it.pending_undo.take()
+    let .Some(earlier) = move taken else { return false }
+    history.push(move earlier)
+    it.last_nudge = .None
+    true
+}
+
+/// Adds a card as one undo step and selects it. Returns its id.
+priv fn create_card(
+    mut it: CanvasInteraction,
+    mut board: model.Board,
+    mut history: model.History<model.Board>,
+    input: model.CardAddInput,
+    mut cmds: Vec<AppCommand>,
+) -> Option<str> needs { std.sys.Random } {
+    let earlier = board.clone()
+    let .Ok(card) = try board.add_card(input, .None) else { return .None }
+    history.push(move earlier)
+    it.last_nudge = .None
+    it.selected_cards = [card.id.clone()]
+    cmds.push(.SaveBoard)
+    .Some(card.id.clone())
+}
+
+priv fn selection_signature(it: CanvasInteraction) -> SelectionSignature {
+    SelectionSignature {
+        cards: it.selected_cards.clone(),
+        artboard: it.active_artboard_id.clone(),
+        element: if it.selected_element is .Some(el) { .Some((el.node_id, el.selector.clone())) } else { .None },
+    }
+}
+
+/// Asks for the selection to be published when it changed.
+priv fn finish(it: CanvasInteraction, mut cmds: Vec<AppCommand>, before: SelectionSignature) {
+    if selection_signature(it) != before && !cmds.contains(.SyncSelectionToServer) { cmds.push(.SyncSelectionToServer) }
+}
+
+/// Board tool for a plain (lower-case, Latin) shortcut key.
+priv fn tool_for_key(key: str) -> Option<ToolMode> {
+    if key == "v" { return .Some(.Select) }
+    if key == "h" { return .Some(.Hand) }
+    if key == "a" { return .Some(.Area) }
+    if key == "n" { return .Some(.Note) }
+    if key == "i" { return .Some(.Idea) }
+    if key == "t" { return .Some(.Text) }
+    if key == "c" { return .Some(.Connect) }
+    if key == "p" { return .Some(.Pen) }
+    if key == "e" { return .Some(.Eraser) }
+    if key == "s" { return .Some(.Shape) }
+    .None
+}
+
+/// Lower-cases a logical key, folds aliases (`Esc`, `Return`, `Left`, `Digit1`, Shift-digit symbols)
+/// and maps the Russian ЙЦУКЕН layout onto the QWERTY keys it shares.
+priv fn normalize_key(key: str) -> str {
+    let lower = std.text.lower(key)
+    for (alias, name) in KEY_ALIASES {
+        if alias == lower { return name.clone() }
+    }
+    cyrillic_to_qwerty(lower) ?? lower
+}
+
+priv const KEY_ALIASES: [(str, str); 22] = [
+    ("esc", "escape"), ("return", "enter"), ("numpadenter", "enter"), ("\r", "enter"), ("\n", "enter"),
+    ("del", "delete"), ("forwarddelete", "delete"), ("\x08", "backspace"), ("left", "arrowleft"),
+    ("right", "arrowright"), ("up", "arrowup"), ("down", "arrowdown"), ("digit0", "0"), (")", "0"),
+    ("digit1", "1"), ("!", "1"), ("digit2", "2"), ("@", "2"), ("\"", "2"), ("equal", "="), ("plus", "="),
+    ("minus", "-"),
+]
+
+priv fn cyrillic_to_qwerty(key: str) -> Option<str> {
+    let russian: str = "йцукенгшщзфывапролдячсмить"
+    let latin: str = "qwertyuiopasdfghjklzxcvbnm"
+    if key.len() != 2 { return .None }
+    for i in 0..latin.len() {
+        if russian[i * 2..i * 2 + 2] == key { return .Some(latin[i..i + 1].clone()) }
+    }
+    .None
+}
+
+priv fn clamp_speed(v: model.Point) -> model.Point {
+    let fast = speed(v) / MOMENTUM_MAX_SPEED
+    if fast > 1.0 { model.Point.new(v.x / fast, v.y / fast) } else { v }
+}
+
+/// A new shape card from `start` to `end`; lines and arrows keep their direction as points relative
+/// to the card's top left.
+priv fn shape_input(start: model.Point, end: model.Point, figure: model.Figure, color: model.InkColor) -> model.CardAddInput {
+    let rect = round_rect(rect_between(start, end))
+    let input = model.CardAddInput.new(.Shape)
+        .at(rect.x, rect.y)
+        .sized(std.f64.max(rect.w, 1.0), std.f64.max(rect.h, 1.0))
+        .exact()
+    input.figure = .Some(figure)
+    input.color = .Some(color)
+    input.fill = .Some(false)
+    if figure is .Line | .Arrow {
+        input.points = .Some([
+            std.f64.round(start.x - rect.x), std.f64.round(start.y - rect.y),
+            std.f64.round(end.x - rect.x), std.f64.round(end.y - rect.y),
+        ])
+    }
+    input
+}
+
+/// A new ink card holding `points` (world) as a polyline relative to its top left, padded by half the
+/// stroke so the card's bounds cover the drawn ink.
+priv fn ink_input(points: [model.Point], style: model.InkStyle, color: model.InkColor) -> model.CardAddInput {
+    let pad = if style == .Pen { 3.0 } else { 8.0 }
+    let left = points[0].x
+    let top = points[0].y
+    let right = left
+    let bottom = top
+    for p in points {
+        left = std.f64.min(left, p.x)
+        top = std.f64.min(top, p.y)
+        right = std.f64.max(right, p.x)
+        bottom = std.f64.max(bottom, p.y)
+    }
+    let x = std.f64.floor(left - pad)
+    let y = std.f64.floor(top - pad)
+    let relative: Vec<f64> = []
+    for p in points {
+        relative.push(std.f64.round((p.x - x) * 10.0) / 10.0)
+        relative.push(std.f64.round((p.y - y) * 10.0) / 10.0)
+    }
+    let input = model.CardAddInput.new(.Ink)
+        .at(x, y)
+        .sized(std.f64.ceil(right + pad) - x, std.f64.ceil(bottom + pad) - y)
+        .exact()
+    input.points = .Some(move relative)
+    input.ink = .Some(style)
+    input.color = .Some(color)
+    input
+}

@@ -1,0 +1,362 @@
+/// Letters of PostScript fonts set onto rows of pixels, up and down only, as FreeType does it for a light touch.
+///
+/// Such fonts say themselves which stems a letter has and at which lines letters end. The edges of the stems are moved to whole rows,
+/// first those at the lines, and what lies between is stretched along.
+///
+/// Ported from FreeType 2.13.2 (`psaux/pshints.c`, `psblues.c`), Copyright 2007-2014 Adobe Systems Incorporated, under the FreeType
+/// licence with Adobe's grant of patents: see `LICENSE-THIRD-PARTY`. Stems are not made darker, which FreeType leaves off too.
+///
+/// Numbers are whole, in 65536ths of a font unit or of a pixel.
+namespace ras
+
+priv const LOW_EDGE: u32 = 1
+priv const HIGH_EDGE: u32 = 2
+/// An edge without another side.
+priv const LONE_LOW: u32 = 4
+priv const LONE_HIGH: u32 = 8
+priv const LOCKED: u32 = 16
+priv const MADE_UP: u32 = 32
+/// What has to stay free between two stems: half a pixel.
+priv const LEAST_GAP: i32 = 0x8000
+priv const ONE_PIXEL: i32 = 0x10000
+
+/// An edge of a stem in the font and on the screen, and the scale above it.
+@derive(Copy)
+priv struct StemEdge { what: u32 = 0, stem: u64 = 0, at: i32 = 0, to: i32 = 0, scale: i32 = 0 }
+@derive(Copy)
+priv struct Stem { low: i32, high: i32, used: bool = false, to_low: i32 = 0, to_high: i32 = 0 }
+@derive(Copy)
+priv struct BlueZone { low: i32, high: i32, flat: i32, to_flat: i32, bottom: bool }
+priv struct Blues { zones: Vec<BlueZone>, flat: bool, shift: i32, fuzz: i32, box: Option<(StemEdge, StemEdge)> }
+/// Which stems count: a bit each, the highest first.
+@derive(Copy)
+priv struct StemMask { bits: [u8; 12] = [0; 12], n: u64 = 0, known: bool = false, fresh: bool = false }
+
+priv struct Press {
+    scale: i32
+    blues: Blues
+    stems: Vec<Stem>
+    /// Upright ones, which only take bits of the masks.
+    upright: u64
+    origin: i32
+    first: Vec<StemEdge>
+    first_known: bool
+}
+
+@overflow(wrap)
+priv fn in_fixed(v: f64) -> i32 { if v > -32768.0 && v < 32768.0 { (v * 65536.0).to_i32() } else { 0 } }
+@overflow(wrap)
+priv fn round_fixed(v: i32) -> i32 { (v + 0x8000) & -65536 }
+@overflow(wrap)
+priv fn gap_of(a: i32, b: i32) -> i32 { let v = a - b; if v < 0 { 0 - v } else { v } }
+
+/// Reads glyph `g` and leaves its points in `o`, in 64ths of a pixel.
+@overflow(wrap)
+priv fn press_outline(mut o: ot.Outline, f: ot.Face, at: ot.Instance, g: u32, x_scale: i32, y_scale: i32) -> bool {
+    if !f.outline_with_stems(at, g, mut o) { return false }
+    let sx = (x_scale + 32) / 64
+    let sy = (y_scale + 32) / 64
+    let p = Press { scale: sy, blues: blues_of(o.stems.lines, sy), stems: [], upright: 0, origin: 0, first: [], first_known: false }
+    let part: u64 = 0
+    let next: u64 = 0
+    let mask = StemMask {}
+    let map: Vec<StemEdge> = []
+    let known = false
+    let start: Vec<StemEdge> = []
+    let k: u64 = 0
+    let (x0, y0) = (0.0f32, 0.0f32)
+    for i in 0..o.verbs.len() {
+        loop {
+            if part < o.stems.parts.len() && o.stems.parts[part].verb <= i && o.stems.parts[part].chosen <= next {
+                let q = o.stems.parts[part]
+                let end = if part + 1 < o.stems.parts.len() { o.stems.parts[part + 1].stems } else { o.stems.level.len() }
+                p.stems.clear()
+                for s in q.stems..end {
+                    let (a, b) = o.stems.level[s]
+                    p.stems.push(Stem { low: in_fixed(a), high: in_fixed(b) })
+                }
+                p.upright = q.upright
+                p.origin = in_fixed(q.y)
+                p.first.clear()
+                p.first_known = false
+                mask = StemMask {}
+                known = false
+                map.clear()
+                part += 1
+            } else if next < o.stems.chosen.len() && o.stems.chosen[next].verb <= i {
+                let c = o.stems.chosen[next]
+                let m = StemMask { n: p.stems.len() + p.upright, known: true, fresh: true }
+                if m.n > 96 { m.n = 0 }
+                for b in 0..std.num.min(c.len, 12) { m.bits[b] = o.stems.bits[c.from + b] }
+                if c.counters { let _ = p.set_stems(mut m, 0, false) } else { mask = m }
+                next += 1
+            } else { break }
+        }
+        let verb = o.verbs[i]
+        if verb == ot.CLOSE { continue }
+        if !known || mask.fresh {
+            if p.set_stems(mut mask, p.origin, false) is .Some(v) {
+                map = v
+                known = true
+            }
+        }
+        let n: u64 = if verb == ot.CUBIC { 3 } else { 1 }
+        if verb == ot.MOVE {
+            start = map.clone()
+            x0 = o.points[k]
+            y0 = o.points[k + 1]
+        }
+        // The line back to the start ends where that went, though other stems may count by now
+        let back = verb == ot.LINE && i + 1 < o.verbs.len() && o.verbs[i + 1] == ot.CLOSE && o.points[k] == x0 && o.points[k + 1] == y0
+        for _ in 0..n {
+            let x = mul_fix(in_fixed(o.points[k].to_f64()), sx)
+            let y = map_edge(if back { start } else { map }, in_fixed(o.points[k + 1].to_f64()), sy)
+            o.points[k] = (x >> 10).to_f32()
+            o.points[k + 1] = (y >> 10).to_f32()
+            k += 2
+        }
+    }
+    true
+}
+
+/// Where a height goes: cf2_hintmap_map
+@overflow(wrap)
+priv fn map_edge(map: Vec<StemEdge>, y: i32, scale: i32) -> i32 {
+    if map.len() == 0 { return mul_fix(y, scale) }
+    if y < map[0].at { return mul_fix(y - map[0].at, scale) + map[0].to }
+    let i = map.len() - 1
+    while i > 0 && y < map[i].at { i -= 1 }
+    mul_fix(y - map[i].at, map[i].scale) + map[i].to
+}
+
+/// cf2_hint_init
+@overflow(wrap)
+priv fn edge_of(p: Press, i: u64, origin: i32, bottom: bool) -> StemEdge {
+    let s = p.stems[i]
+    let wide = s.high - s.low
+    let e = StemEdge { stem: i, scale: p.scale }
+    if wide == -21 * 65536 {
+        if bottom { e.at = s.high; e.what = LONE_LOW }
+    } else if wide == -20 * 65536 {
+        if !bottom { e.at = s.low; e.what = LONE_HIGH }
+    } else {
+        e.at = if (wide < 0) == bottom { s.high } else { s.low }
+        e.what = if bottom { LOW_EDGE } else { HIGH_EDGE }
+    }
+    e.at += origin
+    if e.what != 0 && s.used {
+        e.to = if e.what & (HIGH_EDGE | LONE_HIGH) != 0 { s.to_high } else { s.to_low }
+        e.what |= LOCKED
+    } else { e.to = mul_fix(e.at, p.scale) }
+    e
+}
+
+priv fn stem_bit(i: u64) -> u8 { (0x80u32 >> (i & 7).to_u32()).to_u8() }
+/// Places the stems that `m` chooses: cf2_hintmap_build
+@overflow(wrap)
+priv fn Press.set_stems(mut p: Press, mut m: StemMask, origin: i32, initial: bool) -> Option<Vec<StemEdge>> {
+    if !initial && !p.first_known {
+        let all = StemMask {}
+        if p.set_stems(mut all, origin, true) is .Some(v) {
+            p.first = v
+            p.first_known = true
+        }
+    }
+    if !m.known {
+        m.n = p.stems.len() + p.upright
+        if m.n > 96 { return .None }
+        for i in 0..m.n { m.bits[i >> 3] |= stem_bit(i) }
+        m.known = true
+        m.fresh = true
+    }
+    let map: Vec<StemEdge> = []
+    if p.stems.len() > m.n { return .None }
+    if p.blues.box is .Some((a, b)) {
+        p.insert(mut map, a, StemEdge {})
+        p.insert(mut map, StemEdge {}, b)
+    }
+    let left = m.bits
+    for i in 0..p.stems.len() {
+        let bit = stem_bit(i)
+        if left[i >> 3] & bit == 0 { continue }
+        let a = edge_of(p, i, origin, true)
+        let b = edge_of(p, i, origin, false)
+        if (a.what | b.what) & LOCKED != 0 || capture(p.blues, mut a, mut b) {
+            p.insert(mut map, a, b)
+            left[i >> 3] &= ~bit
+        }
+    }
+    if initial {
+        // Something to hold on to at the baseline
+        if map.len() == 0 || map[0].at > 0 || map[map.len() - 1].at < 0 { p.insert(mut map, StemEdge { what: LONE_LOW | LOCKED | MADE_UP, scale: p.scale }, StemEdge {}) }
+    } else {
+        for i in 0..p.stems.len() {
+            if left[i >> 3] & stem_bit(i) == 0 { continue }
+            p.insert(mut map, edge_of(p, i, origin, true), edge_of(p, i, origin, false))
+        }
+    }
+    settle_edges(mut map)
+    if !initial {
+        for e in map {
+            if e.what & MADE_UP != 0 { continue }
+            if e.what & (HIGH_EDGE | LONE_HIGH) != 0 { p.stems[e.stem].to_high = e.to } else { p.stems[e.stem].to_low = e.to }
+            p.stems[e.stem].used = true
+        }
+    }
+    m.fresh = false
+    .Some(map)
+}
+
+/// Puts one or both edges of a stem where they belong, unless they meet others: cf2_hintmap_insertHint
+@overflow(wrap)
+priv fn Press.insert(p: Press, mut map: Vec<StemEdge>, low: StemEdge, high: StemEdge) {
+    let pair = low.what != 0 && high.what != 0
+    let a = if low.what != 0 { low } else { high }
+    let b = high
+    if a.what == 0 || (pair && b.at < a.at) { return }
+    let i: u64 = 0
+    while i < map.len() && map[i].at < a.at { i += 1 }
+    if i < map.len() { if map[i].at == a.at || (pair && map[i].at <= b.at) || map[i].what & HIGH_EDGE != 0 { return } }
+    if p.first_known && a.what & LOCKED == 0 {
+        if pair {
+            let mid = map_edge(p.first, a.at + (b.at - a.at) / 2, p.scale)
+            let half = mul_fix((b.at - a.at) / 2, p.scale)
+            a.to = mid - half
+            b.to = mid + half
+        } else { a.to = map_edge(p.first, a.at, p.scale) }
+    }
+    if i > 0 && a.to < map[i - 1].to { return }
+    if i < map.len() && (if pair { b.to } else { a.to }) > map[i].to { return }
+    if map.len() + (if pair { 1 } else { 0 }) >= 192 { return }
+    let _ = try map.insert(i, a)
+    if pair { let _ = try map.insert(i + 1, b) }
+}
+
+/// Moves the edges that are free onto whole rows, down or up, whichever is nearer and leaves room: cf2_hintmap_adjustHints
+@overflow(wrap)
+priv fn settle_edges(mut map: Vec<StemEdge>) {
+    let n = map.len()
+    let later: Vec<(u64, i32)> = []
+    let i: u64 = 0
+    while i < n {
+        let pair = map[i].what & (LOW_EDGE | HIGH_EDGE) != 0
+        let j = if pair { i + 1 } else { i }
+        if j >= n { return }
+        if map[i].what & LOCKED == 0 {
+            let (a, b) = (map[i].to, map[j].to)
+            let (la, lb) = (a & 0xffff, b & 0xffff)
+            let up = std.num.min(if la == 0 { 0 } else { ONE_PIXEL - la }, if lb == 0 { 0 } else { ONE_PIXEL - lb })
+            let down = std.num.max(0 - la, 0 - lb)
+            let below = i == 0 || map[i - 1].to <= a + (down - LEAST_GAP)
+            let move_by: i32 = 0
+            let save = false
+            if j + 1 >= n || map[j + 1].to >= b + (up + LEAST_GAP) {
+                move_by = if below && 0 - down < up { down } else { up }
+            } else if below {
+                move_by = down
+                save = up < 0 - down
+            } else { save = true }
+            if save && j + 1 < n && map[j + 1].what & LOCKED == 0 { later.push((j, up - move_by)) }
+            map[i].to = a + move_by
+            if pair { map[j].to = b + move_by }
+        }
+        if i > 0 && map[i].at != map[i - 1].at { map[i - 1].scale = div_fix(map[i].to - map[i - 1].to, map[i].at - map[i - 1].at) }
+        if pair {
+            if map[j].at != map[j - 1].at { map[j - 1].scale = div_fix(map[j].to - map[j - 1].to, map[j].at - map[j - 1].at) }
+            i += 1
+        }
+        i += 1
+    }
+    // Those that had no room above may have it now
+    for q in 0..later.len() {
+        let (j, up) = later[later.len() - 1 - q]
+        if map[j + 1].to >= map[j].to + (up + LEAST_GAP) {
+            map[j].to += up
+            if map[j].what & (LOW_EDGE | HIGH_EDGE) != 0 && j > 0 { map[j - 1].to += up }
+        }
+    }
+}
+
+/// The lines of the font at this scale: cf2_blues_init
+@overflow(wrap)
+priv fn blues_of(l: ot.Lines, scale: i32) -> Blues {
+    let o = Blues { zones: [], flat: false, shift: l.shift * 65536, fuzz: l.fuzz * 65536, box: .None }
+    let (bottom, top) = (-120i32 * 65536, 880i32 * 65536)
+    let v: Vec<i32> = []
+    for x in l.blue { v.push(x * 65536) }
+    if l.group == 1 && (v.len() == 0 || (v.len() == 4 && v[0] < bottom && v[1] < bottom && v[2] > top && v[3] > top)) {
+        let a = StemEdge { what: LONE_LOW | LOCKED | MADE_UP, at: bottom - 1, scale }
+        let b = StemEdge { what: LONE_HIGH | LOCKED | MADE_UP, at: top + 1, scale }
+        a.to = round_fixed(mul_fix(a.at, scale)) - LEAST_GAP
+        b.to = round_fixed(mul_fix(b.at, scale)) + LEAST_GAP
+        o.box = .Some((a, b))
+        return o
+    }
+    let tallest: i32 = 0
+    for k in 0..v.len() / 2 {
+        let (low, high) = (v[2 * k], v[2 * k + 1])
+        if high - low < 0 { continue }
+        tallest = std.num.max(tallest, high - low)
+        o.zones.push(BlueZone { low, high, flat: if k == 0 { high } else { low }, to_flat: 0, bottom: k == 0 })
+    }
+    for k in 0..l.other.len() / 2 {
+        let (low, high) = (l.other[2 * k] * 65536, l.other[2 * k + 1] * 65536)
+        if high - low < 0 { continue }
+        tallest = std.num.max(tallest, high - low)
+        o.zones.push(BlueZone { low, high, flat: high, to_flat: 0, bottom: true })
+    }
+    // Lines of the family that are less than a pixel away are taken instead
+    let near = div_fix(ONE_PIXEL, scale)
+    for k in 0..o.zones.len() {
+        let z = o.zones[k]
+        let flat = z.flat
+        let least: i32 = 0x7fff_ffff
+        let from = if z.bottom { l.family_other } else { l.family }
+        let q: u64 = if z.bottom { 1 } else { 2 }
+        while q < from.len() {
+            let e = from[q] * 65536
+            let far = gap_of(flat, e)
+            if far < least && far < near { z.flat = e; least = far }
+            q += 2
+        }
+        if z.bottom && l.family.len() >= 2 {
+            let e = l.family[1] * 65536
+            let far = gap_of(flat, e)
+            if far < least && far < near { z.flat = e }
+        }
+        o.zones[k] = z
+    }
+    let most = in_fixed(l.scale)
+    if tallest > 0 { most = std.num.min(most, div_fix(ONE_PIXEL, tallest)) }
+    let boost: i32 = 0
+    if scale < most {
+        o.flat = true
+        boost = std.num.min(39322 - mul_div(39322, scale, most), 0x7fff)
+    }
+    for k in 0..o.zones.len() {
+        let z = o.zones[k]
+        let to = mul_fix(z.flat, scale)
+        z.to_flat = round_fixed(if z.bottom { to - boost } else { to + boost })
+        o.zones[k] = z
+    }
+    o
+}
+
+/// Moves a stem that ends at a line of the font to where that line goes: cf2_blues_capture
+@overflow(wrap)
+priv fn capture(b: Blues, mut low: StemEdge, mut high: StemEdge) -> bool {
+    for z in b.zones {
+        let by: i32 = 0
+        if z.bottom && low.what & (LOW_EDGE | LONE_LOW) != 0 && z.low - b.fuzz <= low.at && low.at <= z.high + b.fuzz {
+            let to = if b.flat { z.to_flat } else if z.high - low.at >= b.shift { std.num.min(round_fixed(low.to), z.to_flat - ONE_PIXEL) } else { round_fixed(low.to) }
+            by = to - low.to
+        } else if !z.bottom && high.what & (HIGH_EDGE | LONE_HIGH) != 0 && z.low - b.fuzz <= high.at && high.at <= z.high + b.fuzz {
+            let to = if b.flat { z.to_flat } else if high.at - z.low >= b.shift { std.num.max(round_fixed(high.to), z.to_flat + ONE_PIXEL) } else { round_fixed(high.to) }
+            by = to - high.to
+        } else { continue }
+        if low.what != 0 { low.to += by; low.what |= LOCKED }
+        if high.what != 0 { high.to += by; high.what |= LOCKED }
+        return true
+    }
+    false
+}

@@ -1,0 +1,779 @@
+/// Stdio JSON-RPC 2.0 MCP server: newline-delimited messages on stdin and stdout, concurrent
+/// `tools/call` handling, cancellation and `notifications/progress` keepalives for long-polls.
+///
+/// One loop owns the session and stdout. A reader task and a pool of call workers only send it
+/// events over one channel.
+namespace mcp
+
+pub const PARSE_ERROR: i64 = -32700
+pub const INVALID_REQUEST: i64 = -32600
+pub const METHOD_NOT_FOUND: i64 = -32601
+pub const INVALID_PARAMS: i64 = -32602
+pub const INTERNAL_ERROR: i64 = -32603
+
+/// Newest MCP revision this server speaks; also the answer to an unknown requested version.
+pub const LATEST_PROTOCOL_VERSION: str = "2025-11-25"
+pub const SUPPORTED_PROTOCOL_VERSIONS: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+pub const SERVER_NAME: str = "napkin-canvas"
+pub const SERVER_VERSION: str = "0.1.0"
+/// How often a waiting `mention_wait` / `events_wait` emits `notifications/progress`.
+pub const KEEPALIVE_NS: u64 = 10_000_000_000
+// How long in-flight calls may finish after stdin closes.
+priv const SHUTDOWN_GRACE_NS: u64 = 5_000_000_000
+priv const IDLE_WAIT_NS: u64 = 3_600_000_000_000
+
+/// What reaching a canvas server takes. `std.sys.Env` is left out on purpose: its host layer
+/// cannot be reached from a forked task.
+pub bundle Transport = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process }
+
+/// A JSON-RPC error response.
+pub fn error_response(id: std.json.Value, code: i64, message: str) -> std.json.Value {
+    vobj([
+        ("jsonrpc", vstr("2.0")),
+        ("id", id.clone()),
+        ("error", vobj([("code", vint(code)), ("message", vstr(message))])),
+    ])
+}
+
+/// A JSON-RPC success response.
+pub fn success_response(id: std.json.Value, result: std.json.Value) -> std.json.Value {
+    vobj([("jsonrpc", vstr("2.0")), ("id", id.clone()), ("result", result.clone())])
+}
+
+/// A `canvas-server` response as an MCP `CallToolResult`. Every `pngBase64` string anywhere in
+/// the value leaves the JSON text block and follows it as an MCP image content item.
+pub fn format_tool_result(value: std.json.Value) -> std.json.Value {
+    let images: Vec<std.json.Value> = []
+    let rest = extract_images(sorted(value), mut images)
+    let content: Vec<std.json.Value> = [text_item(encode(rest))]
+    for image in images { content.push(image.clone()) }
+    vobj([("content", varr(move content)), ("isError", vbool(false))])
+}
+
+/// An MCP tool execution error the model can read and correct.
+pub fn tool_error(message: str) -> std.json.Value {
+    vobj([("content", varr([text_item(message)])), ("isError", vbool(true))])
+}
+
+priv fn text_item(text: str) -> std.json.Value { vobj([("type", vstr("text")), ("text", vstr(text))]) }
+
+priv fn extract_images(value: std.json.Value, mut images: Vec<std.json.Value>) -> std.json.Value {
+    match value {
+        .Object { keys, values } => {
+            let out_keys = std.buf.new<str>()
+            let out_values = std.buf.new<std.json.Value>()
+            // The object's own image comes before any nested in it.
+            if value.get_view("pngBase64") is .Some(found) {
+                if found.as_str() is .Some(raw) { push_image(raw, mut images) }
+            }
+            for i in 0..keys.len() {
+                if keys.get(i) == "pngBase64" && values.get(i).is_str() { continue }
+                out_keys.push(keys.get(i).clone())
+                out_values.push(extract_images(values.get(i), mut images))
+            }
+            .Object { keys: move out_keys, values: move out_values }
+        }
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { out.push(extract_images(items.get(i), mut images)) }
+            .List { items: move out }
+        }
+        _ => value.clone()
+    }
+}
+
+// Accepts a bare base64 string or a `data:image/png;base64,...` URL.
+priv fn push_image(raw: str, mut images: Vec<std.json.Value>) {
+    let data = raw.clone()
+    let mime = "image/png"
+    if raw.starts_with("data:") && raw.contains(",") {
+        let comma = raw.find(",") ?? raw.len()
+        let meta = raw[5..comma].clone()
+        let semi = meta.find(";") ?? meta.len()
+        if semi > 0 { mime = meta[0..semi].clone() }
+        data = raw[comma + 1..].clone()
+    }
+    if !data.is_empty() {
+        images.push(vobj([("type", vstr("image")), ("data", vstr(data)), ("mimeType", vstr(mime))]))
+    }
+}
+
+/// One MCP session bridging a stdio client to `canvas-server`.
+pub struct McpServer {
+    priv client: CanvasClient
+    priv default_agent: Option<str>
+    priv default_project: str
+    priv keepalive_ns: u64
+    // Friendly name derived from `initialize` -> `clientInfo.name`.
+    priv client_agent: Option<str>
+    // The last `agent` and `project` passed explicitly, sticky for the session.
+    priv agent: Option<str>
+    priv project: Option<str>
+}
+
+pub fn McpServer.new(base_url: str, default_agent: Option<str>) -> McpServer {
+    McpServer.with_token(base_url, default_agent, .None)
+}
+
+pub fn McpServer.with_token(base_url: str, default_agent: Option<str>, token: Option<str>) -> McpServer {
+    let agent: Option<str> = .None
+    if default_agent is .Some(raw) { agent = sanitize_agent(raw) }
+    McpServer {
+        client: CanvasClient.with_token(base_url, token),
+        default_agent: move agent,
+        default_project: "default",
+        keepalive_ns: KEEPALIVE_NS,
+        client_agent: .None,
+        agent: .None,
+        project: .None,
+    }
+}
+
+/// Project used when a call names none (ignored when invalid).
+pub fn McpServer.with_default_project(move s: McpServer, project: str) -> McpServer {
+    let name = project.trim()
+    if is_valid_project(name) { s.default_project = move name }
+    s
+}
+
+/// Overrides the progress keepalive period (tests use milliseconds).
+pub fn McpServer.with_keepalive(move s: McpServer, interval: std.time.Duration) -> McpServer {
+    s.keepalive_ns = interval.ns.to_u64()
+    s
+}
+
+pub fn McpServer.client(s: McpServer) -> CanvasClient { s.client.clone() }
+
+/// The `initialize` instructions: the file-first workflow and the multi-agent protocol.
+pub fn McpServer.instructions(s: McpServer) -> str {
+    let base = s.client.base_url()
+    let project = s.default_project.clone()
+    let parts: Vec<str> = [
+        "napkin-canvas is a native infinite canvas for any visual HTML/CSS/SVG/image artifact (UI screens, slides, landing pages, posters, diagrams, brand sheets, print/PDFs) that one person and several local agents (Claude Code, Codex, OpenCode, Cursor or any other MCP client) work on at the same time. These tools drive the canvas server already running at $base. Every tool takes project (default $project; sticky once you pass it) and agent: your display name, unique among the agents on this board (e.g. Fable, Codex-2). Pass agent on every call: it labels your live cursor, your badge on what you touch and your claims, and it is how the person tags you (@Name).",
+        "OPEN & FILE-FIRST. Files on disk are the source of truth, and napkin-canvas is an additive live canvas, not a walled garden: feel free to use any of your own tools alongside it (file editors, shell, Python/Node, image generators, web search, browsers, SVG tools, etc.). Create and edit plain .html, .css, .svg or image files directly—the canvas watches them and repaints artboards right after each save, with no MCP call. Use MCP to place or scaffold artboards (artboard_open, artboard_create, artboard_duplicate, or show for a sheet of several), inspect structure (artboard_tree for a compact hierarchy; artboard_inspect for selectors, boxes, computed styles and file:line), see rendered PNGs (artboard_shot), make surgical byte-span edits (artboard_patch), manage fonts (fonts_list, font_install to cache Google Fonts locally with Latin & Cyrillic subsets), export vector PDFs (export_pdf, with compression: original | lossless | share), and coordinate. When napkin-canvas is hosted remotely (NAPKIN_URL + NAPKIN_TOKEN), file_read, file_write (UTF-8 or base64 for images, fonts and SVGs), artboard_create and artboard_patch let you read and write project files directly without SSH, and projects_list / project_create manage multiple boards on the same server. Optional starter recipes live in recipes/.",
+        "RENDERER & CRAFT. Artboards render natively (an HTML/CSS engine of its own) at a fixed viewport (slide 1920x1080 by default; any preset or [w, h] works). No JavaScript or WebGL runs and remote URLs are blocked at render time—reference local CSS, images, SVGs and cached fonts by relative path (shared .css files reload every artboard that uses them). Modern CSS & SVG work natively: flex, grid with subgrid, columns, sticky, anchor positioning, container queries, :has(), custom properties, oklch and color-mix, linear/radial/conic gradients, backdrop-filter (glassmorphism), background-clip: text, mix-blend-mode, CSS filter (blur, drop-shadow, hue-rotate, contrast, saturate), clip-path, mask-image, text-shadow, 2D and 3D transforms, @font-face, and SVG with CSS on it, feGaussianBlur and feTurbulence grain. An iframe shows srcdoc and .html, .svg and image files of the board folder. Formulas: MathML, or KaTeX's output with its CSS. Animations show the state they end in. Aim for deliberate typography, clear hierarchy and contrast, generous breathing room, and shared CSS tokens across multi-artboard sets (note: blurred/filtered layers rasterize selectively in PDF export while text and paths stay vector). After visual changes, call artboard_shot and check the PNG plus overflows and netFailures (surfaced in both artboard_shot and artboard_inspect) before finishing. Cards carry short codes (1A, 1B, 2A) that the person uses in chat (\"make 1B darker\"); board_get resolves codes, areas (named spaces such as Intro) and arrows.",
+        "WORKING TOGETHER. 1) agent_join once with a note on what you will do; agents_list shows who else is here and what they hold. 2) selection_get shows what the person has selected right now (card, artboard, element with file:line): \"this\", \"here\" and \"that heading\" usually mean the selection. 3) agent_claim the artboard, card or area before you edit it; if another agent holds it, pick other work or agent_broadcast to coordinate. Claims are advisory leases that expire; agent_release as soon as you finish. 4) agent_broadcast one-line status updates (\"1A hero done, taking 1B\"); others see them in events_wait. 5) Never edit a file another agent has claimed; if artboard_patch reports a changed revision, re-inspect before retrying.",
+        "TAGS. The person writes @agent (any agent; the first to pick it up holds it, never two) or @YourName in notes, often pinned to an exact artboard element. The board cannot wake you: board_get and mentions list open tags whenever you start or finish a piece of work. Answer each with mention_reply, or mention_done when the change itself is the answer, and tell the person in chat too. When idle, call mention_wait: it returns as soon as you are tagged, or timedOut:true, and then you simply call it again. To follow everything live (file reloads, selection changes, presence, claims, broadcasts) use events_wait with since set to next from the previous result.",
+    ]
+    std.text.join(parts, "\n\n")
+}
+
+priv fn McpServer.initialize(mut s: McpServer, params: std.json.Value) -> std.json.Value {
+    let version = LATEST_PROTOCOL_VERSION.clone()
+    if member_str(params, "protocolVersion") is .Some(asked) {
+        for supported in SUPPORTED_PROTOCOL_VERSIONS {
+            if supported == asked { version = asked.clone() }
+        }
+    }
+    if params.get_view("clientInfo") is .Some(info) {
+        if member_str(info, "name") is .Some(name) { s.client_agent = agent_from_client_name(name) }
+    }
+    vobj([
+        ("protocolVersion", vstr(version)),
+        ("capabilities", vobj([("tools", vobj([("listChanged", vbool(false))]))])),
+        ("serverInfo", vobj([
+            ("name", vstr(SERVER_NAME)),
+            ("title", vstr("Napkin Canvas: live HTML canvas")),
+            ("version", vstr(SERVER_VERSION)),
+        ])),
+        ("instructions", vstr(s.instructions())),
+    ])
+}
+
+// A `tools/call` that has to reach the canvas server.
+priv struct Call {
+    op: str
+    project: str
+    agent: Option<str>
+    arguments: std.json.Value
+    // The progress token and keepalive text of a long-poll.
+    progress: Option<(std.json.Value, str)> = .None
+}
+
+priv enum Step {
+    Reply(std.json.Value)
+    Silent
+    Forward { id: std.json.Value, call: Call }
+}
+
+/// Resolves `project` and `agent` for one call, updating the sticky session values.
+priv fn McpServer.resolve_identity(mut s: McpServer, project: Option<str>, agent: Option<str>) -> Result<(str, Option<str>), str> {
+    if project is .Some(name) {
+        if !is_valid_project(name) {
+            return .Err("project `$name` is invalid: use 1-64 letters, digits, _ or -")
+        }
+    }
+    if agent is .Some(name) {
+        if !is_valid_agent(name) {
+            return .Err("agent `$name` is invalid: use 1-24 letters, digits, _ . or -, starting with a letter or digit (e.g. Fable, Codex-2)")
+        }
+    }
+    if project is .Some(name) { s.project = .Some(name.clone()) }
+    if agent is .Some(name) { s.agent = .Some(name.clone()) }
+    let board = s.default_project.clone()
+    if s.project is .Some(name) { board = name.clone() }
+    let who = s.agent.clone()
+    if who is .None { who = s.default_agent.clone() }
+    if who is .None { who = s.client_agent.clone() }
+    .Ok((move board, move who))
+}
+
+priv fn McpServer.tool_call(mut s: McpServer, id: std.json.Value, params: std.json.Value) -> Step {
+    if !params.is_object() {
+        return refuse(id, McpError.InvalidParams("tools/call needs params {name, arguments}"))
+    }
+    let name = match member_str(params, "name") {
+        .Some(found) => found.clone()
+        .None => return refuse(id, McpError.InvalidParams("tools/call needs params.name"))
+    }
+    let op = match tool_to_op(name) {
+        .Some(found) => found.clone()
+        .None => return refuse(id, McpError.UnknownTool(name.clone()))
+    }
+    let args = member(params, "arguments") ?? .Null
+    if args.is_null() { args = vobj([]) }
+    if !args.is_object() {
+        return refuse(id, McpError.InvalidParams("params.arguments must be an object"))
+    }
+    // Argument problems are tool execution errors, so the model sees them and can fix the call.
+    if validate_arguments(name, args) is .Err(why) { return refuse_tool(id, name, why) }
+    let (project, agent) = match s.resolve_identity(member_str(args, "project"), member_str(args, "agent")) {
+        .Ok(found) => (found.0.clone(), found.1.clone())
+        .Err(why) => return refuse_tool(id, name, why)
+    }
+    let arguments = match normalize_viewports(without_identity(args)) {
+        .Ok(found) => found.clone()
+        .Err(why) => return refuse_tool(id, name, why)
+    }
+    let progress: Option<(std.json.Value, str)> = .None
+    if is_wait_tool(name) {
+        if params.get_view("_meta") is .Some(meta) {
+            if meta.get_view("progressToken") is .Some(token) {
+                if token.is_str() || token.is_number() {
+                    let text = if name == "mention_wait" { "Waiting for a tag" } else { "Waiting for board events" }
+                    progress = .Some((token.to_owned(), text.clone()))
+                }
+            }
+        }
+    }
+    .Forward { id: id.clone(), call: Call { op: move op, project: move project, agent: move agent, arguments: move arguments, progress: move progress } }
+}
+
+priv fn is_wait_tool(name: str) -> bool {
+    for tool in WAIT_TOOLS {
+        if tool == name { return true }
+    }
+    false
+}
+
+priv fn refuse(id: std.json.Value, error: McpError) -> Step {
+    .Reply(error_response(id, error.code(), error.message()))
+}
+
+priv fn refuse_tool(id: std.json.Value, name: str, why: str) -> Step {
+    .Reply(success_response(id, tool_error("$name: $why")))
+}
+
+priv fn without_identity(args: std.json.Value) -> std.json.Value {
+    match args {
+        .Object { keys, values } => {
+            let out_keys = std.buf.new<str>()
+            let out_values = std.buf.new<std.json.Value>()
+            for i in 0..keys.len() {
+                if keys.get(i) == "project" || keys.get(i) == "agent" { continue }
+                out_keys.push(keys.get(i).clone())
+                out_values.push(values.get(i).clone())
+            }
+            .Object { keys: move out_keys, values: move out_values }
+        }
+        _ => args.clone()
+    }
+}
+
+/// Everything about one message that needs no network.
+priv fn McpServer.begin(mut s: McpServer, message: std.json.Value) -> Step {
+    if !message.is_object() {
+        return .Reply(error_response(.Null, INVALID_REQUEST, "Invalid Request: expected a JSON-RPC object"))
+    }
+    let id = member(message, "id")
+    let method = match member_str(message, "method") {
+        .Some(found) => found.clone()
+        .None => {
+            // A response to a server→client request (this server sends none).
+            if message.get_view("result") is .Some(_) || message.get_view("error") is .Some(_) { return .Silent }
+            return .Reply(error_response(id ?? .Null, INVALID_REQUEST, "Invalid Request: missing method"))
+        }
+    }
+    // Notifications get no reply.
+    let request = match id {
+        .Some(found) => found.clone()
+        .None => return .Silent
+    }
+    let params = member(message, "params") ?? .Null
+    if method == "initialize" {
+        .Reply(success_response(request, s.initialize(params)))
+    } else if method == "ping" {
+        .Reply(success_response(request, vobj([])))
+    } else if method == "tools/list" {
+        .Reply(success_response(request, vobj([("tools", varr(tool_definitions()))])))
+    } else if method == "tools/call" {
+        s.tool_call(request, params)
+    } else {
+        refuse(request, McpError.MethodNotFound(method.clone()))
+    }
+}
+
+// The `CallToolResult` of one forwarded call.
+priv fn run_call(client: CanvasClient, call: Call, stop: web.Stop) -> std.json.Value needs { Transport } {
+    try {
+        format_tool_result(perform(client, call.op, call.project, call.agent, call.arguments, stop)?)
+    } catch {
+        e => tool_error(e.message())
+    }
+}
+
+/// Handles one message (or batch) and returns the response to write, or `.None` for
+/// notifications and stray responses. A forwarded call blocks; progress is not reported.
+pub fn McpServer.handle(mut s: McpServer, request: std.json.Value) -> Option<std.json.Value> needs { Transport } {
+    let message = sorted(request)
+    let batch = message.is_array()
+    if batch && message.len() == 0 {
+        return .Some(error_response(.Null, INVALID_REQUEST, "Invalid Request: empty batch"))
+    }
+    let replies: Vec<std.json.Value> = []
+    for item in batch_items(message) {
+        match s.begin(item) {
+            .Reply(reply) => replies.push(reply.clone())
+            .Silent => {}
+            .Forward { id, call } => {
+                let never = web.Stop.new()
+                replies.push(success_response(id, run_call(s.client, call, never)))
+                never.release()
+            }
+        }
+    }
+    collect(batch, replies)
+}
+
+priv fn batch_items(message: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if message is .List { items } {
+        for i in 0..items.len() { out.push(items.get(i).clone()) }
+    } else {
+        out.push(message.clone())
+    }
+    out
+}
+
+priv fn collect(batch: bool, replies: Vec<std.json.Value>) -> Option<std.json.Value> {
+    if replies.is_empty() { return .None }
+    if !batch { return .Some(replies[0].clone()) }
+    .Some(varr(replies.clone()))
+}
+
+// ----- the stdio loop -----------------------------------------------------------------------------
+
+/// What the serving loop waits for. A caller of [[serve]] sends `Line`, `Eof` and `Broken`.
+pub enum Event {
+    Line(Vec<u8>)
+    Eof
+    Broken(str)
+    Done { seq: u64, result: std.json.Value }
+}
+
+priv struct Job {
+    seq: u64
+    client: CanvasClient
+    call: Call
+}
+
+priv struct Beat {
+    token: std.json.Value
+    text: str
+    started: u64
+    next: u64
+}
+
+// One input line still being answered. A batch runs its messages one after another.
+priv struct Flight {
+    // The request id as JSON, empty when `notifications/cancelled` cannot name it.
+    key: str
+    batch: bool
+    queue: Vec<std.json.Value>
+    at: u64 = 0
+    replies: Vec<std.json.Value> = []
+    id: std.json.Value = .Null
+    seq: u64 = 0
+    beat: Option<Beat> = .None
+}
+
+priv fn write_message(message: std.json.Value) needs { std.sys.Stdio } fails { McpError } {
+    let line = encode(message)
+    line.push("\n")
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?
+    } catch {
+        std.sys.IoError { kind, .. } => fail McpError.Io(os_reason(kind))
+    }
+}
+
+/// Runs the flight's messages up to the next one that has to reach the server: `.Some` is the job
+/// to hand to a worker, `.None` means the flight is complete.
+priv fn McpServer.advance(mut s: McpServer, mut flight: Flight, mut next_seq: u64) -> Option<Job> needs { std.sys.Clock } {
+    while flight.at < flight.queue.len() {
+        let step = s.begin(flight.queue[flight.at])
+        flight.at += 1
+        match move step {
+            .Reply(reply) => flight.replies.push(reply.clone())
+            .Silent => {}
+            .Forward { id, call } => {
+                next_seq += 1
+                flight.seq = next_seq
+                flight.id = id.clone()
+                flight.beat = .None
+                if call.progress is .Some(progress) {
+                    let now = std.sys.Clock.now()
+                    flight.beat = .Some(Beat { token: progress.0.clone(), text: progress.1.clone(), started: now, next: now + s.keepalive_ns })
+                }
+                return .Some(Job { seq: next_seq, client: s.client.clone(), call: call.clone() })
+            }
+        }
+    }
+    .None
+}
+
+priv fn flight_reply(flight: Flight) -> Option<std.json.Value> { collect(flight.batch, flight.replies) }
+
+priv fn progress_message(beat: Beat, now: u64) -> std.json.Value {
+    let millis = (now - beat.started + 500_000) / 1_000_000
+    let fraction = "${1000 + millis % 1000}"
+    let end = fraction.len()
+    while end > 2 && fraction.byte(end - 1) == '0' { end -= 1 }
+    vobj([
+        ("jsonrpc", vstr("2.0")),
+        ("method", vstr("notifications/progress")),
+        ("params", vobj([
+            ("progressToken", beat.token.clone()),
+            ("progress", vnum("${millis / 1000}.${fraction[1..end]}")),
+            ("message", vstr(beat.text)),
+        ])),
+    ])
+}
+
+// Sends the keepalives that are due and answers when the next one is.
+priv fn tick(mut flights: Vec<Flight>, period: u64) -> u64 needs { std.sys.Stdio, std.sys.Clock } fails { McpError } {
+    let now = std.sys.Clock.now()
+    let soonest = now + IDLE_WAIT_NS
+    for i in 0..flights.len() {
+        let due = false
+        if flights[i].beat is .Some(beat) {
+            due = beat.next <= now
+            if due { write_message(progress_message(beat, now))? }
+        }
+        if flights[i].beat is .Some(beat) {
+            let next = if due { beat.next + period } else { beat.next }
+            flights[i].beat = .Some(Beat { token: beat.token.clone(), text: beat.text.clone(), started: beat.started, next })
+            soonest = std.num.min(soonest, next)
+        }
+    }
+    soonest
+}
+
+/// The calls under way, so that they can be given up.
+priv struct Calls {
+    running: Vec<Running>
+    /// Given up, maybe before they began.
+    gone: Vec<u64>
+}
+
+priv struct Running {
+    seq: u64
+    stop: web.Stop
+}
+
+priv fn cancel(calls: std.sync.Shared<std.sync.Mutex<Calls>>, seq: u64) {
+    // Stopped after the lock: it wakes a thread.
+    if move std.sync.Shared.with_mutex(calls, { mut c => give_up(mut c, seq) }) is .Some(stop) {
+        stop.stop()
+        stop.release()
+    }
+}
+
+priv fn give_up(mut c: Calls, seq: u64) -> Option<web.Stop> {
+    c.gone.push(seq)
+    let .Some(at) = c.running.find_index({ r => r.seq == seq }) else { return .None }
+    .Some(c.running[at].stop.share())
+}
+
+/// False when it was given up already.
+priv fn begin(mut c: Calls, seq: u64, move stop: web.Stop) -> bool {
+    c.running.push_linear(Running { seq, stop })
+    !c.gone.contains(seq)
+}
+
+priv fn end(mut c: Calls, seq: u64) -> Option<Running> {
+    let .Some(at) = c.running.find_index({ r => r.seq == seq }) else { return .None }
+    c.running.try_remove(at)
+}
+
+priv fn drop_running(move r: Running) {
+    let Running { seq: _, stop } = move r
+    stop.release()
+}
+
+priv fn work(jobs: std.sync.Channel<Job>, events: std.sync.Channel<Event>, calls: std.sync.Shared<std.sync.Mutex<Calls>>)
+    needs { Transport }
+{
+    loop (_n: u64 = 0) {
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+        let seq = job.seq
+        let stop = web.Stop.new()
+        if !std.sync.Shared.with_mutex(calls, { mut c => begin(mut c, seq, stop.share()) }) { stop.stop() }
+        let result = run_call(job.client, job.call, stop)
+        if move std.sync.Shared.with_mutex(calls, { mut c => end(mut c, seq) }) is .Some(running) { drop_running(move running) }
+        stop.release()
+        let _ = events.send(.Done { seq, result: move result })
+        continue(0)
+    }
+}
+
+/// Serves MCP over `events`, writing to stdout. Cheap methods are answered in order;
+/// `tools/call` and batches run concurrently so a long `mention_wait` never blocks `ping`, and
+/// `notifications/cancelled` abandons the matching call, which then gets no response. Returns
+/// once `events` has said `Eof` and in-flight calls have answered or run out of grace.
+pub fn serve(mut server: McpServer, events: std.sync.Channel<Event>)
+    needs { Transport, std.sys.Stdio, std.tasks.Tasks }
+    fails { McpError }
+{
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.new(0)
+    let calls = std.sync.Shared.new_mutex(Calls { running: Vec.new_linear<Running>(), gone: [] })
+    let failure: Option<str> = .None
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let flights: Vec<Flight> = []
+        let next_seq: u64 = 0
+        let idle: u64 = 0
+        let closing: Option<u64> = .None
+        loop (_n: u64 = 0) {
+            let now = std.sys.Clock.now()
+            if closing is .Some(deadline) {
+                if flights.is_empty() || now >= deadline { break }
+            }
+            let waiting: Vec<Job> = []
+            try {
+                let wake = tick(mut flights, server.keepalive_ns)?
+                if closing is .Some(deadline) { wake = std.num.min(wake, deadline) }
+                let wait = if wake > now { wake - now } else { 0 }
+                match events.recv_timeout(wait) {
+                    .Ok(event) => match move event {
+                        .Line(line) => accept_line(mut server, line, mut flights, mut next_seq, mut waiting, calls)?
+                        .Eof => closing = .Some(std.sys.Clock.now() + SHUTDOWN_GRACE_NS)
+                        .Broken(why) => {
+                            failure = .Some(why.clone())
+                            closing = .Some(std.sys.Clock.now())
+                        }
+                        .Done { seq, result } => {
+                            idle += 1
+                            finish_call(mut server, seq, result, mut flights, mut next_seq, mut waiting)?
+                        }
+                    }
+                    .Err(_) => {}
+                }
+            } catch {
+                e => {
+                    // Nobody reads stdout any more: drop the work and leave with the reason.
+                    failure = .Some(e.message())
+                    for flight in flights { cancel(calls, flight.seq) }
+                    flights.clear()
+                    closing = .Some(std.sys.Clock.now())
+                }
+            }
+            for job in move waiting {
+                if idle > 0 {
+                    idle -= 1
+                } else {
+                    let worker: std.tasks.Task<(), std.tasks.NoError> = fork { work(jobs, events, calls) }
+                    workers.push_linear(move worker)
+                }
+                let _ = jobs.send(move job)
+            }
+            continue(0)
+        }
+        for flight in flights { cancel(calls, flight.seq) }
+        jobs.close()
+        for worker in move workers { std.tasks.Task.join_ok<()>(move worker) }
+    }
+    jobs.close_drain({ move _ => () })
+    std.sync.Shared.release_mutex_with(move calls) { move c =>
+        let Calls { running, gone: _ } = move c
+        Vec.drain_with(move running, { move r => drop_running(move r) })
+    }
+    if failure is .Some(why) { fail McpError.Io(why.clone()) }
+}
+
+priv fn accept_line(
+    mut server: McpServer,
+    line: Vec<u8>,
+    mut flights: Vec<Flight>,
+    mut next_seq: u64,
+    mut waiting: Vec<Job>,
+    calls: std.sync.Shared<std.sync.Mutex<Calls>>,
+)
+    needs { std.sys.Stdio, std.sys.Clock }
+    fails { McpError }
+{
+    let from: u64 = 0
+    let to = line.len()
+    while from < to && is_space(line[from]) { from += 1 }
+    while to > from && is_space(line[to - 1]) { to -= 1 }
+    if from == to { return }
+    let message = match parse_json(line.view_of()[from..to]) {
+        .Ok(found) => found.clone()
+        .Err(why) => {
+            write_message(error_response(.Null, PARSE_ERROR, "Parse error: $why"))?
+            return
+        }
+    }
+    let method = member_str(message, "method") ?? ""
+    if method == "notifications/cancelled" {
+        let params = member(message, "params") ?? .Null
+        if params.get_view("requestId") is .Some(request) {
+            let key = encode(request)
+            let i = flights.len()
+            while i > 0 {
+                i -= 1
+                if flights[i].key == key {
+                    cancel(calls, flights[i].seq)
+                    drop_flight(mut flights, i)
+                    break
+                }
+            }
+        }
+        return
+    }
+    let batch = message.is_array()
+    if batch && message.len() == 0 {
+        write_message(error_response(.Null, INVALID_REQUEST, "Invalid Request: empty batch"))?
+        return
+    }
+    let key = ""
+    if method == "tools/call" {
+        if message.get_view("id") is .Some(id) { key = encode(id) }
+    }
+    let flight = Flight { key: move key, batch, queue: batch_items(message) }
+    if server.advance(mut flight, mut next_seq) is .Some(job) {
+        waiting.push(job.clone())
+        flights.push(move flight)
+    } else if flight_reply(flight) is .Some(reply) {
+        write_message(reply)?
+    }
+}
+
+priv fn finish_call(
+    mut server: McpServer,
+    seq: u64,
+    result: std.json.Value,
+    mut flights: Vec<Flight>,
+    mut next_seq: u64,
+    mut waiting: Vec<Job>,
+)
+    needs { std.sys.Stdio, std.sys.Clock }
+    fails { McpError }
+{
+    for i in 0..flights.len() {
+        if flights[i].seq != seq { continue }
+        let flight = flights[i].clone()
+        drop_flight(mut flights, i)
+        flight.replies.push(success_response(flight.id, result))
+        flight.beat = .None
+        if server.advance(mut flight, mut next_seq) is .Some(job) {
+            waiting.push(job.clone())
+            flights.push(move flight)
+        } else if flight_reply(flight) is .Some(reply) {
+            write_message(reply)?
+        }
+        return
+    }
+}
+
+priv fn drop_flight(mut flights: Vec<Flight>, index: u64) {
+    let kept: Vec<Flight> = []
+    for i in 0..flights.len() {
+        if i != index { kept.push(flights[i].clone()) }
+    }
+    flights = move kept
+}
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12 }
+
+// Turns stdin into one `Line` event per line, the last one with or without its newline.
+priv fn read_stdin(events: std.sync.Channel<Event>) needs { std.sys.Stdio } {
+    let buffer: std.bytes.Bytes = std.bytes.Bytes.new()
+    let line: Vec<u8> = []
+    loop (_n: u64 = 0) {
+        buffer.clear()
+        let got: u64 = 0
+        try {
+            got = std.sys.Stdio.read_in(mut buffer)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                let _ = events.send(.Broken(os_reason(kind)))
+                return
+            }
+        }
+        if got == 0 { break }
+        for b in buffer.view_of() {
+            line.push(b)
+            if b == '\n' {
+                let whole: Vec<u8> = std.mem.take(mut line)
+                let _ = events.send(.Line(move whole))
+            }
+        }
+        continue(0)
+    }
+    if !line.is_empty() { let _ = events.send(.Line(move line)) }
+    let _ = events.send(.Eof)
+}
+
+/// Serves MCP over this process's stdin and stdout against `canvas-server` at `base_url`.
+/// `default_agent` (else `NAPKIN_AGENT`) names this agent when a call passes none;
+/// `NAPKIN_PROJECT` sets the default project and `NAPKIN_TOKEN` an optional bearer token.
+pub fn run_stdio(base_url: str, default_agent: Option<str>)
+    needs { Transport, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+    fails { McpError }
+{
+    run_stdio_with_token(base_url, default_agent, canvas_token_from_env())?
+}
+
+/// [[run_stdio]] with an explicit bearer `token` (falling back to `NAPKIN_TOKEN` when `.None`).
+pub fn run_stdio_with_token(base_url: str, default_agent: Option<str>, token: Option<str>)
+    needs { Transport, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+    fails { McpError }
+{
+    let agent = default_agent.clone()
+    if agent is .None { agent = std.sys.Env.var("NAPKIN_AGENT") }
+    let secret = token.clone()
+    if secret is .None { secret = canvas_token_from_env() }
+    let server = McpServer.with_token(base_url, agent, secret)
+    if std.sys.Env.var("NAPKIN_PROJECT") is .Some(project) {
+        server = server.with_default_project(project)
+    }
+    let events: std.sync.Channel<Event> = std.sync.Channel.new(0)
+    defer events.close_drain({ move _ => () })
+    scope {
+        let reader: std.tasks.Task<(), std.tasks.NoError> = fork { read_stdin(events) }
+        let failure: Option<McpError> = .None
+        try { serve(mut server, events)? } catch { e => failure = .Some(move e) }
+        // The reader is blocked on stdin, so this returns once the client closes it.
+        std.tasks.Task.join_ok<()>(move reader)
+        if failure is .Some(e) { fail McpError.Io(e.message()) }
+    }
+}
+
+/// The `napkin mcp` entry point.
+pub fn run(base_url: str, default_agent: Option<str>, token: Option<str>)
+    needs { Transport, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+    fails { McpError }
+{
+    run_stdio_with_token(base_url, default_agent, token)?
+}

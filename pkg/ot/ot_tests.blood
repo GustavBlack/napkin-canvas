@@ -1,0 +1,275 @@
+namespace ot
+
+// The values are HarfBuzz's own, for the font the example deck brings along.
+
+priv fn deck_font() -> Option<Face> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read("examples/tideline/fonts/familjen-grotesk-0.ttf") catch { _ => [] }
+    Face.from_bytes(move bytes, 0)
+}
+priv fn system_font(path: str, index: u32) -> Option<Face> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { _ => return .None }
+    Face.from_bytes(move bytes, index)
+}
+priv fn ids(g: [Glyph]) -> Vec<u32> { Vec.from_fn(g.len()) { i => g[i].id } }
+priv fn advances(g: [Glyph]) -> Vec<f32> { Vec.from_fn(g.len()) { i => g[i].ax } }
+
+@overflow(wrap)
+priv fn roll(v: u64) -> u64 { v * 6364136223846793005 + 1442695040888963407 }
+
+test "text becomes glyphs with ligatures and kerning" {
+    provide { std.sys.Host } {
+        let f = match deck_font() { .Some(f) => f, .None => { assert false; return } }
+        let at = f.default_instance()
+        let s = Shaper.new()
+        let text = "AVATAR To. fi"
+        let size = f.units_per_em.to_f32()
+        let a = s.shape(f, at, text, 0, text.len(), Options { size, script: tag("Latn"), lang: "en", features: [] })
+        assert ids(a.view_of()) == [1, 180, 1, 154, 1, 141, 482, 154, 306, 489, 482, 402]
+        assert advances(a.view_of()) == [670.0, 670.0, 620.0, 590.0, 720.0, 700.0, 240.0, 630.0, 630.0, 240.0, 240.0, 630.0]
+        let off = [Feature { tag: tag("kern"), value: 0, start: 0, end: 0xffff_ffff }]
+        let b = s.shape(f, at, text, 0, text.len(), Options { size, script: tag("Latn"), lang: "en", features: off[0..1] })
+        assert b[0].ax == 720.0 && b[7].ax == 690.0
+        // Half the size, half the way.
+        let c = s.shape(f, at, text, 0, 1, Options { size: size / 2.0, script: tag("Latn"), features: [] })
+        assert c.len() == 1 && c[0].ax == 360.0
+    }
+}
+
+test "a font tells its names, its style and its measures" {
+    provide { std.sys.Host } {
+        let f = match deck_font() { .Some(f) => f, .None => { assert false; return } }
+        assert f.family() == "Familjen Grotesk"
+        let s = f.style()
+        assert s.weight == 400 && s.width == 5 && !s.italic && !s.fixed
+        let m = f.metrics(f.default_instance(), f.units_per_em.to_f32())
+        assert m.ascent > 0.0 && m.descent > 0.0 && m.x_height > 0.0 && m.cap_height > m.x_height
+    }
+}
+
+test "the typographic measures count where a font asks for them, but not on macOS" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read("examples/tideline/fonts/familjen-grotesk-0.ttf") catch { _ => [] }
+        // The directory's entry: tag, checksum, offset.
+        let e: u64 = 12
+        while bytes[e] != 'O' || bytes[e + 1] != 'S' { e += 16 }
+        let os2 = bytes[e + 9].to_u64() * 65536 + bytes[e + 10].to_u64() * 256 + bytes[e + 11].to_u64()
+        // sTypoAscender 1536, and bit 7 of fsSelection.
+        bytes[os2 + 68] = 6
+        bytes[os2 + 69] = 0
+        let up: Vec<f32> = []
+        for flag in [0u8, 128u8] {
+            bytes[os2 + 63] = bytes[os2 + 63] & 127 | flag
+            let f = match Face.from_bytes(bytes.clone(), 0) { .Some(f) => f, .None => { assert false; return } }
+            up.push(f.metrics(f.default_instance(), f.units_per_em.to_f32()).ascent)
+        }
+        assert std.f32.abs(up[0] - 1536.0) > 1.0
+        assert (std.f32.abs(up[1] - 1536.0) < 0.1) == !(std.os.target() is .MacOs)
+    }
+}
+
+test "outlines lie inside the bounds the font gives" {
+    provide { std.sys.Host } {
+        let f = match deck_font() { .Some(f) => f, .None => { assert false; return } }
+        let at = f.default_instance()
+        let o = Outline.new()
+        let seen: u64 = 0
+        for g in 0..f.glyph_count {
+            if !f.outline(at, g, mut o) || o.points.is_empty() { continue }
+            seen += 1
+            let e = match f.extents(at, g) { .Some(e) => e, .None => { assert false; return } }
+            let i: u64 = 0
+            while i + 1 < o.points.len() {
+                assert o.points[i] >= e.x.to_f32() && o.points[i] <= (e.x + e.w).to_f32()
+                assert o.points[i + 1] <= e.y.to_f32() && o.points[i + 1] >= (e.y + e.h).to_f32()
+                i += 2
+            }
+        }
+        assert seen > 300
+    }
+}
+
+test "what is no font is refused, and a cut or damaged one does no harm" {
+    provide { std.sys.Host } {
+        assert Face.from_bytes([], 0).is_none()
+        assert Face.from_bytes(std.bytes.of_str("not a font at all, only words"), 0).is_none()
+        let bytes = std.sys.Fs.read("examples/tideline/fonts/familjen-grotesk-0.ttf") catch { _ => [] }
+        assert Face.from_bytes(bytes.clone(), 1).is_none()
+        let s = Shaper.new()
+        let o = Outline.new()
+        let dice: u64 = 7
+        for round in 0..200u64 {
+            let b = bytes.clone()
+            if round < 60 { b.truncate(bytes.len() * round / 60) } else {
+                for _ in 0..40 {
+                    dice = roll(dice)
+                    let at = (dice >> 33) % b.len()
+                    if at >= 12 { b[at] = (dice >> 20 & 255).to_u8() }
+                }
+            }
+            let f = match Face.from_bytes(move b, 0) { .Some(f) => f, .None => continue }
+            let at = f.default_instance()
+            let _ = s.shape(f, at, "AV fi 1/2", 0, 9, Options { size: 16.0, script: tag("Latn"), features: [] })
+            for g in 0..40u32 { let _ = f.outline(at, g * 9, mut o); let _ = f.extents(at, g * 9) }
+            let of: Vec<u16> = Vec.filled(f.glyph_count.to_u64(), 0)
+            for g in 1..of.len() { if g % 2 == 0 { of[g] = 1 } }
+            f.spread_by_substitution(tag("Latn"), true, 1, mut of)
+        }
+    }
+}
+
+test "what substitutions make goes to the first writing that names them, whatever they start from" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read("examples/tideline/fonts/familjen-grotesk-0.ttf") catch { _ => [] }
+        let .Some(f) = Face.from_bytes(move bytes, 0) else { assert false; return }
+        // f_f, f_f_i and the 2 of `pnum`, of letters that belong to nobody
+        let of: Vec<u16> = Vec.filled(f.glyph_count.to_u64(), 0)
+        of[399] = 2
+        f.spread_by_substitution(tag("Latn"), false, 1, mut of)
+        assert of[399] == 2 && of[400] == 1 && of[418] == 1
+        assert of[f.glyph('A').to_u64()] == 0
+        f.spread_by_substitution(tag("Latn"), true, 3, mut of)
+        assert of[400] == 1
+    }
+}
+
+test "a script without a single language has no substitutions" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read("pkg/ot/testdata/sinhala.ttf") catch { _ => [] }
+        let .Some(f) = Face.from_bytes(move bytes, 0) else { assert false; return }
+        let of: Vec<u16> = Vec.filled(f.glyph_count.to_u64(), 0)
+        f.spread_by_substitution(tag("Latn"), false, 1, mut of)
+        assert of[6] == 0 && of[7] == 0
+        f.spread_by_substitution(tag("Sinh"), false, 2, mut of)
+        assert of[6] == 2 && of[7] == 2 && of[1] == 0
+    }
+}
+
+test "Arabic letters join and run from right to left" {
+    provide { std.sys.Host } {
+        let f = match system_font("/System/Library/Fonts/GeezaPro.ttc", 0) { .Some(f) => f, .None => return }
+        let at = f.default_instance()
+        let s = Shaper.new()
+        let o = Options { size: 16.0, script: tag("Arab"), lang: "ar", dir: RTL, features: [] }
+        let alone = s.shape(f, at, "\u{628}", 0, 2, o)
+        let word = s.shape(f, at, "\u{628}\u{628}\u{628}", 0, 6, o)
+        assert word.len() == 3 && word[0].cluster == 4 && word[2].cluster == 0
+        assert word[0].id != alone[0].id && word[1].id != word[0].id && word[1].id != word[2].id
+    }
+}
+
+test "a variable font grows wider with its weight" {
+    provide { std.sys.Host } {
+        let f = match system_font("/System/Library/Fonts/SFNS.ttf", 0) { .Some(f) => f, .None => return }
+        let g = f.glyph('n')
+        let thin = f.instance([(tag("wght"), 100.0)])
+        let bold = f.instance([(tag("wght"), 900.0)])
+        assert g != 0 && f.advance(bold, g) > f.advance(thin, g)
+        let o = Outline.new()
+        assert f.outline(thin, g, mut o)
+        let a = o.points.clone()
+        assert f.outline(bold, g, mut o) && a.len() == o.points.len() && a != o.points
+    }
+}
+
+test "widths of a variable font are whole units but on macOS, as Chrome has them" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read("pkg/ot/testdata/widths.ttf") catch { _ => [] }
+        let .Some(f) = Face.from_bytes(move bytes, 0) else { assert false; return }
+        let at = f.instance([(tag("wght"), 555.0)])
+        let parts: u32 = 0
+        for g in 0..f.glyph_count { if f.shaped_advance(at, g, false) % FINE != 0 { parts += 1 } }
+        assert (parts == 0) == !(std.os.target() is .MacOs)
+    }
+}
+
+test "parts of a tree of outlines are moved, shifted and turned" {
+    provide { std.sys.Host } {
+        // Made by tools/hvgl_font.py, which also says what must come out.
+        let bytes = std.sys.Fs.read("pkg/ot/testdata/tree.ttf") catch { _ => [] }
+        let f = match Face.from_bytes(bytes.clone(), 0) { .Some(f) => f, .None => { assert false; return } }
+        let o = Outline.new()
+        let light: Vec<f32> = [288.25, 15.0, 288.25, 115.0, 288.25, 215.0, 182.39, 220.29, 88.25, 225.0, 42.5, 133.5, 28.25, 105.0, 35.33, 99.21, 68.25, 45.0, 102.39, 44.34, 138.25, 15.0, 288.25, 15.0, -95.39, 8.05, -56.45, 100.16, -17.51, 192.27, -98.45, 231.36, -197.83, 279.36, -248.83, 235.78, -299.82, 192.2, -283.75, 161.7, -286.35, 121.36, -261.11, 118.75, -233.55, 66.47, -95.39, 8.05, 0.0, 0.0, 100.0, 0.0, 200.0, 0.0, 203.99, 89.82, 210.0, 225.0, 150.0, 242.5, 90.0, 260.0, 68.17, 233.32, 30.0, 220.0, 37.43, 195.74, 0.0, 150.0, 0.0, 0.0]
+        let bold: Vec<f32> = [254.58, 82.13, 193.24, 147.99, 118.26, 228.47, 128.48, 217.5, 54.58, 164.11, -34.9, 99.46, -15.95, 35.11, 3.0, -29.24, 12.12, -28.65, 73.16, -45.88, 98.59, -23.09, 144.83, -20.11, 254.58, 82.13, -116.5, -114.24, -131.44, -15.36, -146.38, 83.52, -278.55, 70.25, -345.63, 63.52, -387.03, -64.1, -357.38, -81.7, -338.51, -117.45, -315.63, -106.48, -264.81, -136.65, -116.5, -114.24, 0.0, 0.0, 100.0, 0.0, 200.0, 0.0, 204.7, 105.79, 210.0, 225.0, 118.5, 251.69, 90.0, 260.0, 68.17, 233.32, 30.0, 220.0, 37.43, 195.74, 0.0, 150.0, 0.0, 0.0]
+        for (weight, verbs, points) in [(100.0f32, "MQLQQQQZMQLQQQQZMQLQQQQZ", light), (650.0f32, "MQQQQQQZMQLQLQQZMQLQQQQZ", bold)] {
+            let at = f.instance([(tag("wght"), weight)])
+            assert f.outline(at, 0, mut o)
+            let seen = ""
+            for v in o.verbs { seen.push(match v { MOVE => "M", LINE => "L", QUAD => "Q", CLOSE => "Z", _ => "C" }) }
+            assert seen == verbs && o.points.len() == points.len()
+            for i in 0..points.len() { assert (o.points[i] - points[i]).abs() < 0.01 }
+            assert f.extents(at, 0).is_some()
+        }
+        assert !f.outline(f.default_instance(), 1, mut o) && o.points.is_empty()
+        // Damaged, it may draw anything, but ends and stays inside the file.
+        let dice: u64 = 11
+        for round in 0..3000u64 {
+            let b = bytes.clone()
+            for _ in 0..1 + round % 12 {
+                dice = roll(dice)
+                b[76 + (dice >> 33) % (b.len() - 76)] = if (dice >> 30 & 1) != 0 { (dice >> 20 & 255).to_u8() } else { (dice >> 20 & 7).to_u8() }
+            }
+            if round % 10 == 0 { b.truncate(b.len() * (round % 700) / 700) }
+            let g = match Face.from_bytes(move b, 0) { .Some(g) => g, .None => continue }
+            for w in [100.0f32, 400.0, 900.0] { let _ = g.outline(g.instance([(tag("wght"), w)]), 0, mut o) }
+        }
+    }
+}
+
+test "scripts know their direction, tags their letters" {
+    assert tag("latn") == 0x6c61746e && tag("no") == 0
+    assert script_direction(tag("Hebr")) == RTL && script_direction(tag("Latn")) == LTR
+}
+
+test "names, axes and characters are read without opening the font" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read("examples/tideline/fonts/familjen-grotesk-0.ttf") catch { _ => [] }
+        let said = abouts_of(bytes.view_of())
+        assert said.len() == 1 && said[0].0 == 0
+        let a = said[0].1
+        let c = cover(bytes.view_of(), 0)
+        assert abouts_of(bytes[0..40]).is_empty() && abouts_of([]).is_empty() && cover(bytes[0..40], 0).is_empty()
+        let f = match Face.from_bytes(move bytes, 0) { .Some(f) => f, .None => { assert false; return } }
+        assert a.family == f.family() && a.style.weight == f.style().weight && a.axes.len() == f.axes().len()
+        for u in 0..0x3000u32 { assert c.has(u) == (f.glyph(u) != 0) }
+        assert !c.has(0x10ffff) && !c.has(0xffff_ffff)
+    }
+}
+
+priv fn put_be(mut v: Vec<u8>, at: u64, n: u64) { for i in 0u64..4 { v[at + i] = (n >> (24 - i * 8) & 255).to_u8() } }
+test "a list of fonts reads little of a file, also of a collection" {
+    provide { std.sys.Host } {
+        let font = std.sys.Fs.read("examples/tideline/fonts/familjen-grotesk-0.ttf") catch { _ => [] }
+        // Two fonts that share their tables behind more than what is read first
+        let (all, dir): (Vec<u8>, u64) = (Vec.from_fn(20000) { _ => 0 }, 16000)
+        put_be(mut all, 0, 0x74746366)
+        put_be(mut all, 8, 3)
+        for i in 0u64..2 { put_be(mut all, 12 + i * 4, dir) }
+        put_be(mut all, 20, 99_999_999)
+        let n = r16l(font.view_of(), 4)
+        for i in 0..12 + n * 16 { all[dir + i] = font[i] }
+        for i in 0..n { put_be(mut all, dir + 12 + i * 16 + 8, 20000 + r32l(font.view_of(), 12 + i * 16 + 8)) }
+        for b in font { all.push(b) }
+        let read: u64 = 0
+        let two = abouts_in(all.len(), |at: u64, n: u64| -> Vec<u8> { read += n; all[at..at + n].to_vec() })
+        let one = abouts_of(font.view_of())
+        assert two.len() == 2 && two[1].0 == 1 && one.len() == 1
+        assert two[1].1.postscript == one[0].1.postscript && two[1].1.style == one[0].1.style && two[0].1.axes.len() == one[0].1.axes.len() && two[0].1.family == one[0].1.family
+        assert read < 20000 && read < font.len() / 2
+        // Cut short anywhere it is still no harm
+        for k in 0u64..200 { let _ = abouts_of(all[0..all.len() * k / 200]) }
+    }
+}
+
+test "PostScript letters are found by their names, also in a mapped file" {
+    provide { std.sys.Host } {
+        // The deck has no such font: one of the system's, where there is one
+        for path in ["/usr/share/fonts/opentype/urw-base35/NimbusSans-Regular.otf", "/System/Library/Fonts/Supplemental/STIXGeneral.otf"] {
+            let bytes = std.sys.Fs.read(path) catch { _ => continue }
+            let whole = match Face.from_bytes(bytes.clone(), 0) { .Some(f) => f, .None => { assert false; return } }
+            let file = match File.of_bytes(move bytes) { .Some(f) => f, .None => { assert false; return } }
+            let mapped = match Face.from_file(file, 0) { .Some(f) => f, .None => { assert false; return } }
+            let some: Vec<u32> = ['X', 'o']
+            for c in some { assert whole.glyph_of_code(c) == whole.glyph(c) && mapped.glyph_of_code(c) == whole.glyph(c) }
+        }
+    }
+}

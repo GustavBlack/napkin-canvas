@@ -1,0 +1,261 @@
+/// Painting, hit testing and quads on layouts built by hand.
+namespace paint
+
+priv fn ink(r: f32, g: f32, b: f32) -> css.Color { css.Color { r, g, b, a: 1.0 } }
+
+priv fn plain() -> css.Style {
+    let black = ink(0.0, 0.0, 0.0)
+    let none = css.Edge { width: 0.0, style: .None, color: black }
+    let zero = css.Pair { x: .Px(0.0), y: .Px(0.0) }
+    css.Style {
+        text: css.TextStyle { color: black, families: [], stroke_color: black, fill: black },
+        border: [none, none, none, none],
+        radius: [zero, zero, zero, zero],
+        background: CLEAR,
+        outline: none,
+        transform_origin: css.Pair { x: .Pct(0.5), y: .Pct(0.5) },
+        decoration: css.Decoration { color: black },
+        object_pos: css.Pair { x: .Pct(0.5), y: .Pct(0.5) },
+    }
+}
+
+/// A page under construction: one style per box. Box 0 is the root and box 1 the body.
+priv struct Page {
+    s: css.Styles
+    l: layout.Layout
+}
+
+priv fn page() -> Page {
+    let p = Page {
+        s: css.Styles { entries: [], all: [], svg: [], calcs: [], matrices: [], urls: [] },
+        l: layout.Layout { boxes: [], text: [], of_node: [], width: 100.0, height: 100.0 },
+    }
+    let _ = p.add(layout.NONE, 0.0, 0.0, 100.0, 100.0, plain())
+    let _ = p.add(0, 0.0, 0.0, 100.0, 100.0, plain())
+    p
+}
+
+fn Page.add(mut p: Page, parent: u32, x: f32, y: f32, w: f32, h: f32, move st: css.Style) -> u32 {
+    let id = p.l.boxes.len().to_u32()
+    let border_w: [f32; 4] = [st.border[0].width, st.border[1].width, st.border[2].width, st.border[3].width]
+    p.s.all.push(st)
+    p.l.boxes.push(layout.Box { node: id, style: id, kind: .Block, parent, border: layout.Rect { x, y, w, h }, border_w, baseline: std.f32.NAN })
+    if parent != layout.NONE { p.l.boxes[parent.to_u64()].children.push(id) }
+    id
+}
+
+priv fn solid(c: css.Color) -> css.Style {
+    let st = plain()
+    st.background = c
+    st
+}
+
+/// The page as pixels, over white.
+priv fn shot(p: Page) -> Vec<u8> needs { std.sys.Fs, sk.Lib } {
+    let t = dom.Tree.new()
+    for _ in 0..p.l.boxes.len() { let _ = t.add(dom.Node.new(.Element)) }
+    let fonts = own_fonts()
+    let assets = vg.Assets {}
+    let c = gfx.Canvas.new(gfx.Rect.xywh(0.0, 0.0, 100.0, 100.0))
+    c.clear(gfx.WHITE)
+    draw(mut c, t, p.s, p.l, mut fonts, assets, Options { width: 100.0, height: 100.0 })
+    shot.pixels_of_picture(c.finish(), sk.Handles.new(), 100, 100)
+}
+
+priv fn at(px: Vec<u8>, x: u64, y: u64) -> (u8, u8, u8) {
+    let i = (y * 100 + x) * 4
+    (px[i], px[i + 1], px[i + 2])
+}
+
+test "z-index goes behind and in front" {
+    provide { sk.Lib, std.sys.SystemFs } {
+        let p = page()
+        let low = solid(ink(1.0, 0.0, 0.0))
+        low.position = .Absolute
+        low.z = .Some(-1)
+        let high = solid(ink(0.0, 0.0, 1.0))
+        high.position = .Relative
+        high.z = .Some(2)
+        let a = p.add(1, 0.0, 0.0, 60.0, 60.0, high)
+        let b = p.add(1, 0.0, 0.0, 80.0, 80.0, low)
+        let m = p.add(1, 0.0, 0.0, 70.0, 70.0, solid(ink(0.0, 1.0, 0.0)))
+        let px = shot(p)
+        assert at(px, 10, 10) == (0, 0, 255)
+        assert at(px, 65, 65) == (0, 255, 0)
+        assert at(px, 75, 75) == (255, 0, 0)
+        assert at(px, 90, 90) == (255, 255, 255)
+        assert hit(p.s, p.l, 10.0, 10.0) == [a, m, 1, b, 0]
+    }
+}
+
+test "an absolute box escapes the clip of a box that does not contain it" {
+    provide { sk.Lib, std.sys.SystemFs } {
+        let p = page()
+        let cut = plain()
+        cut.overflow_x = .Hidden
+        cut.overflow_y = .Hidden
+        let out = solid(ink(1.0, 0.0, 0.0))
+        out.position = .Absolute
+        let a = p.add(1, 0.0, 0.0, 20.0, 20.0, cut)
+        let b = p.add(a, 0.0, 0.0, 50.0, 50.0, out)
+        let k = p.add(a, 0.0, 60.0, 50.0, 20.0, solid(ink(0.0, 0.0, 1.0)))
+        let px = shot(p)
+        assert at(px, 40, 40) == (255, 0, 0)
+        assert at(px, 10, 70) == (255, 255, 255)
+        assert hit(p.s, p.l, 40.0, 40.0) == [b, 1, 0]
+        assert hit(p.s, p.l, 10.0, 70.0) == [1, 0]
+        p.l.boxes[b.to_u64()].container = a
+        assert hit(p.s, p.l, 40.0, 40.0) == [1, 0]
+        assert k == 4
+    }
+}
+
+test "transforms move drawing, hits and quads together" {
+    provide { sk.Lib, std.sys.SystemFs } {
+        let p = page()
+        let turned = solid(ink(1.0, 0.0, 0.0))
+        turned.transforms = [.Rotate(90.0)]
+        let a = p.add(1, 20.0, 40.0, 60.0, 20.0, turned)
+        let px = shot(p)
+        assert at(px, 50, 25) == (255, 0, 0)
+        assert at(px, 25, 50) == (255, 255, 255)
+        assert hit(p.s, p.l, 50.0, 25.0) == [a, 1, 0]
+        assert hit(p.s, p.l, 25.0, 50.0) == [1, 0]
+        assert quad(p.s, p.l, a) == [60.0, 20.0, 60.0, 80.0, 40.0, 80.0, 40.0, 20.0]
+    }
+}
+
+test "perspective draws where quad says" {
+    provide { sk.Lib, std.sys.SystemFs } {
+        let p = page()
+        let st = solid(ink(1.0, 0.0, 0.0))
+        // perspective(100px) rotateY(60deg)
+        let c: f32 = 0.5
+        let n: f32 = 0.8660254
+        p.s.matrices.push([1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, -0.01, 0.0, 0.0, 0.0, 1.0])
+        p.s.matrices.push([c, 0.0, - n, 0.0, 0.0, 1.0, 0.0, 0.0, n, 0.0, c, 0.0, 0.0, 0.0, 0.0, 1.0])
+        st.transforms = [.Matrix3d(0), .Matrix3d(1)]
+        let a = p.add(1, 20.0, 20.0, 60.0, 60.0, st)
+        let q = quad(p.s, p.l, a)
+        let px = shot(p)
+        // Every pixel well inside or outside the quad.
+        for y in 0..100 {
+            for x in 0..100 {
+                let fx = x.to_f32() + 0.5
+                let fy = y.to_f32() + 0.5
+                let near: f32 = 100.0
+                for i in 0..4 {
+                    let j = (i + 1) % 4
+                    let dx = q[j * 2] - q[i * 2]
+                    let dy = q[j * 2 + 1] - q[i * 2 + 1]
+                    let d = (dx * (fy - q[i * 2 + 1]) - dy * (fx - q[i * 2])) / std.f32.hypot(dx, dy)
+                    near = std.f32.min(near, d)
+                }
+                let (_, g, _) = at(px, x, y)
+                assert near < 1.5 || g <= 5
+                assert near > -1.5 || g >= 250
+            }
+        }
+    }
+}
+
+test "drawing leaves nothing in the pool" {
+    provide { sk.Lib, std.sys.SystemFs } {
+        let p = page()
+        let st = solid(ink(1.0, 0.0, 0.0))
+        let e = css.Edge { width: 6.0, style: .Dashed, color: ink(0.0, 0.0, 1.0) }
+        st.border = [e, e, css.Edge { style: .Groove, ..e }, css.Edge { style: .Dotted, ..e }]
+        let ten = css.Pair { x: .Px(10.0), y: .Px(14.0) }
+        st.radius = [ten, ten, ten, ten]
+        st.outline = css.Edge { style: .Double, ..e }
+        st.opacity = 0.5
+        st.filters = [.Blur(2.0), .Sepia(0.5), .Opacity(0.5)]
+        st.backdrop = [.Blur(4.0), .Saturate(2.0)]
+        st.blend = .Multiply
+        st.shadows = [css.Shadow { dx: 1.0, dy: 2.0, blur: 5.0, spread: 1.0, color: ink(0.0, 0.0, 0.0), inset: false }, css.Shadow { dx: 1.0, dy: 2.0, blur: 5.0, spread: 1.0, color: ink(0.0, 0.0, 0.0), inset: true }]
+        let fade = css.Gradient { kind: .Linear(.Angle(90.0)), stops: [css.Stop { color: CLEAR, at: .Auto }, css.Stop { color: ink(0.0, 0.0, 0.0), at: .Auto }] }
+        st.masks = [css.Layer { image: .Gradient(fade) }]
+        st.backgrounds = [css.Layer { image: .Gradient(css.Gradient { kind: .Conic { from_deg: 10.0, at: css.Pair { x: .Pct(0.5), y: .Pct(0.5) } }, stops: [css.Stop { color: CLEAR, at: .Auto }, css.Stop { color: ink(0.0, 0.0, 0.0), at: .Auto }] }), size: .Size(css.Pair { x: .Px(3.5), y: .Px(3.5) }) }]
+        st.clip_path = .Circle { radius: .None, extent: .FarthestSide, at: css.Pair { x: .Pct(0.5), y: .Pct(0.5) } }
+        let _ = p.add(1, 20.0, 20.0, 60.0, 60.0, st)
+        assert !shot(p).is_empty()
+    }
+}
+
+test "a combined text too wide for its line is squeezed into one letter's width, not further" {
+    provide { sk.Lib, std.sys.SystemFs } {
+        let t = dom.parse("<body style='margin:0;font:40px Liberation Serif,Times New Roman'><div style='writing-mode:vertical-lr'><span style='text-combine-upright:all'>HHHHH</span></div>")
+        let s = css.compute(t, css.Input { env: css.Env { width: 100.0, height: 100.0 }, base: "file:///x" })
+        let fonts = own_fonts()
+        let l = layout.compute(t, s, mut fonts, [], 100.0, 100.0)
+        let c = gfx.Canvas.new(gfx.Rect.xywh(0.0, 0.0, 100.0, 100.0))
+        c.clear(gfx.WHITE)
+        draw(mut c, t, s, l, mut fonts, vg.Assets {}, Options { width: 100.0, height: 100.0 })
+        let px = shot.pixels_of_picture(c.finish(), sk.Handles.new(), 100, 100)
+        let first: u64 = 100
+        let last: u64 = 0
+        for x in 0..100u64 { for y in 0..100u64 { if at(px, x, y).0 < 128 { first = std.num.min(first, x); last = x } } }
+        // 1.1 em is what it may have.
+        assert last - first > 38 && last - first < 46
+    }
+}
+
+test "bevels are shaded as in Chrome 159" {
+    // A colour, and what an inset border of it has at the top and at the bottom.
+    for (rgb, top, bottom) in [
+        ([0u8, 0, 0], [84u8, 84, 84], [168u8, 168, 168]), ([32, 32, 32], [116, 116, 116], [200, 200, 200]), ([34, 34, 34], [0, 0, 0], [118, 118, 118]),
+        ([68, 0, 0], [152, 0, 0], [237, 0, 0]), ([0, 51, 0], [0, 0, 0], [0, 135, 0]), ([0, 0, 51], [0, 0, 135], [0, 0, 220]),
+        ([85, 85, 85], [0, 0, 0], [169, 169, 169]), ([136, 136, 136], [52, 52, 52], [221, 221, 221]), ([18, 52, 86], [0, 1, 1], [35, 103, 170]),
+        ([255, 165, 0], [171, 110, 0], [255, 165, 0]), ([238, 238, 238], [154, 154, 154], [238, 238, 238]),
+    ] {
+        let c = css.Color { r: rgb[0].to_f32() / 255.0, g: rgb[1].to_f32() / 255.0, b: rgb[2].to_f32() / 255.0, a: 1.0 }
+        for (side, want) in [(TOP, top), (LEFT, top), (RIGHT, bottom), (BOTTOM, bottom)] {
+            let s = bevel(c, side, true)
+            for (x, w) in [(s.r, want[0]), (s.g, want[1]), (s.b, want[2])] { assert std.f32.abs(x * 255.0 - w.to_f32()) < 0.01 }
+        }
+    }
+}
+
+test "a letter between the two lines of a double underline cuts both" {
+    provide { sk.Lib, std.sys.SystemFs } {
+        let t = dom.parse("<body style='margin:0;font:20px Liberation Serif,Times New Roman'><span style='text-decoration:underline double 4px red'>npn</span>")
+        let s = css.compute(t, css.Input { env: css.Env { width: 100.0, height: 100.0 }, base: "file:///x" })
+        let fonts = own_fonts()
+        let l = layout.compute(t, s, mut fonts, [], 100.0, 100.0)
+        let c = gfx.Canvas.new(gfx.Rect.xywh(0.0, 0.0, 100.0, 100.0))
+        c.clear(gfx.WHITE)
+        draw(mut c, t, s, l, mut fonts, vg.Assets {}, Options { width: 100.0, height: 100.0 })
+        let px = shot.pixels_of_picture(c.finish(), sk.Handles.new(), 100, 100)
+        // Rows with a line in them, and those of them where it is interrupted under the p.
+        let rows: u64 = 0
+        let cut: u64 = 0
+        for y in 0..60u64 {
+            let q = at(px, 1, y)
+            if !(q.0 > 200 && q.1 < 60) { continue }
+            rows += 1
+            let r = at(px, 13, y)
+            if !(r.0 > 200 && r.1 < 60) { cut += 1 }
+        }
+        assert rows == 8 && cut == 8
+    }
+}
+
+test "text covers the box in its line that it follows, and is covered by the one that follows it" {
+    provide { sk.Lib, std.sys.SystemFs } {
+        let b = "<b style='display:inline-block;width:40px;height:20px;background:#00f'></b>"
+        let t = dom.parse("<body style='margin:0;font:20px/20px Liberation Serif,Times New Roman'>$b<span style='margin-left:-20px;background:#f00'>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</span><b style='display:inline-block;width:40px;height:20px;background:#0f0;margin-left:-10px'></b>")
+        let s = css.compute(t, css.Input { env: css.Env { width: 200.0, height: 100.0 }, base: "file:///x" })
+        let fonts = own_fonts()
+        let l = layout.compute(t, s, mut fonts, [], 200.0, 100.0)
+        let c = gfx.Canvas.new(gfx.Rect.xywh(0.0, 0.0, 200.0, 100.0))
+        c.clear(gfx.WHITE)
+        draw(mut c, t, s, l, mut fonts, vg.Assets {}, Options { width: 200.0, height: 100.0 })
+        let px = shot.pixels_of_picture(c.finish(), sk.Handles.new(), 200, 100)
+        // Eight spaces of 5 px from 20 on; the last box from 50 on.
+        assert at(px, 10, 10) == (0, 0, 255)
+        assert at(px, 30, 10) == (255, 0, 0)
+        assert at(px, 55, 10) == (0, 255, 0)
+        let top = hit(s, l, 30.0, 10.0)
+        assert t.is_element(l.boxes[top[0].to_u64()].node, "span")
+    }
+}

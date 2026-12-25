@@ -1,0 +1,945 @@
+/// The analytic scan converter, SkScan_AAAPath: the exact area each row of an outline covers of each
+/// pixel, from the trapezoids between its edges. Convex shapes and all others are walked separately.
+namespace ras
+
+const A_MASK: u8 = 0
+const A_RUNS: u8 = 1
+/// Runs that may be covered more than once.
+const A_SAFE: u8 = 2
+
+/// Where a row's coverage adds up before it is drawn: a small mask for small shapes, else runs.
+priv struct Acc {
+    kind: u8 = A_MASK
+    mask: Vec<u8>
+    mb: gfx.IRect = gfx.NO_IRECT
+    stride: i32 = 0
+    left: i32 = 0
+    width: i32 = 0
+    top: i32 = 0
+    cur: i32 = 0
+    off: u64 = 0
+    /// Lengths above bit 8, coverage below.
+    runs: Vec<u32>
+    /// One slanted stretch.
+    slant: Vec<u8>
+    cut: Vec<u8>
+    ones: Vec<u32>
+}
+priv fn new_acc() -> Acc { Acc { mask: [], runs: [], slant: [], cut: [], ones: [] } }
+
+priv fn room_u8(mut v: Vec<u8>, n: u64) { while v.len() < n { v.push(0) } }
+priv fn room_u32(mut v: Vec<u32>, n: u64) { while v.len() < n { v.push(0) } }
+@inline
+priv fn fill_u8(mut row: [u8], v: u8) { for i in 0..row.len() { row[i] = v } }
+/// `n` places of the mask from `at`, as far as there are so many.
+@inline(always)
+priv fn mask_part(a: Acc, at: u64, n: i32) -> u64 { std.num.min(at + imax(n, 0).to_u64(), a.mask.len()) }
+priv fn acc_mask(mut a: Acc, r: gfx.IRect) {
+    a.kind = A_MASK
+    a.mb = r
+    a.stride = r.r - r.l
+    a.mask.clear()
+    let n = ((r.b - r.t) * a.stride + 2).to_u64()
+    room_u8(mut a.mask, n)
+    fill_u8(mut a.mask.slice_mut(0, n), 0)
+}
+priv fn acc_runs(mut a: Acc, r: gfx.IRect, safe: bool) {
+    a.kind = if safe { A_SAFE } else { A_RUNS }
+    a.left = r.l
+    a.width = r.r - r.l
+    a.top = r.t
+    a.cur = r.t - 1
+    a.off = 0
+    let n = a.width.to_u64() + 1
+    room_u32(mut a.runs, n)
+    acc_reset(mut a)
+}
+priv fn acc_reset(mut a: Acc) {
+    a.runs[0] = a.width.to_u32() << 8
+    a.runs[a.width.to_u64()] = 0
+    a.off = 0
+}
+priv fn acc_flush(mut a: Acc, mut b: Blitter, mut d: Bitmap, st: Store) {
+    if a.kind == A_MASK || a.cur < a.top { return }
+    let i: u64 = 0
+    while true {
+        let r = a.runs[i]
+        if r >> 8 == 0 { break }
+        let v = r & 255
+        if v > 247 { a.runs[i] = r | 255 } else if v < 8 { a.runs[i] = r - v }
+        i += (r >> 8).to_u64()
+    }
+    if a.runs[0] & 255 != 0 || a.runs[(a.runs[0] >> 8).to_u64()] >> 8 != 0 {
+        blit_runs(mut b, mut d, st, a.left, a.cur, mut a.runs, 0)
+        acc_reset(mut a)
+    }
+    a.cur = a.top - 1
+}
+@inline(always)
+priv fn acc_row(mut a: Acc, mut b: Blitter, mut d: Bitmap, st: Store, y: i32) {
+    if y != a.cur {
+        acc_flush(mut a, mut b, mut d, st)
+        a.cur = y
+    }
+}
+/// The row is done when the next strip starts in another one.
+@inline(always)
+priv fn acc_turn(mut a: Acc, mut b: Blitter, mut d: Bitmap, st: Store, y: i32, next: i32) {
+    if a.kind != A_MASK && y >> 16 != next >> 16 { acc_flush(mut a, mut b, mut d, st) }
+}
+/// Makes runs start and end at `x` and `x + n`, looking from `off`; the place in `runs` of `x`.
+priv fn acc_split(mut a: Acc, x: u64, n: u64) -> u64 {
+    if x < a.off { a.off = 0 }
+    break_run(mut a.runs, a.off, x - a.off)
+    break_run(mut a.runs, x, n)
+    x
+}
+@inline(always)
+priv fn add_wrapped(v: u8, a: u32) -> u8 {
+    let s = v.to_u32() + a
+    (s - (s >> 8)).to_u8()
+}
+@inline(always)
+priv fn add_capped(v: u8, a: u32) -> u8 {
+    let s = v.to_u32() + a
+    if s > 255 { 255 } else { s.to_u8() }
+}
+@inline(always)
+priv fn add_to(kind: u8, v: u32, a: u32) -> u32 {
+    let s = v + a
+    if kind == A_SAFE { std.num.min(s, 255u32) } else { s - (s >> 8) }
+}
+@inline
+priv fn mask_at(a: Acc, x: i32, y: i32) -> u64 { ((y - a.mb.t).to_i64() * a.stride.to_i64() + (x - a.mb.l).to_i64() + 1).to_u64() }
+/// Adds one coverage to `n` pixels. What seldom happens is in functions of its own: this is called for every edge of every row.
+priv fn acc_add(mut a: Acc, mut b: Blitter, mut d: Bitmap, st: Store, x: i32, y: i32, n: i32, v: u32) {
+    if a.kind == A_MASK { return acc_add_mask(mut a, x, y, n, v) }
+    if y != a.cur { acc_next_row(mut a, mut b, mut d, st, y) }
+    let l = x - a.left
+    if l < 0 {
+        if l < a.off.to_i32() { a.off = 0 }
+        return
+    }
+    let from = l.to_u64()
+    if from < a.off { a.off = 0 }
+    if n <= 0 || l + n > a.width { return }
+    let to = from + n.to_u64()
+    // The run it lies in, which it seldom leaves
+    let s = a.off
+    let r = a.runs[s]
+    let k = (r >> 8).to_u64()
+    while k != 0 && s + k <= from {
+        s += k
+        r = a.runs[s]
+        k = (r >> 8).to_u64()
+    }
+    a.off = s
+    if s + k < to { return acc_add_far(mut a, from, to, v) }
+    let was = r & 255
+    if s + k > to { a.runs[to] = (s + k - to).to_u32() << 8 | was }
+    if from > s { a.runs[s] = (from - s).to_u32() << 8 | was }
+    a.runs[from] = n.to_u32() << 8 | add_to(a.kind, was, v)
+    a.off = to
+}
+/// The first `count` of `parts` side by side from `x`, each a length above bit 8 and a coverage: what `acc_add` would do for one after the
+/// other, but the place is looked for once and the runs there are gone through once.
+priv fn acc_add_parts(mut a: Acc, mut b: Blitter, mut d: Bitmap, st: Store, x: i32, y: i32, parts: [u32; 5], count: u64) {
+    if count == 0 { return }
+    if y != a.cur { acc_next_row(mut a, mut b, mut d, st, y) }
+    let l = x - a.left
+    let n: u64 = 0
+    for i in 0..count { n += (parts[i] >> 8).to_u64() }
+    if l >= 0 && l.to_u64() + n <= a.width.to_u64() {
+        let from = l.to_u64()
+        let to = from + n
+        let s = if from < a.off { 0 } else { a.off }
+        let runs = a.runs.slice_mut(0, a.width.to_u64() + 1)
+        let r = runs[s]
+        let k = (r >> 8).to_u64()
+        while k != 0 && s + k <= from {
+            s += k
+            r = runs[s]
+            k = (r >> 8).to_u64()
+        }
+        if from > s {
+            runs[s] = (from - s).to_u32() << 8 | (r & 255)
+            r = (s + k - from).to_u32() << 8 | (r & 255)
+        }
+        // `r` is what lies at `at` now, whether it is written down yet or not
+        let at = from
+        let kind = a.kind
+        for i in 0..count {
+            let v = parts[i] & 255
+            let left = parts[i] >> 8
+            while true {
+                let was = r & 255
+                let n = r >> 8
+                if n > left {
+                    runs[at] = left << 8 | add_to(kind, was, v)
+                    at += left.to_u64()
+                    r = (n - left) << 8 | was
+                    if i + 1 == count { runs[at] = r }
+                    break
+                }
+                runs[at] = n << 8 | add_to(kind, was, v)
+                at += n.to_u64()
+                r = runs[at]
+                left -= n
+                if left == 0 || n == 0 { break }
+            }
+        }
+        a.off = at
+        return
+    }
+    let at = x
+    for i in 0..count {
+        let w = (parts[i] >> 8).to_i32()
+        acc_add(mut a, mut b, mut d, st, at, y, w, parts[i] & 255)
+        at += w
+    }
+}
+@inline(never)
+priv fn acc_next_row(mut a: Acc, mut b: Blitter, mut d: Bitmap, st: Store, y: i32) { acc_row(mut a, mut b, mut d, st, y) }
+@inline(never)
+priv fn acc_add_mask(mut a: Acc, x: i32, y: i32, n: i32, v: u32) {
+    let at = mask_at(a, x, y)
+    let end = mask_part(a, at, n)
+    if at >= end { return }
+    let row = a.mask.slice_mut(at, end)
+    for i in 0..row.len() { row[i] = add_wrapped(row[i], v) }
+}
+/// Over more than one run.
+@inline(never)
+priv fn acc_add_far(mut a: Acc, from: u64, to: u64, v: u32) {
+    let at = acc_split(mut a, from, to - from)
+    while at < to {
+        let r = a.runs[at]
+        a.runs[at] = r >> 8 << 8 | add_to(a.kind, r & 255, v)
+        at += (r >> 8).to_u64()
+    }
+    a.off = to
+}
+/// Adds the first `n` of `slant`, from `x`.
+priv fn acc_add_slant(mut a: Acc, mut b: Blitter, mut d: Bitmap, st: Store, x: i32, y: i32, n: i32) {
+    acc_row(mut a, mut b, mut d, st, y)
+    let l = x - a.left
+    let from: u64 = 0
+    let len = n
+    if l < 0 {
+        len += l
+        from = (-l).to_u64()
+        l = 0
+    }
+    len = imin(len, a.width - l)
+    if l.to_u64() < a.off { a.off = 0 }
+    if len <= 0 { return }
+    let at = acc_split(mut a, l.to_u64(), len.to_u64())
+    let end = at + len.to_u64()
+    let i = at
+    let j = from
+    while i < end {
+        let r = a.runs[i]
+        let k = std.num.min((r >> 8).to_u64(), end - i)
+        let was = r & 255
+        let row = a.runs.slice_mut(i, i + k)
+        let add = a.slant[j..(j + k)]
+        if a.kind == A_SAFE { for q in 0..k { row[q] = 256 | add_to(A_SAFE, was, add[q].to_u32()) } } else { for q in 0..k { row[q] = 256 | add_to(A_RUNS, was, add[q].to_u32()) } }
+        i += k
+        j += k
+    }
+    a.off = end
+}
+priv fn mask_v(mut a: Acc, x: i32, y: i32, h: i32, v: u32) {
+    if v == 0 { return }
+    let at = mask_at(a, x, y)
+    for i in 0..h {
+        if at < a.mask.len() { a.mask[at] = v.to_u8() }
+        at += a.stride.to_u64()
+    }
+}
+// Whole rows need no adding up and go straight to the blitter, or into the mask
+priv fn real_v(mut a: Acc, mut b: Blitter, mut d: Bitmap, st: Store, x: i32, y: i32, h: i32, v: u32) {
+    if a.kind == A_MASK { mask_v(mut a, x, y, h, v) } else { blit_v(mut b, mut d, st, x, y, h, v) }
+}
+priv fn real_sides(mut a: Acc, mut b: Blitter, mut d: Bitmap, st: Store, x: i32, y: i32, w: i32, h: i32, la: u32, ra: u32) {
+    if a.kind != A_MASK { return blit_sides(mut b, mut d, st, x, y, w, h, la, ra) }
+    mask_v(mut a, x, y, h, la)
+    mask_v(mut a, x + 1 + w, y, h, ra)
+    for i in 0..h {
+        let at = mask_at(a, x + 1, y + i)
+        let end = mask_part(a, at, w)
+        if at < end { fill_u8(mut a.mask.slice_mut(at, end), 255) }
+    }
+}
+
+// Areas
+
+@inline(always)
+@overflow(wrap)
+priv fn trapezoid(a: i32, b: i32) -> u32 { ((a + b) / 2 >> 8).to_u32() & 255 }
+@inline(always)
+@overflow(wrap)
+priv fn triangle(a: i32, b: i32) -> u32 { ((a >> 11) * (a >> 11) * (b >> 11) >> 8).to_u32() & 255 }
+@inline(always)
+@overflow(wrap)
+priv fn part_of(alpha: u32, full: u32) -> u32 { (alpha & 255) * full >> 8 }
+@inline(always)
+@overflow(wrap)
+priv fn fix_alpha(f: i32) -> u32 { ((255 * f + 32768) >> 16).to_u32() & 255 }
+
+@overflow(wrap)
+priv fn above_line(mut o: Vec<u8>, at: u64, l: i32, r: i32, dy: i32, full: u32) {
+    let n = fix_ceil(r)
+    if n <= 0 { return }
+    if n == 1 {
+        o[at] = part_of((((n << 17) - l - r) >> 9).to_u32(), full).to_u8()
+        return
+    }
+    let first = FIX1 - l
+    let last = r - ((n - 1) << 16)
+    let h = fix_mul(first, dy)
+    o[at] = (fix_mul(first, h) >> 9).to_u8()
+    let v = sat_add(h, dy >> 1)
+    let e = at + n.to_u64() - 1
+    for i in (at + 1)..e {
+        o[i] = (v >> 8).to_u8()
+        v = sat_add(v, dy)
+    }
+    o[e] = (full - triangle(last, dy)).to_u8()
+}
+@overflow(wrap)
+priv fn below_line(mut o: Vec<u8>, at: u64, l: i32, r: i32, dy: i32, full: u32) {
+    let n = fix_ceil(r)
+    if n <= 0 { return }
+    if n == 1 {
+        o[at] = part_of(trapezoid(l, r), full).to_u8()
+        return
+    }
+    let first = FIX1 - l
+    let last = r - ((n - 1) << 16)
+    let h = fix_mul(last, dy)
+    let e = at + n.to_u64() - 1
+    o[e] = (fix_mul(last, h) >> 9).to_u8()
+    let v = sat_add(h, dy >> 1)
+    let i = e
+    while i > at + 1 {
+        i -= 1
+        o[i] = (v >> 8).to_u8()
+        v = sat_add(v, dy)
+    }
+    o[at] = (full - triangle(first, dy)).to_u8()
+}
+
+/// One strip of a trapezoid row: how to put it down.
+@derive(Copy)
+priv struct Strip {
+    y: i32
+    full: u32
+    /// Straight to the blitter: the strip is a whole row and nothing else touches its pixels.
+    direct: bool
+}
+priv fn strip_one(mut a: Acc, mut b: Blitter, mut d: Bitmap, st: Store, s: Strip, x: i32, v: u32) {
+    if a.kind == A_MASK {
+        let at = mask_at(a, x, s.y)
+        if at >= a.mask.len() { return }
+        a.mask[at] = if s.direct { v.to_u8() } else { add_capped(a.mask[at], part_of(v, s.full)) }
+    } else if s.direct { blit_v(mut b, mut d, st, x, s.y, 1, v) } else { acc_add(mut a, mut b, mut d, st, x, s.y, 1, part_of(v, s.full)) }
+}
+priv fn mask_add(mut a: Acc, at: u64, v: u32) { if at < a.mask.len() { a.mask[at] = add_capped(a.mask[at], v) } }
+priv fn strip_two(mut a: Acc, mut b: Blitter, mut d: Bitmap, st: Store, s: Strip, x: i32, v0: u32, v1: u32) {
+    if a.kind == A_MASK {
+        let at = mask_at(a, x, s.y)
+        mask_add(mut a, at, v0)
+        mask_add(mut a, at + 1, v1)
+    } else if s.direct { blit_two(mut b, mut d, st, x, s.y, v0, v1) } else {
+        acc_add(mut a, mut b, mut d, st, x, s.y, 1, v0)
+        acc_add(mut a, mut b, mut d, st, x + 1, s.y, 1, v1)
+    }
+}
+priv fn strip_full(mut a: Acc, mut b: Blitter, mut d: Bitmap, st: Store, s: Strip, x: i32, n: i32) {
+    if a.kind == A_MASK {
+        let at = mask_at(a, x, s.y)
+        let end = mask_part(a, at, n)
+        if at >= end { return }
+        let row = a.mask.slice_mut(at, end)
+        if s.full == 255 { return fill_u8(mut row, 255) }
+        for i in 0..row.len() { row[i] = add_capped(row[i], s.full) }
+    } else if s.direct { blit_h(mut b, mut d, st, x, s.y, n) } else { acc_add(mut a, mut b, mut d, st, x, s.y, n, s.full) }
+}
+@inline
+priv fn take_off(mut a: Acc, from: u64, to: u64) {
+    for i in from..to {
+        let v = a.slant[i]
+        let c = a.cut[i]
+        a.slant[i] = if v > c { v - c } else { 0 }
+    }
+}
+@overflow(wrap)
+priv fn strip_slanted(mut a: Acc, mut b: Blitter, mut d: Bitmap, st: Store, s: Strip, ul: i32, ur: i32, ll: i32, lr: i32, ldy: i32, rdy: i32) {
+    let l = fix_floor(ul)
+    let len = fix_ceil(lr) - l
+    if len == 1 { return strip_one(mut a, mut b, mut d, st, s, l, trapezoid(ur - ul, lr - ll)) }
+    if len <= 0 { return }
+    let n = len.to_u64()
+    room_u8(mut a.slant, n + 1)
+    room_u8(mut a.cut, n + 1)
+    for i in 0..n { a.slant[i] = s.full.to_u8() }
+    let low = fix_ceil(ll)
+    if l + 2 == low {
+        let first = (l << 16) + FIX1 - ul
+        let second = ll - ul - first
+        a.slant[0] = less(a.slant[0], s.full - triangle(first, ldy))
+        a.slant[1] = less(a.slant[1], triangle(second, ldy))
+    } else {
+        below_line(mut a.cut, 0, ul - (l << 16), ll - (l << 16), ldy, s.full)
+        take_off(mut a, 0, (low - l).to_u64())
+    }
+    let u = fix_floor(ur)
+    let e = fix_ceil(lr)
+    if u + 2 == e {
+        let first = (u << 16) + FIX1 - ur
+        let second = lr - ur - first
+        a.slant[n - 2] = less(a.slant[n - 2], triangle(first, rdy))
+        a.slant[n - 1] = less(a.slant[n - 1], s.full - triangle(second, rdy))
+    } else {
+        above_line(mut a.cut, (u - l).to_u64(), ur - (u << 16), lr - (u << 16), rdy, s.full)
+        take_off(mut a, (u - l).to_u64(), (e - l).to_u64())
+    }
+    if a.kind == A_MASK {
+        let at = mask_at(a, l, s.y)
+        for i in 0..n { mask_add(mut a, at + i, a.slant[i].to_u32()) }
+    } else if s.direct {
+        room_u32(mut a.ones, n + 1)
+        for i in 0..n { a.ones[i] = 256 | a.slant[i].to_u32() }
+        a.ones[n] = 0
+        blit_runs(mut b, mut d, st, l, s.y, mut a.ones, 0)
+    } else { acc_add_slant(mut a, mut b, mut d, st, l, s.y, len) }
+}
+@inline(always)
+@overflow(wrap)
+priv fn less(v: u8, c: u32) -> u8 {
+    let k = c & 255
+    if v.to_u32() > k { (v.to_u32() - k).to_u8() } else { 0 }
+}
+/// The area between two edges in one strip: `u` where they enter, `l` where they leave.
+@overflow(wrap)
+priv fn strip(mut a: Acc, mut b: Blitter, mut d: Bitmap, st: Store, s: Strip, ul0: i32, ur0: i32, ll0: i32, lr0: i32, ldy: i32, rdy: i32) {
+    let ul = ul0
+    let ur = ur0
+    let ll = ll0
+    let lr = lr0
+    if ul > ur { return }
+    if ll > lr {
+        ll = crossing(ul, ll, ur, lr)
+        lr = ll
+    }
+    if ul == ur && ll == lr { return }
+    if ul > ll { std.mem.swap(mut ul, mut ll) }
+    if ur > lr { std.mem.swap(mut ur, mut lr) }
+    let jl = fix_ceil_fix(ll)
+    let jr = ur & -65536
+    if jl > jr { return strip_slanted(mut a, mut b, mut d, st, s, ul, ur, ll, lr, ldy, rdy) }
+    let ln = if ul < jl { fix_ceil(jl - ul) } else { 0 }
+    let rn = if lr > jr { fix_ceil(lr - jr) } else { 0 }
+    if a.kind != A_MASK && !s.direct && ln <= 2 && rn <= 2 {
+        let parts: [u32; 5] = [0; 5]
+        let k: u64 = 0
+        if ln == 1 {
+            parts[0] = 256 | part_of(trapezoid(jl - ul, jl - ll), s.full)
+            k = 1
+        } else if ln == 2 {
+            let first = jl - FIX1 - ul
+            let second = ll - ul - first
+            parts[0] = 256 | triangle(first, ldy)
+            parts[1] = 256 | ((s.full - triangle(second, ldy)) & 255)
+            k = 2
+        }
+        if jl < jr {
+            parts[k] = ((jr - jl) >> 8).to_u32() | s.full
+            k += 1
+        }
+        if rn == 1 {
+            parts[k] = 256 | part_of(trapezoid(ur - jr, lr - jr), s.full)
+            k += 1
+        } else if rn == 2 {
+            let first = jr + FIX1 - ur
+            let second = lr - ur - first
+            parts[k] = 256 | ((s.full - triangle(first, rdy)) & 255)
+            parts[k + 1] = 256 | triangle(second, rdy)
+            k += 2
+        }
+        return acc_add_parts(mut a, mut b, mut d, st, if ln > 0 { ul >> 16 } else { jl >> 16 }, s.y, parts, k)
+    }
+    if ul < jl {
+        let n = ln
+        if n == 1 { strip_one(mut a, mut b, mut d, st, s, ul >> 16, trapezoid(jl - ul, jl - ll)) } else if n == 2 {
+            let first = jl - FIX1 - ul
+            let second = ll - ul - first
+            strip_two(mut a, mut b, mut d, st, s, ul >> 16, triangle(first, ldy), (s.full - triangle(second, ldy)) & 255)
+        } else { strip_slanted(mut a, mut b, mut d, st, s, ul, jl, ll, jl, ldy, S32_MAX) }
+    }
+    if jl < jr { strip_full(mut a, mut b, mut d, st, s, jl >> 16, (jr - jl) >> 16) }
+    if lr > jr {
+        let n = rn
+        if n == 1 { strip_one(mut a, mut b, mut d, st, s, jr >> 16, trapezoid(ur - jr, lr - jr)) } else if n == 2 {
+            let first = jr + FIX1 - ur
+            let second = lr - ur - first
+            strip_two(mut a, mut b, mut d, st, s, jr >> 16, (s.full - triangle(first, rdy)) & 255, triangle(second, rdy))
+        } else { strip_slanted(mut a, mut b, mut d, st, s, jr, ur, jr, lr, S32_MAX, rdy) }
+    }
+}
+@overflow(wrap)
+priv fn crossing(l1: i32, r1: i32, l2: i32, r2: i32) -> i32 { (imax(imin(l1, r1), imin(l2, r2)) + imin(imax(l1, r1), imax(l2, r2))) / 2 }
+
+// Convex shapes: always one left and one right edge
+
+@overflow(wrap)
+priv fn smooth_one(e: Edge, next: Edge) -> bool {
+    if e.count < 0 {
+        let dd = e.shift.to_i32()
+        return wabs(e.cdx) >> 1 >= wabs(e.cddx) >> dd && wabs(e.cdy) >> 1 >= wabs(e.cddy) >> dd
+            && (e.cdy - (e.cddy >> dd)) >> e.fixed_shift.to_i32() >= FIX1
+    }
+    if e.count > 0 {
+        return wabs(e.cdx) >> 1 >= wabs(e.cddx) && wabs(e.cdy) >> 1 >= wabs(e.cddy) && (e.cdy - e.cddy) >> e.shift.to_i32() >= FIX1
+    }
+    wabs(sat_sub(next.dx, e.dx)) <= FIX1 && next.lower_y - next.upper_y >= FIX1
+}
+const END_EDGE: Edge = Edge { x: 2147483647, upper_x: 2147483647, upper_y: 2147483647, lower_y: 2147483647, dy: 2147483647 }
+@inline
+priv fn nth_edge(l: EdgeList, i: u64) -> Edge { if i < l.keys.len() { l.e[l.keys[i].id.to_u64()] } else { END_EDGE } }
+@overflow(wrap)
+priv fn smooth(l: Edge, r: Edge, es: EdgeList, cur: u64, stop: i32) -> bool {
+    let c = nth_edge(es, cur)
+    if c.upper_y >= stop << 16 { return false }
+    if l.lower_y + FIX1 < r.lower_y { return smooth_one(l, c) }
+    if l.lower_y > r.lower_y + FIX1 { return smooth_one(r, c) }
+    let n = nth_edge(es, cur + 1)
+    if n.upper_y >= stop << 16 { return false }
+    if n.upper_x < c.upper_x { smooth_one(l, n) && smooth_one(r, c) } else { smooth_one(l, c) && smooth_one(r, n) }
+}
+@overflow(wrap)
+priv fn walk_convex(mut a: Acc, mut b: Blitter, mut d: Bitmap, st: Store, es: EdgeList, stop: i32, lb: i32, rb: i32) {
+    let l = nth_edge(es, 0)
+    let r = nth_edge(es, 1)
+    let cur: u64 = 2
+    let y = imax(l.upper_y, r.upper_y)
+    let snap = -4096
+    let half = 2048
+    while true {
+        while l.lower_y <= y {
+            if !edge_update(mut l) {
+                l = nth_edge(es, cur)
+                if l.upper_y >> 16 >= stop { return }
+                cur += 1
+            }
+        }
+        while r.lower_y <= y {
+            if !edge_update(mut r) {
+                r = nth_edge(es, cur)
+                if r.upper_y >> 16 >= stop { return }
+                cur += 1
+            }
+        }
+        if y >> 16 >= stop { return }
+        edge_go(mut l, y)
+        edge_go(mut r, y)
+        if l.x > r.x || (l.x == r.x && l.dx > r.dx) { std.mem.swap(mut l, mut r) }
+        let bot = imin(l.lower_y, r.lower_y)
+        if smooth(l, r, es, cur, stop) { bot = fix_ceil_fix(bot) }
+        bot = imin(bot, stop << 16)
+        let x0 = imax(lb, l.x)
+        let x1 = imin(rb, r.x)
+        if l.dx == 0 && r.dx == 0 {
+            convex_box(mut a, mut b, mut d, st, x0, x1, y, bot)
+            y = bot
+        } else {
+            x0 += half
+            x1 += half
+            let n = fix_ceil(bot) - (y >> 16)
+            if n > 1 {
+                if y & 65535 != 0 {
+                    n -= 1
+                    let next = fix_ceil_fix(y + 1)
+                    let dy = next - y
+                    let n0 = x0 + fix_mul(l.dx, dy)
+                    let n1 = x1 + fix_mul(r.dx, dy)
+                    let full = fix_alpha(dy)
+                    strip(mut a, mut b, mut d, st, Strip { y: y >> 16, full, direct: full == 255 }, x0 & snap, x1 & snap, n0 & snap, n1 & snap, l.dy, r.dy)
+                    acc_turn(mut a, mut b, mut d, st, y, next)
+                    x0 = n0
+                    x1 = n1
+                    y = next
+                }
+                while n > 1 {
+                    n -= 1
+                    let n0 = x0 + l.dx
+                    let n1 = x1 + r.dx
+                    strip(mut a, mut b, mut d, st, Strip { y: y >> 16, full: 255, direct: true }, x0 & snap, x1 & snap, n0 & snap, n1 & snap, l.dy, r.dy)
+                    acc_turn(mut a, mut b, mut d, st, y, y + FIX1)
+                    x0 = n0
+                    x1 = n1
+                    y += FIX1
+                }
+            }
+            let dy = bot - y
+            let n0 = imax(x0 + fix_mul(l.dx, dy), lb + half)
+            let n1 = imin(x1 + fix_mul(r.dx, dy), rb + half)
+            let full = fix_alpha(dy)
+            strip(mut a, mut b, mut d, st, Strip { y: y >> 16, full, direct: full == 255 }, x0 & snap, x1 & snap, n0 & snap, n1 & snap, l.dy, r.dy)
+            acc_turn(mut a, mut b, mut d, st, y, bot)
+            x0 = n0 - half
+            x1 = n1 - half
+            y = bot
+        }
+        l.x = x0
+        r.x = x1
+        l.y = y
+        r.y = y
+    }
+}
+@overflow(wrap)
+priv fn convex_box(mut a: Acc, mut b: Blitter, mut d: Bitmap, st: Store, left: i32, right: i32, y: i32, bot: i32) {
+    let l = fix_ceil(left)
+    let r = right >> 16
+    let pl = (l << 16) - left
+    let pr = right - (r << 16)
+    let t = fix_ceil(y)
+    let e = bot >> 16
+    let top = (t << 16) - y
+    let low = bot - (e << 16)
+    if t > e {
+        top -= FIX1 - low
+        low = 0
+    }
+    if r >= l {
+        if top > 0 {
+            if pl > 0 { acc_add(mut a, mut b, mut d, st, l - 1, t - 1, 1, fix_alpha(fix_mul(top, pl))) }
+            acc_add(mut a, mut b, mut d, st, l, t - 1, r - l, fix_alpha(top))
+            if pr > 0 { acc_add(mut a, mut b, mut d, st, r, t - 1, 1, fix_alpha(fix_mul(top, pr))) }
+            acc_turn(mut a, mut b, mut d, st, y, y + top)
+        }
+        if e > t && (r > l || fix_alpha(pl) > 0 || fix_alpha(pr) > 0) {
+            real_sides(mut a, mut b, mut d, st, l - 1, t, r - l, e - t, fix_alpha(pl), fix_alpha(pr))
+        }
+        if low > 0 {
+            if pl > 0 { acc_add(mut a, mut b, mut d, st, l - 1, e, 1, fix_alpha(fix_mul(low, pl))) }
+            acc_add(mut a, mut b, mut d, st, l, e, r - l, fix_alpha(low))
+            if pr > 0 { acc_add(mut a, mut b, mut d, st, r, e, 1, fix_alpha(fix_mul(low, pr))) }
+        }
+        return
+    }
+    let w = right - left
+    if w <= 0 { return }
+    if top > 0 {
+        acc_add(mut a, mut b, mut d, st, l - 1, t - 1, 1, fix_alpha(fix_mul(top, w)))
+        acc_turn(mut a, mut b, mut d, st, y, y + top)
+    }
+    if e > t { real_v(mut a, mut b, mut d, st, l - 1, t, e - t, fix_alpha(w)) }
+    if low > 0 { acc_add(mut a, mut b, mut d, st, l - 1, e, 1, fix_alpha(fix_mul(low, w))) }
+}
+
+// Everything else: a list of the edges the strip crosses, kept in order of x
+
+@inline
+priv fn unlink(mut e: [Edge], i: u32) {
+    let p = e[i.to_u64()].prev
+    let n = e[i.to_u64()].next
+    e[p.to_u64()].next = n
+    e[n.to_u64()].prev = p
+}
+@inline
+priv fn link_after(mut e: [Edge], i: u32, p: u32) {
+    let n = e[p.to_u64()].next
+    e[i.to_u64()].prev = p
+    e[i.to_u64()].next = n
+    e[n.to_u64()].prev = i
+    e[p.to_u64()].next = i
+}
+/// Back from `p` to the last edge that is not right of `x`. `steps` counts how many it goes past.
+@inline
+priv fn back_to(e: [Edge], from: u32, x: i32, mut steps: i64) -> u32 {
+    let p = from
+    while e[p.to_u64()].prev != NIL && e[p.to_u64()].x > x {
+        p = e[p.to_u64()].prev
+        steps += 1
+    }
+    p
+}
+/// What going past an edge costs.
+const STEP: i64 = 4
+/// The same in a list of `n`: long ones are more than the caches hold.
+priv fn step_cost(n: u64) -> i64 { if n > 131072 { 25 * STEP } else if n > 16384 { 4 * STEP } else { STEP } }
+/// Whether there is no time for so many of them.
+@inline(always)
+priv fn too_many(b: Blitter, steps: i64, hop: i64) -> bool { steps > 0 && steps * hop > b.most - b.work }
+@inline(always)
+priv fn sooner(y: i32, next: i32, mut nn: i32) { if y > next && y < nn { nn = y } }
+@inline(always)
+@overflow(wrap)
+priv fn crosses(e: [Edge], i: u32, y: i32, mut nn: i32) {
+    let k = i.to_u64()
+    let to = e[k].x + e[k].dx
+    let p = e[k].prev.to_u64()
+    if e[p].x + e[p].dx > to && e[p].prev != NIL { nn = y + 16384 }
+}
+@overflow(wrap)
+priv fn crosses_next(e: [Edge], i: u32, y: i32, mut nn: i32) {
+    let n = e[i.to_u64()].next.to_u64()
+    if e[n].next != NIL && e[i.to_u64()].x + e[i.to_u64()].dx > e[n].x + e[n].dx { nn = y + 16384 }
+}
+/// Edges that begin now. It leaves off when they are `too_many`, and whoever called stops too.
+priv fn add_edges(mut e: [Edge], first: u32, y: i32, mut nn: i32, mut steps: i64, b: Blitter, hop: i64) {
+    let i = first
+    if e[i.to_u64()].upper_y > y { return sooner(e[i.to_u64()].upper_y, y, mut nn) }
+    let p = e[i.to_u64()].prev
+    if e[p.to_u64()].x <= e[i.to_u64()].x {
+        while e[i.to_u64()].upper_y <= y {
+            crosses(e, i, y, mut nn)
+            sooner(e[i.to_u64()].lower_y, y, mut nn)
+            i = e[i.to_u64()].next
+        }
+        return sooner(e[i.to_u64()].upper_y, y, mut nn)
+    }
+    let s = back_to(e, p, e[i.to_u64()].x, mut steps)
+    while true {
+        let next = e[i.to_u64()].next
+        let placed = false
+        while true {
+            let after = e[s.to_u64()].next
+            if after == i {
+                placed = true
+                break
+            }
+            if e[after.to_u64()].x >= e[i.to_u64()].x { break }
+            s = after
+            steps += 1
+        }
+        if too_many(b, steps, hop) { return }
+        if !placed {
+            unlink(mut e, i)
+            link_after(mut e, i, s)
+        }
+        crosses(e, i, y, mut nn)
+        crosses_next(e, i, y, mut nn)
+        sooner(e[i.to_u64()].lower_y, y, mut nn)
+        s = i
+        i = next
+        if e[i.to_u64()].upper_y > y { break }
+    }
+    sooner(e[i.to_u64()].upper_y, y, mut nn)
+}
+@overflow(wrap)
+priv fn close_by(e: [Edge], p: u32, n: u32, low: i32) -> bool {
+    if p == NIL || n == NIL { return false }
+    let q = e[n.to_u64()]
+    q.upper_y < low && e[p.to_u64()].x + FIX1 >= q.x - wabs(q.dx)
+}
+/// Down to `next`, a whole row, a half (`ys` 1) or a quarter (2) on; where it was and its slope.
+@inline(always)
+@overflow(wrap)
+priv fn edge_move(mut q: Edge, next: i32, ys: i32) -> (i32, i32) {
+    let x = q.x
+    q.y = next
+    q.x = x + (q.dx >> ys)
+    (x, q.dy)
+}
+/// The next pieces of a curve whose piece ended; where it is then and where that one ends.
+@inline(always)
+priv fn edge_turn(mut q: Edge, next: i32) -> (i32, i32) {
+    while q.lower_y <= next {
+        if q.count < 0 {
+            q.cx = q.x
+            q.snap_y = q.y
+            if !next_cubic(mut q) { break }
+        } else if q.count > 0 {
+            q.snap_x = q.x
+            q.snap_y = q.y
+            if !next_quad(mut q) { break }
+        } else { break }
+    }
+    (q.x, q.lower_y)
+}
+@overflow(wrap)
+priv fn walk_edges(mut a: Acc, mut b: Blitter, mut d: Bitmap, st: Store, mut e: [Edge], even_odd: bool, start: i32, stop: i32, lc: i32, rc: i32, force: bool, skip: bool) {
+    e[0].x = lc
+    e[0].upper_x = lc
+    e[1].x = rc
+    e[1].upper_x = rc
+    let first = e[0].next
+    let y = imax(e[first.to_u64()].upper_y, start << 16)
+    let nn = S32_MAX
+    let i = first
+    while e[i.to_u64()].upper_y <= y {
+        edge_go(mut e[i.to_u64()], y)
+        sooner(e[i.to_u64()].lower_y, y, mut nn)
+        i = e[i.to_u64()].next
+    }
+    sooner(e[i.to_u64()].upper_y, y, mut nn)
+    let wmask: i32 = if even_odd { 1 } else { -1 }
+    // Many edges are more than the cache holds
+    let visit: i64 = if e.len() > 16384 { 200 } else { 24 }
+    let hop = step_cost(e.len())
+    while true {
+        let w: i32 = 0
+        let inside = false
+        let prev_x = e[0].x
+        let next = imin(nn, fix_ceil_fix(y + 1))
+        let c = e[0].next
+        let le: u32 = HEAD
+        let left = lc
+        let left_dy: i32 = 0
+        let prev_r = lc >> 16
+        nn = S32_MAX
+        let ys: i32 = 0
+        if (next - y) & 16384 != 0 {
+            ys = 2
+            next = y + 16384
+        } else if (next - y) & 32768 != 0 { ys = 1 }
+        let full = fix_alpha(next - y)
+        let many: i64 = 2
+        let steps: i64 = 0
+        // The edge before `c` in the list, and where it is a row further on
+        let last = HEAD
+        let last_x: i32 = 0
+        while e[c.to_u64()].upper_y <= y {
+            let k = c.to_u64()
+            many += 1
+            w += e[k].winding
+            let (x0, dy) = edge_move(mut e[k], next, ys)
+            let was = inside
+            inside = w & wmask != 0
+            if !inside && was {
+                let r = imin(rc, x0)
+                let x1 = e[k].x
+                let lx = e[le.to_u64()].x
+                let shy = force || (full == 255 && (prev_r > left >> 16 || prev_r > lx >> 16 || close_by(e, c, e[k].next, next)))
+                strip(mut a, mut b, mut d, st, Strip { y: y >> 16, full, direct: full == 255 && !shy }, left, r, imax(lc, lx), imin(rc, x1), left_dy, dy)
+                prev_r = fix_ceil(imax(r, x1))
+            } else if inside && !was {
+                left = imax(x0, lc)
+                left_dy = dy
+                le = c
+            }
+            let after = e[k].next
+            let (x, low) = edge_turn(mut e[k], next)
+            if low <= next { unlink(mut e, c) } else {
+                sooner(low, next, mut nn)
+                let moved = false
+                if x < prev_x {
+                    let p = back_to(e, e[k].prev, x, mut steps)
+                    if too_many(b, steps, hop) { break }
+                    if e[p.to_u64()].next != c {
+                        unlink(mut e, c)
+                        link_after(mut e, c, p)
+                        moved = true
+                    }
+                } else { prev_x = x }
+                if moved { if !skip { crosses(e, c, next, mut nn) } } else {
+                    let to = x + e[k].dx
+                    if !skip && last != HEAD && last_x > to { nn = next + 16384 }
+                    last = c
+                    last_x = to
+                }
+            }
+            c = after
+        }
+        if inside {
+            let shy = force || (full == 255 && close_by(e, e[le.to_u64()].prev, le, next))
+            strip(mut a, mut b, mut d, st, Strip { y: y >> 16, full, direct: full == 255 && !shy }, left, rc, imax(lc, e[le.to_u64()].x), rc, left_dy, 0)
+        }
+        if force { acc_turn(mut a, mut b, mut d, st, y, next) }
+        y = next
+        charge(mut b, many * visit + steps * hop, 1)
+        if y >= stop << 16 || spent(b) { return }
+        steps = 0
+        add_edges(mut e, c, y, mut nn, mut steps, b, hop)
+        if steps > 0 {
+            charge(mut b, steps, hop)
+            if spent(b) { return }
+        }
+    }
+}
+
+/// What filling a path needs room for, kept from one shape to the next.
+priv struct Scan {
+    edges: EdgeList
+    acc: Acc
+}
+priv fn new_scan() -> Scan { Scan { edges: new_edges(), acc: new_acc() } }
+
+@overflow(wrap)
+priv fn aaa_fill(mut s: Scan, mut b: Blitter, mut d: Bitmap, st: Store, p: gfx.Path, convex: bool, clip: gfx.IRect, ir: gfx.IRect, within: bool, force: bool) {
+    let n = build_edges(mut s.edges, p, convex, if within { .None } else { .Some(clip.to_rect()) })
+    if n == 0 { return }
+    s.edges.keys.clear()
+    for i in 0..n {
+        let e = s.edges.e[i + 2]
+        s.edges.keys.push(EdgeKey { y: e.upper_y, x: e.x, dx: e.dx, id: (i + 2).to_u32() })
+    }
+    sort_keys(mut s.edges.keys)
+    let start = if within { ir.t } else { imax(ir.t, clip.t) }
+    let stop = if within { ir.b } else { imin(ir.b, clip.b) }
+    let lb = clip.l << 16
+    let rb = clip.r << 16
+    if s.acc.kind == A_MASK {
+        lb = imax(lb, ir.l << 16)
+        rb = imin(rb, ir.r << 16)
+    }
+    if convex && n >= 2 { return walk_convex(mut s.acc, mut b, mut d, st, s.edges, stop, lb, rb) }
+    let prev = HEAD
+    s.edges.e[0] = Edge { x: S32_MIN, upper_x: S32_MIN, upper_y: S32_MIN, lower_y: S32_MIN, dy: S32_MAX }
+    s.edges.e[1] = END_EDGE
+    for k in s.edges.keys {
+        s.edges.e[prev.to_u64()].next = k.id
+        s.edges.e[k.id.to_u64()].prev = prev
+        prev = k.id
+    }
+    s.edges.e[prev.to_u64()].next = TAIL
+    s.edges.e[1].prev = prev
+    let skip = p.pts.len().to_i64() > (stop - start).to_i64() * 2
+    walk_edges(mut s.acc, mut b, mut d, st, mut s.edges.e.slice_mut(0, n + 2), p.even_odd, start, stop, lb, rb, force, skip)
+}
+priv fn small_enough(r: gfx.IRect) -> bool {
+    let w = r.r.to_i64() - r.l.to_i64()
+    w <= 32 && ((w + 3) >> 2 << 2) * (r.b.to_i64() - r.t.to_i64()) <= 1024
+}
+priv fn quarter_out(r: gfx.Rect) -> gfx.IRect {
+    let q = r.round_out()
+    let k: i32 = 536870911
+    gfx.IRect { l: iclamp(q.l, -k, k), t: iclamp(q.t, -k, k), r: iclamp(q.r, -k, k), b: iclamp(q.b, -k, k) }
+}
+/// Fills a path given in pixels, antialiased, inside `clip`. `force` keeps every row in runs, which is
+/// what antialiased clips ask for.
+priv fn fill_path_aa(mut s: Scan, mut b: Blitter, mut d: Bitmap, st: Store, p: gfx.Path, convex: bool, area: gfx.IRect, force: bool) {
+    let ir = quarter_out(gfx.loose_bounds(p))
+    if ir.is_empty() || area.is_empty() { return }
+    let clip = if area.r > 32767 || area.b > 32767 { area.intersect(gfx.IRect { l: 0, t: 0, r: 32767, b: 32767 }) ?? gfx.NO_IRECT } else { area }
+    if !ir.meets(clip) { return }
+    let within = clip.contains(ir)
+    if is_region(b) || (!within && (clip.l > ir.l || clip.r < ir.r)) { cut_to(mut b, clip) }
+    if small_enough(ir) && !force {
+        let boxy: Option<gfx.Rect> = if gfx.as_rect(p) is .Some(rc) { .Some(rc.rect) } else { .None }
+        let done = false
+        if boxy is .Some(r0) {
+            if r0.intersect(clip.to_rect()) is .Some(r) {
+                let q = r.round_out()
+                if q.r - q.l >= 3 {
+                    blit_small_rect(mut b, mut d, st, r)
+                    done = true
+                }
+            } else { done = true }
+        }
+        if !done {
+            acc_mask(mut s.acc, ir)
+            aaa_fill(mut s, mut b, mut d, st, p, convex, clip, ir, within, force)
+            let part = ir.intersect(clip) ?? gfx.NO_IRECT
+            blit_mask(mut b, mut d, st, s.acc.mask.view_of()[1..], ir, s.acc.stride, part)
+        }
+    } else {
+        acc_runs(mut s.acc, ir.intersect(clip) ?? gfx.NO_IRECT, !convex)
+        aaa_fill(mut s, mut b, mut d, st, p, convex, clip, ir, within, force)
+        acc_flush(mut s.acc, mut b, mut d, st)
+    }
+    b.clip = K_NONE
+}

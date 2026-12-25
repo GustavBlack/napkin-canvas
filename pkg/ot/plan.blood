@@ -1,0 +1,710 @@
+/// What to do for a script, a language, a direction and a set of features: which lookups run, in
+/// what order, on which glyphs.
+namespace ot
+
+/// A feature to turn on, off or to a value. It covers the clusters from `start` up to `end`.
+@derive(Copy, Eq, Show)
+pub struct Feature { tag: u32, value: u32 = 1, start: u32 = 0, end: u32 = 0xffff_ffff }
+
+// The shapers
+priv const SH_DEFAULT: u32 = 0
+priv const SH_DUMBER: u32 = 1
+priv const SH_ARABIC: u32 = 2
+priv const SH_HEBREW: u32 = 3
+priv const SH_THAI: u32 = 4
+priv const SH_HANGUL: u32 = 5
+priv const SH_INDIC: u32 = 6
+priv const SH_KHMER: u32 = 7
+priv const SH_MYANMAR: u32 = 8
+priv const SH_ZAWGYI: u32 = 9
+priv const SH_USE: u32 = 10
+
+// Feature flags
+priv const F_GLOBAL: u32 = 1
+priv const F_FALLBACK: u32 = 2
+priv const F_MANUAL_ZWNJ: u32 = 4
+priv const F_MANUAL_ZWJ: u32 = 8
+priv const F_MANUAL_JOINERS: u32 = 12
+priv const F_SEARCH: u32 = 16
+priv const F_RANDOM: u32 = 32
+priv const F_SYLLABLE: u32 = 64
+
+@derive(Copy)
+struct Wish { tag: u32, seq: u32, flags: u32, max: u32, value: u32, stage: [u32; 2] }
+@derive(Copy)
+struct Pause { stage: u32, what: u32 }
+
+/// Collects the features of a plan.
+struct Wishes { list: Vec<Wish>, stage: [u32; 2], pauses: [Vec<Pause>; 2], simple: bool, script: u32, dir: u32, has_rclt: bool }
+
+@derive(Copy)
+struct Mapped { tag: u32, index: [u32; 2], stage: [u32; 2], shift: u32, mask: u32, one: u32, zwnj: bool, zwj: bool, random: bool, syllable: bool }
+@derive(Copy)
+struct Step { index: u32, mask: u32, zwnj: bool, zwj: bool, random: bool, syllable: bool, tag: u32 }
+@derive(Copy)
+struct Stage { last: u64, what: u32 }
+
+/// Where a script and language were found in GSUB or GPOS.
+@derive(Copy)
+struct Chosen { script: u32, found: bool, lang: u64, vars: u32 }
+
+struct Plan {
+    // what it was made for
+    script: u32
+    dir: u32
+    lang: str
+    features: Vec<Feature>
+    shaper: u32
+    maps: Vec<Mapped>
+    steps: [Vec<Step>; 2]
+    stages: [Vec<Stage>; 2]
+    chosen: [Chosen; 2]
+    global: u32
+    frac: u32
+    numr: u32
+    dnom: u32
+    has_frac: bool
+    rtlm: u32
+    kern: u32
+    has_vert: bool
+    requested_kerning: bool
+    guess_classes: bool
+    morx: bool
+    kerx: bool
+    gpos: bool
+    old_kern: bool
+    trak: bool
+    zero_marks: bool
+    has_mark: bool
+    adjust_marks: bool
+    place_marks: bool
+    /// For the script shapers.
+    masks: [u32; 32]
+    bits: u32
+    aat: Vec<AatChange>
+    /// Lookups made up for Arabic fonts without any.
+    fallback: Vec<u8>
+}
+
+fn Wishes.add(mut w: Wishes, tag: u32, flags: u32, value: u32) {
+    if tag == 0 { return }
+    w.list.push(Wish { tag, seq: w.list.len().to_u32(), flags, max: value, value: if (flags & F_GLOBAL) != 0 { value } else { 0 }, stage: w.stage })
+}
+/// On for everything.
+fn Wishes.enable(mut w: Wishes, tag: u32, flags: u32) { w.add(tag, flags | F_GLOBAL, 1) }
+fn Wishes.pause(mut w: Wishes, table: u64, what: u32) {
+    w.pauses[table].push(Pause { stage: w.stage[table], what })
+    w.stage[table] += 1
+}
+
+fn Plan.map_of(p: Plan, tag: u32) -> Option<Mapped> {
+    for m in p.maps { if m.tag == tag { return .Some(m) } }
+    .None
+}
+fn Plan.one_mask(p: Plan, tag: u32) -> u32 { match p.map_of(tag) { .Some(m) => m.one, .None => 0 } }
+
+// ---- languages and scripts
+
+priv const DFLT: u32 = 0x44464c54
+priv const LATN: u32 = 0x6c61746e
+
+priv fn canon_script(script: u32) -> u32 {
+    if script == 0 { return 0x5a797979 }
+    let t = (script & 0xdfdfdfdf) | 0x00202020
+    match t {
+        0x4172616e => 0x41726162,
+        0x43797273 => 0x4379726c,
+        0x47656f6b => 0x47656f72,
+        0x48616e73 | 0x48616e74 => 0x48616e69,
+        0x4a616d6f => 0x48616e67,
+        0x4c617466 | 0x4c617467 => 0x4c61746e,
+        0x53797265 | 0x5379726a | 0x5379726e => 0x53797263,
+        _ => if (t & 0xe0e0e0e0) == 0x40606060 { t } else { 0x5a7a7a7a },
+    }
+}
+/// The tags a script goes by in layout tables, best first; 0 for none.
+priv fn script_tags(script: u32) -> [u32; 3] {
+    let new: u32 = match script {
+        0x42656e67 => 0x626e6732,
+        0x44657661 => 0x64657632,
+        0x47756a72 => 0x676a7232,
+        0x47757275 => 0x67757232,
+        0x4b6e6461 => 0x6b6e6432,
+        0x4d6c796d => 0x6d6c6d32,
+        0x4f727961 => 0x6f727932,
+        0x54616d6c => 0x746d6c32,
+        0x54656c75 => 0x74656c32,
+        0x4d796d72 => 0x6d796d32,
+        _ => 0,
+    }
+    let old: u32 = match script {
+        0x5a6d7468 => 0x6d617468,
+        0x48697261 => 0x6b616e61,
+        0x4c616f6f => 0x6c616f20,
+        0x59696969 => 0x79692020,
+        0x4e6b6f6f => 0x6e6b6f20,
+        0x56616969 => 0x76616920,
+        _ => script | 0x20000000,
+    }
+    if new == 0 { return [old, 0, 0] }
+    if new == 0x6d796d32 { return [new, old, 0] }
+    [new | 0x33, new, old]
+}
+
+@inline
+priv fn ch(s: [u8], i: u64) -> u8 { if i < s.len() { s[i] } else { 0 } }
+priv fn alnum(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') }
+priv fn starts(s: [u8], at: u64, what: str) -> bool {
+    let w: [u8] = what
+    for i in 0..w.len() { if ch(s, at + i) != w[i] { return false } }
+    true
+}
+priv fn has_subtag(s: [u8], from: u64, limit: u64, what: str) -> bool {
+    let w: [u8] = what
+    if limit < from + w.len() { return false }
+    let i = from
+    while i < limit && i < s.len() {
+        if starts(s, i, what) {
+            if !alnum(ch(s, i + w.len())) { return true }
+            i += w.len()
+        } else {
+            i += 1
+        }
+    }
+    false
+}
+priv fn tag_from(s: [u8], from: u64, n: u64) -> u32 {
+    let t: u32 = 0
+    let over = false
+    for i in 0..4u64 {
+        let c = if i < n && !over { ch(s, from + i) } else { 0 }
+        if c == 0 { over = true; c = ' ' }
+        t = (t << 8) | c.to_u32()
+    }
+    t
+}
+priv fn find_dash(s: [u8], from: u64) -> u64 {
+    let i = from
+    while i < s.len() { if s[i] == '-' { return i }; i += 1 }
+    NIL
+}
+priv fn hex_of(c: u8) -> u32 {
+    if c >= '0' && c <= '9' { (c - '0').to_u32() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u32() + 10 } else { 16 }
+}
+/// The tag a private-use subtag names: `x-hbotabcd` or `x-hbot-41424344`.
+priv fn private_tag(s: [u8], from: u64, what: str, upper: bool) -> u32 {
+    if from >= s.len() { return 0 }
+    let w: [u8] = what
+    let i = from
+    while i < s.len() && !starts(s, i, what) { i += 1 }
+    if i >= s.len() { return 0 }
+    i += w.len()
+    let t: u32 = 0
+    if ch(s, i) == '-' {
+        for k in 0..8u64 {
+            let h = hex_of(ch(s, i + 1 + k))
+            if h > 15 { return 0 }
+            t = (t << 4) | h
+        }
+    } else {
+        if !alnum(ch(s, i)) { return 0 }
+        let over = false
+        for k in 0..4u64 {
+            let c = ch(s, i + k)
+            if over || !alnum(c) { over = true; c = ' ' }
+            if upper && c >= 'a' && c <= 'z' { c -= 32 }
+            t = (t << 8) | c.to_u32()
+        }
+    }
+    if (t & 0xdfdfdfdf) == DFLT { t = t ^ ~0xdfdfdfdf }
+    t
+}
+
+/// A language tag as HarfBuzz keeps it: lower case, dashes, cut at the first other character.
+priv fn canon_lang(lang: str) -> Vec<u8> { canon_bytes(lang) }
+priv fn canon_bytes(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in s {
+        if out.len() == 63 { break }
+        if c >= 'A' && c <= 'Z' { out.push(c + 32) } else if c == '_' || c == '-' { out.push('-') } else if alnum(c) { out.push(c) } else { break }
+    }
+    out
+}
+
+/// OpenType language tags of a BCP 47 one, best first.
+priv fn lang_tags(s: [u8], limit: u64) -> [u32; 3] {
+    let dash = find_dash(s, 0)
+    let first = limit >= 7 && dash < limit && limit - dash >= 5
+    for r in LANG_RULES {
+        let spec: [u8] = r.spec
+        let hit = match r.how {
+            0 => first && has_subtag(s, dash, limit, r.subtag),
+            1 => limit >= spec.len() && starts(s, 0, r.spec) && (ch(s, spec.len()) == 0 || ch(s, spec.len()) == '-'),
+            2 => s.len() == spec.len() && starts(s, 0, r.spec),
+            _ => starts(s, 0, r.spec) && has_subtag(s, 0, limit, r.subtag),
+        }
+        if hit { return [r.first, r.second, r.third] }
+    }
+    let from: u64 = 0
+    let end = limit
+    if dash < s.len() && limit >= 6 {
+        let ext = find_dash(s, dash + 1)
+        let n = (if ext == NIL { s.len() } else { ext }) - dash - 1
+        let c = ch(s, dash + 1)
+        if n == 3 && c >= 'a' && c <= 'z' { from = dash + 1 }
+    }
+    let next = find_dash(s, from)
+    let n = if next == NIL { if end > from { end - from } else { 0 } } else { next - from }
+    let t = tag_from(s, from, n)
+    if n == 2 {
+        for i in 0..LANG_2.len() / 2 {
+            if LANG_2[i * 2] != t { continue }
+            let out: [u32; 3] = [0, 0, 0]
+            for k in 0..3u64 {
+                if i + k >= LANG_2.len() / 2 || LANG_2[(i + k) * 2] != t || LANG_2[(i + k) * 2 + 1] == 0 { break }
+                out[k] = LANG_2[(i + k) * 2 + 1]
+            }
+            return out
+        }
+    } else if n == 3 {
+        for i in 0..LANG_3.len() / 2 { if LANG_3[i * 2] == t { return [LANG_3[i * 2 + 1], 0, 0] } }
+        for i in 0..LANG_3_MULTI.len() / 3 {
+            if LANG_3_MULTI[i * 3] != t { continue }
+            let out: [u32; 3] = [0, 0, 0]
+            for k in 0..std.num.min(3u64, LANG_3_MULTI[i * 3 + 2].to_u64()) { out[k] = LANG_3_MULTI_VALUES[LANG_3_MULTI[i * 3 + 1].to_u64() + k] }
+            return out
+        }
+        for b in LANG_3_BLOCKED { if b == t { return [0, 0, 0] } }
+        return [t & ~0x20202000, 0, 0]
+    }
+    let stop = if dash == NIL { s.len() } else { dash }
+    if stop >= from && stop - from == 3 { return [tag_from(s, from, 3) & ~0x20202000, 0, 0] }
+    [0, 0, 0]
+}
+
+/// Script and language tags to look for.
+priv fn wanted_tags(script: u32, lang: str) -> ([u32; 3], [u32; 3]) {
+    let s = canon_lang(lang)
+    if s.is_empty() { return (script_tags(script), [0, 0, 0]) }
+    let v = s.view_of()
+    let priv_at = NIL
+    let limit = NIL
+    if ch(v, 0) == 'x' && ch(v, 1) == '-' {
+        priv_at = 0
+    } else {
+        for i in 1..v.len() {
+            if v[i - 1] == '-' && ch(v, i + 1) == '-' {
+                if v[i] == 'x' {
+                    priv_at = i
+                    if limit == NIL { limit = i - 1 }
+                    break
+                } else if limit == NIL {
+                    limit = i - 1
+                }
+            }
+        }
+        if limit == NIL { limit = v.len() }
+    }
+    let scripts = script_tags(script)
+    let own = private_tag(v, priv_at, "-hbsc", false)
+    if own != 0 { scripts = [own, 0, 0] }
+    let langs = private_tag(v, priv_at, "-hbot", true)
+    (scripts, if langs != 0 { [langs, 0, 0] } else if limit == NIL { lang_tags(v, 0) } else { lang_tags(v, limit) })
+}
+
+// ---- script, language and feature lists
+
+/// The offset of the record tagged `tag` in a sorted list of them, `NIL` for none.
+@overflow(wrap)
+priv fn find_record(d: [u8], list: u64, tag: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = r16l(d, list)
+    while lo < hi {
+        let mid = (lo + hi - 1) >> 1
+        let e = list + 2 + mid * 6
+        let t = r32(d, e)
+        if tag < t { hi = mid } else if tag > t { lo = mid + 1 } else { return e }
+    }
+    NIL
+}
+@overflow(wrap)
+priv fn choose(d: [u8], scripts: [u32; 3], langs: [u32; 3]) -> Chosen {
+    let c = Chosen { script: 0, found: false, lang: NIL, vars: NONE }
+    if r16(d, 0) != 1 { return c }
+    let list = o16(d, 0, 4)
+    let e = NIL
+    for t in scripts {
+        if t == 0 { break }
+        e = find_record(d, list, t)
+        if e != NIL { c.script = t; c.found = true; break }
+    }
+    if e == NIL {
+        for t in [DFLT, 0x64666c74, LATN] {
+            e = find_record(d, list, t)
+            if e != NIL { c.script = t; break }
+        }
+    }
+    if e == NIL { return c }
+    let script = o16(d, list, e + 4)
+    c.lang = o16(d, script, script)
+    for t in langs {
+        if t == 0 { break }
+        let l = find_record(d, script + 2, t)
+        if l != NIL { c.lang = o16(d, script, l + 4); break }
+    }
+    c
+}
+@overflow(wrap)
+priv fn feature_tag(d: [u8], i: u32) -> u32 {
+    let list = o16(d, 0, 6)
+    if i == 0xffff || i >= r16(d, list) { 0 } else { r32(d, list + 2 + i.to_u64() * 6) }
+}
+/// The feature with a tag in the language chosen, or 0xffff.
+@overflow(wrap)
+priv fn lang_feature(d: [u8], c: Chosen, tag: u32) -> u32 {
+    let n = r16l(d, c.lang + 4)
+    for i in 0..n {
+        let at = c.lang + 6 + i * 2
+        if at >= d.len() { break }
+        let f = r16(d, at)
+        if feature_tag(d, f) == tag { return f }
+    }
+    0xffff
+}
+/// Where the lookup list of a feature is: its own, or what the design position puts in its place.
+@overflow(wrap)
+priv fn feature_table(d: [u8], index: u32, vars: u32) -> u64 {
+    if index == 0xffff { return NIL }
+    if vars != NONE {
+        let v = o32(d, 0, 10)
+        let sub = o32(d, v, v + 8 + vars.to_u64() * 8 + 4)
+        for i in 0..r16l(d, sub + 4) {
+            if r16(d, sub + 6 + i * 6) == index { return o32(d, sub, sub + 8 + i * 6) }
+        }
+    }
+    let list = o16(d, 0, 6)
+    if index >= r16(d, list) { return NIL }
+    o16(d, list, list + 2 + index.to_u64() * 6 + 4)
+}
+@overflow(wrap)
+priv fn lookup_count(d: [u8]) -> u32 { if r16(d, 0) != 1 { 0 } else { r16(d, o16(d, 0, 8)) } }
+
+// ---- making a plan
+
+priv fn shaper_for(script: u32, dir: u32, gsub: u32) -> u32 {
+    let plain = gsub == DFLT || gsub == LATN
+    match script {
+        0x41726162 | 0x53797263 => if (gsub != DFLT || script == 0x41726162) && horizontal(dir) { SH_ARABIC } else { SH_DEFAULT },
+        0x54686169 | 0x4c616f6f => SH_THAI,
+        0x48616e67 => SH_HANGUL,
+        0x48656272 => SH_HEBREW,
+        0x42656e67 | 0x44657661 | 0x47756a72 | 0x47757275 | 0x4b6e6461 | 0x4d6c796d | 0x4f727961 | 0x54616d6c | 0x54656c75 =>
+            if plain { SH_DEFAULT } else if (gsub & 255) == 0x33 { SH_USE } else { SH_INDIC },
+        0x4b686d72 => SH_KHMER,
+        0x4d796d72 => if plain || gsub == 0x6d796d72 { SH_DEFAULT } else { SH_MYANMAR },
+        0x51616167 => SH_ZAWGYI,
+        _ => {
+            for t in USE_SCRIPTS { if t == script { return if plain { SH_DEFAULT } else { SH_USE } } }
+            SH_DEFAULT
+        },
+    }
+}
+priv const ZERO_NEVER: u32 = 0
+priv const ZERO_EARLY: u32 = 1
+priv const ZERO_LATE: u32 = 2
+priv fn zero_width(shaper: u32) -> u32 {
+    match shaper {
+        SH_DEFAULT | SH_ARABIC | SH_HEBREW | SH_THAI => ZERO_LATE,
+        SH_MYANMAR | SH_USE => ZERO_EARLY,
+        _ => ZERO_NEVER,
+    }
+}
+priv fn falls_back(shaper: u32) -> bool { shaper == SH_DEFAULT || shaper == SH_ARABIC || shaper == SH_HEBREW || shaper == SH_HANGUL }
+
+priv const COMMON_FEATURES: str = "abvmblwmccmploclmarkmkmkrlig"
+priv const FLAT_FEATURES: str = "caltcligcursdistkernligarclt"
+
+@overflow(wrap)
+priv fn bit_length(v: u32) -> u32 { 32 - v.leading_zeros() }
+
+/// Which sets of other lookups `GSUB` and `GPOS` put in at a place.
+fn variations_at(f: Face, at: Instance) -> (u32, u32) {
+    (variation_in(f, at, f.t(T_GSUB)), variation_in(f, at, f.t(T_GPOS)))
+}
+priv fn variation_in(f: Face, at: Instance, table: [u8]) -> u32 {
+    if r32(table, 0) < 0x10001 { return NONE }
+    find_variations(table, o32(table, 0, 10), at.coords.view_of(), f.t(T_GDEF), f.gdef.store, at.gdef.view_of())
+}
+fn Plan.make(f: Face, at: Instance, script: u32, dir: u32, lang: str, features: [Feature]) -> Plan {
+    let (scripts, langs) = wanted_tags(script, lang)
+    let tables: [[u8]; 2] = [f.t(T_GSUB), f.t(T_GPOS)]
+    let chosen = [choose(tables[0], scripts, langs), choose(tables[1], scripts, langs)]
+    for t in 0..2u64 {
+        chosen[t].vars = variation_in(f, at, tables[t])
+    }
+    let has_gsub = r16(tables[0], 0) != 0
+    let morx = aat_substitutes(f) && (horizontal(dir) || !has_gsub)
+    let shaper = shaper_for(script, dir, chosen[0].script)
+    let zero = zero_width(shaper) != ZERO_NEVER
+    let falls = falls_back(shaper)
+    if morx && shaper != SH_DEFAULT { shaper = SH_DUMBER }
+
+    let w = Wishes { list: [], stage: [0, 0], pauses: [[], []], simple: true, script, dir, has_rclt: false }
+    for t in 0..2u64 { if lang_feature(tables[t], chosen[t], 0x72636c74) != 0xffff { w.has_rclt = true } }
+    w.enable(0x7276726e, 0)
+    w.pause(0, 0)
+    if dir == LTR { w.enable(0x6c747261, 0); w.enable(0x6c74726d, 0) }
+    if dir == RTL { w.enable(0x72746c61, 0); w.add(0x72746c6d, 0, 1) }
+    w.add(0x66726163, 0, 1)
+    w.add(0x6e756d72, 0, 1)
+    w.add(0x646e6f6d, 0, 1)
+    w.add(0x72616e64, F_GLOBAL | F_RANDOM, 255)
+    w.enable(0x48617266, 0)
+    w.enable(0x48415246, 0)
+    if collect_features(shaper, mut w) { w.simple = false }
+    w.enable(0x42757a7a, 0)
+    w.enable(0x42555a5a, 0)
+    let common: [u8] = COMMON_FEATURES
+    for i in 0..7u64 {
+        let t = std.bytes.load_u32_be(common, i * 4)
+        w.enable(t, if t == 0x6d61726b || t == 0x6d6b6d6b { F_MANUAL_JOINERS } else { 0 })
+    }
+    if horizontal(dir) {
+        let flat: [u8] = FLAT_FEATURES
+        for i in 0..7u64 {
+            let t = std.bytes.load_u32_be(flat, i * 4)
+            w.enable(t, if t == 0x6b65726e { F_FALLBACK } else { 0 })
+        }
+    } else {
+        w.enable(0x76657274, F_SEARCH)
+    }
+    if !features.is_empty() { w.simple = false }
+    for u in features { w.add(u.tag, if u.start == 0 && u.end == NONE { F_GLOBAL } else { 0 }, u.value) }
+    override_features(shaper, mut w)
+
+    let p = Plan {
+        script, dir, lang: lang.clone(), features: features.to_vec(), shaper, maps: [], steps: [[], []], stages: [[], []], chosen, global: 0x8000_0000,
+        frac: 0, numr: 0, dnom: 0, has_frac: false, rtlm: 0, kern: 0, has_vert: false, requested_kerning: false, guess_classes: false,
+        morx, kerx: false, gpos: false, old_kern: false, trak: false, zero_marks: false, has_mark: false, adjust_marks: false,
+        place_marks: false, masks: [0; 32], bits: 0, aat: [], fallback: [],
+    }
+    p.compile(tables, mut w)
+    if morx { p.aat = aat_changes(f, lang, features) }
+
+    p.frac = p.one_mask(0x66726163)
+    p.numr = p.one_mask(0x6e756d72)
+    p.dnom = p.one_mask(0x646e6f6d)
+    p.has_frac = p.frac != 0 || (p.numr != 0 && p.dnom != 0)
+    p.rtlm = p.one_mask(0x72746c6d)
+    p.has_vert = p.one_mask(0x76657274) != 0
+    let kern_tag: u32 = if horizontal(dir) { 0x6b65726e } else { 0x766b726e }
+    let kern_in_gpos = false
+    match p.map_of(kern_tag) {
+        .Some(m) => { p.kern = m.mask; kern_in_gpos = m.index[1] != 0xffff },
+        .None => {},
+    }
+    p.requested_kerning = p.kern != 0
+    let no_gpos = shaper == SH_HEBREW && chosen[1].script != 0x68656272
+    p.guess_classes = f.gdef.classes == NIL
+    let has_kerx = f.has(T_KERX) && r16(f.t(T_KERX), 0) != 0
+    let has_gpos = !no_gpos && r16(tables[1], 0) != 0
+    if has_kerx && !(!morx && has_gsub && has_gpos) { p.kerx = true } else if has_gpos { p.gpos = true }
+    if !p.kerx && (!kern_in_gpos || !p.gpos) {
+        if has_kerx { p.kerx = true } else if f.has(T_KERN) && r32(f.t(T_KERN), 0) != 0 { p.old_kern = falls }
+    }
+    let kern = f.t(T_KERN)
+    p.zero_marks = zero && !p.kerx && (!p.old_kern || !kern_has(kern, KERN_MACHINE))
+    p.has_mark = p.one_mask(0x6d61726b) != 0
+    p.adjust_marks = !p.gpos && !p.kerx && (!p.old_kern || !kern_has(kern, KERN_CROSS))
+    p.place_marks = p.adjust_marks && falls
+    if morx { p.adjust_marks = false }
+    p.trak = f.has(T_TRAK) && r32(f.t(T_TRAK), 0) != 0 && r32(f.t(T_STAT), 0) != 0
+    prepare_shaper(f, mut p)
+    p
+}
+
+@overflow(wrap)
+priv fn required_feature(d: [u8], c: Chosen) -> u32 { if c.lang >= d.len() { 0xffff } else { r16(d, c.lang + 2) } }
+
+fn Plan.compile(mut p: Plan, tables: [[u8]; 2], mut w: Wishes) {
+    let required = [required_feature(tables[0], p.chosen[0]), required_feature(tables[1], p.chosen[1])]
+    let required_tag = [feature_tag(tables[0], required[0]), feature_tag(tables[1], required[1])]
+    let required_stage: [u32; 2] = [0, 0]
+    if !w.simple {
+        for i in 1..w.list.len() {
+            let x = w.list[i]
+            let j = i
+            while j > 0 && w.list[j - 1].tag > x.tag { w.list[j] = w.list[j - 1]; j -= 1 }
+            w.list[j] = x
+        }
+    }
+    let j: u64 = 0
+    for i in 1..w.list.len() {
+        let b = w.list[i]
+        if b.tag != w.list[j].tag { j += 1; w.list[j] = b; continue }
+        let a = w.list[j]
+        if (b.flags & F_GLOBAL) != 0 {
+            a.flags |= F_GLOBAL
+            a.max = b.max
+            a.value = b.value
+        } else {
+            a.flags &= ~F_GLOBAL
+            a.max = std.num.max(a.max, b.max)
+        }
+        a.flags |= b.flags & F_FALLBACK
+        for t in 0..2u64 { a.stage[t] = std.num.min(a.stage[t], b.stage[t]) }
+        w.list[j] = a
+    }
+    let next: u32 = 4
+    for i in 0..j + 1 {
+        let x = w.list[i]
+        let global = (x.flags & F_GLOBAL) != 0 && x.max == 1
+        let bits = if global { 0 } else { std.num.min(8u32, bit_length(x.max)) }
+        if x.max == 0 || next + bits >= 31 { continue }
+        let index: [u32; 2] = [0xffff, 0xffff]
+        for t in 0..2u64 {
+            if required_tag[t] == x.tag { required_stage[t] = x.stage[t] }
+            index[t] = lang_feature(tables[t], p.chosen[t], x.tag)
+        }
+        if index[0] == 0xffff && index[1] == 0xffff {
+            if (x.flags & F_SEARCH) != 0 {
+                for t in 0..2u64 { index[t] = any_feature(tables[t], x.tag) }
+            }
+            if index[0] == 0xffff && index[1] == 0xffff && (x.flags & F_FALLBACK) == 0 { continue }
+        }
+        let m = Mapped {
+            tag: x.tag, index, stage: x.stage, shift: 31, mask: 0x8000_0000, one: 0x8000_0000, zwnj: (x.flags & F_MANUAL_ZWNJ) == 0,
+            zwj: (x.flags & F_MANUAL_ZWJ) == 0, random: (x.flags & F_RANDOM) != 0, syllable: (x.flags & F_SYLLABLE) != 0,
+        }
+        if !global {
+            m.shift = next
+            m.mask = (1u32 << (next + bits)) - (1u32 << next)
+            next += bits
+            p.global |= (x.value << m.shift) & m.mask
+            m.one = (1u32 << m.shift) & m.mask
+        }
+        p.maps.push(m)
+    }
+    if w.simple {
+        for i in 1..p.maps.len() {
+            let x = p.maps[i]
+            let k = i
+            while k > 0 && p.maps[k - 1].tag > x.tag { p.maps[k] = p.maps[k - 1]; k -= 1 }
+            p.maps[k] = x
+        }
+    }
+    w.pause(0, 0)
+    w.pause(1, 0)
+    for t in 0..2u64 {
+        let d = tables[t]
+        let from: u64 = 0
+        let pause: u64 = 0
+        for stage in 0..w.stage[t] {
+            let steps: Vec<Step> = []
+            if required[t] != 0xffff && required_stage[t] == stage {
+                add_steps(d, required[t], p.chosen[t].vars, Step { index: 0, mask: 0x8000_0000, zwnj: true, zwj: true, random: false, syllable: false, tag: 0 }, mut steps)
+            }
+            for m in p.maps {
+                if m.stage[t] == stage {
+                    add_steps(d, m.index[t], p.chosen[t].vars, Step { index: 0, mask: m.mask, zwnj: m.zwnj, zwj: m.zwj, random: m.random, syllable: m.syllable, tag: m.tag }, mut steps)
+                }
+            }
+            sort_steps(mut steps)
+            for s in steps {
+                let n = p.steps[t].len()
+                if n > from && p.steps[t][n - 1].index == s.index {
+                    p.steps[t][n - 1].mask |= s.mask
+                    p.steps[t][n - 1].zwnj = p.steps[t][n - 1].zwnj && s.zwnj
+                    p.steps[t][n - 1].zwj = p.steps[t][n - 1].zwj && s.zwj
+                } else {
+                    p.steps[t].push(s)
+                }
+            }
+            from = p.steps[t].len()
+            if pause < w.pauses[t].len() && w.pauses[t][pause].stage == stage {
+                p.stages[t].push(Stage { last: from, what: w.pauses[t][pause].what })
+                pause += 1
+            }
+        }
+    }
+}
+@overflow(wrap)
+priv fn any_feature(d: [u8], tag: u32) -> u32 {
+    for i in 0..r16(d, o16(d, 0, 6)) { if feature_tag(d, i) == tag { return i } }
+    0xffff
+}
+@overflow(wrap)
+priv fn add_steps(d: [u8], feature: u32, vars: u32, like: Step, mut out: Vec<Step>) {
+    let at = feature_table(d, feature, vars)
+    let n = lookup_count(d)
+    for i in 0..r16l(d, at + 2) {
+        let p = at + 4 + i * 2
+        if p >= d.len() { break }
+        let l = r16(d, p)
+        if l < n { out.push(Step { index: l, ..like }) }
+    }
+}
+/// A stable sort by lookup index.
+priv fn sort_steps(mut v: Vec<Step>) {
+    let sorted = true
+    for i in 1..v.len() { if v[i - 1].index > v[i].index { sorted = false } }
+    if sorted { return }
+    let n = v.len()
+    let width: u64 = 1
+    let tmp = v.clone()
+    while width < n {
+        let i: u64 = 0
+        while i < n {
+            let mid = std.num.min(i + width, n)
+            let end = std.num.min(i + width * 2, n)
+            let a = i
+            let b = mid
+            for k in i..end {
+                if a < mid && (b >= end || v[a].index <= v[b].index) { tmp[k] = v[a]; a += 1 } else { tmp[k] = v[b]; b += 1 }
+            }
+            i = end
+        }
+        std.mem.swap(mut v, mut tmp)
+        width *= 2
+    }
+}
+
+// ---- what each shaper adds
+
+/// Says whether the shaper has features of its own.
+priv fn collect_features(shaper: u32, mut w: Wishes) -> bool {
+    match shaper {
+        SH_ARABIC => arabic_features(mut w),
+        SH_HANGUL => { w.add(0x6c6a6d6f, 0, 1); w.add(0x766a6d6f, 0, 1); w.add(0x746a6d6f, 0, 1) },
+        SH_INDIC => indic_features(mut w),
+        SH_KHMER => khmer_features(mut w),
+        SH_MYANMAR => myanmar_features(mut w),
+        SH_USE => use_features(mut w),
+        _ => return false,
+    }
+    true
+}
+priv fn override_features(shaper: u32, mut w: Wishes) {
+    match shaper {
+        // Uniscribe leaves `calt` off for jamo, and some fonts count on that.
+        SH_HANGUL => w.add(0x63616c74, 0, 1),
+        SH_INDIC => { w.add(0x6c696761, F_GLOBAL, 0); w.pause(0, P_CLEAR_SYLLABLES) },
+        SH_KHMER => { w.enable(0x636c6967, 0); w.add(0x6c696761, F_GLOBAL, 0) },
+        _ => {},
+    }
+}
+priv fn prepare_shaper(f: Face, mut p: Plan) {
+    match p.shaper {
+        SH_HANGUL => {
+            p.masks[1] = p.one_mask(0x6c6a6d6f)
+            p.masks[2] = p.one_mask(0x766a6d6f)
+            p.masks[3] = p.one_mask(0x746a6d6f)
+            p.masks[4] = p.one_mask(0x63616c74)
+        },
+        SH_ARABIC => prepare_arabic(f, mut p),
+        SH_INDIC => prepare_indic(f, mut p),
+        SH_KHMER => prepare_khmer(mut p),
+        SH_USE => prepare_use(f, mut p),
+        _ => {},
+    }
+}

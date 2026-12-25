@@ -1,12 +1,12 @@
 # Deploying Napkin Canvas on Linux / Cloud VMs
 
-`napkin-canvas` builds as a single headless Linux binary (CPU Skia + Blitz, no X11/Wayland/Chromium/Electron) that serves:
+`napkin-canvas` builds as a single headless Linux binary (its own HTML and CSS engine, drawing on the CPU, no X11/Wayland/Chromium/Electron) that serves:
 
 - **Embedded multi-device Web UI** at `GET /` (Mac, Windows, Linux, iPad, iPhone — sign-in screen, project switcher, live SSE sync, Artboard Edit mode, vector PDF download)
 - **HTTP + SSE collaboration API** at `POST /api/{op}` and `GET /api/events`
 - **Unauthenticated health probe** at `GET /health` (`{"ok":true,...}`)
 
-> **Native app vs. Web UI:** The native 120 fps Metal desktop app (`napkin open`) runs locally on macOS. When `napkin-canvas` runs on a Linux VM, every device (Mac, Windows, iPad, iPhone) connects through the embedded Web UI, which renders artboards server-side with the exact same Blitz + Skia engine.
+> **Native app vs. Web UI:** The native 120 fps Metal desktop app (`napkin open`) runs locally on macOS. When `napkin-canvas` runs on a Linux VM, every device (Mac, Windows, iPad, iPhone) connects through the embedded Web UI, which renders artboards server-side with the same engine.
 
 ---
 
@@ -42,7 +42,7 @@ Zero open firewall ports, automatic HTTPS certificates, and private access acros
      # NAPKIN_PUBLIC_URL=https://<machine>.<tailnet>.ts.net
      docker compose up -d --build
      ```
-   - **Or natively on the VM** (see [Option C](#option-c-bare-metal-ubuntudebian-vm--systemd), with `NAPKIN_HOST=127.0.0.1` in `/etc/napkin-canvas.env`).
+   - **Or natively on the VM** (see [Option C](#option-c-bare-metal-ubuntu-2404-or-debian-13-or-newer--systemd), with `NAPKIN_HOST=127.0.0.1` in `/etc/napkin-canvas.env`).
 
 2. Publish it privately on your tailnet with automatic TLS:
    ```bash
@@ -78,29 +78,27 @@ Automatic Let's Encrypt TLS on a public domain with SSE streaming (`flush_interv
 
 ---
 
-### Option C: Bare-metal Ubuntu / Debian VM + systemd
+### Option C: Bare-metal Ubuntu 24.04 or Debian 13 (or newer) + systemd
 
-1. **Install build dependencies, runtime font libraries, and fonts:**
+1. **Install build dependencies (clang 16 or newer) and fonts:**
    ```bash
    sudo apt-get update
    sudo apt-get install -y --no-install-recommends \
      build-essential ca-certificates clang curl git \
-     libfontconfig1 libfontconfig1-dev libfreetype6 libfreetype6-dev libssl-dev \
-     pkg-config python3 \
-     fontconfig fonts-dejavu-core fonts-liberation fonts-noto-core
-   sudo fc-cache -f
+     xz-utils \
+     fontconfig-config fonts-dejavu-core fonts-liberation fonts-noto-core
    ```
 
-2. **Install Rust stable (`>= 1.96`, edition 2024):**
+2. **Install Blood** (the version named in `workspace.blood`):
    ```bash
-   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
-   source "$HOME/.cargo/env"
-   rustc --version
+   curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+   sh install.sh --version 0.0.19
+   export PATH="$HOME/.blood/bin:$PATH"
    ```
 
-3. **Build the headless binary (CPU Skia + PDF, no GUI/Metal/X11/Wayland):**
+3. **Build the binary** (on Linux it has no window and needs no X11 or Wayland):
    ```bash
-   cargo build --release -p canvas-cli --no-default-features
+   scripts/build.sh
    sudo install -m 0755 target/release/napkin /usr/local/bin/napkin
    ```
 
@@ -143,7 +141,7 @@ Open your server URL (`https://canvas.example.com` or `https://<machine>.<tailne
 - **Projects:** Switch boards or create new projects from the **project switcher** in the top bar.
 - **Artboard Edit mode:** Double-click (or double-tap) an artboard to inspect elements, nudge/resize, edit text inline, and apply lossless byte-range patches directly on the server workspace.
 - **Live collaboration:** All connected browsers and agents stay in sync over Server-Sent Events (`/api/events`).
-- **PDF export:** Click **PDF** in the toolbar to download a multi-page vector PDF with selectable text rendered by Skia.
+- **PDF export:** Click **PDF** in the toolbar to download a multi-page vector PDF with selectable text.
 
 ---
 
@@ -151,7 +149,7 @@ Open your server URL (`https://canvas.example.com` or `https://<machine>.<tailne
 
 Remote agents connect over HTTPS using `NAPKIN_URL` and `NAPKIN_TOKEN`. **No SSH or shared filesystem is required** — agents can read, create, and edit remote artboards and assets directly via `file_read`, `file_write`, `artboard_create`, `artboard_patch`, `artboard_shot`, and `export_pdf`.
 
-Make sure the `napkin` CLI binary is installed locally on the machine running your agent (`cargo install --path crates/canvas-cli` or download a release binary).
+Make sure the `napkin` CLI binary is installed locally on the machine running your agent (`scripts/build.sh`, then copy `target/release/napkin` to a folder on your `PATH`).
 
 ### Claude Code
 

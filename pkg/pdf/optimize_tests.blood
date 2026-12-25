@@ -1,0 +1,242 @@
+namespace pdf
+
+test "modes are named, and read whatever their case" {
+    assert PdfCompression.parse("original") == .Ok(.Original)
+    assert PdfCompression.parse(" Lossless ") == .Ok(.Lossless)
+    assert PdfCompression.parse("SHARE") == .Ok(.Share)
+    assert PdfCompression.parse("Tiny") == .Err("invalid PDF compression mode \"tiny\" (expected original, lossless, or share)")
+    for m in PdfCompression.ALL { assert PdfCompression.parse(m.as_str()) == .Ok(m) }
+}
+
+test "photos fit 2880 by 1620 either way up, and never grow" {
+    assert share_target_size(3840, 2160) == (2880, 1620)
+    assert share_target_size(2160, 3840) == (1620, 2880)
+    assert share_target_size(1920, 1080) == (1920, 1080)
+    assert share_target_size(4000, 3000) == (2160, 1620)
+    assert share_target_size(800, 600) == (800, 600)
+}
+
+/// A checkerboard of ten-pixel squares, dark blue on white.
+priv fn qr() -> Vec<u8> {
+    let px: Vec<u8> = Vec.filled(320 * 320 * 3, 255u8)
+    for y in 0..320 {
+        for x in 0..320 {
+            if (x / 10 + y / 10) % 2 == 0 { set_pixel(mut px, y * 320 + x, 15, 23, 42) }
+        }
+    }
+    px
+}
+
+priv fn set_pixel(mut px: Vec<u8>, i: u64, r: u8, g: u8, b: u8) {
+    px[i * 3] = r
+    px[i * 3 + 1] = g
+    px[i * 3 + 2] = b
+}
+
+priv fn byte(v: i64) -> u8 { std.num.max(0i64, std.num.min(v, 255i64)).to_u8() }
+
+test "codes and plans are told from photos" {
+    assert is_non_photo_rgb(qr(), 320, 320)
+
+    // White ground, black walls and a flat room.
+    let plan: Vec<u8> = Vec.filled(400 * 300 * 3, 255u8)
+    for y in 20..280 {
+        for x in 20..380 {
+            if x < 24 || x > 376 || y < 24 || y > 276 || x == 200 {
+                set_pixel(mut plan, y * 400 + x, 0, 0, 0)
+            } else if x < 200 {
+                set_pixel(mut plan, y * 400 + x, 240, 248, 255)
+            }
+        }
+    }
+    assert is_non_photo_rgb(plan, 400, 300)
+
+    let photo: Vec<u8> = Vec.zeroed_u8(400 * 300 * 3)
+    let seed: u64 = 0x123456789abcdef0
+    for y in 0..300 {
+        for x in 0..400 {
+            seed ^= seed << 13
+            seed ^= seed >> 7
+            seed ^= seed << 17
+            let n = ((seed >> 56) % 25).to_i64() - 12
+            let (xi, yi) = (x.to_i64(), y.to_i64())
+            set_pixel(mut photo, y * 400 + x, byte(60 + xi / 3 + n), byte(80 + yi / 2 + n), byte(140 - xi / 4 + n))
+        }
+    }
+    assert !is_non_photo_rgb(photo, 400, 300)
+}
+
+/// A noisy photo of 3840×2160 pixels.
+@overflow(wrap)
+priv fn photo_4k() -> Vec<u8> {
+    let px: Vec<u8> = Vec.zeroed_u8(3840 * 2160 * 3)
+    for y in 0..2160 {
+        for x in 0..3840 {
+            let h = (x.to_u32() * 2654435761u32) ^ (y.to_u32() * 2246822519u32)
+            let n = ((h >> 24) % 19).to_i64() - 9
+            let (xi, yi) = (x.to_i64(), y.to_i64())
+            set_pixel(mut px, y * 3840 + x, byte(50 + xi / 20 + n), byte(70 + yi / 14 + n), byte(160 - xi / 30 + n))
+        }
+    }
+    px
+}
+
+/// The slide with a 4K photo, a code, a transparent image, links and a shadow, as Skia writes it for
+/// `Share`.
+priv fn modes_slide() -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let shell = fixture("modes-lossless")?
+    let .Some(doc) = parse_pdf(shell) else { return [] }
+    let photo = deflate_zlib_fast(photo_4k())
+    for o in mut doc.objs {
+        let body = piece_bytes(shell, o.body)
+        if count(body, b"/Width 3840") == 0 { continue }
+        o.body = .Own(with_first(body, b"/Length 0", bytes_of("/Length ${photo.len()}")))
+        o.stream = .Own(photo.clone())
+    }
+    write_pdf(shell, doc)
+}
+
+/// Asserts that every JPEG in `pdf` is baseline, never progressive, and that its color is 4:2:0.
+/// Answers how many there are.
+priv fn baseline_jpegs(pdf: [u8]) -> u64 {
+    let .Some(doc) = parse_pdf(pdf) else { return 0 }
+    let checked: u64 = 0
+    for o in doc.objs {
+        if count(piece_bytes(pdf, o.body), b"/DCTDecode") == 0 { continue }
+        let s = piece_bytes(pdf, o.stream)
+        assert at(s, 0, b"\xff\xd8")
+        let p: u64 = 2
+        let baseline = false
+        while p + 17 < s.len() && s[p] == 0xff && s[p + 1] != 0xda {
+            assert s[p + 1] != 0xc2
+            if s[p + 1] == 0xc0 {
+                baseline = true
+                if s[p + 9] == 3 { assert s[p + 11] == 0x22 && s[p + 14] == 0x11 && s[p + 17] == 0x11 }
+            }
+            p += 2 + s[p + 2].to_u64() * 256 + s[p + 3].to_u64()
+        }
+        assert baseline
+        checked += 1
+    }
+    checked
+}
+
+test "every mode keeps links and masks, and share shrinks photos" {
+    provide { std.sys.Host } {
+        let orig = modes_slide()?
+        assert count(orig, b"/Width 3840") == 1
+        let lossless = optimize_pdf(orig.clone(), .Lossless, false)
+        let (share, stats) = optimize_pdf_with_stats(orig.clone(), .Share, true)
+        assert lossless.len() <= orig.len()
+        assert share.len() < orig.len() / 10
+        assert optimize_pdf(orig.clone(), .Original, false) == orig
+
+        assert count(share, b"/Width 2880") == 1 && count(share, b"/Height 1620") == 1
+        assert count(share, b"/Width 3840") == 0
+        assert stats.resized_photo_pixels == 3840 * 2160
+        assert baseline_jpegs(share) >= 1
+
+        for link in ["tel:+77001234567", "https://demo.example"] {
+            assert count(orig, link) >= 1
+            assert count(lossless, link) >= 1
+            assert count(share, link) >= 1
+        }
+
+        // The code stays pixel for pixel, whatever filter it is stored with.
+        let .Some(doc) = parse_pdf(share) else {
+            assert false
+            return
+        }
+        let sharp: u64 = 0
+        for o in doc.objs {
+            let body = piece_bytes(share, o.body)
+            if count(body, b"/Width 320") == 1 && count(body, b"/FlateDecode") == 1 { sharp += 1 }
+        }
+        assert sharp == 1
+    }
+}
+
+test "lossless keeps bookmarks, merges equal dictionaries and drops orphans" {
+    let bodies: Vec<Vec<u8>> = []
+    for b in [
+        "<</Type /Catalog /Pages 2 0 R /Outlines 5 0 R>>",
+        "<</Type /Pages /Count 1 /Kids [3 0 R]>>",
+        "<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources <</ExtGState <</A 7 0 R /B 8 0 R>>>>>>",
+        "<</Orphan true>>",
+        "<</Type /Outlines /First 6 0 R /Last 6 0 R /Count 1>>",
+        "<</Title (Intro) /Parent 5 0 R /Dest [3 0 R /Fit]>>",
+        "<</ca .5 /BM /Normal>>",
+        "<</BM /Normal /ca .5>>",
+    ] { bodies.push(bytes_of(b)) }
+    let syn = assembled(bodies, "<</Size 9 /Root 1 0 R>>")
+    let opt = optimize_pdf(syn.clone(), .Lossless, false)
+    assert opt.len() < syn.len()
+    assert count(opt, b"/Outlines") >= 1 && count(opt, b"(Intro)") == 1
+    assert count(opt, b"/Orphan") == 0
+    assert count(opt, b"/ca .5") == 1
+    // Six objects are left, numbered without gaps.
+    assert count(opt, b"/Size 7") == 1
+    assert optimize_pdf(opt.clone(), .Lossless, false) == opt
+
+    // Encrypted and updated files come back as they are.
+    for entry in ["/Encrypt 7 0 R", "/Prev 12", "/XRefStm 12"] {
+        let odd = assembled(bodies, "<</Size 9 /Root 1 0 R $entry>>")
+        assert optimize_pdf(odd.clone(), .Lossless, false) == odd
+        assert optimize_pdf(odd.clone(), .Share, false) == odd
+    }
+}
+
+test "share never bloats small gradients or noise" {
+    provide { std.sys.Host } {
+        for name in ["grad", "noise"] {
+            let orig = fixture(name)?
+            let lossless = optimize_pdf(orig.clone(), .Lossless, false)
+            assert lossless.len() <= orig.len()
+            let raw = fixture("$name-lossless")?
+            let (share, stats) = optimize_pdf_with_stats(raw, .Share, true)
+            // The exporter falls back to `Lossless` when much was kept uncompressed.
+            if stats.kept_raw_rgb_bytes >= 4096 && lossless.len() < share.len() { share = lossless.clone() }
+            assert share.len() <= lossless.len()
+            if name == "grad" { assert count(share, b"/Predictor 14") == 1 }
+        }
+    }
+}
+
+test "scaling keeps flat color flat and a ramp a ramp" {
+    let flat: Vec<u8> = Vec.filled(300 * 200 * 3, 77u8)
+    for v in resize_rgb(flat, 300, 200, 131, 87) { assert v == 77 }
+    let ramp: Vec<u8> = Vec.zeroed_u8(256 * 8 * 3)
+    for i in 0u64..2048 { set_pixel(mut ramp, i, (i % 256).to_u8(), 0, 255) }
+    let half = resize_rgb(ramp, 256, 8, 128, 4)
+    assert half.len() == 128 * 4 * 3
+    for x in 4..124 {
+        let v = half[x * 3].to_u64()
+        assert v >= x * 2 && v <= x * 2 + 1
+        assert half[x * 3 + 1] == 0 && half[x * 3 + 2] == 255
+    }
+}
+
+test "only photos may become JPEGs without being asked for a smaller file" {
+    let photo: Vec<u8> = Vec.filled(400 * 300 * 4, 255u8)
+    let screen: Vec<u8> = Vec.filled(400 * 300 * 4, 255u8)
+    let seed: u64 = 0x123456789abcdef0
+    for y in 0..300 {
+        for x in 0..400 {
+            seed ^= seed << 13
+            seed ^= seed >> 7
+            seed ^= seed << 17
+            let n = ((seed >> 56) % 25).to_i64() - 12
+            let (xi, yi, i) = (x.to_i64(), y.to_i64(), (y * 400 + x) * 4)
+            let own = [byte(60 + xi / 3 + n), byte(80 + yi / 2 + n), byte(140 - xi / 4 + n)]
+            for k in 0..3u64 {
+                photo[i + k] = own[k]
+                // A window with a photo in one half of it.
+                if x >= 200 { screen[i + k] = own[k] }
+            }
+        }
+    }
+    assert is_photo(photo, 400, 300)
+    assert !is_photo(screen, 400, 300)
+    // Whatever is small.
+    assert !is_photo(photo, 4, 4) && !is_photo(photo, 400, 150)
+}

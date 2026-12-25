@@ -1,0 +1,216 @@
+/// HTTP/1.1 server for the Napkin API.
+///
+/// Provide a [[web.Handler]], bind a [[web.Server]] and serve:
+///
+/// ```blood
+/// let server: web.Server = web.Server.bind(web.Config.new(4501))?
+/// provide { MyHandler } { server.serve() }
+/// ```
+///
+/// Every request passes the security guard before the handler sees it: the DNS-rebinding check
+/// on loopback binds, the Origin/CSRF allowlist with CORS, `OPTIONS` preflights, and the token
+/// check when a token is configured. Each live connection has its own task, so a handler may
+/// block for minutes (long polls, event streams) while others are served.
+namespace web
+
+/// Body limit for requests the handler does not raise it for (axum's default).
+pub const DEFAULT_BODY_LIMIT: u64 = 2097152
+
+/// One header field.
+@derive(Eq, Show)
+pub struct Header {
+    pub name: str,
+    pub value: str,
+}
+
+/// A request header as received.
+pub struct Field {
+    /// Lowercase name.
+    pub name: str,
+    pub value: str,
+    /// Whether the value is visible ASCII (and tabs) only.
+    pub ascii: bool,
+}
+
+/// A parsed request, body included.
+pub struct Request {
+    /// As sent (`GET`, `HEAD`, `POST`, ...).
+    pub method: str,
+    /// The request target as sent.
+    pub target: str,
+    /// Path without the query, still percent-encoded.
+    pub path: str,
+    /// Query without the `?`, still encoded; empty when there is none.
+    pub query: str,
+    /// `1` for HTTP/1.1, `0` for HTTP/1.0.
+    pub minor: u8,
+    pub headers: Vec<Field>,
+    pub body: std.bytes.Bytes,
+}
+
+/// Whether the request's method is `method`, counting `HEAD` as `GET` (the body of a reply to
+/// `HEAD` is dropped by the server).
+pub fn Request.is_method(r: Request, method: str) -> bool {
+    r.method == method || (method == "GET" && r.method == "HEAD")
+}
+
+/// The first value of header `name` (any case). `.None` when absent, or when it is not visible
+/// ASCII.
+pub fn Request.header(r: Request, name: str) -> Option<str> {
+    let wanted: str = lower(name)
+    for field in r.headers {
+        if field.name == wanted {
+            return if field.ascii { .Some(field.value.clone()) } else { .None }
+        }
+    }
+    .None
+}
+
+/// Whether header `name` was sent, readable or not.
+pub fn Request.has_header(r: Request, name: str) -> bool {
+    let wanted: str = lower(name)
+    for field in r.headers {
+        if field.name == wanted { return true }
+    }
+    false
+}
+
+/// Every readable value of header `name`, in order.
+pub fn Request.header_values(r: Request, name: str) -> Vec<str> {
+    let wanted: str = lower(name)
+    let out: Vec<str> = []
+    for field in r.headers {
+        if field.name == wanted && field.ascii { out.push(field.value.clone()) }
+    }
+    out
+}
+
+/// The decoded value of query parameter `name`; the last one wins.
+pub fn Request.param(r: Request, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for pair in r.query.split("&") {
+        if pair.is_empty() { continue }
+        let (key, value) = split_pair(pair)
+        if form_decode(key) == name { found = .Some(form_decode(value)) }
+    }
+    found
+}
+
+/// The path split at `/` (the leading empty segment dropped), each segment percent-decoded.
+/// `.None` when a segment does not decode to UTF-8 (answer 400).
+pub fn Request.segments(r: Request) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let first: bool = true
+    for part in r.path.split("/") {
+        if first {
+            first = false
+            continue
+        }
+        let .Some(segment) = percent_decode(part) else { return .None }
+        out.push(segment.clone())
+    }
+    .Some(move out)
+}
+
+/// A complete reply. `content-length`, `date` and `connection` are added by the server.
+pub struct Response {
+    pub status: u16,
+    pub headers: Vec<Header>,
+    pub body: std.bytes.Bytes,
+}
+
+pub fn Response.new(status: u16) -> Response {
+    Response { status, headers: [], body: std.bytes.Bytes.new() }
+}
+
+/// Appends a header field. Fields with a malformed name or a line break are not sent.
+pub fn Response.add_header(mut r: Response, name: str, value: str) {
+    r.headers.push(Header { name: lower(name), value: value.clone() })
+}
+
+pub fn Response.bytes(status: u16, content_type: str, body: [u8]) -> Response {
+    let r: Response = Response.new(status)
+    r.add_header("content-type", content_type)
+    r.body.push_bytes(body)
+    r
+}
+
+pub fn Response.text(status: u16, body: str) -> Response {
+    Response.bytes(status, "text/plain; charset=utf-8", std.bytes.of_str(body))
+}
+
+/// `body` must already be JSON.
+pub fn Response.json(status: u16, body: str) -> Response {
+    Response.bytes(status, "application/json", std.bytes.of_str(body))
+}
+
+/// The API's error body, `{"error": message}`; 401 also carries `"authRequired": true`.
+pub fn Response.error(status: u16, message: str) -> Response {
+    let body: str = if status == 401 { "{\"authRequired\":true,\"error\":" } else { "{\"error\":" }
+    push_json_string(mut body, message)
+    body.push("}")
+    Response.json(status, body)
+}
+
+/// The reply to an unknown path: 404 with no body.
+pub fn not_found() -> Response { Response.new(404) }
+
+/// The reply to a known path asked with the wrong method. `allow` is like `"GET,HEAD"`.
+pub fn method_not_allowed(allow: str) -> Response {
+    let r: Response = Response.new(405)
+    r.add_header("allow", allow)
+    r
+}
+
+/// Appends `s` to `out` as a JSON string literal.
+pub fn push_json_string(mut out: str, s: str) {
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 2)
+    bytes.push_byte('"')
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b == '"' || b == '\\' {
+            bytes.push_byte('\\')
+            bytes.push_byte(b)
+        } else if b == '\n' {
+            bytes.push_byte('\\')
+            bytes.push_byte('n')
+        } else if b == '\r' {
+            bytes.push_byte('\\')
+            bytes.push_byte('r')
+        } else if b == '\t' {
+            bytes.push_byte('\\')
+            bytes.push_byte('t')
+        } else if b == 8 {
+            bytes.push_byte('\\')
+            bytes.push_byte('b')
+        } else if b == 12 {
+            bytes.push_byte('\\')
+            bytes.push_byte('f')
+        } else if b < 32 {
+            bytes.push_bytes(std.bytes.of_str("\\u00"))
+            bytes.push_byte(hex_digit(b >> 4))
+            bytes.push_byte(hex_digit(b & 15))
+        } else {
+            bytes.push_byte(b)
+        }
+    }
+    bytes.push_byte('"')
+    out.push(bytes.to_str() ?? "\"\"")
+}
+
+/// One server-sent event. `id` 0 sends none.
+pub struct SseEvent {
+    pub event: str,
+    pub data: str,
+    pub id: u64,
+}
+
+/// What answers the requests that pass the guard. Provide one implementation around
+/// [[web.Server.serve]]; its ops run on the connection's task and may block.
+pub shareable service web.Handler {
+    /// The largest body accepted for `request` (its body is not read yet); larger ones get 413.
+    fn body_limit(_request: web.Request) -> u64 { web.DEFAULT_BODY_LIMIT }
+    /// Answers through `exchange`: [[web.Exchange.reply]] for an ordinary response, or
+    /// [[web.Exchange.start_sse]] and friends for a stream. Returning without either sends 500.
+    fn handle(request: web.Request, mut exchange: web.Exchange);
+}

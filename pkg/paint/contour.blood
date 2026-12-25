@@ -1,0 +1,330 @@
+/// The outline of a box: a rounded rect, or one whose corners have a `corner-shape`.
+namespace paint
+
+priv struct Contour {
+    /// The rounded rect, as `gfx` takes it.
+    q: [f32; 12]
+    /// Some corner is not round: then the rest counts.
+    bent: bool = false
+    /// The parameter of each corner's `superellipse()`.
+    curve: [f32; 4] = ROUND
+    /// The box the corners were given for, and how far in each side has moved since.
+    base: [f32; 12] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    by: [f32; 4] = NO_SIDES
+    /// A path of `border-shape` instead of all that, and how far to grow it.
+    edge: gfx.Path = NO_EDGE
+    grow: f32 = 0.0
+    miter: f32 = 4.0
+    dx: f32 = 0.0
+    dy: f32 = 0.0
+}
+
+priv const NO_EDGE: gfx.Path = gfx.Path { verbs: [], pts: [], weights: [] }
+priv const ROUND: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+
+priv fn rounded(r: layout.Rect, c: [f32; 8]) -> Contour {
+    Contour { q: [r.x, r.y, r.w, r.h, c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]] }
+}
+
+priv fn is_bent(f: Frame) -> bool {
+    for i in 0..4 {
+        if f.curve[i] != 1.0 && f.radii[i * 2] > 0.0 { return true }
+    }
+    false
+}
+
+/// The contour of a frame with its sides moved in by `by`; out where that is negative.
+priv fn contour(f: Frame, by: [f32; 4]) -> Contour {
+    if !(f.edges is .Own) && by[0] > 0.0 - FAR_EDGE && edge_contour(f, by[0]) is .Some(o) { return o }
+    let r = inset(frame_rect(f), by)
+    let grows = by[0] < 0.0 && by[0] == by[1] && by[0] == by[2] && by[0] == by[3]
+    let radii = if grows { grow_radii(f.radii, - by[0], f.w, f.h) } else { shrink_radii(f.radii, by) }
+    let o = rounded(r, if grows { fit_radii(radii, r.w, r.h) } else { radii })
+    if !is_bent(f) { return o }
+    Contour { bent: true, curve: f.curve, base: rounded(frame_rect(f), f.radii).q, by, ..o }
+}
+
+priv fn shifted(o: Contour, dx: f32, dy: f32) -> Contour {
+    let n = o.clone()
+    n.q[0] += dx
+    n.q[1] += dy
+    n.base[0] += dx
+    n.base[1] += dy
+    n.dx += dx
+    n.dy += dy
+    n
+}
+
+priv fn is_flat(o: Contour) -> bool { !(o.q[2] > 0.0 && o.q[3] > 0.0) }
+priv fn is_round(o: Contour) -> bool { o.q[4] > 0.0 || o.q[6] > 0.0 || o.q[8] > 0.0 || o.q[10] > 0.0 || o.bent }
+
+/// One corner in its own terms: `u` runs from the corner along the side before it (clockwise), `v`
+/// along the side after it.
+@derive(Copy)
+priv struct Corner {
+    x: f32
+    y: f32
+    ux: f32
+    uy: f32
+    vx: f32
+    vy: f32
+    /// Length of the curve along both.
+    lu: f32
+    lv: f32
+    k: f32
+}
+
+priv fn corner_at(o: Contour, i: u64) -> Corner {
+    let k = o.curve[i]
+    // How far the sides move in here: the one before the corner, and the one after it.
+    let before = o.by[(i + 3) % 4]
+    let after = o.by[i]
+    // A round or convex corner that moves out grows its radius; one that is cut or hollow keeps the
+    // distance to its curve.
+    let grown = k > 0.0 && (before < 0.0 || after < 0.0)
+    let q = if grown || k == 1.0 { o.q } else { o.base }
+    let e = CORNERS[i]
+    let c = Corner { x: q[0] + q[2] * e[0], y: q[1] + q[3] * e[1], ux: e[2], uy: e[3], vx: e[4], vy: e[5], lu: q[5 + i * 2], lv: q[4 + i * 2], k }
+    if i % 2 == 1 {
+        c.lu = q[4 + i * 2]
+        c.lv = q[5 + i * 2]
+    }
+    if grown || k == 1.0 || !(c.lu > 0.0) { return c }
+    let (a, b) = curve_normal(k)
+    // Both ends move along the normal of the curve there.
+    c.x += a * (before * c.vx + after * c.ux)
+    c.y += a * (before * c.vy + after * c.uy)
+    c.lu += b * before - a * after
+    c.lv += b * after - a * before
+    c
+}
+/// Where a corner is on the box, and the directions of `u` and `v`.
+priv const CORNERS: [[f32; 6]; 4] = [
+    [0.0, 0.0, 0.0, 1.0, 1.0, 0.0],
+    [1.0, 0.0, -1.0, 0.0, 0.0, 1.0],
+    [1.0, 1.0, 0.0, -1.0, -1.0, 0.0],
+    [0.0, 1.0, 1.0, 0.0, 0.0, -1.0],
+]
+
+/// The normal at the end of a corner's curve: its parts into the box and along the side. The curve is
+/// taken for a quadratic with the same middle, as the specification has it.
+priv fn curve_normal(k: f32) -> (f32, f32) {
+    if k <= -10.0 { return (1.0, 1.0) }
+    // A quarter of an oval around the corner.
+    if k == -1.0 { return (0.0, 1.0) }
+    let c = std.f32.pow(2.0, std.f32.clamp(k, -1.0, 1.0))
+    let x = if c < 1.0 { 1.0 - std.f32.pow(0.5, c) } else { std.f32.pow(0.5, 1.0 / c) }
+    let a = 2.0 * x - 0.5
+    let b = 2.0 * (1.0 - x) - 0.5
+    let len = std.f32.hypot(a, b)
+    (a / len, b / len)
+}
+
+priv const CURVE_STEPS: u32 = 48
+
+/// The point of a corner's curve at `t`, from its start on the side before it (0) to its end (1).
+priv fn curve_at(k: f32, t: f32) -> (f32, f32) {
+    if k >= 10.0 { return (0.0, 0.0) }
+    if k <= -10.0 { return (1.0, 1.0) }
+    let s = t * t * (3.0 - 2.0 * t)
+    let (sin, cos) = std.f32.sin_cos(s * std.f32.PI / 2.0)
+    let n = std.f32.pow(2.0, 1.0 - std.f32.min(std.f32.abs(k), 10.0))
+    let a = std.f32.pow(std.f32.max(0.0, sin), n)
+    let b = std.f32.pow(std.f32.max(0.0, cos), n)
+    // Full corners are measured from the inside, hollow ones from the corner itself.
+    if k >= 0.0 { (1.0 - a, 1.0 - b) } else { (b, a) }
+}
+
+/// What a corner takes away from the box, reaching past it by `far`.
+priv fn corner_cut(o: Contour, i: u64, far: f32) -> Option<gfx.Path> {
+    if !(o.base[4 + i * 2] > 0.0) || o.curve[i] >= 10.0 { return .None }
+    let c = corner_at(o, i)
+    if !(c.lu > 0.0 && c.lv > 0.0) { return .None }
+    let p = gfx.Path.new()
+    let sx = c.x + c.ux * c.lu
+    let sy = c.y + c.uy * c.lu
+    let ex = c.x + c.vx * c.lv
+    let ey = c.y + c.vy * c.lv
+    // From the ends of the curve on: straight out, or along a bevel.
+    let ax = - c.vx
+    let ay = - c.vy
+    let bx = - c.ux
+    let by = - c.uy
+    if c.k == 0.0 {
+        let len = std.f32.hypot(c.lu, c.lv)
+        ax = (sx - ex) / len
+        ay = (sy - ey) / len
+        bx = - ax
+        by = - ay
+    }
+    p.move_to(sx + ax * far, sy + ay * far)
+    p.line_to(sx, sy)
+    if c.k <= -10.0 {
+        p.line_to(sx + c.vx * c.lv, sy + c.vy * c.lv)
+    } else if c.k != 0.0 {
+        for j in 1..CURVE_STEPS {
+            let (u, v) = curve_at(c.k, j.to_f32() / CURVE_STEPS.to_f32())
+            p.line_to(c.x + c.ux * c.lu * u + c.vx * c.lv * v, c.y + c.uy * c.lu * u + c.vy * c.lv * v)
+        }
+    }
+    p.line_to(ex, ey)
+    p.line_to(ex + bx * far, ey + by * far)
+    p.line_to(c.x - (c.ux + c.vx) * far * 2.0, c.y - (c.uy + c.vy) * far * 2.0)
+    p.close()
+    .Some(p)
+}
+
+priv fn contour_path(o: Contour) -> gfx.Path needs { sk.Lib } {
+    let p = gfx.Path.new()
+    if is_flat(o) { return p }
+    if !o.edge.is_empty() { return edge_path(o) }
+    if !o.bent {
+        p.add_rrect(gfx.RRect.of(o.q), false)
+        return p
+    }
+    p.add_rect(o.q[0], o.q[1], o.q[2], o.q[3])
+    let far = o.base[2] + o.base[3] + o.q[2] + o.q[3]
+    for i in 0..4 {
+        if corner_cut(o, i, far) is .Some(cut) { p = p.minus(cut) ?? p }
+    }
+    p
+}
+
+priv fn fill_shape(mut c: gfx.Canvas, o: Contour, p: gfx.Paint) needs { sk.Lib } {
+    if is_flat(o) { return }
+    if o.bent {
+        c.draw_path(contour_path(o), p)
+    } else if is_round(o) {
+        c.draw_rrect(o.q, p)
+    } else {
+        c.draw_rect(o.q[0], o.q[1], o.q[2], o.q[3], p)
+    }
+}
+
+priv fn clip_shape(mut c: gfx.Canvas, o: Contour) needs { sk.Lib } {
+    if o.bent {
+        c.clip_path(contour_path(o))
+    } else if is_round(o) {
+        c.clip_rrect(o.q)
+    } else {
+        c.clip_rect(o.q[0], o.q[1], o.q[2], o.q[3])
+    }
+}
+
+priv fn clip_out(mut c: gfx.Canvas, o: Contour) needs { sk.Lib } {
+    if is_flat(o) { return }
+    if o.bent {
+        c.clip_out_path(contour_path(o))
+    } else if is_round(o) {
+        c.clip_out_rrect(o.q)
+    } else {
+        c.clip_out_rect(o.q[0], o.q[1], o.q[2], o.q[3])
+    }
+}
+
+/// Fills what is in one contour and not in the other.
+priv fn fill_between(mut c: gfx.Canvas, outer: Contour, hole: Contour, p: gfx.Paint) needs { sk.Lib } {
+    if is_flat(hole) {
+        fill_shape(mut c, outer, p)
+    } else if outer.bent || hole.bent {
+        let all = contour_path(outer)
+        c.draw_path(all.minus(contour_path(hole)) ?? all, p)
+    } else {
+        c.draw_drrect(outer.q, hole.q, p)
+    }
+}
+
+/// Fills the ring between two contours. One of the same width all around, with circles for corners, is a
+/// line, as in Chrome: lines of 1 px have edges of their own.
+priv fn fill_ring(mut c: gfx.Canvas, outer: Contour, hole: Contour, color: gfx.Color) needs { sk.Lib } {
+    if !is_round(outer) && !is_round(hole) && !is_flat(hole) {
+        let (o, h) = (outer.q, hole.q)
+        let w = h[0] - o[0]
+        if w > 0.0 && same(h[1] - o[1], w) && same(o[2] - h[2], w * 2.0) && same(o[3] - h[3], w * 2.0) {
+            // A stroke covers the pixels at its edges by the right share, also on a moved box.
+            c.draw_rect(o[0] + w / 2.0, o[1] + w / 2.0, o[2] - w, o[3] - w, gfx.Paint.stroke(color, w))
+            return
+        }
+    }
+    let w = even_width(outer, hole)
+    if !(w > 0.0) {
+        fill_between(mut c, outer, hole, gfx.Paint.fill(color))
+        return
+    }
+    let q = outer.q
+    let half = w / 2.0
+    q[0] += half
+    q[1] += half
+    q[2] -= w
+    q[3] -= w
+    for i in 4..12 { if q[i] > 0.0 { q[i] -= half } }
+    c.draw_rrect(q, gfx.Paint.stroke(color, w))
+}
+
+/// The width of a ring that is a line; 0 for other rings.
+priv fn even_width(outer: Contour, hole: Contour) -> f32 {
+    if outer.bent || hole.bent || !is_round(outer) || is_flat(hole) { return 0.0 }
+    let (o, h) = (outer.q, hole.q)
+    let w = h[0] - o[0]
+    if !(w > 0.0) || !same(h[1] - o[1], w) || !same(o[2] - h[2], w * 2.0) || !same(o[3] - h[3], w * 2.0) { return 0.0 }
+    for i in 2u64..6 {
+        let (rx, ry) = (o[i * 2], o[i * 2 + 1])
+        if !same(rx, ry) || !same(h[i * 2], h[i * 2 + 1]) { return 0.0 }
+        if rx > 0.0 && !same(rx - h[i * 2], w) { return 0.0 }
+        // The line has room for its corners.
+        let next = o[if i == 5 { 4 } else { i * 2 + 2 }]
+        let side = if i % 2 == 0 { o[2] } else { o[3] }
+        if std.f32.max(rx - w / 2.0, 0.0) + std.f32.max(next - w / 2.0, 0.0) > side - w { return 0.0 }
+    }
+    w
+}
+priv fn same(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.001 }
+
+/// Whether a point is inside.
+priv fn in_rounded(o: Contour, x: f32, y: f32) -> bool {
+    let r = o.q
+    if !o.edge.is_empty() { return x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3] }
+    if !(x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3]) { return false }
+    for i in 0u64..4 {
+        if !(r[4 + i * 2] > 0.0) || o.curve[i] >= 10.0 { continue }
+        let c = corner_at(o, i)
+        if !(c.lu > 0.0 && c.lv > 0.0) { continue }
+        let u = ((x - c.x) * c.ux + (y - c.y) * c.uy) / c.lu
+        let v = ((x - c.x) * c.vx + (y - c.y) * c.vy) / c.lv
+        if u >= 1.0 || v >= 1.0 { continue }
+        let n = std.f32.pow(2.0, std.f32.min(std.f32.abs(c.k), 10.0))
+        let out = if c.k >= 0.0 {
+            std.f32.pow(1.0 - std.f32.max(u, 0.0), n) + std.f32.pow(1.0 - std.f32.max(v, 0.0), n) > 1.0
+        } else {
+            std.f32.pow(std.f32.max(u, 0.0), n) + std.f32.pow(std.f32.max(v, 0.0), n) < 1.0
+        }
+        if out { return false }
+    }
+    true
+}
+
+/// Hollow corners reach further in than round ones: opposite ones that would meet get smaller.
+priv fn fit_opposite(r: [f32; 8], k: [f32; 4], w: f32, h: f32) -> [f32; 8] {
+    let o = r
+    for i in 0u64..2 {
+        let j = i + 2
+        let a = reach_at(k[i])
+        let b = reach_at(k[j])
+        let x = a * r[i * 2] + b * r[j * 2]
+        let y = a * r[i * 2 + 1] + b * r[j * 2 + 1]
+        if !(x > w && y > h) { continue }
+        let by = std.f32.max(w / x, h / y)
+        for n in [i, j] {
+            o[n * 2] = std.f32.min(o[n * 2], r[n * 2] * by)
+            o[n * 2 + 1] = std.f32.min(o[n * 2 + 1], r[n * 2 + 1] * by)
+        }
+    }
+    o
+}
+/// How far the middle of a corner's curve is from the corner, as a share of its radius.
+priv fn reach_at(k: f32) -> f32 {
+    if k <= -10.0 { return 1.0 }
+    if k >= 10.0 { return 0.0 }
+    let c = std.f32.pow(0.5, std.f32.pow(2.0, - std.f32.abs(k)))
+    if k >= 0.0 { 1.0 - c } else { c }
+}

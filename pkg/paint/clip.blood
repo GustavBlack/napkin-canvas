@@ -1,0 +1,243 @@
+/// Overflow clips and `clip-path`.
+namespace paint
+
+/// What a clip of the plan leaves: see `Plan.clip`.
+priv fn overflow_shape(s: css.Styles, l: layout.Layout, id: u32) -> Contour {
+    if id.to_u64() >= l.boxes.len() {
+        let b = l.boxes[id.to_u64() - l.boxes.len()]
+        return rounded(clip_rect_of(s, b, style_of(s, b).clip ?? [.Auto, .Auto, .Auto, .Auto]), NO_RADII)
+    }
+    overflow_in(s, l, id, box_frame(s, l.boxes[id.to_u64()]))
+}
+/// The text of a field ends where its button starts.
+priv fn beside_button(l: layout.Layout, id: u32, f: Frame) -> Frame {
+    let out = f.clone()
+    let b = l.boxes[id.to_u64()]
+    if b.children.len() != 1 { return out }
+    let k = l.boxes[b.children[0].to_u64()]
+    if k.anonymous { for i in [1u64, 3] { if k.margin_w[i] > 0.0 { out.border[i] = f.border[i] + f.padding[i] + k.margin_w[i] } } }
+    out
+}
+priv fn overflow_in(s: css.Styles, l: layout.Layout, id: u32, f: Frame) -> Contour {
+    let (x, y) = clip_axes(s, l, id)
+    let st = style_of(s, l.boxes[id.to_u64()])
+    let held = st.contain & css.CONTAIN_PAINT != 0
+    if held && l.boxes[id.to_u64()].kind == .Table && st.overflow_x == .Visible && st.overflow_y == .Visible {
+        // Its captions are part of what is contained, though not of its box.
+        let own = inset(frame_rect(f), f.border)
+        let all = with_captions(s, l, id, own)
+        if all != own { return rounded(all, NO_RADII) }
+    }
+    let far = st.clip_margin != 0.0 || st.clip_margin_box != .Padding
+    clip_area(beside_button(l, id, below_legend(st, l.boxes[id.to_u64()], f)), st, (x, y), (far && (st.overflow_x == .Clip || held && st.overflow_x == .Visible), far && (st.overflow_y == .Clip || held && st.overflow_y == .Visible)))
+}
+/// What is left in the axes that clip. In the `free` ones `overflow-clip-margin` has a say.
+priv fn clip_area(f: Frame, st: css.Style, axes: (bool, bool), free: (bool, bool)) -> Contour {
+    let (x, y) = axes
+    let by = f.border
+    if free.0 || free.1 {
+        let area = area_sides(f, st.clip_margin_box)
+        for i in 0..4 {
+            by[i] = if i % 2 == 0 && free.1 || i % 2 == 1 && free.0 { area[i] - st.clip_margin } else { f.border[i] }
+        }
+    }
+    if x && y {
+        if !(free.0 || free.1) || !(f.edges is .Own) { return contour(f, by) }
+        // The corners go outwards from those of the padding box.
+        let own = contour(f, f.border)
+        let far = [by[0] - f.border[0], by[1] - f.border[1], by[2] - f.border[2], by[3] - f.border[3]]
+        let q = own.q
+        return contour(Frame { x: q[0], y: q[1], w: q[2], h: q[3], border: NO_SIDES, padding: NO_SIDES, radii: [q[4], q[5], q[6], q[7], q[8], q[9], q[10], q[11]], curve: f.curve }, far)
+    }
+    let r = inset(frame_rect(f), by)
+    if !x {
+        r.x -= FAR
+        r.w += FAR * 2.0
+    }
+    if !y {
+        r.y -= FAR
+        r.h += FAR * 2.0
+    }
+    rounded(r, NO_RADII)
+}
+
+/// What `overflow` leaves of an image or an `<svg>`, whose content may be larger than its box.
+/// Nothing in it scrolls: any value but `visible` clips.
+priv fn replaced_clip(f: Frame, st: css.Style) -> Option<Contour> {
+    let held = st.contain & css.CONTAIN_PAINT != 0
+    let x = held || st.overflow_x != .Visible
+    let y = held || st.overflow_y != .Visible
+    if x || y { .Some(clip_area(f, st, (x, y), (x && y, x && y))) } else { .None }
+}
+
+priv fn clip_overflow(cx: Cx, mut c: gfx.Canvas, id: u32) needs { sk.Lib } {
+    if id.to_u64() < cx.l.boxes.len() && (is_broken(box_of(cx, id)) || !bands_of(cx.s, cx.l, id).is_empty()) {
+        clip_slices(cx, mut c, id)
+        return
+    }
+    if id.to_u64() < cx.l.boxes.len() && !css_of(cx, id).edge_shapes.is_empty() {
+        let (x, y) = clip_axes(cx.s, cx.l, id)
+        if x && y {
+            clip_shape(mut c, area_shape(frame_of(cx, id), .Padding))
+            return
+        }
+    }
+    clip_shape(mut c, overflow_shape(cx.s, cx.l, id))
+}
+
+/// A basic shape with its lengths resolved against the reference box.
+priv fn shape_radius(extent: css.Extent, cx: f32, cy: f32, w: f32, h: f32) -> (f32, f32) {
+    let (rx, ry) = side_radii(extent, cx, cy, w, h)
+    if extent == .ClosestSide || extent == .FarthestSide { (rx, ry) } else { (rx * 1.4142135, ry * 1.4142135) }
+}
+
+/// The oval of `circle()` and `ellipse()` in page coordinates: centre and radii.
+priv fn oval_of(s: css.Styles, shape: css.Shape, r: layout.Rect) -> Option<[f32; 4]> {
+    match shape {
+        .Circle { radius, extent, at } => {
+            let x = px(s, at.x, r.w)
+            let y = px(s, at.y, r.h)
+            let k = match radius {
+                .Some(l) => px(s, l, std.f32.hypot(r.w, r.h) / 1.4142135)
+                .None => {
+                    let (rx, ry) = side_radii(extent, x, y, r.w, r.h)
+                    match extent {
+                        .ClosestSide => std.f32.min(rx, ry)
+                        .FarthestSide => std.f32.max(rx, ry)
+                        _ => std.f32.hypot(rx, ry)
+                    }
+                }
+            }
+            .Some([r.x + x, r.y + y, k, k])
+        }
+        .Ellipse { radii, extent, at } => {
+            let x = px(s, at.x, r.w)
+            let y = px(s, at.y, r.h)
+            let (rx, ry) = match radii {
+                .Some(p) => (px(s, p.x, r.w), px(s, p.y, r.h))
+                .None => shape_radius(extent, x, y, r.w, r.h)
+            }
+            .Some([r.x + x, r.y + y, rx, ry])
+        }
+        _ => .None
+    }
+}
+
+/// How far each side of a reference box lies inside the border box.
+priv fn sides_of(b: layout.Box, a: css.Area) -> [f32; 4] {
+    match a {
+        .Margin => scale_sides(b.margin_w, -1.0)
+        .Padding => b.border_w
+        .HalfBorder => scale_sides(b.border_w, 0.5)
+        .Content | .Fill => add_sides(b.border_w, b.padding_w)
+        _ => NO_SIDES
+    }
+}
+
+priv fn inset_shape(s: css.Styles, sides: [css.Len; 4], radii: [css.Pair; 4], r: layout.Rect) -> Contour {
+    let t = px(s, sides[0], r.h)
+    let e = px(s, sides[1], r.w)
+    let b = px(s, sides[2], r.h)
+    let l = px(s, sides[3], r.w)
+    // Opposite sides that overlap are scaled back to meet.
+    if t + b > r.h && t + b > 0.0 {
+        let k = r.h / (t + b)
+        t *= k
+        b *= k
+    }
+    if l + e > r.w && l + e > 0.0 {
+        let k = r.w / (l + e)
+        l *= k
+        e *= k
+    }
+    let q = inset(r, [t, e, b, l])
+    let k = asked_radii(s, radii, r.w, r.h)
+    rounded(q, fit_radii(k, q.w, q.h))
+}
+
+/// What `clip-path` measures from: for an inline box, its piece on the first line.
+priv fn clip_frame(s: css.Styles, l: layout.Layout, id: u32) -> Frame {
+    if l.boxes[id.to_u64()].kind == .Inline {
+        let all = inline_frames(s, l, id)
+        if !all.is_empty() { return all[0].frame.clone() }
+    }
+    plain_frame(s, l.boxes[id.to_u64()])
+}
+
+/// The rect of the old `clip`, measured from the border box; `auto` is its edge.
+priv fn clip_rect_of(s: css.Styles, b: layout.Box, o: [css.Len; 4]) -> layout.Rect {
+    let r = b.border
+    let y = if o[0] == .Auto { 0.0 } else { px(s, o[0], r.h) }
+    let e = if o[1] == .Auto { r.w } else { px(s, o[1], r.w) }
+    let u = if o[2] == .Auto { r.h } else { px(s, o[2], r.h) }
+    let x = if o[3] == .Auto { 0.0 } else { px(s, o[3], r.w) }
+    snap(layout.Rect { x: r.x + x, y: r.y + y, w: std.f32.max(e - x, 0.0), h: std.f32.max(u - y, 0.0) })
+}
+
+/// Clips to `clip-path`. False when nothing is left to draw.
+priv fn clip_to_path(cx: Cx, mut c: gfx.Canvas, mut fonts: txt.Fonts, id: u32, st: css.Style) -> bool needs { sk.Lib } {
+    let b = box_of(cx, id)
+    let f = clip_frame(cx.s, cx.l, id)
+    // Shapes are measured from where the box is, not from the whole pixels it covers.
+    let bx = f.exact ?? frame_rect(f)
+    let r = inset(bx, sides_of(b, st.clip_box))
+    match st.clip_path {
+        .None => {
+            if st.clip_box == .NoClip { return true }
+            clip_shape(mut c, contour(f, sides_of(b, st.clip_box)))
+        }
+        .Url(u) => {
+            let z = st.zoom
+            match vg.clip_with(cx.t, cx.s, u, bx.x / z, bx.y / z, bx.w / z, bx.h / z, mut fonts, cx.assets) {
+                .Some(p) => c.clip_path(if z == 1.0 { p } else { p.transformed(gfx.Matrix.css([z, 0.0, 0.0, z, 0.0, 0.0])) })
+                .None => {}
+            }
+        }
+        .Inset { sides, radii } => {
+            let q = inset_shape(cx.s, sides, radii, r)
+            if is_flat(q) { return false }
+            clip_shape(mut c, q)
+        }
+        .Circle { .. } | .Ellipse { .. } => {
+            let .Some(o) = oval_of(cx.s, st.clip_path, r) else { return true }
+            if !(o[2] > 0.0 && o[3] > 0.0) { return false }
+            clip_shape(mut c, rounded(
+                layout.Rect { x: o[0] - o[2], y: o[1] - o[3], w: o[2] * 2.0, h: o[3] * 2.0 },
+                [o[2], o[3], o[2], o[3], o[2], o[3], o[2], o[3]],
+            ))
+        }
+        _ => {
+            let .Some(p) = shape_path(cx.s, st.clip_path, r, st.zoom) else { return !(st.clip_path is .Polygon { .. }) }
+            c.clip_path(p)
+        }
+    }
+    true
+}
+
+/// `polygon()`, `path()` and `shape()` measured in `r`; `.None` for what is no shape at all.
+priv fn shape_path(s: css.Styles, shape: css.Shape, r: layout.Rect, zoom: f32) -> Option<gfx.Path> needs { sk.Lib } {
+    match shape {
+        .Polygon { even_odd, points, round } => {
+            if points.len() < 3 { return .None }
+            let p = gfx.Path.new()
+            p.set_even_odd(even_odd)
+            vg.add_corners(mut p, s, points, px(s, round, 0.0), r)
+            .Some(p)
+        }
+        .Path { even_odd, d } => {
+            let .Some(verbs) = vg.whole_path(d) else { return .None }
+            let p = gfx.Path.new()
+            vg.draw_verbs(mut p, verbs)
+            let q = p.transformed(gfx.Matrix.css([zoom, 0.0, 0.0, zoom, r.x, r.y]))
+            q.set_even_odd(even_odd)
+            .Some(q)
+        }
+        .Commands { even_odd, from, list } => {
+            let p = gfx.Path.new()
+            vg.draw_verbs(mut p, vg.command_verbs(s, from, list, r))
+            p.set_even_odd(even_odd)
+            .Some(p)
+        }
+        _ => .None
+    }
+}

@@ -1,0 +1,140 @@
+/// Drawing into the window's Metal layer.
+namespace app
+
+/// Frames that may fail one after another before the CPU takes over.
+priv const MOST_FAILURES: u64 = 3
+
+/// What drawing a frame needs.
+pub bundle Drawing = { gpu.Metal, mac.Sys, mac.Waker, sk.Lib }
+
+/// The one thing that draws in the window. Freed after everything uploaded through it.
+pub struct Frames {
+    /// One, or none when the CPU draws.
+    own: Vec<gpu.Gpu> = []
+    /// `NAPKIN_GPU=refuse` has `gpu` fail with every frame, to see what the window does then.
+    refuses: bool = false
+    failures: u64 = 0
+    /// Why the CPU began to draw, until somebody has said it in the terminal: not everybody who draws can.
+    pub notice: Option<str> = .None
+    /// The textures are gone: whoever uploaded some has to do it again.
+    pub lost: bool = false
+    /// Of the last frame: waiting for a drawable, then drawing and flushing it.
+    pub waited_ns: u64 = 0
+    pub drew_ns: u64 = 0
+    /// Frames shown since the start.
+    pub shown: u64 = 0
+    began_ns: u64 = 0
+}
+
+/// A frame being drawn, in points.
+pub struct Frame {
+    drawable: mac.Drawable
+    pub canvas: gfx.Canvas
+}
+
+pub fn Frames.new() -> Frames needs { Drawing, std.sys.Env } fails { AppError } {
+    let way = std.sys.Env.var("NAPKIN_GPU") ?? ""
+    if mac.metal_device() == 0 || mac.metal_queue() == 0 { fail AppError.Metal("no graphics device") }
+    Frames.on(mac.metal_device(), mac.metal_queue(), way)
+}
+/// `gpu` on this device, or the CPU when it cannot be used there. `way` is what `NAPKIN_GPU` says: `cpu` for the CPU at
+/// once, `refuse` for a `gpu` that fails.
+fn Frames.on(device: u64, queue: u64, way: str) -> Frames needs { gpu.Metal } {
+    let f = Frames { refuses: way == "refuse" }
+    if way == "cpu" { f.notice = .Some("NAPKIN_GPU asks for it") } else if !f.start(device, queue) { f.notice = .Some("the graphics card cannot be used") }
+    f
+}
+priv fn Frames.start(mut f: Frames, device: u64, queue: u64) -> bool needs { gpu.Metal } {
+    if move (try gpu.Gpu.new(device, queue)) is .Ok(g) { f.own.push(move g) }
+    !f.own.is_empty()
+}
+
+pub fn Frames.free(move f: Frames) needs { gpu.Metal, sk.Lib } {
+    let Frames { own, .. } = move f
+    Vec.drain_with(move own, { move g => g.free() })
+}
+
+/// The device workers may make textures on for `upload`; 0 when they cannot.
+pub fn Frames.device(f: Frames) -> u64 { if f.own.is_empty() { 0 } else { f.own[0].device() } }
+/// Takes a painted image to the GPU, so that drawing it is one quad with no upload. `None` when it was made
+/// for what no longer draws here.
+pub fn Frames.upload(mut f: Frames, p: render.Painted, mipmapped: bool) -> Option<render.Blit> needs { gpu.Metal, sk.Lib } {
+    match p {
+        .Raster(i) => .Some(render.Blit.of(i))
+        .Texture(m) => {
+            if f.own.is_empty() {
+                m.free()
+                return .None
+            }
+            .Some(render.Blit { image: f.own[0].take(m) })
+        }
+    }
+}
+/// Lets go of what was uploaded and is not among `names`.
+pub fn Frames.keep_only(mut f: Frames, names: Vec<u32>) needs { gpu.Metal } { if !f.own.is_empty() { f.own[0].keep_only(names) } }
+
+/// The next frame, or `None` when the layer has none to give right now: ask for a redraw. Each one
+/// is shown by `finish`.
+pub fn Frames.begin(mut f: Frames) -> Option<Frame> needs { mac.Sys, mac.Waker } {
+    let asked = mac.now_ns()
+    let .Some(drawable) = mac.next_drawable() else { return .None }
+    f.began_ns = mac.now_ns()
+    f.waited_ns = f.began_ns - asked
+    let scale = mac.scale_factor().to_f32()
+    let canvas = render.frame_canvas((drawable.width.to_f32() / scale, drawable.height.to_f32() / scale), scale)
+    .Some(Frame { drawable, canvas })
+}
+
+/// Shows it. `ui` has the images it names.
+pub fn Frames.finish(mut f: Frames, move frame: Frame, ui: render.Ui) needs { Drawing } {
+    let Frame { drawable, canvas } = move frame
+    let p = canvas.finish()
+    let drawn = f.paint(mac.metal_device(), mac.metal_queue(), drawable.texture, drawable.width.to_i32(), drawable.height.to_i32(), p, ui.images)
+    f.drew_ns = mac.now_ns() - f.began_ns
+    if drawn {
+        f.shown += 1
+        return mac.present()
+    }
+    mac.discard_drawable()
+    if f.failures <= MOST_FAILURES * 2 { mac.request_redraw() }
+}
+/// Whether the CPU draws the frames.
+pub fn Frames.is_by_cpu(f: Frames) -> bool { f.own.is_empty() }
+
+/// Draws a frame into a texture of `w` times `h` px of the window's format; false when nothing was drawn. A `gpu` whose
+/// device let go of it is made anew; when that does not help either, the CPU draws from the next frame on.
+fn Frames.paint(mut f: Frames, device: u64, queue: u64, target: u64, w: i32, h: i32, p: gfx.Picture, images: sk.Handles) -> bool needs { gpu.Metal, sk.Lib } {
+    let drawn = if f.is_by_cpu() { paint_by_cpu(device, queue, target, w, h, p, images) } else if f.refuses { false } else {
+        provide { render.CpuPixels(images) } { f.own[0].draw(target, w, h, p, gfx.IDENTITY) }
+    }
+    if drawn {
+        f.failures = 0
+        return true
+    }
+    f.failures += 1
+    if !f.own.is_empty() && (f.own[0].is_broken() || f.failures >= MOST_FAILURES) {
+        f.lost = true
+        if (try f.own.pop()) is .Ok(old) { old.free() }
+        if f.failures >= MOST_FAILURES || !f.start(device, queue) { f.notice = .Some("the graphics card failed, frames in a row: ${f.failures}") }
+    }
+    false
+}
+/// The frame as one texture, copied: that needs no shader, and works on every device Metal has.
+priv fn paint_by_cpu(device: u64, queue: u64, target: u64, w: i32, h: i32, p: gfx.Picture, images: sk.Handles) -> bool needs { gpu.Metal, sk.Lib } {
+    let px = shot.window_pixels(p, images, w, h)
+    if px.is_empty() { return false }
+    let t = mac.metal.new_texture(device, mac.PX_COLOR, w.to_u32(), h.to_u32(), 0, 0)
+    let commands = mac.metal.new_commands(queue)
+    let done = mac.metal.write_texture(t, 0, 0, w.to_u32(), h.to_u32(), px) != 0 && mac.metal.copy_whole(commands, t, target) != 0
+    if done { mac.metal.commit(commands) }
+    // The commands keep it until they are done
+    mac.metal.free(commands)
+    mac.metal.free(t)
+    done
+}
+
+/// Window size in points.
+priv fn viewport() -> (f64, f64) needs { mac.Sys } {
+    let size = mac.surface_size()
+    (size.width.to_f64() / size.scale, size.height.to_f64() / size.scale)
+}

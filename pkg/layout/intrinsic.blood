@@ -1,0 +1,318 @@
+/// Min-content and max-content widths.
+namespace layout
+
+priv fn content_min(mut e: Eng, s: css.Styles, id: u64, hb: f32) -> f32 {
+    measure(mut e, s, id, hb)
+    e.nd[id].min
+}
+priv fn content_max(mut e: Eng, s: css.Styles, id: u64, hb: f32) -> f32 {
+    measure(mut e, s, id, hb)
+    e.nd[id].max
+}
+
+/// Fills in the content box's `min` and `max`. `hb` is the basis of percentage heights.
+priv fn measure(mut e: Eng, s: css.Styles, id: u64, hb: f32) {
+    if !(e.nd[id].yields is .No) && is_share(e.st[id].width) && !seen_across(e, id) {
+        match e.nd[id].yields {
+            .Content(w) => { e.nd[id].max = w; e.nd[id].min = w }
+            _ => { measure_all(mut e, s, id, hb); e.nd[id].min = 0.0 }
+        }
+        return
+    }
+    measure_all(mut e, s, id, hb)
+}
+
+/// A percentage, also one in a sum.
+priv fn is_share(l: css.Len) -> bool { l is .Pct(_) || l is .Calc(_) }
+
+priv fn measure_all(mut e: Eng, s: css.Styles, id: u64, hb: f32) {
+    let given = e.nd[id].given && !e.nd[id].given_w.is_nan() && e.nd[id].contain & (css.CONTAIN_SIZE | css.CONTAIN_WIDTH) == 0
+    if given && !seen_across(e, id) {
+        e.nd[id].min = e.nd[id].given_w
+        e.nd[id].max = e.nd[id].given_w
+        return
+    }
+    let basis = if e.nd[id].pct_h || seen_across(e, id) { hb } else { std.f32.NAN }
+    if !given && !e.nd[id].min.is_nan() && same(e.nd[id].wh, basis) {
+        return
+    }
+    if seen_across(e, id) {
+        e.nd[id].min = unit_up(measure_across(mut e, s, id, hb))
+        e.nd[id].max = e.nd[id].min
+        e.nd[id].wh = basis
+        return
+    }
+    if e.nd[id].contain & (css.CONTAIN_SIZE | css.CONTAIN_WIDTH) != 0 && !e.nd[id].replaced && !(e.nd[id].disp == .Grid && e.nd[id].hold_w < 0.0) {
+        let held = max(0.0, e.nd[id].hold_w)
+        let (lo, hi) = if e.nd[id].hold_w < 0.0 && kids(e, id) > 0 && e.nd[kid(e, id, 0)].disp == .Columns { across_columns(e, s, kid(e, id, 0), 0.0, 0.0) } else { (held, held) }
+        e.nd[id].min = unit_up(lo)
+        e.nd[id].max = unit_up(max(lo, hi))
+        e.nd[id].wh = basis
+        return
+    }
+    let (lo, hi) = match e.nd[id].disp {
+        .Lines => measure_lines(mut e, s, id, hb)
+        .Flex => measure_flex(mut e, s, id, hb)
+        .Grid => measure_grid(mut e, s, id, hb)
+        .Table => measure_table(mut e, s, id, hb)
+        .Replaced => {
+            // Nothing but a ratio: it takes the room there is, but does not ask for any.
+            if e.nd[id].nat_w.is_nan() && e.nd[id].nat_h.is_nan() && !used_ratio(e, id).is_nan() && (is_auto(e.st[id].width) || is_keyword(e.st[id].width)) && e.nd[id].cross_h.is_nan() && height_len(e, s, id, e.st[id].height, hb).is_nan() {
+                let least = height_len(e, s, id, e.st[id].min_h, hb)
+                e.nd[id].min = if least.is_nan() { 0.0 } else { unit_up(max(0.0, least - pads_y(e, id)) * used_ratio(e, id)) }
+                e.nd[id].max = e.nd[id].min
+                e.nd[id].wh = basis
+                return
+            }
+            let w = replaced_size(mut e, s, id, Space { w: std.f32.NAN, h: hb, fh: e.nd[id].cross_h }).0 - pads_x(e, id)
+            (w, w)
+        }
+        .Columns => measure_columns(mut e, s, id, hb)
+        .Math => measure_math(mut e, s, id, hb)
+        _ => measure_flow(mut e, s, id, hb)
+    }
+    e.nd[id].min = unit_up(lo)
+    e.nd[id].max = unit_up(max(lo, hi))
+    e.nd[id].wh = basis
+}
+
+/// The basis percentage heights inside a box have while its width is unknown.
+priv fn inner_basis(e: Eng, s: css.Styles, id: u64, hb: f32) -> f32 {
+    if !e.nd[id].cross_h.is_nan() { return max(0.0, e.nd[id].cross_h - pads_y(e, id)) }
+    let h = height_len(e, s, id, e.st[id].height, hb)
+    if h.is_nan() { if e.boxes[id].anonymous || e.quirks { hb } else { h } } else { clamp_h(e, s, id, h, hb) - pads_y(e, id) }
+}
+
+/// What a box asks of its container: its margin box when narrowest and widest.
+priv fn contribution(mut e: Eng, s: css.Styles, id: u64, hb: f32) -> (f32, f32) {
+    let (lo, hi) = outer_minmax(mut e, s, id, hb)
+    let m = px0(s, e.st[id].margin[1], 0.0) + px0(s, e.st[id].margin[3], 0.0)
+    (max(0.0, lo + m), max(0.0, hi + m))
+}
+
+/// In cells and in flex and grid boxes a table asks for no more than its content needs, however small
+/// a share of it a column is to have.
+priv fn no_shares(e: Eng, id: u64) -> bool {
+    let up = around_of(e, id)
+    while up != NONE {
+        if e.nd[up.to_u64()].disp is .Cell | .Flex | .Grid { return true }
+        up = around_of(e, up.to_u64())
+    }
+    false
+}
+
+/// Padding with percentages of nothing. The box is laid out again after that.
+priv fn unbased_padding(mut e: Eng, s: css.Styles, id: u64) {
+    set_padding(mut e, s, id, 0.0)
+    for i in 0..4 {
+        if is_pct(e.st[id].padding[i]) {
+            e.nd[id].done = false
+        }
+    }
+}
+
+/// Border box contributions, with `width`, `min-width` and `max-width` taken in.
+priv fn outer_minmax(mut e: Eng, s: css.Styles, id: u64, hb: f32) -> (f32, f32) {
+    if e.st[id].width is .Sized(i) {
+        let was = plain_width(mut e, s, id, i)
+        let (a, b) = outer_minmax(mut e, s, id, hb)
+        put_width(mut e, id, was)
+        let lo = clamp_w(mut e, s, id, sized(e, s, id, i, a, std.f32.NAN, true), std.f32.NAN, std.f32.INFINITY, hb)
+        let hi = clamp_w(mut e, s, id, sized(e, s, id, i, b, std.f32.NAN, true), std.f32.NAN, std.f32.INFINITY, hb)
+        return (lo, hi)
+    }
+    unbased_padding(mut e, s, id)
+    let lo = std.f32.NAN
+    let hi = std.f32.NAN
+    let p = pads_x(e, id)
+    match e.st[id].width {
+        .MinContent | .MaxContent => {
+            lo = width_len(mut e, s, id, e.st[id].width, std.f32.NAN, 0.0, hb)
+            hi = lo
+        }
+        _ => {
+            lo = width_len(mut e, s, id, e.st[id].width, std.f32.NAN, std.f32.INFINITY, hb)
+            if lo.is_nan() && !e.st[id].aspect.is_nan() && !e.nd[id].replaced {
+                let h = own_h(e, s, id, hb)
+                if !h.is_nan() {
+                    lo = by_ratio(mut e, s, id, h, hb)
+                }
+            }
+            hi = lo
+        }
+    }
+    let set = e.st[id].width is .FitContent && !e.st[id].aspect.is_nan() && !e.nd[id].replaced && !own_h(e, s, id, hb).is_nan()
+    if set {
+        lo = by_ratio(mut e, s, id, own_h(e, s, id, hb), hb)
+        hi = lo
+    } else if lo.is_nan() || e.st[id].width is .FitContent {
+        lo = content_min(mut e, s, id, hb) + p
+        hi = content_max(mut e, s, id, hb) + p
+        if e.nd[id].disp == .Table && hi > or(e.nd[id].plain_max, hi) + p && no_shares(e, id) { hi = e.nd[id].plain_max + p }
+    }
+    // An image that may shrink with what is around it asks for nothing.
+    if keeps_size(e, id) && (is_pct(e.st[id].width) || is_pct(e.st[id].max_w)) { lo = p }
+    if e.nd[id].yields is .Least && is_share(e.st[id].width) { lo = max(lo, outer_w(e, id, px(s, e.st[id].width, 0.0))) }
+    lo = padded(e, s, id, transferred(e, s, id, lo, hb), hb)
+    hi = padded(e, s, id, transferred(e, s, id, hi, hb), hb)
+    lo = clamp_w(mut e, s, id, lo, std.f32.NAN, std.f32.INFINITY, hb)
+    hi = clamp_w(mut e, s, id, hi, std.f32.NAN, std.f32.INFINITY, hb)
+    if e.nd[id].disp == .Table {
+        let least = content_min(mut e, s, id, hb) + p
+        lo = max(lo, least)
+        hi = max(hi, least)
+    }
+    (lo, hi)
+}
+
+priv fn measure_flow(mut e: Eng, s: css.Styles, id: u64, hb: f32) -> (f32, f32) {
+    let inner = inner_basis(e, s, id, hb)
+    let lo: f32 = 0.0
+    let hi: f32 = 0.0
+    let fl: f32 = 0.0
+    let fr: f32 = 0.0
+    for i in 0..kids(e, id) {
+        let c = kid(e, id, i)
+        if e.nd[c].level == .Abs || e.nd[c].disp == .Marker {
+            continue
+        }
+        if !e.strips.is_empty() && is_spanner(e, s, c) { continue }
+        let (a, b) = contribution(mut e, s, c, inner)
+        lo = max(lo, a)
+        if !(e.st[c].clear is .None) {
+            hi = max(hi, fl + fr)
+            if !(e.st[c].clear is .Right) {
+                fl = 0.0
+            }
+            if !(e.st[c].clear is .Left) {
+                fr = 0.0
+            }
+        }
+        if e.nd[c].level == .Float {
+            if e.st[c].float is .Left {
+                fl += b
+            } else {
+                fr += b
+            }
+            continue
+        }
+        if e.nd[c].root || e.nd[c].disp == .Lines && e.boxes[c].anonymous {
+            hi = max(hi, b + fl + fr)
+        } else {
+            hi = max(hi, max(b, fl + fr))
+        }
+        fl = 0.0
+        fr = 0.0
+    }
+    (lo, max(hi, fl + fr))
+}
+
+priv fn measure_lines(mut e: Eng, s: css.Styles, id: u64, hb: f32) -> (f32, f32) {
+    if e.nd[id].prep == NONE {
+        return (0.0, 0.0)
+    }
+    let p = e.nd[id].prep.to_u64()
+    let inner = inner_basis(e, s, id, hb)
+    let n = e.held[p].atoms.len()
+    let wide: Vec<f32> = []
+    let differ = false
+    size_edges(mut e, s, p, 0.0)
+    for i in 0..n {
+        let c = e.held[p].atoms[i].to_u64()
+        let (a, b) = contribution(mut e, s, c, inner)
+        // In a line it does not count that the image may not be narrower than its content.
+        if keeps_size(e, c) && is_keyword(e.st[c].min_w) && (is_pct(e.st[c].width) || is_pct(e.st[c].max_w)) { a = pads_x(e, c) + px0(s, e.st[c].margin[1], 0.0) + px0(s, e.st[c].margin[3], 0.0) }
+        wide.push(b)
+        differ = differ || a != b
+        e.prep[p].set_atom(c.to_u32(), a, 1.0, 1.0)
+    }
+    e.held[p].sizes.clear()
+    let r = e.prep[p].intrinsic()
+    let lo = r.min
+    let hi = r.max
+    if differ {
+        for i in 0..n {
+            e.prep[p].set_atom(e.held[p].atoms[i], wide[i], 1.0, 1.0)
+        }
+        hi = e.prep[p].intrinsic().max
+    }
+    if e.held[p].floats.is_empty() { return (lo, hi) }
+    // Floats are beside the line they are on, but for those they are to be clear of.
+    let (lines, floats) = e.prep[p].hard_lines()
+    let at: u64 = 0
+    let fl: f32 = 0.0
+    let fr: f32 = 0.0
+    let most: f32 = 0.0
+    if lines.len() > 1 { hi = lo } else { lines = [hi] }
+    for f in floats {
+        // Positioned boxes have their place in the text too, but take no room.
+        if e.nd[f.0.to_u64()].level != .Float { continue }
+        if f.1 != at {
+            hi = max(hi, lines[at] + max(most, fl + fr))
+            fl = 0.0
+            fr = 0.0
+            most = 0.0
+            at = f.1
+        }
+        let c = f.0.to_u64()
+        let (a, b) = contribution(mut e, s, c, inner)
+        lo = max(lo, a)
+        if !(e.st[c].clear is .None) {
+            most = max(most, fl + fr)
+            if !(e.st[c].clear is .Right) { fl = 0.0 }
+            if !(e.st[c].clear is .Left) { fr = 0.0 }
+        }
+        if e.st[c].float is .Left { fl += b } else { fr += b }
+    }
+    hi = max(hi, lines[at] + max(most, fl + fr))
+    for w in lines { hi = max(hi, w) }
+    (lo, max(lo, hi))
+}
+
+/// As many columns as are asked for, each with room for the content; when their width is given, one
+/// of them will do.
+priv fn measure_columns(mut e: Eng, s: css.Styles, id: u64, hb: f32) -> (f32, f32) {
+    let inner = measure_flow(mut e, s, id, hb)
+    let (lo, hi) = across_columns(e, s, id, inner.0, inner.1)
+    let (a, b) = spanner_widths(mut e, s, id, hb)
+    (max(lo, a), max(hi, b))
+}
+priv fn across_columns(e: Eng, s: css.Styles, id: u64, least: f32, most: f32) -> (f32, f32) {
+    let (lo, hi) = (least, most)
+    let i = e.boxes[id].style.to_u64()
+    let n = std.num.max(s.all[i].column_count, 1).to_f32()
+    let gaps = columns_gap(e, s, id, 0.0) * (n - 1.0)
+    if s.all[i].column_width is .Some(w) {
+        lo = min(lo, w)
+        hi = max(hi, w)
+    } else {
+        lo = lo * n + gaps
+    }
+    (lo, hi * n + gaps)
+}
+
+/// Whether a box in flow goes across the columns around it.
+priv fn is_spanner(e: Eng, s: css.Styles, c: u64) -> bool {
+    if e.boxes[c].anonymous || !s.all[e.boxes[c].style.to_u64()].column_span || e.nd[c].level != .Flow { return false }
+    let at = e.boxes[c].parent
+    while at != NONE {
+        let up = at.to_u64()
+        if e.nd[up].disp == .Columns { return true }
+        if e.nd[up].disp != .Block || e.nd[up].root || e.nd[up].holds_fixed { return false }
+        at = e.boxes[up].parent
+    }
+    false
+}
+
+priv fn spanner_widths(mut e: Eng, s: css.Styles, id: u64, hb: f32) -> (f32, f32) {
+    let lo: f32 = 0.0
+    let hi: f32 = 0.0
+    for i in 0..kids(e, id) {
+        let c = kid(e, id, i)
+        if e.nd[c].level != .Flow || e.nd[c].disp != .Block && !is_spanner(e, s, c) { continue }
+        let (a, b) = if is_spanner(e, s, c) { contribution(mut e, s, c, hb) } else if e.nd[c].root { (0.0f32, 0.0f32) } else { spanner_widths(mut e, s, c, hb) }
+        lo = max(lo, a)
+        hi = max(hi, b)
+    }
+    (lo, hi)
+}

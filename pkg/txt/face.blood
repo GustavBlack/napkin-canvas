@@ -1,0 +1,326 @@
+/// The fonts text is set in: read by `ot`, found by `fonts`. `sk.Face` is only the name of one here. A face that is not in the store has no
+/// glyphs and no measures: one from another `Fonts` goes in with `take_face`.
+namespace txt
+
+priv struct FontRec {
+    face: ot.Face
+    file: ot.File
+    /// Which font of the file.
+    index: u32
+    /// Where the file is; empty for one that came with a document.
+    path: str
+    name: str
+}
+/// A font at one place in its design space.
+priv struct FaceRec {
+    font: u32
+    at: ot.Instance
+    /// A value for every axis.
+    place: Vec<(u32, f32)>
+    family: str
+    style: sk.FaceStyle
+    /// Apple's emoji, which are larger than they say at small sizes.
+    swells: bool
+    /// How high an `x` is, as a share of the size.
+    rise: f32
+}
+pub struct FaceStore {
+    /// The system's fonts, once somebody asked for one: see `listed`.
+    system: Vec<fonts.System> = []
+    fonts: Vec<FontRec> = []
+    /// Index into `fonts` by a file's name and the number in it.
+    font_of: Map<u64, u32> = Map.new()
+    list: Vec<FaceRec> = []
+    /// One for each of `fonts`; a font that changes with its size is many faces.
+    shapers: Vec<ot.Shaper> = []
+    /// Of the text shaped last: the characters whose glyphs hang on those before them.
+    tied: Vec<u32> = []
+    /// Index into `list` by the key of the face.
+    of: Map<u64, u32> = Map.new()
+    /// The face of an entry of the system's list.
+    entries: Map<u32, sk.Face> = Map.new()
+}
+
+priv const SHARED_FONTS: i32 = 0
+priv const PROMISED_FONTS: i32 = 3
+/// Gives this process the list of its fonts, for every `Fonts` in it; the first one stays. Without it
+/// a text has only the fonts that come with it.
+pub fn share_system(move list: fonts.System) needs { sk.Lib } {
+    if sk.shared(SHARED_FONTS, 0) == 0 { let _ = sk.shared(SHARED_FONTS, std.hot.box_new_shared<fonts.System>(move list)) }
+}
+/// Whether `share_system` was called.
+pub fn has_system() -> bool needs { sk.Lib } { sk.shared(SHARED_FONTS, 0) != 0 }
+/// Whether the list is there or somebody promised it.
+pub fn is_promised() -> bool needs { sk.Lib } { has_system() || sk.shared(PROMISED_FONTS, 0) != 0 }
+/// The same, once somebody has; false when nobody has after `most_ms`.
+pub fn wait_for_promise(most_ms: u64) -> bool needs { sk.Lib } { has_system() || sk.shared_wait(PROMISED_FONTS, most_ms) != 0 }
+/// Promises the list of the fonts in `files`. True for the first who does: it makes the list and calls `share_system`.
+/// Whoever needs it meanwhile waits; all that need no system font go on.
+pub fn promise_system(move files: Vec<fonts.Found>) -> bool needs { sk.Lib } {
+    if is_promised() { return false }
+    let mine = std.hot.box_new_shared<Vec<fonts.Found>>(move files)
+    sk.shared(PROMISED_FONTS, mine) == mine
+}
+/// The list, empty when nobody has one or is making it.
+pub fn system_list() -> fonts.System needs { sk.Lib } {
+    let files = sk.shared(PROMISED_FONTS, 0)
+    if has_system() { return shared_list(sk.shared(SHARED_FONTS, 0), files, FONTS_WAIT_MS) }
+    if files == 0 { fonts.System.of_files([]) } else { promised_list(SHARED_FONTS, files, FONTS_WAIT_MS) }
+}
+/// Much longer than making the list takes.
+priv const FONTS_WAIT_MS: u64 = 2000
+/// Waits for the list in `slot`, and makes it itself of the promised `files` when it does not come: whoever promised it is
+/// gone, or gets no thread because all of them wait here. So nobody waits for ever.
+priv fn promised_list(slot: i32, files: u64, most_ms: u64) -> fonts.System needs { sk.Lib } {
+    let raw = sk.shared_wait(slot, most_ms)
+    if raw == 0 { raw = sk.shared(slot, std.hot.box_new_shared<fonts.System>(fonts.System.of_found(promised_files(files, most_ms)))) }
+    shared_list(raw, files, most_ms)
+}
+/// The files promised in `raw`, none when they cannot be had in `most_ms`. A box says no both when another thread reads it, which
+/// takes microseconds, and when it holds something else, which no wait changes.
+priv fn promised_files(raw: u64, most_ms: u64) -> Vec<fonts.Found> {
+    if raw == 0 { return [] }
+    let end = std.perf.now_ns() + most_ms * 1000000
+    loop {
+        if std.hot.try_with_box<Vec<fonts.Found>, Vec<fonts.Found>>(raw, |d: Vec<fonts.Found>| -> Vec<fonts.Found> { d.clone() }) is .Some(d) { return d }
+        if std.perf.now_ns() >= end { return [] }
+    }
+}
+/// A copy of the list that all share; another thread may be making its own just now. One of its own, of the promised `files`,
+/// when that cannot be had in `most_ms`.
+priv fn shared_list(raw: u64, files: u64, most_ms: u64) -> fonts.System {
+    let end = std.perf.now_ns() + most_ms * 1000000
+    loop {
+        if std.hot.try_with_box<fonts.System, fonts.System>(raw, |s: fonts.System| -> fonts.System { s.clone() }) is .Some(s) { return s }
+        if std.perf.now_ns() >= end { return fonts.System.of_found(promised_files(files, most_ms)) }
+    }
+}
+/// Fetches the list into `store.system`. Whoever reads from there calls this first.
+priv fn listed(mut c: FaceCache) needs { sk.Lib } { if c.store.system.is_empty() { c.store.system.push(system_list()) } }
+
+/// The face of a font at `place`; axes that are not named keep their default.
+priv fn make_face(mut c: FaceCache, font: u32, place: [(u32, f32)], family: str, style: sk.FaceStyle) -> sk.Face needs { sk.Lib } {
+    let k = font.to_u64()
+    let full: Vec<(u32, f32)> = []
+    for a in c.store.fonts[k].face.axes() {
+        let v = a.def
+        for p in place { if p.0 == a.tag { v = std.f32.max(a.min, std.f32.min(p.1, a.max)) } }
+        full.push((a.tag, v))
+    }
+    let (path, index, name) = (c.store.fonts[k].path.clone(), c.store.fonts[k].index, c.store.fonts[k].name.clone())
+    let file = c.store.fonts[k].file
+    let id = face_number(FaceSource { file, index, name: name.clone(), place: full.clone(), path: path.clone(), family: family.clone(), style })
+    let face = sk.Face.of_key(id.to_u64())
+    if c.store.of.contains(face.key()) { return face }
+    keep_face(mut c, face, font, move full, family, style)
+    face
+}
+/// Takes a face into the store.
+priv fn keep_face(mut c: FaceCache, face: sk.Face, font: u32, move full: Vec<(u32, f32)>, family: str, style: sk.FaceStyle) needs { sk.Lib } {
+    let k = font.to_u64()
+    let at = c.store.fonts[k].face.instance(full.view_of())
+    let rise: f32 = 0.0
+    let x = c.store.fonts[k].face.glyph('x')
+    if x != 0 {
+        let o = ot.Outline.new()
+        if c.store.fonts[k].face.outline(at, x, mut o) {
+            if o.bounds() is .Some(b) { rise = b.3 / c.store.fonts[k].face.units_per_em.to_f32() }
+        }
+    }
+    c.store.of.insert(face.key(), c.store.list.len().to_u32())
+    c.store.list.push(FaceRec { font, at: move at, place: move full, family: family.clone(), style, swells: std.os.target() is .MacOs && family == "Apple Color Emoji", rise })
+}
+/// Takes in a face that another `Fonts` of this process made, perhaps on another thread.
+priv fn adopt_face(mut c: FaceCache, face: sk.Face) needs { sk.Lib } {
+    if face.is_none() || c.store.of.contains(face.key()) { return }
+    let .Some(from) = face_source(face.to_gfx()) else { return }
+    let font = NONE
+    for i in 0..c.store.fonts.len() { if c.store.fonts[i].file == from.file && c.store.fonts[i].index == from.index { font = i.to_u32() } }
+    if font == NONE {
+        let .Some(opened) = ot.Face.from_file(from.file, from.index) else { return }
+        font = c.store.fonts.len().to_u32()
+        c.store.fonts.push(FontRec { face: move opened, file: from.file, index: from.index, path: from.path.clone(), name: from.name.clone() })
+        if !from.path.is_empty() { c.store.font_of.insert(file_key(from.path, from.index), font) }
+    }
+    keep_face(mut c, face, font, from.place.clone(), from.family, from.style)
+}
+priv fn file_key(path: str, index: u32) -> u64 { std.hash.wyhash(path, index.to_u64()) }
+/// The face of an entry of the system's list, at the place the entry has or at another one.
+priv fn entry_face(mut c: FaceCache, entry: u32, place: Option<Vec<(u32, f32)>>) -> sk.Face needs { sk.Lib } {
+    if place is .None { if c.store.entries.lookup(entry) is .Some(f) { return f } }
+    let (path, index) = c.store.system[0].source(entry)
+    let key = file_key(path, index)
+    let font = match c.store.font_of.lookup(key) {
+        .Some(k) => k
+        .None => {
+            let k = NONE
+            if c.store.system[0].load(entry) is .Some(face) {
+                k = c.store.fonts.len().to_u32()
+                let name = face.name(ot.NAME_POSTSCRIPT) ?? ""
+                c.store.fonts.push(FontRec { face: move face, file: c.store.system[0].file(entry), index, path: path.clone(), name })
+            }
+            c.store.font_of.insert(key, k)
+            k
+        }
+    }
+    if font == NONE { return sk.NO_FACE }
+    let family = c.store.system[0].families[c.store.system[0].entries[entry.to_u64()].family.to_u64()].name.clone()
+    let style = entry_style(c.store.system[0], entry)
+    let own = place is .None
+    let at = match place { .Some(p) => p, .None => c.store.system[0].entries[entry.to_u64()].place.clone() }
+    let face = make_face(mut c, font, at.view_of(), family, style)
+    if own { c.store.entries.insert(entry, face) }
+    face
+}
+priv fn entry_style(s: fonts.System, entry: u32) -> sk.FaceStyle {
+    let e = s.entries[entry.to_u64()]
+    sk.FaceStyle { weight: e.weight, width: e.width, slant: if e.italic { 1 } else { 0 }, fixed: e.fixed }
+}
+/// The font in some bytes, packed or not; `sk.NO_FACE` when they are none.
+priv fn face_of_bytes(mut c: FaceCache, bytes: [u8]) -> sk.Face needs { sk.Lib } {
+    let .Some(file) = ot.File.of_bytes(bytes.to_vec()) else { return sk.NO_FACE }
+    let .Some(face) = ot.Face.from_file(file, 0) else { return sk.NO_FACE }
+    let family = face.family()
+    let name = face.name(ot.NAME_POSTSCRIPT) ?? ""
+    let s = face.style()
+    let font = c.store.fonts.len().to_u32()
+    c.store.fonts.push(FontRec { face: move face, file, index: 0, path: "", name })
+    make_face(mut c, font, [], family, sk.FaceStyle { weight: s.weight, width: s.width, slant: if s.italic { 1 } else { 0 }, fixed: s.fixed })
+}
+
+/// Index into `FaceStore.list`, `NONE` for a face that is not there.
+@inline
+priv fn rec_of(c: FaceCache, face: sk.Face) -> u64 { match c.store.of.lookup(face.key()) { .Some(i) => i.to_u64(), .None => NONE.to_u64() } }
+@inline
+priv fn is_ours(i: u64) -> bool { i != NONE.to_u64() }
+/// The font behind number `i` of the store's faces.
+@inline
+priv fn font_at(c: FaceCache, i: u64) -> view ot.Face { c.store.fonts[c.store.list[i].font.to_u64()].face }
+
+/// The glyph of a character, 0 for none.
+priv fn face_glyph(c: FaceCache, face: sk.Face, cp: u32) -> u32 needs { sk.Lib } {
+    let i = rec_of(c, face)
+    if is_ours(i) { font_at(c, i).glyph(cp) } else { 0 }
+}
+priv fn face_axes(c: FaceCache, face: sk.Face) -> Vec<sk.Axis> needs { sk.Lib } {
+    let i = rec_of(c, face)
+    if !is_ours(i) { return [] }
+    let out: Vec<sk.Axis> = []
+    for a in font_at(c, i).axes() { out.push(sk.Axis { tag: a.tag, min: a.min, def: a.def, max: a.max, hidden: a.hidden }) }
+    out
+}
+/// Where on its axes a face is.
+priv fn face_place(c: FaceCache, face: sk.Face) -> Vec<(u32, f32)> needs { sk.Lib } {
+    let i = rec_of(c, face)
+    if is_ours(i) { c.store.list[i].place.clone() } else { [] }
+}
+priv fn face_family(c: FaceCache, face: sk.Face) -> str needs { sk.Lib } {
+    let i = rec_of(c, face)
+    if is_ours(i) { c.store.list[i].family.clone() } else { "" }
+}
+priv fn face_style(c: FaceCache, face: sk.Face) -> sk.FaceStyle needs { sk.Lib } {
+    let i = rec_of(c, face)
+    if is_ours(i) { c.store.list[i].style } else { sk.FaceStyle { weight: 400, width: 5, slant: 0 } }
+}
+priv fn face_table(c: FaceCache, face: sk.Face, name: str) -> Vec<u8> needs { sk.Lib } {
+    let i = rec_of(c, face)
+    if is_ours(i) { font_at(c, i).table_copy(sk.tag(name)) } else { [] }
+}
+priv fn face_has(c: FaceCache, face: sk.Face, name: str) -> bool needs { sk.Lib } {
+    let i = rec_of(c, face)
+    is_ours(i) && font_at(c, i).has_table(sk.tag(name))
+}
+/// The same font with its axes elsewhere.
+priv fn face_moved(mut c: FaceCache, face: sk.Face, tags: Vec<u32>, values: Vec<f32>) -> sk.Face needs { sk.Lib } {
+    let i = rec_of(c, face)
+    if !is_ours(i) { return face }
+    let place: Vec<(u32, f32)> = []
+    for k in 0..tags.len() { place.push((tags[k], values[k])) }
+    let (font, family, style) = (c.store.list[i].font, c.store.list[i].family.clone(), c.store.list[i].style)
+    make_face(mut c, font, place.view_of(), family, style)
+}
+/// How large CoreText draws emoji of a font size.
+priv fn swollen(size: f32) -> f32 { if size < 16.0 { size * 1.25 } else if size < 24.0 { 20.0 + (size - 16.0) * 0.5 } else { size } }
+priv fn face_metrics(c: FaceCache, face: sk.Face, size: f32) -> sk.Metrics needs { sk.Lib } {
+    let i = rec_of(c, face)
+    if !is_ours(i) { return NO_METRICS }
+    let k: f32 = if c.store.list[i].swells && size > 0.0 { swollen(size) / size } else { 1.0 }
+    let m = measures(font_at(c, i), c.store.list[i].at, size, k)
+    let rise = c.store.list[i].rise * size
+    if rise > 0.0 { m.x_height = rise }
+    m
+}
+priv const NO_METRICS: sk.Metrics = sk.Metrics {
+    ascent: 0.0, descent: 0.0, leading: 0.0, cap_height: 0.0, x_height: 0.0, underline_pos: 0.0, underline_thickness: 0.0,
+    strikeout_pos: 0.0, strikeout_thickness: 0.0, avg_char_width: 0.0, max_char_width: 0.0, top: 0.0, bottom: 0.0,
+}
+/// The measures of a font at a size; `k` is how much larger than that it is drawn.
+priv fn measures(f: ot.Face, at: ot.Instance, size: f32, k: f32) -> sk.Metrics {
+    let m = f.metrics(at, size)
+    sk.Metrics {
+        ascent: m.ascent * k, descent: m.descent * k, leading: m.leading * k, cap_height: m.cap_height, x_height: m.x_height,
+        underline_pos: m.underline_pos * k, underline_thickness: m.underline_thickness * k, strikeout_pos: m.strikeout_pos, strikeout_thickness: m.strikeout_thickness,
+        avg_char_width: m.avg_char_width, max_char_width: m.max_char_width, top: m.top, bottom: m.bottom,
+    }
+}
+/// How wide a glyph is by itself, as drawn.
+priv fn face_width(c: FaceCache, face: sk.Face, size: f32, id: u16) -> f32 needs { sk.Lib } {
+    let i = rec_of(c, face)
+    if !is_ours(i) { return 0.0 }
+    if c.store.list[i].swells { return std.f32.floor(swollen(size) + 0.5) }
+    let f = font_at(c, i)
+    f.advance(c.store.list[i].at, id.to_u32()) * (size / f.units_per_em.to_f32())
+}
+/// The box around the outline of a glyph, y down; empty for a picture.
+priv fn face_ink(c: FaceCache, face: sk.Face, size: f32, skew: f32, id: u16) -> sk.Rect needs { sk.Lib } {
+    let i = rec_of(c, face)
+    let none = sk.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    if !is_ours(i) { return none }
+    let f = font_at(c, i)
+    let o = ot.Outline.new()
+    if !f.outline(c.store.list[i].at, id.to_u32(), mut o) { return none }
+    let k = size / f.units_per_em.to_f32()
+    // Slanted, a point moves as far as it is high.
+    for j in 0..o.points.len() / 2 { o.points[j * 2] -= skew * o.points[j * 2 + 1] }
+    match o.bounds() { .Some(b) => sk.Rect { x: b.0 * k, y: 0.0 - b.3 * k, w: (b.2 - b.0) * k, h: (b.3 - b.1) * k }, .None => none }
+}
+
+/// Shapes `text[start..end]`, with the text around it for context.
+priv fn face_shape(mut c: FaceCache, face: sk.Face, size: f32, text: str, start: u64, end: u64, script: u32, lang: str, rtl: bool, features: Vec<u32>) -> Vec<sk.Glyph> needs { sk.Lib } {
+    let i = rec_of(c, face)
+    if !is_ours(i) { return [] }
+    shaped_by(mut c.store, i, size, text, start, end, script, lang, if rtl { ot.RTL } else { ot.LTR }, features)
+}
+/// The same for upright letters down a line, turned as the line is: `ax` is how far down one goes. `up` and `tall`
+/// are where a letter begins and how much room it takes in a font without measures for vertical text.
+priv fn face_upright(mut c: FaceCache, face: sk.Face, size: f32, text: str, start: u64, end: u64, script: u32, lang: str, features: Vec<u32>, up: f32, tall: f32) -> Vec<sk.Glyph> needs { sk.Lib } {
+    let i = rec_of(c, face)
+    if !is_ours(i) { return [] }
+    let own = font_at(c, i).has_table(sk.tag("vmtx"))
+    let out = shaped_by(mut c.store, i, size, text, start, end, script, lang, ot.TTB, features)
+    // Chrome counts the room above a letter from the top of its picture, a whole px, where the font has no table of origins.
+    let whole = own && !font_at(c, i).has_table(sk.tag("VORG")) && !(std.os.target() is .MacOs)
+    let scale = size / std.num.max(font_at(c, i).units_per_em, 1).to_f32()
+    for k in 0..out.len() {
+        if whole { if font_at(c, i).extents(c.store.list[i].at, out[k].id) is .Some(e) { out[k].dy += std.f32.ceil(e.y.to_f32() * scale - 0.001) - e.y.to_f32() * scale } }
+        if !own && out[k].ay != 0.0 {
+            out[k].ay = tall
+            out[k].dy = up
+        }
+        out[k].ax = out[k].ay
+        out[k].ay = 0.0
+    }
+    out
+}
+priv fn shaped_by(mut s: FaceStore, i: u64, size: f32, text: str, start: u64, end: u64, script: u32, lang: str, dir: u32, features: Vec<u32>) -> Vec<sk.Glyph> {
+    let list: Vec<ot.Feature> = []
+    for k in 0..features.len() / 2 { list.push(ot.Feature { tag: features[k * 2], value: features[k * 2 + 1] }) }
+    let k = s.list[i].font.to_u64()
+    while s.shapers.len() <= k { s.shapers.push(ot.Shaper.new()) }
+    let got = s.shapers[k].shape(s.fonts[k].face, s.list[i].at, text, start, end, ot.Options { size, script, lang: lang.clone(), dir, features: list.view_of() })
+    let out: Vec<sk.Glyph> = Vec.with_capacity(got.len())
+    s.tied.clear()
+    for g in got { if g.flags & ot.UNSAFE_TO_BREAK != 0 { s.tied.push(g.cluster) } }
+    for g in got { out.push(sk.Glyph { id: g.id, cluster: g.cluster, dx: g.dx, dy: g.dy, ax: g.ax, ay: g.ay }) }
+    out
+}

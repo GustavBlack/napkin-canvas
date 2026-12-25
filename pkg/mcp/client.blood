@@ -1,0 +1,426 @@
+/// Client for `canvas-server` (local or remote): `POST {base}/api/{op}?project={project}` with a
+/// JSON body, an optional `X-Canvas-Agent` header and an optional bearer token.
+namespace mcp
+
+/// Default `canvas-server` address when `NAPKIN_URL` is unset.
+pub const DEFAULT_CANVAS_URL: str = "http://127.0.0.1:4318"
+
+/// Header carrying the calling agent's display name.
+pub const AGENT_HEADER: str = "X-Canvas-Agent"
+
+priv const LOOPBACK_CONNECT_SECONDS: u64 = 5
+priv const CONNECT_SECONDS: u64 = 10
+priv const REQUEST_SECONDS: u64 = 120
+priv const EXPORT_SECONDS: u64 = 600
+// Slack on top of a long-poll's own `seconds` before the HTTP call is abandoned.
+priv const WAIT_SLACK_SECONDS: u64 = 30
+priv const MAX_ERROR_CHARS: u64 = 500
+
+/// Everything that can go wrong between the MCP client, this bridge and `canvas-server`.
+pub enum McpError {
+    Parse(str)
+    InvalidRequest(str)
+    MethodNotFound(str)
+    InvalidParams(str)
+    UnknownTool(str)
+    Unreachable { base_url: str, reason: str }
+    Timeout { op: str }
+    /// Non-2xx from `canvas-server`; `message` is its `{"error": "..."}` text, verbatim.
+    Api { status: u16, message: str }
+    Http(str)
+    Io(str)
+    Json(str)
+}
+
+/// JSON-RPC error code for `e` when it is reported as a protocol error.
+pub fn McpError.code(e: McpError) -> i64 {
+    match e {
+        .Parse(_) => PARSE_ERROR
+        .InvalidRequest(_) => INVALID_REQUEST
+        .MethodNotFound(_) => METHOD_NOT_FOUND
+        .InvalidParams(_) | .UnknownTool(_) => INVALID_PARAMS
+        _ => INTERNAL_ERROR
+    }
+}
+
+pub fn McpError.message(e: McpError) -> str {
+    match e {
+        .Parse(why) => "Parse error: $why"
+        .InvalidRequest(why) => "Invalid Request: $why"
+        .MethodNotFound(method) => "Method not found: $method"
+        .InvalidParams(why) => "Invalid params: $why"
+        .UnknownTool(name) => "Unknown tool: $name"
+        .Unreachable { base_url, reason } => "cannot reach the canvas server at $base_url ($reason); start it with `napkin serve` or open the canvas app, or point NAPKIN_URL at it"
+        .Timeout { op } => "the canvas server did not answer `$op` in time"
+        .Api { message, .. } => message.clone()
+        .Http(why) => "HTTP error: $why"
+        .Io(why) => "I/O error: $why"
+        .Json(why) => "JSON error: $why"
+    }
+}
+
+impl std.Show for McpError {
+    fn show(x: Self, mut s: str) { s.push(x.message()) }
+}
+
+/// `NAPKIN_URL` from the environment, else [[DEFAULT_CANVAS_URL]].
+pub fn canvas_url_from_env() -> str needs { std.sys.Env } {
+    let url = (std.sys.Env.var("NAPKIN_URL") ?? "").trim()
+    if url.is_empty() { DEFAULT_CANVAS_URL.clone() } else { url }
+}
+
+/// `NAPKIN_TOKEN` from the environment, trimmed, when non-empty.
+pub fn canvas_token_from_env() -> Option<str> needs { std.sys.Env } {
+    let token = (std.sys.Env.var("NAPKIN_TOKEN") ?? "").trim()
+    if token.is_empty() { .None } else { .Some(move token) }
+}
+
+/// True when `url` points at loopback (`http(s)://localhost`, `127.0.0.0/8`, or `[::1]`).
+pub fn is_loopback_url(url: str) -> bool {
+    let trimmed = url.trim()
+    let skip: u64 = if starts_with_ignore_case(trimmed, "https://") {
+        8
+    } else if starts_with_ignore_case(trimmed, "http://") {
+        7
+    } else {
+        return false
+    }
+    let parts = split_authority(trimmed[skip..].clone())
+    let host_port = after_userinfo(parts.0)
+    if host_port.is_empty() { return false }
+    if host_port.byte(0) == '[' {
+        let close = try { host_port.find("]")? } catch { std.NotFound { .. } => return false }
+        let tail = host_port[close + 1..].clone()
+        if !tail.is_empty() && !tail.starts_with(":") { return false }
+        return is_loopback_ip(host_port[1..close].clone(), true)
+    }
+    let colon = try { host_port.find(":")? } catch { std.NotFound { .. } => host_port.len() }
+    let host = ascii_lower(host_port[0..colon].clone())
+    let end = host.len()
+    while end > 0 && host.byte(end - 1) == '.' { end -= 1 }
+    let bare = host[0..end].clone()
+    bare == "localhost" || is_loopback_ip(bare, false)
+}
+
+priv fn is_loopback_ip(text: str, v6: bool) -> bool {
+    try {
+        let addr = std.sys.SocketAddr.parse_ip(text, 0)?
+        if v6 {
+            addr.is_v6() && addr.text() == "[::1]:0"
+        } else {
+            addr.is_v4() && text.starts_with("127.")
+        }
+    } catch {
+        std.Malformed { .. } => false
+    }
+}
+
+priv fn starts_with_ignore_case(s: str, lower_prefix: str) -> bool {
+    if s.len() < lower_prefix.len() { return false }
+    for i in 0..lower_prefix.len() {
+        if std.text.ascii_lower(s.byte(i)) != lower_prefix.byte(i) { return false }
+    }
+    true
+}
+
+// The authority of what follows `scheme://`, and the rest.
+priv fn split_authority(rest: str) -> (str, str) {
+    let end: u64 = 0
+    while end < rest.len() {
+        let b = rest.byte(end)
+        if b == '/' || b == '?' || b == '#' { break }
+        end += 1
+    }
+    (rest[0..end].clone(), rest[end..].clone())
+}
+
+priv fn after_userinfo(authority: str) -> str {
+    let from: u64 = 0
+    for i in 0..authority.len() {
+        if authority.byte(i) == '@' { from = i + 1 }
+    }
+    authority[from..].clone()
+}
+
+/// The canvas HTTP API.
+pub struct CanvasClient {
+    priv base_url: str
+    priv token: Option<str>
+}
+
+// The token never reaches a log line.
+impl std.Show for CanvasClient {
+    fn show(x: Self, mut s: str) {
+        let token = if x.token is .Some(_) { "Some(\"[redacted]\")" } else { "None" }
+        s.push("CanvasClient { base_url: \"${x.base_url}\", token: $token }")
+    }
+}
+
+pub fn CanvasClient.new(base_url: str) -> CanvasClient { CanvasClient.with_token(base_url, .None) }
+
+pub fn CanvasClient.with_token(base_url: str, token: Option<str>) -> CanvasClient {
+    let trimmed = base_url.trim()
+    let end = trimmed.len()
+    while end > 0 && trimmed.byte(end - 1) == '/' { end -= 1 }
+    let base = if end == 0 { DEFAULT_CANVAS_URL.clone() } else { trimmed[0..end].clone() }
+    let kept: Option<str> = .None
+    if token is .Some(value) {
+        let clean = value.trim()
+        if !clean.is_empty() { kept = .Some(move clean) }
+    }
+    CanvasClient { base_url: move base, token: move kept }
+}
+
+/// Base URL without a trailing slash.
+pub fn CanvasClient.base_url(c: CanvasClient) -> str { c.base_url.clone() }
+
+/// Full endpoint URL for one operation.
+pub fn CanvasClient.endpoint(c: CanvasClient, op: str, project: str) -> str {
+    "${c.base_url}/api/${percent_encode(op)}?project=${percent_encode(project)}"
+}
+
+/// Calls one operation. Non-2xx responses become [[McpError.Api]] carrying the server's
+/// `{"error": "..."}` message verbatim (with a hint on generic 401 responses).
+pub fn CanvasClient.call(c: CanvasClient, op: str, project: str, agent: Option<str>, payload: std.json.Value) -> std.json.Value
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process }
+    fails { McpError }
+{
+    let never = web.Stop.new()
+    defer never.release()
+    perform(c, op, project, agent, payload, never)?
+}
+
+/// [[CanvasClient.call]] that gives up when `stop` says so.
+priv fn perform(c: CanvasClient, op: str, project: str, agent: Option<str>, payload: std.json.Value, stop: web.Stop) -> std.json.Value
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process }
+    fails { McpError }
+{
+    let headers: Vec<(str, str)> = [("content-type", "application/json")]
+    if c.token is .Some(token) {
+        let value = "Bearer $token"
+        if !is_header_value(value) {
+            fail McpError.InvalidParams("NAPKIN_TOKEN cannot be sent in an HTTP Authorization header")
+        }
+        headers.push(("authorization", move value))
+    }
+    if agent is .Some(name) {
+        if !is_header_value(name) {
+            fail McpError.InvalidParams("agent name `$name` cannot be sent in an HTTP header")
+        }
+        headers.push((ascii_lower(AGENT_HEADER), name.clone()))
+    }
+    let request = Request {
+        url: c.endpoint(op, project),
+        base_url: c.base_url(),
+        op: op.clone(),
+        headers: move headers,
+        body: encode(payload),
+        seconds: request_seconds(op, payload),
+        connect_seconds: if is_loopback_url(c.base_url) { LOOPBACK_CONNECT_SECONDS } else { CONNECT_SECONDS },
+    }
+    let reply = if starts_with_ignore_case(request.url, "https://") {
+        curl_exchange(request, stop)?
+    } else {
+        exchange(request, stop)?
+    }
+    decode_reply(reply)?
+}
+
+priv fn decode_reply(reply: Reply) -> std.json.Value fails { McpError } {
+    if reply.status < 200 || reply.status > 299 {
+        fail McpError.Api {
+            status: reply.status,
+            message: error_message(reply.status, canonical_reason(reply.status), reply.body.view_of()),
+        }
+    }
+    let blank = for b in reply.body {
+        if b != ' ' && b != '\n' && b != '\t' && b != '\r' && b != 12 { break false }
+    } else {
+        true
+    }
+    if blank { return vobj([("ok", vbool(true))]) }
+    match parse_json(reply.body.view_of()) {
+        .Ok(value) => value.clone()
+        .Err(_) => .Str(std.text.from_utf8_lossy(reply.body.view_of()))
+    }
+}
+
+priv fn is_header_value(value: str) -> bool {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if (b < 32 && b != '\t') || b == 127 { return false }
+    }
+    true
+}
+
+/// Per-request timeout: long-polls get their own `seconds` plus slack; PDF export gets extra time.
+priv fn request_seconds(op: str, payload: std.json.Value) -> u64 {
+    if op == "mention.wait" || op == "events.wait" {
+        let seconds = DEFAULT_WAIT_SECONDS
+        if payload.get_view("seconds") is .Some(found) {
+            if found.as_u64() is .Some(n) { seconds = n }
+        }
+        std.num.min(seconds, MAX_WAIT_SECONDS) + WAIT_SLACK_SECONDS
+    } else if op == "export.pdf" {
+        EXPORT_SECONDS
+    } else {
+        REQUEST_SECONDS
+    }
+}
+
+/// A clean message from an error body: `{"error": "..."}`, `{"error": {"message": ...}}`,
+/// `{"message": "..."}`, plain text, or finally `HTTP 404 Not Found`. Generic `401` messages
+/// include a hint to configure `NAPKIN_TOKEN`.
+pub fn error_message(status: u16, reason: Option<str>, body: [u8]) -> str {
+    let raw = extract_error_message(status, reason, body)
+    if status == 401 && is_generic_unauthorized(raw) {
+        return "$raw — set NAPKIN_TOKEN (or pass --token) to authenticate with this canvas server"
+    }
+    raw
+}
+
+priv fn body_message(value: std.json.Value) -> Option<str> {
+    if value.is_object() {
+        if value.get_view("error") is .Some(error) {
+            if error.as_str() is .Some(message) { return .Some(message.clone()) }
+            if error.is_object() { return member_str(error, "message") }
+        }
+        return member_str(value, "message")
+    }
+    value.as_str()
+}
+
+priv fn extract_error_message(status: u16, reason: Option<str>, body: [u8]) -> str {
+    if parse_json(body) is .Ok(value) {
+        if body_message(value) is .Some(message) {
+            let clean = message.trim()
+            if !clean.is_empty() { return clean }
+        }
+    }
+    let text = std.text.from_utf8_lossy(body).trim()
+    if !text.is_empty() && !text.starts_with("{") && !text.starts_with("<") {
+        let clipped = ""
+        let count: u64 = 0
+        for c in text.chars() {
+            if count == MAX_ERROR_CHARS {
+                clipped.push("…")
+                break
+            }
+            push_char(mut clipped, text, c)
+            count += 1
+        }
+        return clipped
+    }
+    if reason is .Some(name) { "HTTP $status $name" } else { "HTTP $status" }
+}
+
+priv fn push_char(mut s: str, whole: str, c: u32) {
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    if c < 0x80 {
+        bytes.push_byte(c.to_u8())
+    } else if c < 0x800 {
+        bytes.push_byte((0xC0 | (c >> 6)).to_u8())
+        bytes.push_byte((0x80 | (c & 63)).to_u8())
+    } else if c < 0x10000 {
+        bytes.push_byte((0xE0 | (c >> 12)).to_u8())
+        bytes.push_byte((0x80 | ((c >> 6) & 63)).to_u8())
+        bytes.push_byte((0x80 | (c & 63)).to_u8())
+    } else {
+        bytes.push_byte((0xF0 | (c >> 18)).to_u8())
+        bytes.push_byte((0x80 | ((c >> 12) & 63)).to_u8())
+        bytes.push_byte((0x80 | ((c >> 6) & 63)).to_u8())
+        bytes.push_byte((0x80 | (c & 63)).to_u8())
+    }
+    s.push(std.text.from_utf8_lossy(bytes.view_of()))
+}
+
+priv fn is_generic_unauthorized(message: str) -> bool {
+    let lower = ascii_lower(message.trim())
+    lower == "" || lower == "unauthorized" || lower == "http 401" || lower == "http 401 unauthorized"
+        || lower == "authentication required" || lower == "invalid credentials"
+}
+
+/// Percent-encodes everything outside RFC 3986 unreserved characters.
+priv fn percent_encode(raw: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if is_alnum(b) || b == '-' || b == '_' || b == '.' || b == '~' {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((b >> 4).to_u64()))
+            out.push_byte(hex.byte((b & 15).to_u64()))
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn canonical_reason(status: u16) -> Option<str> {
+    let reason = match status {
+        100 => "Continue"
+        101 => "Switching Protocols"
+        102 => "Processing"
+        200 => "OK"
+        201 => "Created"
+        202 => "Accepted"
+        203 => "Non Authoritative Information"
+        204 => "No Content"
+        205 => "Reset Content"
+        206 => "Partial Content"
+        207 => "Multi-Status"
+        208 => "Already Reported"
+        226 => "IM Used"
+        300 => "Multiple Choices"
+        301 => "Moved Permanently"
+        302 => "Found"
+        303 => "See Other"
+        304 => "Not Modified"
+        305 => "Use Proxy"
+        307 => "Temporary Redirect"
+        308 => "Permanent Redirect"
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        402 => "Payment Required"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        406 => "Not Acceptable"
+        407 => "Proxy Authentication Required"
+        408 => "Request Timeout"
+        409 => "Conflict"
+        410 => "Gone"
+        411 => "Length Required"
+        412 => "Precondition Failed"
+        413 => "Payload Too Large"
+        414 => "URI Too Long"
+        415 => "Unsupported Media Type"
+        416 => "Range Not Satisfiable"
+        417 => "Expectation Failed"
+        418 => "I'm a teapot"
+        421 => "Misdirected Request"
+        422 => "Unprocessable Entity"
+        423 => "Locked"
+        424 => "Failed Dependency"
+        425 => "Too Early"
+        426 => "Upgrade Required"
+        428 => "Precondition Required"
+        429 => "Too Many Requests"
+        431 => "Request Header Fields Too Large"
+        451 => "Unavailable For Legal Reasons"
+        500 => "Internal Server Error"
+        501 => "Not Implemented"
+        502 => "Bad Gateway"
+        503 => "Service Unavailable"
+        504 => "Gateway Timeout"
+        505 => "HTTP Version Not Supported"
+        506 => "Variant Also Negotiates"
+        507 => "Insufficient Storage"
+        508 => "Loop Detected"
+        510 => "Not Extended"
+        511 => "Network Authentication Required"
+        _ => ""
+    }
+    if reason.is_empty() { .None } else { .Some(reason.clone()) }
+}

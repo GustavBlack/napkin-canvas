@@ -1,0 +1,759 @@
+/// Paint order (CSS 2 appendix E, and what flexbox, grid and compositing add to it) as a flat list of
+/// steps. Drawing and hit testing both walk this list.
+namespace paint
+
+@derive(Copy, Eq, Show)
+priv enum Op {
+    /// The overflow clip of a box, until its `ClipOut`.
+    ClipIn
+    ClipOut
+    /// Transform and effects of a stacking context, until its `GroupOut`.
+    GroupIn
+    GroupOut
+    /// A table's header or footer once more: what comes is moved by repeat `id` of the layout.
+    MoveIn
+    MoveOut
+    /// The page's background, when the root is transformed: that stays where it is.
+    Canvas
+    /// Shadows, backgrounds and borders.
+    Decor
+    /// The collapsed borders of a table.
+    Rules
+    /// Lines in the gaps between columns, rows and items.
+    Gaps
+    /// The lines of a box.
+    Lines
+    /// An image, `<svg>` or form control.
+    Inside
+    /// The corner a box is resized by.
+    Grip
+    Outline
+}
+
+@derive(Copy, Show)
+priv struct Step {
+    op: Op
+    id: u32
+    /// `Lines`: the inline box whose part of the text this is, or `NONE` for what is left after all
+    /// such parts. `GroupIn`, `MoveIn`: the index of its end.
+    more: u32 = layout.NONE
+    /// `Lines`: 0 for all of them, or which of `Plan.parts` counted from 1.
+    part: u32 = 0
+}
+
+/// Lines are painted in parts where text lies on a box that stands before it in them.
+@derive(Copy)
+priv struct LinePart {
+    id: u32
+    more: u32
+    /// Runs.
+    from: u32 = 0
+    to: u32 = layout.NONE
+    /// Inline boxes: those after the first of these boxes and before the second.
+    after: u32 = 0
+    until: u32 = layout.NONE
+    /// The lines these two are in.
+    top: u32 = 0
+    bottom: u32 = layout.NONE
+}
+
+priv struct Plan {
+    steps: Vec<Step> = []
+    /// By box: the nearest box whose overflow clips it, following containing blocks. A number of boxes
+    /// further on, the same for the old `clip` of a box, which cuts the box too.
+    clip: Vec<u32> = []
+    /// By box: an inline box painted apart from the text around it.
+    apart: Vec<bool> = []
+    /// By box: a stacking context with a blended child, which must not blend with what is outside.
+    blends: Vec<bool> = []
+    /// By box: the nearest box around some `backdrop-filter` behind which that does not see.
+    behind: Vec<bool> = []
+    /// By box: the inline box, painted as an item, that a block inside it was taken out of. Empty when
+    /// there is no such box.
+    host: Vec<u32> = []
+    /// The other way round.
+    guests: Map<u32, Vec<u32>> = Map.new()
+    /// Steps for boxes with nothing to show too.
+    all: bool
+    /// Some box escapes the overflow clip of an ancestor.
+    escapes: bool = false
+    /// The copy of a header or footer is being put.
+    copying: bool = false
+    copied: u32 = 0
+    parts: Vec<LinePart> = []
+    /// The part of the lines that follows a box in them.
+    next: Map<u32, u32> = Map.new()
+    /// A marker is being put under the text beside it.
+    under: bool = false
+    /// Some box has a corner to be resized by.
+    grips: bool = false
+    /// The boxes whose corner is put after something in them that is painted by `z-index`.
+    late: Map<u32, bool> = Map.new()
+}
+
+@derive(Copy)
+priv struct Item {
+    z: i32
+    at: u32
+    id: u32
+}
+
+priv fn style_of(s: css.Styles, b: layout.Box) -> view css.Style from s { s.all[b.style.to_u64()] }
+
+priv fn is_positioned(s: css.Styles, b: layout.Box) -> bool {
+    !b.anonymous && style_of(s, b).position != .Static
+}
+
+priv fn in_flex_or_grid(l: layout.Layout, b: layout.Box) -> bool {
+    if b.parent == layout.NONE { return false }
+    let k = l.boxes[b.parent.to_u64()].kind
+    k == .Flex || k == .Grid
+}
+
+/// Effects that need the box and all it holds as one group. Transforms are apart.
+priv fn has_effects(st: css.Style) -> bool {
+    st.opacity < 1.0 || st.blend != .Normal || !st.filters.is_empty() || !st.backdrop.is_empty() || has_mask(st)
+        || !(st.clip_path is .None) || st.clip_box != .NoClip || st.reflect.is_some()
+}
+/// The old `clip` works on absolute and fixed boxes only.
+priv fn has_clip(st: css.Style) -> bool { st.clip.is_some() && st.position is .Absolute | .Fixed }
+priv fn has_mask(st: css.Style) -> bool {
+    for m in st.masks {
+        if !(m.image is .None) { return true }
+    }
+    false
+}
+
+priv fn in_scene(s: css.Styles, l: layout.Layout, id: u32) -> bool {
+    let up = holder_of(l, id)
+    up != layout.NONE && keeps_3d(s, l, up)
+}
+
+priv fn is_context(s: css.Styles, l: layout.Layout, id: u32) -> bool {
+    if id == 0 { return true }
+    let b = l.boxes[id.to_u64()]
+    if b.anonymous { return false }
+    let st = style_of(s, b)
+    if st.position == .Fixed || st.position == .Sticky { return true }
+    if st.z.is_some() && (st.position != .Static || in_flex_or_grid(l, b)) { return true }
+    if b.kind != .Inline {
+        if !st.transforms.is_empty() || st.moves || st.preserve_3d || st.perspective.is_some() { return true }
+        // Its face counts in a 3D scene, so it is a plane of its own.
+        if st.backface_hidden && in_scene(s, l, id) { return true }
+    }
+    st.isolate || has_effects(st)
+}
+
+/// Whether a box is painted as an item of its stacking context and not with the flow around it.
+priv fn is_item(s: css.Styles, l: layout.Layout, id: u32) -> bool {
+    is_positioned(s, l.boxes[id.to_u64()]) || is_context(s, l, id)
+}
+
+priv fn is_float(s: css.Styles, l: layout.Layout, b: layout.Box) -> bool {
+    !b.anonymous && style_of(s, b).float != .None && !in_flex_or_grid(l, b)
+}
+
+/// Inline-blocks, and flex and grid items: painted in one go with the inline content.
+priv fn is_atomic(l: layout.Layout, b: layout.Box) -> bool {
+    if b.parent == layout.NONE || b.kind == .Inline || b.kind == .Marker { return false }
+    match l.boxes[b.parent.to_u64()].kind {
+        .Flex | .Grid | .Inline | .Lines => true
+        _ => false
+    }
+}
+
+/// The axes in which a box clips what is inside it. The root's overflow belongs to the viewport.
+priv fn clip_axes(s: css.Styles, l: layout.Layout, id: u32) -> (bool, bool) {
+    let b = l.boxes[id.to_u64()]
+    if b.gone { return (true, true) }
+    if b.anonymous || (id == 0 && !l.part) { return (false, false) }
+    let st = style_of(s, b)
+    let held = st.contain & css.CONTAIN_PAINT != 0
+    let x = held || st.overflow_x != .Visible
+    let y = held || st.overflow_y != .Visible
+    if !(x || y) { return (false, false) }
+    match b.kind {
+        // `replaced_clip` has what an image or a drawing shows.
+        .Inline | .TableRow | .Marker | .Replaced => return (false, false)
+        _ => {}
+    }
+    (x, y)
+}
+
+/// Containment on the root or on `<body>` keeps what the canvas would take from it.
+priv fn keeps_body(s: css.Styles, l: layout.Layout, body: u32) -> bool {
+    style_of(s, l.boxes[0]).contain != 0 || style_of(s, l.boxes[body.to_u64()]).contain != 0
+}
+
+/// The first in-flow block child of the root: without a tree at hand (`hit`), that is `<body>`.
+priv fn is_body(s: css.Styles, l: layout.Layout, id: u32) -> bool {
+    for k in l.boxes[0].children {
+        let b = l.boxes[k.to_u64()]
+        if b.anonymous || b.pseudo != .None { continue }
+        return k == id
+    }
+    false
+}
+
+priv fn clips(s: css.Styles, l: layout.Layout, id: u32) -> bool {
+    let (x, y) = clip_axes(s, l, id)
+    x || y
+}
+
+/// Children in the order they are painted: `order` counts in flex and grid containers.
+priv fn kids(s: css.Styles, l: layout.Layout, id: u32) -> Vec<u32> {
+    let b = l.boxes[id.to_u64()]
+    let out = b.children.clone()
+    out.retain(|k| !l.boxes[k.to_u64()].cut && !l.boxes[k.to_u64()].gone)
+    if b.kind != .Flex && b.kind != .Grid { return out }
+    let sorted = true
+    for k in out {
+        let kid = l.boxes[k.to_u64()]
+        if order_of(s, kid) != 0 { sorted = false }
+    }
+    if sorted { return out }
+    let items: Vec<Item> = []
+    for i in 0..out.len() {
+        let kid = l.boxes[out[i].to_u64()]
+        items.push(Item { z: order_of(s, kid), at: i.to_u32(), id: out[i] })
+    }
+    sort_items(mut items)
+    items.map { i => i.id }
+}
+
+/// `order` does not count for what is positioned.
+priv fn order_of(s: css.Styles, b: layout.Box) -> i32 {
+    if b.anonymous || style_of(s, b).position is .Absolute | .Fixed { 0 } else { style_of(s, b).order }
+}
+
+priv fn sort_items(mut items: Vec<Item>) {
+    items.sort_by { a, b => if a.z == b.z { a.at.cmp(b.at) } else { a.z.cmp(b.z) } }
+}
+
+/// `all` keeps boxes that have nothing to draw, for hit testing and links.
+priv fn plan(s: css.Styles, l: layout.Layout, all: bool) -> Plan {
+    let n = l.boxes.len()
+    let p = Plan { all }
+    for st in s.all { if st.resizes { p.grips = true } }
+    if n == 0 { return p }
+    p.steps.reserve(n * 2)
+    p.clip = Vec.filled(n * 2, layout.NONE)
+    p.apart = Vec.filled(n, false)
+    p.blends = Vec.filled(n, false)
+    p.behind = Vec.filled(n, false)
+    find_hosts(s, l, mut p)
+    survey(s, l, mut p, 0, layout.NONE, 0, 0)
+    context(s, l, mut p, 0, layout.NONE)
+    p
+}
+
+/// An inline box around a block is laid out as neighbours: its parts and the block. When it is painted
+/// as an item, they all belong to its first part.
+priv fn find_hosts(s: css.Styles, l: layout.Layout, mut p: Plan) {
+    for i in 0..l.boxes.len() {
+        let at = l.boxes[i].within
+        while at != layout.NONE && !is_item(s, l, at) {
+            let b = l.boxes[at.to_u64()]
+            at = if l.boxes[b.parent.to_u64()].kind == .Inline { b.parent } else { layout.NONE }
+        }
+        if at == layout.NONE { continue }
+        // The part it is in went there already.
+        let up = l.boxes[i].parent
+        while up != layout.NONE && l.boxes[up.to_u64()].kind == .Inline && !(!p.host.is_empty() && p.host[up.to_u64()] == at) { up = l.boxes[up.to_u64()].parent }
+        if up != layout.NONE && l.boxes[up.to_u64()].kind == .Inline { continue }
+        if p.host.is_empty() { p.host = Vec.filled(l.boxes.len(), layout.NONE) }
+        p.host[i] = at
+        let all = p.guests.remove(at) ?? []
+        all.push(i.to_u32())
+        p.guests.insert(at, all)
+    }
+}
+
+/// A later part of an item, which is no item of its own.
+priv fn is_part(l: layout.Layout, p: Plan, id: u32) -> bool {
+    if p.host.is_empty() { return false }
+    let h = p.host[id.to_u64()]
+    h != layout.NONE && l.boxes[id.to_u64()].kind == .Inline && l.boxes[id.to_u64()].within == h
+}
+
+/// The items of a flexible box as they are painted unless they are positioned: one that runs backwards
+/// has each line from its last item on, and `wrap-reverse` has the last line first.
+priv fn turned(s: css.Styles, l: layout.Layout, id: u32, move all: Vec<u32>) -> Vec<u32> {
+    let b = l.boxes[id.to_u64()]
+    if b.kind != .Flex || b.anonymous || all.len() < 2 { return all }
+    let st = style_of(s, b)
+    let back = st.flex_dir is .RowReverse | .ColumnReverse
+    let lines_back = st.flex_wrap is .WrapReverse
+    if !back && !lines_back { return all }
+    let mode = st.text.mode
+    let row = st.flex_dir is .Row | .RowReverse
+    let down = row != (mode is .Horizontal)
+    // Whether a later item in a line is further to the right, or further down.
+    let grows = (if row { st.text.rtl == (mode is .SidewaysLr) } else { !(mode is .VerticalRl | .SidewaysRl) }) != back
+    let out: Vec<u32> = []
+    let line: u64 = 0
+    let last: f32 = 0.0
+    for k in all {
+        if is_item(s, l, k) { continue }
+        let q = l.boxes[k.to_u64()].border
+        let at = if down { q.y + q.h / 2.0 } else { q.x + q.w / 2.0 }
+        if !out.is_empty() && (at > last) != grows { line = if lines_back { 0 } else { out.len() } }
+        // Where the line being filled ends, or begins if it is filled backwards.
+        out.insert(line, k) ?? ()
+        if !back { line += 1 }
+        last = at
+    }
+    out
+}
+
+/// What is painted inside a box: its children, without those that belong to an inline box and with
+/// those that belong to it.
+priv fn inside(s: css.Styles, l: layout.Layout, p: Plan, id: u32) -> Vec<u32> {
+    let all = kids(s, l, id)
+    if p.host.is_empty() { return all }
+    let out: Vec<u32> = []
+    for k in all {
+        if p.host[k.to_u64()] == layout.NONE { out.push(k) }
+    }
+    if p.guests.get_view(id) is .Some(more) {
+        for i in 0..more.len() { out.push(more[i]) }
+    }
+    out
+}
+
+/// What a fixed box is still under of `clip`: the old property cuts all that is inside, wherever it
+/// is placed.
+priv fn old_clip(l: layout.Layout, p: Plan, clip: u32) -> u32 {
+    let c = clip
+    while c != layout.NONE && (c.to_u64() < l.boxes.len() || p.clip[c.to_u64()] != layout.NONE) { c = p.clip[c.to_u64()] }
+    c
+}
+
+priv fn survey(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32, around: u32, holder: u32, root: u32) {
+    let b = l.boxes[id.to_u64()]
+    let clip = around
+    if is_positioned(s, b) {
+        let pos = style_of(s, b).position
+        if pos == .Absolute || pos == .Fixed {
+            clip = if b.container == layout.NONE {
+                old_clip(l, p, around)
+            } else if clips(s, l, b.container) {
+                b.container
+            } else {
+                p.clip[b.container.to_u64()]
+            }
+            if clip != around { p.escapes = true }
+        }
+    }
+    if !b.anonymous && has_clip(style_of(s, b)) && !is_context(s, l, id) {
+        let own = id + l.boxes.len().to_u32()
+        p.clip[own.to_u64()] = clip
+        clip = own
+    }
+    p.clip[id.to_u64()] = clip
+    if b.kind == .Inline && is_item(s, l, id) { p.apart[id.to_u64()] = true }
+    let inner = if clips(s, l, id) { id } else { clip }
+    if id != 0 && !b.anonymous && style_of(s, b).blend != .Normal { p.blends[holder.to_u64()] = true }
+    let next = if is_context(s, l, id) { id } else { holder }
+    let back = root
+    if id != 0 && !b.anonymous {
+        let st = style_of(s, b)
+        if !st.backdrop.is_empty() && root != 0 { p.behind[root.to_u64()] = true }
+        if has_effects(st) || st.holds_backdrop { back = id }
+    }
+    for k in inside(s, l, p, id) { survey(s, l, mut p, k, if is_legend(b, k) { clip } else { inner }, next, back) }
+}
+
+priv fn emit(mut p: Plan, step: Step) {
+    if !p.steps.is_empty() {
+        let last = p.steps[p.steps.len() - 1]
+        // Reopening the clip just closed, or closing one that held nothing.
+        let undone = (step.op == .ClipIn && last.op == .ClipOut) || (step.op == .ClipOut && last.op == .ClipIn)
+        if undone && last.id == step.id {
+            p.steps.truncate(p.steps.len() - 1)
+            return
+        }
+    }
+    p.steps.push(step)
+}
+
+/// Clips from just inside `outer` down to `inner`. `close_clips` takes the same two.
+priv fn open_clips(mut p: Plan, inner: u32, outer: u32) {
+    if inner == layout.NONE || inner == outer { return }
+    open_clips(mut p, p.clip[inner.to_u64()], outer)
+    emit(mut p, Step { op: .ClipIn, id: inner })
+}
+priv fn close_clips(mut p: Plan, inner: u32, outer: u32) {
+    let c = inner
+    while c != layout.NONE && c != outer {
+        emit(mut p, Step { op: .ClipOut, id: c })
+        c = p.clip[c.to_u64()]
+    }
+}
+
+priv fn is_within(p: Plan, inner: u32, outer: u32) -> bool {
+    if outer == layout.NONE { return true }
+    let c = inner
+    while c != layout.NONE {
+        if c == outer { return true }
+        c = p.clip[c.to_u64()]
+    }
+    false
+}
+
+/// The innermost clip that everything in a stacking context is under.
+priv fn shared_clip(s: css.Styles, l: layout.Layout, p: Plan, id: u32) -> u32 {
+    let own = p.clip[id.to_u64()]
+    if !p.escapes || p.copying { return own }
+    let b = l.boxes[id.to_u64()]
+    if !b.anonymous && b.kind != .Inline && (!style_of(s, b).transforms.is_empty() || style_of(s, b).perspective.is_some() || style_of(s, b).preserve_3d) { return own }
+    widen_clip(l, p, id, own)
+}
+priv fn widen_clip(l: layout.Layout, p: Plan, id: u32, clip: u32) -> u32 {
+    let c = clip
+    for k in l.boxes[id.to_u64()].children {
+        while c != layout.NONE && !is_within(p, p.clip[k.to_u64()], c) { c = p.clip[c.to_u64()] }
+        c = widen_clip(l, p, k, c)
+    }
+    c
+}
+
+/// Everything in the stacking context of `id`, drawn while the clips up to `outer` are on.
+priv fn context(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32, outer: u32) {
+    let shared = shared_clip(s, l, p, id)
+    let own = p.clip[id.to_u64()]
+    open_clips(mut p, shared, outer)
+    let b = l.boxes[id.to_u64()]
+    // The drawing sees to the effects of a `<foreignObject>`.
+    let grouped = !b.anonymous && !(id == 0 && l.part) && {
+        let st = style_of(s, b)
+        !st.transforms.is_empty() || has_effects(st) || has_clip(st) || keeps_3d(s, l, id) || ((st.backface_hidden || st.moves) && in_scene(s, l, id)) || (p.blends[id.to_u64()] && !is_solid(s, l, id)) || p.behind[id.to_u64()]
+    }
+    let at = p.steps.len()
+    if id == 0 && !l.part && is_moved_box(s, l, 0) {
+        p.steps.push(Step { op: .Canvas, id })
+        at += 1
+    }
+    if grouped { p.steps.push(Step { op: .GroupIn, id }) }
+
+    let items: Vec<Item> = []
+    collect(s, l, p, id, mut items)
+    sort_items(mut items)
+    let grips = late_grips(s, l, mut p, id, items)
+
+    let inner = if clips(s, l, id) { id } else { own }
+    open_clips(mut p, own, shared)
+    decor(s, l, mut p, id)
+    gap_step(s, l, mut p, id)
+    close_clips(mut p, own, shared)
+    let next: u64 = 0
+    while next < items.len() && items[next].z < 0 {
+        item(s, l, mut p, items[next].id, shared)
+        next += 1
+    }
+    open_clips(mut p, inner, shared)
+    flow(s, l, mut p, id)
+    close_clips(mut p, inner, shared)
+    open_clips(mut p, own, shared)
+    outline(s, l, mut p, id)
+    close_clips(mut p, own, shared)
+    while next < items.len() {
+        item(s, l, mut p, items[next].id, shared)
+        for g in grips {
+            if g.0 != next { continue }
+            open_clips(mut p, p.clip[g.1.to_u64()], shared)
+            emit(mut p, Step { op: .Grip, id: g.1 })
+            close_clips(mut p, p.clip[g.1.to_u64()], shared)
+        }
+        next += 1
+    }
+
+    if grouped {
+        p.steps[at].more = p.steps.len().to_u32()
+        p.steps.push(Step { op: .GroupOut, id })
+    }
+    close_clips(mut p, shared, outer)
+}
+
+/// The corners of `id` and of boxes in it that lie over what is painted by `z-index` in those: after which
+/// of the items, and whose.
+priv fn late_grips(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32, items: Vec<Item>) -> Vec<(u64, u32)> {
+    let out: Vec<(u64, u32)> = []
+    if !p.grips { return out }
+    let seen: Map<u32, bool> = Map.new()
+    let i = items.len()
+    while i > 0 && items[i - 1].z >= 0 {
+        i -= 1
+        let up = items[i].id
+        while up != id && l.boxes[up.to_u64()].parent != layout.NONE {
+            up = l.boxes[up.to_u64()].parent
+            if seen.lookup(up).is_some() { break }
+            seen.insert(up, true)
+            let b = l.boxes[up.to_u64()]
+            if b.anonymous || !has_grip(b, style_of(s, b)) || style_of(s, b).text.visibility != .Visible { continue }
+            p.late.insert(up, true)
+            out.push((i, up))
+        }
+    }
+    out
+}
+
+/// The root over an opaque page needs no layer of its own to blend in.
+priv fn is_solid(s: css.Styles, l: layout.Layout, id: u32) -> bool {
+    if id != 0 { return false }
+    if style_of(s, l.boxes[0]).background.a >= 1.0 { return true }
+    for k in l.boxes[0].children {
+        if is_body(s, l, k) { return !has_background(style_of(s, l.boxes[0])) && style_of(s, l.boxes[k.to_u64()]).background.a >= 1.0 }
+    }
+    false
+}
+
+/// The boxes a stacking context paints by `z-index`, in tree order.
+priv fn collect(s: css.Styles, l: layout.Layout, p: Plan, id: u32, mut out: Vec<Item>) {
+    for k in inside(s, l, p, id) {
+        if is_item(s, l, k) && !is_part(l, p, k) {
+            // What goes by a box around the header is there once.
+            if p.copying && style_of(s, l.boxes[k.to_u64()]).position is .Absolute | .Fixed && (l.boxes[k.to_u64()].container == layout.NONE || l.boxes[k.to_u64()].container < p.copied) { continue }
+            let own = is_context(s, l, k)
+            let z = if own { style_of(s, l.boxes[k.to_u64()]).z ?? 0 } else { 0 }
+            let counts = is_positioned(s, l.boxes[k.to_u64()]) || in_flex_or_grid(l, l.boxes[k.to_u64()])
+            out.push(Item { z: if counts { z } else { 0 }, at: out.len().to_u32(), id: k })
+            if own { continue }
+        }
+        collect(s, l, p, k, mut out)
+    }
+}
+
+priv fn item(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32, outer: u32) {
+    let clip = p.clip[id.to_u64()]
+    if is_context(s, l, id) {
+        context(s, l, mut p, id, outer)
+        open_clips(mut p, clip, outer)
+        copies(s, l, mut p, id)
+        close_clips(mut p, clip, outer)
+        return
+    }
+    open_clips(mut p, clip, outer)
+    atom(s, l, mut p, id)
+    close_clips(mut p, clip, outer)
+}
+
+/// A box and its flow in one go, as if it were a stacking context.
+priv fn atom(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32) {
+    decor(s, l, mut p, id)
+    gap_step(s, l, mut p, id)
+    let cut = clips(s, l, id)
+    if cut { emit(mut p, Step { op: .ClipIn, id }) }
+    flow(s, l, mut p, id)
+    if cut { emit(mut p, Step { op: .ClipOut, id }) }
+    outline(s, l, mut p, id)
+    copies(s, l, mut p, id)
+}
+
+/// The header or footer of a table in the other columns: there they are painted in one go, right after the
+/// flow they are in.
+priv fn copies(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32) {
+    if l.repeats.is_empty() || p.copying { return }
+    p.copying = true
+    p.copied = id
+    for i in 0..l.repeats.len() {
+        if l.repeats[i].id != id { continue }
+        let at = p.steps.len()
+        p.steps.push(Step { op: .MoveIn, id: i.to_u32() })
+        context(s, l, mut p, id, p.clip[id.to_u64()])
+        p.steps[at].more = p.steps.len().to_u32()
+        p.steps.push(Step { op: .MoveOut, id: i.to_u32() })
+    }
+    p.copying = false
+}
+
+priv fn flow(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32) {
+    walk(s, l, mut p, id, .Blocks)
+    rules(s, l, mut p, id)
+    walk(s, l, mut p, id, .Floats)
+    front(s, l, mut p, id)
+    walk(s, l, mut p, id, .Front)
+    walk(s, l, mut p, id, .Outlines)
+}
+
+@derive(Copy, Eq)
+priv enum Phase { Blocks, Floats, Front, Outlines }
+
+priv fn walk(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32, phase: Phase) {
+    let cuts = l.boxes[id.to_u64()].legend.is_some() && clips(s, l, id)
+    for k in turned(s, l, id, inside(s, l, p, id)) {
+        if is_item(s, l, k) && !is_part(l, p, k) { continue }
+        if cuts && is_legend(l.boxes[id.to_u64()], k) {
+            emit(mut p, Step { op: .ClipOut, id })
+            walk_in(s, l, mut p, k, phase)
+            emit(mut p, Step { op: .ClipIn, id })
+            continue
+        }
+        let b = l.boxes[k.to_u64()]
+        if is_float(s, l, b) {
+            if phase == .Floats { atom(s, l, mut p, k) }
+            continue
+        }
+        if is_atomic(l, b) {
+            if phase == .Front {
+                atom(s, l, mut p, k)
+                if p.next.lookup(k) is .Some(n) {
+                    let q = p.parts[n.to_u64() - 1]
+                    emit(mut p, Step { op: .Lines, id: q.id, more: q.more, part: n })
+                }
+            }
+            continue
+        }
+        walk_in(s, l, mut p, k, phase)
+    }
+}
+
+/// One phase of a box in flow and what is in it.
+priv fn walk_in(s: css.Styles, l: layout.Layout, mut p: Plan, k: u32, phase: Phase) {
+    if phase == .Blocks {
+        decor(s, l, mut p, k)
+        gap_step(s, l, mut p, k)
+    }
+    let cut = clips(s, l, k)
+    if cut { emit(mut p, Step { op: .ClipIn, id: k }) }
+    if phase == .Front { front(s, l, mut p, k) }
+    walk(s, l, mut p, k, phase)
+    if phase == .Blocks { rules(s, l, mut p, k) }
+    if phase == .Floats { copies(s, l, mut p, k) }
+    if cut { emit(mut p, Step { op: .ClipOut, id: k }) }
+    if phase == .Outlines { outline(s, l, mut p, k) }
+}
+
+priv fn rules(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32) {
+    let b = l.boxes[id.to_u64()]
+    if b.kind == .Table && is_collapsed(s, b) { emit(mut p, Step { op: .Rules, id }) }
+}
+
+/// Text, images and controls directly in a box.
+priv fn front(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32) {
+    let b = l.boxes[id.to_u64()]
+    if b.kind == .Inline {
+        if p.apart[id.to_u64()] {
+            let host = lines_of(l, id)
+            if host != layout.NONE { lines(s, l, mut p, host, id) }
+        }
+        return
+    }
+    // A list item's marker is under its text.
+    if b.kind == .Marker && b.parent != layout.NONE && l.boxes[b.parent.to_u64()].text != layout.NONE && b.parent + 1 == id && !p.under { return }
+    let next = id.to_u64() + 1
+    if b.text != layout.NONE && next < l.boxes.len() && l.boxes[next].kind == .Marker && l.boxes[next].parent == id {
+        p.under = true
+        front(s, l, mut p, id + 1)
+        p.under = false
+    }
+    if b.text != layout.NONE { lines(s, l, mut p, id, layout.NONE) }
+    if b.kind == .Replaced || (b.kind == .Marker && b.text == layout.NONE) { emit(mut p, Step { op: .Inside, id }) }
+}
+
+priv fn lines(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32, more: u32) {
+    let cuts = covered(s, l, p, id, more)
+    if cuts.is_empty() {
+        emit(mut p, Step { op: .Lines, id, more })
+        return
+    }
+    p.parts.push(LinePart { id, more, to: cuts[0].1, until: cuts[0].0, bottom: cuts[0].2 })
+    emit(mut p, Step { op: .Lines, id, more, part: p.parts.len().to_u32() })
+    for i in 0..cuts.len() {
+        let q = LinePart { id, more, from: cuts[i].1, after: cuts[i].0, top: cuts[i].2 }
+        if i + 1 < cuts.len() {
+            q.to = cuts[i + 1].1
+            q.until = cuts[i + 1].0
+            q.bottom = cuts[i + 1].2
+        }
+        p.parts.push(q)
+        p.next.insert(cuts[i].0, p.parts.len().to_u32())
+    }
+}
+/// The boxes in lines on which something lies that comes after them, each with the number of runs before it and its line.
+priv fn covered(s: css.Styles, l: layout.Layout, p: Plan, id: u32, more: u32) -> Vec<(u32, u32, u32)> {
+    let out: Vec<(u32, u32, u32)> = []
+    let b = l.boxes[id.to_u64()]
+    let para = l.text[b.text.to_u64()]
+    if para.atoms.is_empty() || !p.host.is_empty() || b.kind == .Marker { return out }
+    let (ox, oy) = text_origin(b)
+    let last: u32 = 0
+    for a in para.atoms {
+        if a.id == layout.NONE || a.gone || a.runs < last { continue }
+        let k = l.boxes[a.id.to_u64()]
+        let all = with_overflow(s, k)
+        if k.cut || k.gone || !is_atomic(l, k) || is_item(s, l, a.id) || apart_of(l, p, k.parent) != more { continue }
+        let on = false
+        for i in a.runs.to_u64()..para.runs.len() {
+            let r = para.runs[i]
+            if b.turn == 0 && oy + para.lines[r.line.to_u64()].y - r.ascent > all.y + all.h { break }
+            if r.count == 0 || !lies_on(run_rect(r, b.turn, ox, oy), all) { continue }
+            if !para.fragments.is_empty() && apart_of(l, p, owner_of(para, r)) != more || para.fragments.is_empty() && more != layout.NONE { continue }
+            on = true
+            break
+        }
+        if !on {
+            for f in para.fragments {
+                if f.line < a.line || f.line == a.line && f.id < a.id || !lies_on(off_turned(layout.Rect { x: ox + f.x, y: oy + f.y, w: f.w, h: f.h }, b.turn), all) || apart_of(l, p, f.id) != more { continue }
+                on = true
+                break
+            }
+        }
+        if !on { continue }
+        out.push((a.id, a.runs, a.line))
+        last = a.runs
+    }
+    out
+}
+/// A box with what sticks out of it at its end.
+priv fn with_overflow(s: css.Styles, b: layout.Box) -> layout.Rect {
+    let r = b.border
+    let st = style_of(s, b)
+    if st.overflow_x is .Visible { r.w = std.f32.max(r.w, b.border_w[3] + b.scroll_w) }
+    if st.overflow_y is .Visible { r.h = std.f32.max(r.h, b.border_w[0] + b.scroll_h) }
+    r
+}
+priv fn lies_on(a: layout.Rect, b: layout.Rect) -> bool {
+    std.f32.min(a.x + a.w, b.x + b.w) - std.f32.max(a.x, b.x) > 0.05 && std.f32.min(a.y + a.h, b.y + b.h) - std.f32.max(a.y, b.y) > 0.05
+}
+/// The runs and inline boxes of a step with lines.
+priv fn part_of(p: Plan, step: Step) -> LinePart { if step.part == 0 { LinePart { id: step.id, more: step.more } } else { p.parts[step.part.to_u64() - 1] } }
+
+/// The box that holds the lines an inline box is on.
+priv fn lines_of(l: layout.Layout, id: u32) -> u32 {
+    let at = l.boxes[id.to_u64()].parent
+    while at != layout.NONE {
+        let b = l.boxes[at.to_u64()]
+        if b.text != layout.NONE { return at }
+        at = b.parent
+    }
+    layout.NONE
+}
+
+priv fn decor(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32) {
+    let b = l.boxes[id.to_u64()]
+    if b.kind == .Inline || b.kind == .Marker { return }
+    if p.all || id == 0 {
+        emit(mut p, Step { op: .Decor, id })
+        return
+    }
+    if b.anonymous { return }
+    let st = style_of(s, b)
+    if st.text.visibility != .Visible { return }
+    let w = b.border_w
+    if st.background.a > 0.0 || !st.backgrounds.is_empty() || !(st.border_image.source is .None) || !st.shadows.is_empty() || w[0] > 0.0 || w[1] > 0.0
+        || w[2] > 0.0 || w[3] > 0.0 || !st.edge_shapes.is_empty() {
+        emit(mut p, Step { op: .Decor, id })
+    }
+}
+
+priv fn outline(s: css.Styles, l: layout.Layout, mut p: Plan, id: u32) {
+    let b = l.boxes[id.to_u64()]
+    if b.anonymous || b.kind == .Marker { return }
+    let st = style_of(s, b)
+    if st.outside is .TableColumn | .TableColumnGroup { return }
+    if p.grips && has_grip(b, st) && st.text.visibility == .Visible && p.late.lookup(id).is_none() { emit(mut p, Step { op: .Grip, id }) }
+    if st.outline.width > 0.0 && st.outline.color.a > 0.0 && st.text.visibility == .Visible {
+        emit(mut p, Step { op: .Outline, id })
+    }
+}

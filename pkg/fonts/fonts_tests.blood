@@ -1,0 +1,147 @@
+namespace fonts
+
+// The font of the example deck is in four files. What macOS has and picks
+// is in the tests of `pkg/fontfiles`.
+
+priv fn deck() -> System needs { std.sys.Fs } {
+    let files: Vec<(str, std.ReadMap)> = []
+    for e in std.sys.Fs.list("examples/tideline/fonts") catch { _ => [] } {
+        let path = "examples/tideline/fonts/${e.name}"
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { _ => continue }
+        files.push((path, move map))
+    }
+    System.of_files(move files)
+}
+test "a folder of fonts is a list of families with styles" {
+    provide { std.sys.Host } {
+        let s = deck()
+        assert s.names() == ["Familjen Grotesk"]
+        let all = s.styles("familjen grotesk")
+        assert !all.is_empty() && s.styles("Familjen").is_empty()
+        let e = s.entries[all[0].to_u64()]
+        assert e.width == 5 && !e.italic
+        let (path, index) = s.source(all[0])
+        assert path.starts_with("examples/tideline/fonts/") && index == 0
+        assert s.by_name(e.postscript) is .Some(_) && s.by_name("Nobody-Regular") is .None && s.by_name("") is .None
+    }
+}
+
+test "a face of a mapped file draws and measures as one of bytes" {
+    provide { std.sys.Host } {
+        let s = deck()
+        let entry = match s.pick("Familjen Grotesk", Want {}) { .Some(p) => p.entry, .None => { assert false; return } }
+        let k = match s.face(entry) { .Some(k) => k, .None => { assert false; return } }
+        assert (s.face(entry) ?? 99) == k
+        let (path, index) = s.source(entry)
+        let bytes = std.sys.Fs.read(path) catch { _ => [] }
+        let b = match ot.Face.from_bytes(move bytes, index) { .Some(f) => f, .None => { assert false; return } }
+        let a = s.at(k)
+        let at = a.default_instance()
+        assert a.glyph_count == b.glyph_count && a.glyph(0x41) == b.glyph(0x41)
+        let p = ot.Outline.new()
+        let q = ot.Outline.new()
+        for g in 0..a.glyph_count {
+            assert a.extents(at, g) == b.extents(at, g)
+            assert a.outline(at, g, mut p) == b.outline(at, g, mut q)
+            assert p.points == q.points
+        }
+        let l = line(a, at, "Familjen Grotesk", 16.0)
+        assert l.ascent == l.ascent.floor() && l.ascent > l.descent && l.descent > 0.0
+    }
+}
+
+/// All that a font reads from its file, for its first glyphs.
+priv fn read_all(s: System, entry: u32, times: u32) -> u64 {
+    let .Some(f) = s.load(entry) else { return 0 }
+    let at = f.default_instance()
+    let shaper = ot.Shaper.new()
+    let o = ot.Outline.new()
+    let sum: u64 = 0
+    for _ in 0..times {
+        for g in 0..std.num.min(f.glyph_count, 60u32) {
+            if f.outline(at, g, mut o) { sum += o.points.len() }
+            if f.extents(at, g) is .Some(e) { sum += e.w.to_u64() }
+            sum += f.advance(at, g).to_u64()
+        }
+        sum += f.table_copy(ot.tag("name")).len()
+        for dir in [ot.LTR, ot.TTB] { for g in shaper.shape(f, at, "Ab(1)", 0, 5, ot.Options { size: 16.0, script: ot.tag("Latn"), lang: "", dir, features: [] }) { sum += (g.dy.abs() + g.ax.abs()).to_u64() } }
+    }
+    sum
+}
+
+test "threads read one mapped file at the same time" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = deck()
+        let alone = read_all(s, 0, 40)
+        assert alone > 0
+        scope {
+            let a = fork { read_all(s, 0, 40) }
+            let b = fork { read_all(s, 0, 40) }
+            let c = fork { read_all(s, 0, 40) }
+            let all = [a.join_ok(), b.join_ok(), c.join_ok()]
+            assert all == [alone, alone, alone]
+        }
+    }
+}
+
+test "CSS weights prefer the near side" {
+    // 400 to 500 look up to 500 first, then down, then up.
+    assert weight_rank(400.0, 500.0, 500.0) < weight_rank(400.0, 300.0, 300.0)
+    assert weight_rank(400.0, 300.0, 300.0) < weight_rank(400.0, 600.0, 600.0)
+    assert weight_rank(300.0, 100.0, 100.0) < weight_rank(300.0, 400.0, 400.0)
+    assert weight_rank(700.0, 900.0, 900.0) < weight_rank(700.0, 600.0, 600.0)
+    assert weight_rank(650.0, 100.0, 900.0) == 0.0
+    assert stretch_rank(100.0, 75.0, 75.0) < stretch_rank(100.0, 112.5, 112.5)
+    assert stretch_rank(112.5, 125.0, 125.0) < stretch_rank(112.5, 100.0, 100.0)
+    assert width_class(100.0) == 5 && width_class(50.0) == 1 && width_class(200.0) == 9
+}
+
+test "without tables any font with the character will do" {
+    provide { std.sys.Host } {
+        let s = deck()
+        assert s.any_char("sans-serif", Want {}, "", 0x41) is .Some(_)
+        assert s.any_char("Familjen Grotesk", Want {}, "ja", 0x41) is .Some(_)
+        assert s.any_char("serif", Want {}, "", 0x4e00) is .None
+        assert stand_ins("arial").contains("liberation sans") && stand_ins("nobody") == "|"
+    }
+}
+
+test "a system font's named weights are found, upright and slanted" {
+    for slanted in [false, true] {
+        let named: Vec<ot.Named> = []
+        for (name, at) in [("Ultralight", 29.0f32), ("Regular", 400.0f32), ("Semibold", 591.0f32), ("Compressed Bold", 700.0f32)] {
+            named.push(ot.Named { name: if slanted { "${name} Italic" } else { name.clone() }, at: [at] })
+        }
+        let a = ot.About { family: ".A", aliases: [], full: "", postscript: "", style: ot.Style { weight: 400, width: 5, italic: slanted, fixed: false }, axes: [ot.Axis { tag: WGHT, min: 1.0, def: 400.0, max: 1000.0, hidden: false, name: 0 }], named }
+        let steps = steps_of(a)
+        assert steps.len() == 3 && steps[0].0 == 100 && steps[1].0 == 400 && steps[2].0 == 600
+        assert steps[0].1[0].1 == 29.0 && steps[1].1.is_empty() && steps[2].1[0].1 == 591.0
+    }
+}
+
+priv fn by_hand(names: Vec<str>) -> System {
+    let s = System.of_found([])
+    for n in names {
+        let e = plain_entry(ot.About { family: ".A", aliases: [], full: "", postscript: n.clone(), style: ot.Style { weight: 400, width: 5, italic: false, fixed: false }, axes: [], named: [] }, 0, 0)
+        for x in STYLES.split("|") { if x.starts_with("$n=") { e.weight = (x[n.len() + 1..].clone().split("/")[0].parse_u64() ?? 0).to_i32() } }
+        s.entries.push(e)
+    }
+    s
+}
+test "behind the system font each weight has the Japanese and Korean face that macOS takes" {
+    let ja = by_hand([".HiraKakuInterface-W0", ".HiraKakuInterface-W1", ".HiraKakuInterface-W2", ".HiraKakuInterface-W3", ".HiraKakuInterface-W4", ".HiraKakuInterface-W5", ".HiraKakuInterface-W6", ".HiraKakuInterface-W7", ".HiraKakuInterface-W8"])
+    let want: [u32; 9] = [1, 2, 2, 4, 5, 5, 6, 7, 8]
+    let ko = by_hand([".AppleSDGothicNeoI-ExtraBold", ".AppleSDGothicNeoI-Heavy"])
+    for i in 0..9u64 {
+        let w = (i + 1).to_f32() * 100.0
+        let near = Near { trait_: trait_of(w), weight: w, italic: false, width: 5 }
+        assert ja.nearest([0, 1, 2, 3, 4, 5, 6, 7, 8], near) == want[i]
+        if i >= 7 { assert ko.nearest([0, 1], near) == (if i == 7 { 1u32 } else { 0u32 }) }
+    }
+}
+test "a font is found beside another of its file, also a hidden one" {
+    let s = by_hand([".AText", ".ADisplay", ".AOther"])
+    s.entries[2].file = 1
+    assert s.beside(0, ".ADisplay") is .Some(1)
+    assert s.beside(0, ".AOther") is .None
+}

@@ -1,0 +1,441 @@
+/// Lengths along paths, and dashes cut by them: SkContourMeasure and SkDashPath.
+namespace gfx
+
+const T_ONE: i32 = 1073741823
+const MAX_DASHES: f32 = 1000000.0
+
+@derive(Copy)
+priv struct Piece {
+    /// Length from the start of the contour to the end of this piece.
+    d: f32
+    at: u32
+    kind: u8
+    t: i32
+}
+/// One contour cut into short pieces. A conic keeps its weight as a point before its control point.
+priv struct Measure {
+    pieces: Vec<Piece>
+    pts: Vec<Point>
+    length: f32 = 0.0
+    closed: bool = false
+    tol: f32 = 0.5
+    v: u64 = 0
+    p: u64 = 0
+    w: u64 = 0
+}
+priv fn new_measure(scale: f32) -> Measure { Measure { pieces: [], pts: [], tol: 0.5 * (1.0 / scale) } }
+@inline
+priv fn t_float(t: i32) -> f32 { t.to_f32() * (1.0 / 1073741824.0) }
+priv fn add_piece(mut m: Measure, d: f32, length: f32, at: u32, kind: u8, t: i32) -> f32 {
+    let n = d + length
+    if n > d { m.pieces.push(Piece { d: n, at, kind, t }) }
+    n
+}
+priv fn measure_quad(mut m: Measure, p: [Point; 3], d: f32, t0: i32, t1: i32, at: u32, depth: u32) -> f32 {
+    let dx = p[1].x / 2.0 - (p[0].x + p[2].x) / 2.0 / 2.0
+    let dy = p[1].y / 2.0 - (p[0].y + p[2].y) / 2.0 / 2.0
+    if depth < 8 && (t1 - t0) >> 10 != 0 && fmax(fabs(dx), fabs(dy)) > m.tol {
+        let h = (t0 + t1) >> 1
+        let c = chop_quad(p, 0.5)
+        let e = measure_quad(mut m, [c[0], c[1], c[2]], d, t0, h, at, depth + 1)
+        return measure_quad(mut m, [c[2], c[3], c[4]], e, h, t1, at, depth + 1)
+    }
+    add_piece(mut m, d, plen(psub(p[2], p[0])), at, V_QUAD, t1)
+}
+priv fn measure_conic(mut m: Measure, c: Conic, d: f32, t0: i32, a: Point, t1: i32, b: Point, at: u32, depth: u32) -> f32 {
+    let h = (t0 + t1) >> 1
+    let mid = conic_at(c, t_float(h))
+    if !pfinite(mid) { return d }
+    let off = psub(mid, pmul(padd(a, b), 0.5))
+    if depth < 8 && (t1 - t0) >> 10 != 0 && fmax(fabs(off.x), fabs(off.y)) > m.tol {
+        let e = measure_conic(mut m, c, d, t0, a, h, mid, at, depth + 1)
+        return measure_conic(mut m, c, e, h, mid, t1, b, at, depth + 1)
+    }
+    add_piece(mut m, d, plen(psub(b, a)), at, V_CONIC, t1)
+}
+priv fn off_chord(p: Point, a: Point, b: Point, t: f32) -> f32 {
+    fmax(fabs(a.x + (b.x - a.x) * t - p.x), fabs(a.y + (b.y - a.y) * t - p.y))
+}
+priv fn measure_cubic(mut m: Measure, p: [Point; 4], d: f32, t0: i32, t1: i32, at: u32, depth: u32) -> f32 {
+    if depth < 8 && (t1 - t0) >> 10 != 0 && (off_chord(p[1], p[0], p[3], 1.0 / 3.0) > m.tol || off_chord(p[2], p[0], p[3], 2.0 / 3.0) > m.tol) {
+        let h = (t0 + t1) >> 1
+        let c = chop_cubic(p, 0.5)
+        let e = measure_cubic(mut m, [c[0], c[1], c[2], c[3]], d, t0, h, at, depth + 1)
+        return measure_cubic(mut m, [c[3], c[4], c[5], c[6]], e, h, t1, at, depth + 1)
+    }
+    add_piece(mut m, d, plen(psub(p[3], p[0])), at, V_CUBIC, t1)
+}
+/// Moves on to the next contour that has a length.
+priv fn next_contour(mut m: Measure, p: Path) -> bool {
+    while m.v < p.verbs.len() { if measure_contour(mut m, p) { return true } }
+    m.pieces.clear()
+    m.length = 0.0
+    m.closed = false
+    false
+}
+priv fn measure_contour(mut m: Measure, p: Path) -> bool {
+    m.pieces.clear()
+    m.pts.clear()
+    m.closed = false
+    let d: f32 = 0.0
+    let moved = false
+    while m.v < p.verbs.len() {
+        let v = p.verbs[m.v]
+        if v == V_MOVE && moved { break }
+        m.v += 1
+        if v == V_CLOSE {
+            m.closed = true
+            continue
+        }
+        let i = m.p
+        m.p += verb_points(v)
+        if v == V_MOVE {
+            m.pts.push(p.pts[i])
+            moved = true
+            continue
+        }
+        let at = (m.pts.len() - 1).to_u32()
+        let was = d
+        if v == V_LINE { d = add_piece(mut m, d, plen(psub(p.pts[i], p.pts[i - 1])), at, V_LINE, T_ONE) } else if v == V_QUAD {
+            d = measure_quad(mut m, [p.pts[i - 1], p.pts[i], p.pts[i + 1]], d, 0, T_ONE, at, 0)
+        } else if v == V_CONIC {
+            let c = Conic { p: [p.pts[i - 1], p.pts[i], p.pts[i + 1]], w: p.weights[m.w] }
+            m.w += 1
+            d = measure_conic(mut m, c, d, 0, c.p[0], T_ONE, c.p[2], at, 0)
+            if d > was { m.pts.push(pt(c.w, 0.0)) }
+        } else { d = measure_cubic(mut m, [p.pts[i - 1], p.pts[i], p.pts[i + 1], p.pts[i + 2]], d, 0, T_ONE, at, 0) }
+        if d > was { for k in i..m.p { m.pts.push(p.pts[k]) } }
+    }
+    if !finite(d) || m.pieces.len() == 0 { return false }
+    if m.closed {
+        let n = m.pts.len() - 1
+        let was = d
+        d = add_piece(mut m, d, plen(psub(m.pts[0], m.pts[n])), n.to_u32(), V_LINE, T_ONE)
+        if d > was { m.pts.push(m.pts[0]) }
+    }
+    m.length = d
+    true
+}
+/// The piece at a distance and the place on its segment.
+priv fn piece_at(m: Measure, d: f32) -> (u64, f32) {
+    let lo: u64 = 0
+    let hi = m.pieces.len() - 1
+    while lo < hi {
+        let mid = (lo + hi) >> 1
+        if m.pieces[mid].d < d { lo = mid + 1 } else { hi = mid }
+    }
+    // Past the end the last piece answers; Skia never asks for more than the length
+    let q = m.pieces[hi]
+    let t0: f32 = 0.0
+    let d0: f32 = 0.0
+    if hi > 0 {
+        let b = m.pieces[hi - 1]
+        d0 = b.d
+        if b.at == q.at { t0 = t_float(b.t) }
+    }
+    (hi, t0 + (t_float(q.t) - t0) * (d - d0) / (q.d - d0))
+}
+priv fn seg_conic(p: [Point]) -> Conic { Conic { p: [p[0], p[2], p[3]], w: p[1].x } }
+/// Position and tangent, not of any set length.
+priv fn seg_at(p: [Point], kind: u8, t: f32) -> (Point, Point) {
+    if kind == V_LINE { return (pt(p[0].x + (p[1].x - p[0].x) * t, p[0].y + (p[1].y - p[0].y) * t), psub(p[1], p[0])) }
+    if kind == V_QUAD {
+        let q = [p[0], p[1], p[2]]
+        return (quad_at(q, t), quad_tangent(q, t))
+    }
+    if kind == V_CONIC {
+        let c = seg_conic(p)
+        return (conic_at(c, t), conic_tangent(c, t))
+    }
+    let q = [p[0], p[1], p[2], p[3]]
+    (cubic_at(q, t), cubic_tangent(q, t))
+}
+priv fn put_seg(p: [Point], kind: u8, a: f32, b: f32, mut o: Path) {
+    if a == b {
+        if o.verbs.len() > 0 { line_pt(mut o, last_point(o)) }
+        return
+    }
+    if kind == V_LINE { line_pt(mut o, if b == 1.0 { p[1] } else { pt(p[0].x + (p[1].x - p[0].x) * b, p[0].y + (p[1].y - p[0].y) * b) }) } else if kind == V_QUAD {
+        let q = [p[0], p[1], p[2]]
+        if a != 0.0 {
+            let c = chop_quad(q, a)
+            q = [c[2], c[3], c[4]]
+        }
+        if b != 1.0 {
+            let c = chop_quad(q, if a == 0.0 { b } else { (b - a) / (1.0 - a) })
+            q = [c[0], c[1], c[2]]
+        }
+        quad_pt(mut o, q[1], q[2])
+    } else if kind == V_CONIC {
+        let c = seg_conic(p)
+        if a != 0.0 && b != 1.0 { c = conic_between(c, a, b) } else if a != 0.0 || b != 1.0 {
+            let .Some(two) = conic_chop_at(c, if a != 0.0 { a } else { b }) else { return }
+            c = if a != 0.0 { two.1 } else { two.0 }
+        }
+        conic_pt(mut o, c.p[1], c.p[2], c.w)
+    } else {
+        let q = [p[0], p[1], p[2], p[3]]
+        if a != 0.0 {
+            let c = chop_cubic(q, a)
+            q = [c[3], c[4], c[5], c[6]]
+        }
+        if b != 1.0 {
+            let c = chop_cubic(q, if a == 0.0 { b } else { (b - a) / (1.0 - a) })
+            q = [c[0], c[1], c[2], c[3]]
+        }
+        cubic_pt(mut o, q[1], q[2], q[3])
+    }
+}
+/// The part between two distances: SkContourMeasure::getSegment.
+priv fn put_between(m: Measure, d0: f32, d1: f32, mut o: Path, jump: bool) {
+    let a = if d0 < 0.0 { 0.0 } else { d0 }
+    let b = if d1 > m.length { m.length } else { d1 }
+    if !(a <= b) || m.pieces.len() == 0 { return }
+    let (i, t0) = piece_at(m, a)
+    let (j, t1) = piece_at(m, b)
+    if !finite(t0) || !finite(t1) { return }
+    let from = m.pieces[i].at
+    let to = m.pieces[j].at
+    if jump { move_pt(mut o, seg_at(m.pts.view_of()[from.to_u64()..], m.pieces[i].kind, t0).0) }
+    if from == to { return put_seg(m.pts.view_of()[from.to_u64()..], m.pieces[i].kind, t0, t1, mut o) }
+    let k = i
+    let t = t0
+    while m.pieces[k].at < to {
+        let s = m.pieces[k]
+        put_seg(m.pts.view_of()[s.at.to_u64()..], s.kind, t, 1.0, mut o)
+        while m.pieces[k].at == s.at { k += 1 }
+        t = 0.0
+    }
+    put_seg(m.pts.view_of()[to.to_u64()..], m.pieces[k].kind, 0.0, t1, mut o)
+}
+
+/// The length of all contours together.
+pub fn Path.length(p: Path) -> f32 {
+    if !p_finite(p) { return 0.0 }
+    let m = new_measure(1.0)
+    let sum: f32 = 0.0
+    while next_contour(mut m, p) { sum += m.length }
+    sum
+}
+/// Position and unit tangent at a distance along the path.
+pub fn Path.at(p: Path, distance: f32) -> Option<(Point, Point)> {
+    if !p_finite(p) { return .None }
+    let d = distance
+    let m = new_measure(1.0)
+    while next_contour(mut m, p) {
+        if d <= m.length {
+            let (i, t) = piece_at(m, if d < 0.0 { 0.0 } else { d })
+            if t != t { return .None }
+            let q = m.pieces[i]
+            let (at, v) = seg_at(m.pts.view_of()[q.at.to_u64()..], q.kind, t)
+            return .Some((at, with_len(v, 1.0).0))
+        }
+        d -= m.length
+    }
+    .None
+}
+
+// Dashes
+
+/// On, off, on, off, .. and where in it to begin.
+@derive(Eq)
+pub struct Dash {
+    lengths: Vec<f32>
+    phase: f32
+    /// What is left of the interval the pattern begins in, which one that is, and all together.
+    first: f32
+    index: u64
+    total: f32
+}
+pub const NO_DASH: Dash = Dash { lengths: [], phase: 0.0, first: 0.0, index: 0, total: 0.0 }
+pub fn Dash.is_none(d: Dash) -> bool { d.lengths.is_empty() }
+/// None when the lengths make no pattern: an odd number of them, one below zero, or none above.
+pub fn Dash.new(lengths: [f32], phase: f32) -> Dash {
+    if lengths.len() < 2 || lengths.len() % 2 != 0 { return NO_DASH }
+    let total: f32 = 0.0
+    for l in lengths {
+        if l < 0.0 { return NO_DASH }
+        total += l
+    }
+    if !(total > 0.0) || !finite(total) || !finite(phase) { return NO_DASH }
+    let ph = phase
+    if ph < 0.0 {
+        ph = -ph
+        if ph > total { ph = ((ph) % total) }
+        ph = total - ph
+        if ph == total { ph = 0.0 }
+    } else if ph >= total { ph = ((ph) % total) }
+    let at = ph
+    for i in 0..lengths.len() {
+        let gap = lengths[i]
+        if at > gap || (at == gap && gap != 0.0) { at -= gap } else {
+            return Dash { lengths: lengths.to_vec(), phase: ph, first: gap - at, index: i, total }
+        }
+    }
+    Dash { lengths: lengths.to_vec(), phase: ph, first: lengths[0], index: 0, total }
+}
+
+/// A line without length becomes one just long enough to have a direction.
+priv fn stretch(a: Point) -> Point { pt(a.x + fmax(1.001, a.x) * NEARLY_ZERO, a.y) }
+/// Shortens an upright or level line to what `b` lets see, by whole patterns.
+priv fn cull_line(p0: Point, p1: Point, b: Rect, total: f32, prior: f32) -> Option<(Point, Point)> {
+    let d = psub(p1, p0)
+    if d.x != 0.0 && d.y != 0.0 { return .None }
+    let up = d.y != 0.0
+    let lo = if up { p0.y } else { p0.x }
+    let hi = if up { p1.y } else { p1.x }
+    let back = hi < lo
+    if back { std.mem.swap(mut lo, mut hi) }
+    let l = if up { b.t } else { b.l }
+    let r = if up { b.b } else { b.r }
+    if hi < l || lo > r { return .None }
+    if lo < l {
+        lo = l - ((l - lo) % total)
+        if !back { lo -= prior }
+    }
+    if hi > r {
+        hi = r + ((hi - r) % total)
+        if back { hi += prior }
+    }
+    if back { std.mem.swap(mut lo, mut hi) }
+    let a = if up { pt(p0.x, lo) } else { pt(lo, p0.y) }
+    let c = if up { pt(p1.x, hi) } else { pt(hi, p1.y) }
+    if lo == hi { c = stretch(c) }
+    .Some((a, c))
+}
+/// The part of a line or rectangle that can be seen, or nothing when the path stays as it is.
+priv fn cull_path(p: Path, k: Stroke, cull: Option<Rect>, total: f32) -> Option<Path> {
+    let o = Path.new()
+    let line = as_line(p)
+    let .Some(c) = cull else {
+        if line && p.pts[0] == p.pts[1] {
+            move_pt(mut o, p.pts[0])
+            line_pt(mut o, stretch(p.pts[1]))
+            return .Some(move o)
+        }
+        return .None
+    }
+    let out = k.width / 2.0
+    if out == 0.0 { out = 1.0 }
+    if k.join == JOIN_MITER { out *= k.miter }
+    // Skia means to widen all four sides, but indexes past `fLeft`, so the compiled library widens only two
+    let b = c.outset(out, 0.0)
+    if line {
+        let .Some(q) = cull_line(p.pts[0], p.pts[1], b, total, 0.0) else { return .None }
+        move_pt(mut o, q.0)
+        line_pt(mut o, q.1)
+        return .Some(move o)
+    }
+    if as_rect(p) is .None { return .None }
+    let it = Walk {}
+    let sum: f64 = 0.0
+    let first = next_seg(mut it, p)
+    while next_seg(mut it, p) == V_LINE {
+        let v = psub(it.pts[1], it.pts[0])
+        if cull_line(it.pts[0], it.pts[1], b, total, ((sum) % total.to_f64()).to_f32()) is .Some(q) {
+            if o.pts.len() == 0 || last_point(o) != q.0 { move_pt(mut o, q.0) }
+            line_pt(mut o, q.1)
+        }
+        sum += fabs(v.x + v.y).to_f64()
+    }
+    if o.verbs.len() > 0 { .Some(move o) } else { .None }
+}
+
+const D_NONE: u8 = 0
+/// Lines to be stroked, or an outline that is done.
+const D_LINES: u8 = 1
+const D_DONE: u8 = 2
+/// Cuts `src` into `o`, which holds nothing: SkDashPath::InternalFilter. `D_NONE` leaves the path whole.
+priv fn dash_path(src: Path, dash: Dash, k: Stroke, cull: Option<Rect>, mut o: Path) -> u8 {
+    if src.pts.len() == 0 { return D_LINES }
+    if k.width < 0.0 || k.fill { return D_NONE }
+    let on = dash.index % 2 == 0
+    let .Some(c) = cull_path(src, k, cull, dash.total) else { return dash_all(src, dash, k, mut o) }
+    if on && last_verb(src) == V_CLOSE && as_rect(src) is .Some(_) { close_corner(src, dash, k, mut c) }
+    dash_all(c, dash, k, mut o)
+}
+/// The corner where a dashed rectangle ends gets its join back.
+priv fn close_corner(src: Path, dash: Dash, k: Stroke, mut c: Path) {
+    let m = new_measure(k.scale)
+    let found = next_contour(mut m, src)
+    let end = ((m.length + dash.phase) % dash.total)
+    let i: u64 = 0
+    while end > dash.lengths[i] {
+        end -= dash.lengths[i]
+        i += 1
+        if i == dash.lengths.len() {
+            end = 0.0
+            break
+        }
+    }
+    if (i % 2 == 0) != (end > 0.0) { return }
+    let mid = src.pts[0]
+    let last = src.pts.len() - 1
+    while last > 0 && mid == src.pts[last] { last -= 1 }
+    let next: u64 = 1
+    while next + 1 < src.pts.len() && mid == src.pts[next] { next += 1 }
+    move_pt(mut c, psub(mid, pmul(psub(mid, src.pts[last]), NEARLY_ZERO)))
+    line_pt(mut c, mid)
+    line_pt(mut c, psub(mid, pmul(psub(mid, src.pts[next]), NEARLY_ZERO)))
+}
+priv fn dash_all(p: Path, dash: Dash, k: Stroke, mut o: Path) -> u8 {
+    let n = dash.lengths.len()
+    let half = (n / 2).to_f32()
+    let on = dash.index % 2 == 0
+    // A straight line with flat ends is cut into the outlines of its dashes at once
+    let straight = false
+    let tan = ORIGIN
+    let nor = ORIGIN
+    let whole: f32 = 0.0
+    if k.width > 0.0 && k.cap == CAP_BUTT && as_line(p) {
+        let v = psub(p.pts[1], p.pts[0])
+        whole = plen(v)
+        tan = pmul(v, 1.0 / whole)
+        if !pzero(v) && pfinite(tan) {
+            nor = pmul(quarter_ccw(tan), k.width / 2.0)
+            straight = whole * half / dash.total == whole * half / dash.total
+        }
+    }
+    let m = new_measure(k.scale)
+    let count: f32 = 0.0
+    if !p_finite(p) { return D_LINES }
+    while next_contour(mut m, p) {
+        count += m.length * half / dash.total
+        if count > MAX_DASHES {
+            o.clear()
+            return if straight { D_DONE } else { D_NONE }
+        }
+        let skip = m.closed
+        let added = false
+        let i = dash.index
+        let at: f64 = 0.0
+        let d = dash.first.to_f64()
+        let length = m.length.to_f64()
+        while at < length {
+            added = i % 2 == 0 && !skip
+            if added {
+                let a = at.to_f32()
+                let b = (at + d).to_f32()
+                if straight {
+                    if b > whole { b = whole }
+                    let q = p.pts[0]
+                    let x0 = q.x + tan.x * a
+                    let x1 = q.x + tan.x * b
+                    let y0 = q.y + tan.y * a
+                    let y1 = q.y + tan.y * b
+                    move_pt(mut o, pt(x0 + nor.x, y0 + nor.y))
+                    line_pt(mut o, pt(x1 + nor.x, y1 + nor.y))
+                    line_pt(mut o, pt(x1 - nor.x, y1 - nor.y))
+                    line_pt(mut o, pt(x0 - nor.x, y0 - nor.y))
+                } else { put_between(m, a, b, mut o, true) }
+            }
+            at += d
+            skip = false
+            i += 1
+            if i == n { i = 0 }
+            d = dash.lengths[i].to_f64()
+        }
+        if m.closed && on && dash.first >= 0.0 { put_between(m, 0.0, dash.first, mut o, !added) }
+    }
+    if straight { D_DONE } else { D_LINES }
+}

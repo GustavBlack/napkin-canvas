@@ -1,0 +1,265 @@
+/// PNG screenshots of artboards, whole or cropped to an element, and multi-page vector PDFs with
+/// real, selectable text.
+namespace render
+
+/// Device px per CSS px of a screenshot.
+pub const MIN_SHOT_SCALE: f32 = 0.1
+pub const MAX_SHOT_SCALE: f32 = 4.0
+/// 1920 by 1080 CSS px make a 960 by 540 pt page, the size of a widescreen slide.
+pub const PDF_POINTS_PER_CSS_PX: f32 = 0.5
+pub const PDF_CREATOR: str = "napkin-canvas"
+
+/// For the few effects PDF cannot express (blurred shadows, filters): above 1:1 CSS px at half a
+/// point per px.
+priv const PDF_RASTER_DPI: f32 = 150.0
+
+pub struct ShotResult {
+    pub png: Vec<u8>
+    pub width: u32
+    pub height: u32
+}
+
+/// Encodes a raster image as RGB when every pixel is opaque and as RGBA otherwise.
+pub fn encode_png(image: sk.Image) -> Vec<u8> needs { sk.Lib } fails { RenderError } {
+    let (w, h) = (image.width(), image.height())
+    if w <= 0 || h <= 0 { fail RenderError.Encode("PNG") }
+    let px = image.pixels(0, 0, w, h)
+    if px.len() < w.to_u64() * h.to_u64() * 4 { fail RenderError.Encode("PNG") }
+    if is_opaque(px) { encode_opaque(px, w.to_u32(), h.to_u32()) } else { encode_png_pixels(px, w.to_u32(), h.to_u32(), 4) }
+}
+
+priv fn is_opaque(px: [u8]) -> bool {
+    let i: u64 = 3
+    while i < px.len() {
+        if px[i] != 255 { return false }
+        i += 4
+    }
+    true
+}
+
+/// Drops the alpha channel first: a quarter less to filter and compress.
+priv fn encode_opaque(move px: Vec<u8>, w: u32, h: u32) -> Vec<u8> {
+    let rgb = drop_alpha(mut px)
+    encode_png_pixels(px.view_range(0, rgb), w, h, 3)
+}
+
+/// Turns RGBA into RGB in place and returns how many bytes that takes.
+priv fn drop_alpha(mut px: Vec<u8>) -> u64 {
+    let n = px.len() / 4
+    for i in 0..n {
+        px[i * 3] = px[i * 4]
+        px[i * 3 + 1] = px[i * 4 + 1]
+        px[i * 3 + 2] = px[i * 4 + 2]
+    }
+    n * 3
+}
+
+priv fn shot_scale(scale: f32) -> f32 {
+    if scale.is_finite() { std.f32.max(MIN_SHOT_SCALE, std.f32.min(scale, MAX_SHOT_SCALE)) } else { 1.0 }
+}
+
+/// The part of an artboard a screenshot covers, in CSS px.
+fn shot_region(viewport: [u32; 2], crop: Option<model.Rect>) -> sk.Rect fails { RenderError } {
+    let (vw, vh) = (viewport[0].to_f32(), viewport[1].to_f32())
+    let .Some(r) = crop else { return sk.Rect { x: 0.0, y: 0.0, w: vw, h: vh } }
+    let whole = r.x.is_finite() && r.y.is_finite() && r.w.is_finite() && r.h.is_finite() && r.w > 0.0 && r.h > 0.0
+    let x0 = std.f32.max(0.0, r.x.to_f32())
+    let y0 = std.f32.max(0.0, r.y.to_f32())
+    let x1 = std.f32.min(vw, r.x.to_f32() + r.w.to_f32())
+    let y1 = std.f32.min(vh, r.y.to_f32() + r.h.to_f32())
+    if !whole || !(x1 - x0 >= 0.5 && y1 - y0 >= 0.5) {
+        fail RenderError.InvalidCrop { x: r.x, y: r.y, w: r.w, h: r.h, viewport_w: viewport[0], viewport_h: viewport[1] }
+    }
+    sk.Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+/// Screenshots a recorded picture of an artboard: only rasterisation and encoding run. `crop` is in
+/// CSS px, clipped to the artboard; `scale` is held to 0.1 to 4.
+pub fn render_picture_png(picture: sk.Recorded, viewport: [u32; 2], scale: f32, crop: Option<model.Rect>) -> ShotResult needs { sk.Lib } fails { RenderError } {
+    if viewport[0] == 0 || viewport[1] == 0 { fail RenderError.EmptyViewport { width: viewport[0], height: viewport[1] } }
+    let k = shot_scale(scale)
+    let part = shot_region(viewport, crop)?
+    let (w, h) = (pixel_edge(part.w * k), pixel_edge(part.h * k))
+    if picture.is_none() { fail RenderError.Surface { width: w, height: h } }
+    if !shot.fits_raster(w, h) { fail RenderError.Surface { width: w, height: h } }
+    let page = gfx.Rect.xywh(0.0, 0.0, viewport[0].to_f32(), viewport[1].to_f32())
+    let c = shot.own_page(picture, gfx.Matrix.scale(k, k).pre_translate(-part.x, -part.y), .Some(page), w, h, ARTBOARD_BACKDROP)
+    if c.gave_up() { fail RenderError.TooMuchToDraw }
+    encoded(move c, w, h)
+}
+
+/// Bytes of a picture encoded at a time.
+priv const BAND_BYTES: u64 = 1024 * 1024
+
+/// Encodes an opaque picture and ends it. Its rows are taken some at a time, so there is never a second copy of a large one.
+priv fn encoded(move c: ras.Canvas, w: i32, h: i32) -> ShotResult needs { sk.Lib } {
+    let p = PngWriter.new(w.to_u32(), h.to_u32(), 3)
+    each_rgb(c, w, h, { rgb => p.rows(rgb) })
+    let png = p.finish({ mut raw => each_rgb(c, w, h, { rgb => push_unfiltered(mut raw, rgb, w.to_u64() * 3) }) })
+    shot.end_canvas(move c)
+    ShotResult { png, width: w.to_u32(), height: h.to_u32() }
+}
+/// Rows given at a time: few, so that they need no room next to the picture and stay in the processor's cache.
+priv const RGB_ROWS: i32 = 16
+priv fn each_rgb(c: ras.Canvas, w: i32, h: i32, take: |[u8]| -> ()) {
+    for i in 0..((h + RGB_ROWS - 1) / RGB_ROWS) {
+        let rgb = rgb_rows(c, i * RGB_ROWS, w)
+        take(rgb.view_of())
+    }
+}
+priv fn rgb_rows(c: ras.Canvas, y: i32, w: i32) -> Vec<u8> {
+    let rgb = Vec.with_capacity_u8(w.to_u64() * 3 * RGB_ROWS.to_u64())
+    c.each_row(y, y + RGB_ROWS, { row => for v in row { rgb.push(v.to_u8()); rgb.push((v >> 8).to_u8()); rgb.push((v >> 16).to_u8()) } })
+    rgb
+}
+
+/// Renders an artboard to PNG on white, as a browser shows a page with no background.
+pub fn render_artboard_png(mut c: ArtboardCache, d: doc.ArtboardDoc, scale: f32, crop: Option<model.Rect>) -> ShotResult needs { sk.Lib } fails { RenderError } {
+    let k = shot_scale(scale)
+    let picture = record_doc_picture(mut c.engine, d, false)?
+    let shot = try { render_picture_png(picture, d.viewport, k, crop)? }
+    picture.free()
+    match move shot {
+        .Ok(done) => done
+        .Err(why) => fail why
+    }
+}
+
+/// One page of a PDF: a picture in CSS px and its size.
+@derive(Copy)
+pub struct PdfPage {
+    pub picture: sk.Recorded
+    pub viewport: [u32; 2]
+}
+
+/// Above this, `Lossless` leaves the file as it was written: next to its photos there is nothing to win.
+priv const MAX_LOSSLESS_BYTES: u64 = 1 << 30
+/// Shrinking takes the whole file in memory, and the new one.
+priv const MAX_SHARE_BYTES: u64 = 4 << 30
+
+/// `.None` when `wanted` turned false on the way.
+priv fn write_pdf(pages: [PdfPage], title: str, compression: pdf.PdfCompression, wanted: () -> bool) -> Option<Vec<u8>> needs { sk.Lib } fails { RenderError } {
+    let share = compression == .Share
+    let .Some(file) = move written_pdf(pages, title, match compression { .Original => ORIGINAL_IMAGES, .Lossless => EXACT_IMAGES, .Share => IMAGES_TO_SHARE }, wanted) else { return .None }
+    if compression == .Original || !wanted() { return if wanted() { .Some(file) } else { .None } }
+    if share && file.len() > MAX_SHARE_BYTES { fail RenderError.TooLargeToShrink { bytes: file.len() } }
+    if !share && file.len() > MAX_LOSSLESS_BYTES { return .Some(file) }
+    let (out, stats) = pdf.optimize_pdf_with_stats(move file, compression, share)
+    // `Share` leaves small noisy thumbnails as raw pixels, and a deck of little else can end up
+    // larger than `Original` with its photos as JPEGs.
+    if share && stats.kept_raw_rgb_bytes >= 4096 && stats.kept_raw_rgb_bytes * 16 > stats.resized_photo_pixels {
+        let .Some(again) = move written_pdf(pages, title, ORIGINAL_IMAGES, wanted) else { return .None }
+        let plain = pdf.optimize_pdf(move again, .Lossless, false)
+        if plain.len() < out.len() { return .Some(plain) }
+    }
+    .Some(out)
+}
+
+priv fn written_pdf(pages: [PdfPage], title: str, how: PdfImages, wanted: () -> bool) -> Option<Vec<u8>> needs { sk.Lib } {
+    let file: Vec<u8> = []
+    let done = write_pdf_own(pages, title, how, wanted, { part =>
+        file.push_bytes(part)
+        true
+    })
+    if done { .Some(file) } else { .None }
+}
+
+/// Writes the file in one step; false when `wanted` turned false on the way, and then nothing is
+/// written.
+priv fn write_pdf_file(pages: [PdfPage], path: str, title: str, compression: pdf.PdfCompression, wanted: () -> bool) -> bool needs { sk.Lib, std.sys.Fs } fails { RenderError } {
+    if compression != .Original {
+        let .Some(bytes) = move write_pdf(pages, title, compression, wanted)? else { return false }
+        if !wanted() { return false }
+        write_bytes_atomic(path, bytes)?
+        return true
+    }
+    // Page by page, so that a deck of large photos is not in memory twice.
+    make_parent(path)?
+    let file = std.sys.AtomicFile.create(path, 0o644) catch { e => fail RenderError.Io { path: path.clone(), source: e } }
+    let broken: Option<std.sys.IoError> = .None
+    let done = write_pdf_own(pages, title, ORIGINAL_IMAGES, wanted, { part =>
+        if (try { std.sys.AtomicFile.write_all(file, part)? }) is .Err(e) { broken = .Some(e) }
+        broken.is_none()
+    })
+    if !done || !wanted() {
+        std.sys.AtomicFile.abort(move file)
+        if broken is .Some(e) { fail RenderError.Io { path: path.clone(), source: e } }
+        return false
+    }
+    std.sys.AtomicFile.commit_with(move file, .Some(.Stable)) catch { e => fail RenderError.Io { path: path.clone(), source: e } }
+    true
+}
+
+/// One page per artboard, in order, with working links. The first artboard's title is the file's.
+pub fn export_deck_pdf_bytes_with(mut c: ArtboardCache, docs: [doc.ArtboardDoc], compression: pdf.PdfCompression) -> Vec<u8> needs { sk.Lib } fails { RenderError } {
+    let deck = record_pages(mut c, docs, { => true })?
+    let made = try { write_pdf(deck.pages, deck.title, compression, { => true })? }
+    deck.free()
+    match move made {
+        .Ok(file) => file ?? []
+        .Err(why) => fail why
+    }
+}
+
+/// The pages of a file.
+priv struct Deck {
+    pages: Vec<PdfPage>
+    title: str
+}
+priv fn Deck.free(d: Deck) needs { sk.Lib } { for p in d.pages { p.picture.free() } }
+
+/// Every page is recorded before the file is begun, so an artboard that fails leaves no partial file.
+/// Stops early when it is no longer `wanted`.
+priv fn record_pages(mut c: ArtboardCache, docs: [doc.ArtboardDoc], wanted: () -> bool) -> Deck needs { sk.Lib } fails { RenderError } {
+    if docs.is_empty() { fail RenderError.EmptyDeck }
+    let deck = Deck { pages: [], title: docs[0].title() ?? "" }
+    for i in 0..docs.len() {
+        if !wanted() { break }
+        let picture = record_doc_picture(mut c.engine, docs[i], true) catch {
+            why => {
+                deck.free()
+                fail why
+            }
+        }
+        deck.pages.push(PdfPage { picture, viewport: docs[i].viewport })
+    }
+    deck
+}
+
+/// Writes the PDF in one step, creating parent directories, and returns the number of pages.
+pub fn export_deck_pdf_with(mut c: ArtboardCache, docs: [doc.ArtboardDoc], path: str, compression: pdf.PdfCompression) -> u64 needs { sk.Lib, std.sys.Fs } fails { RenderError } {
+    export_deck_pdf_while(mut c, docs, path, compression, { => true })? ?? 0
+}
+
+/// The same for as long as it is `wanted`, which is asked between pages and between the steps
+/// after them. `.None` once it is not: nothing is written then.
+pub fn export_deck_pdf_while(mut c: ArtboardCache, docs: [doc.ArtboardDoc], path: str, compression: pdf.PdfCompression, wanted: () -> bool) -> Option<u64> needs { sk.Lib, std.sys.Fs } fails { RenderError } {
+    let deck = record_pages(mut c, docs, wanted)?
+    let written: Result<bool, RenderError> = .Ok(false)
+    if wanted() { written = try { write_pdf_file(deck.pages, path, deck.title, compression, wanted)? } }
+    deck.free()
+    match move written {
+        .Ok(done) => if done { .Some(docs.len()) } else { .None }
+        .Err(why) => fail why
+    }
+}
+
+/// A PDF of pictures recorded earlier.
+pub fn export_pictures_pdf_with(pages: [PdfPage], path: str, title: str, compression: pdf.PdfCompression) needs { sk.Lib, std.sys.Fs } fails { RenderError } {
+    if pages.is_empty() { fail RenderError.EmptyDeck }
+    for p in pages {
+        if p.viewport[0] == 0 || p.viewport[1] == 0 { fail RenderError.EmptyViewport { width: p.viewport[0], height: p.viewport[1] } }
+    }
+    let _ = write_pdf_file(pages, path, title, compression, { => true })?
+}
+
+/// Replaces the file in one step and flushes it, creating parent directories.
+pub fn write_bytes_atomic(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { RenderError } {
+    make_parent(path)?
+    std.sys.Fs.write_durable(path, bytes, .Stable) catch { e => fail RenderError.Io { path: path.clone(), source: e } }
+}
+
+priv fn make_parent(path: str) needs { std.sys.Fs } fails { RenderError } {
+    let slash = path.rfind("/") ?? 0
+    if slash > 0 { std.sys.Fs.make_dir_all(path[0..slash].clone()) catch { e => fail RenderError.Io { path: path.clone(), source: e } } }
+}

@@ -1,0 +1,208 @@
+/// Hit testing and box quads, on the same order, clips and transforms as drawing.
+namespace paint
+
+/// Boxes under a point, topmost first, in paint order and through transforms, clips,
+/// `pointer-events` and `visibility`.
+pub fn hit(s: css.Styles, l: layout.Layout, x: f32, y: f32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if l.boxes.is_empty() { return out }
+    let p = plan(s, l, true)
+    let found: Vec<u32> = []
+    hit_steps(s, l, p, 0, p.steps.len(), x, y, mut found)
+    let seen: Vec<bool> = Vec.filled(l.boxes.len(), false)
+    let i = found.len()
+    while i > 0 {
+        i -= 1
+        let id = found[i]
+        if !seen[id.to_u64()] {
+            seen[id.to_u64()] = true
+            out.push(id)
+        }
+    }
+    out
+}
+
+priv fn takes_hits(s: css.Styles, l: layout.Layout, id: u32) -> bool {
+    let b = l.boxes[id.to_u64()]
+    if b.anonymous { return false }
+    let st = style_of(s, b)
+    st.pointer_events && st.text.visibility == .Visible
+}
+
+priv fn hit_steps(s: css.Styles, l: layout.Layout, p: Plan, from: u64, to: u64, x: f32, y: f32, mut out: Vec<u32>) {
+    let i = from
+    while i < to {
+        let step = p.steps[i]
+        match step.op {
+            .ClipIn => {
+                if !in_box(s, l, step.id, x, y, true) {
+                    // Nothing in here can be under the point.
+                    let depth: u32 = 1
+                    while depth > 0 && i + 1 < to {
+                        i += 1
+                        let op = p.steps[i].op
+                        if op == .ClipIn { depth += 1 }
+                        if op == .ClipOut { depth -= 1 }
+                    }
+                }
+            }
+            .MoveIn => {
+                let by = l.repeats[step.id.to_u64()]
+                hit_steps(s, l, p, i + 1, step.more.to_u64(), x - by.x, y - by.y, mut out)
+                i = step.more.to_u64()
+            }
+            .GroupIn => {
+                hit_group(s, l, p, step.id, i + 1, step.more.to_u64(), x, y, mut out)
+                i = step.more.to_u64()
+            }
+            .Decor | .Inside => {
+                if takes_hits(s, l, step.id) {
+                    if in_box(s, l, step.id, x, y, false) { out.push(step.id) }
+                }
+            }
+            .Lines => hit_lines(s, l, p, part_of(p, step), x, y, mut out)
+            _ => {}
+        }
+        i += 1
+    }
+}
+
+priv fn hit_group(s: css.Styles, l: layout.Layout, p: Plan, id: u32, from: u64, to: u64, x: f32, y: f32, mut out: Vec<u32>) {
+    if keeps_3d(s, l, id) {
+        hit_scene(s, l, p, id, from, to, x, y, mut out)
+        return
+    }
+    for part in parts_of(s, l, id) {
+        if is_hidden_back(s, l, id, part.m) { continue }
+        let .Some(back) = flat(part.m).inverse() else { continue }
+        let .Some(q) = back.map(x, y) else { continue }
+        if part.cut && !holds(part.room, q.0, q.1) || !in_clip_path(s, l, id, q.0, q.1) { continue }
+        hit_steps(s, l, p, from, to, q.0, q.1, mut out)
+    }
+}
+
+/// Whether a point is inside `clip-path`. `url()` counts as not clipping.
+priv fn in_clip_path(s: css.Styles, l: layout.Layout, id: u32, x: f32, y: f32) -> bool {
+    let b = l.boxes[id.to_u64()]
+    if b.anonymous { return true }
+    let st = style_of(s, b)
+    if has_clip(st) && st.clip is .Some(o) {
+        let q = clip_rect_of(s, b, o)
+        if x < q.x || y < q.y || x >= q.x + q.w || y >= q.y + q.h { return false }
+    }
+    if st.clip_path is .None && st.clip_box == .NoClip { return true }
+    let f = clip_frame(s, l, id)
+    let r = inset(f.exact ?? frame_rect(f), sides_of(b, st.clip_box))
+    match st.clip_path {
+        .Url(_) => true
+        .None => in_rounded(contour(f, sides_of(b, st.clip_box)), x, y)
+        .Path { even_odd, d } => vg.inside_verbs(vg.path_verbs(d), even_odd, x - r.x, y - r.y)
+        .Commands { even_odd, from, list } => vg.inside_verbs(vg.command_verbs(s, from, list, r), even_odd, x, y)
+        .Inset { sides, radii } => in_rounded(inset_shape(s, sides, radii, r), x, y)
+        .Circle { .. } | .Ellipse { .. } => {
+            let .Some(o) = oval_of(s, st.clip_path, r) else { return true }
+            if !(o[2] > 0.0 && o[3] > 0.0) { return false }
+            let u = (x - o[0]) / o[2]
+            let v = (y - o[1]) / o[3]
+            u * u + v * v <= 1.0
+        }
+        .Polygon { even_odd, points, .. } => {
+            let n = points.len()
+            if n < 3 { return false }
+            let wind: i32 = 0
+            let j = n - 1
+            for i in 0..n {
+                let ax = r.x + px(s, points[j].x, r.w)
+                let ay = r.y + px(s, points[j].y, r.h)
+                let bx = r.x + px(s, points[i].x, r.w)
+                let by = r.y + px(s, points[i].y, r.h)
+                if (ay <= y) != (by <= y) && x < ax + (y - ay) / (by - ay) * (bx - ax) { wind += if by > ay { 1 } else { -1 } }
+                j = i
+            }
+            if even_odd { wind % 2 != 0 } else { wind != 0 }
+        }
+    }
+}
+
+/// Inline boxes and text, which may stick out of the box that holds the lines.
+priv fn hit_lines(s: css.Styles, l: layout.Layout, p: Plan, part: LinePart, x: f32, y: f32, mut out: Vec<u32>) {
+    let (id, more) = (part.id, part.more)
+    let b = l.boxes[id.to_u64()]
+    let para = l.text[b.text.to_u64()]
+    let (ox, oy) = text_origin(b)
+    if more == layout.NONE {
+        for i in part.from.to_u64()..std.num.min(part.to.to_u64(), para.runs.len()) {
+            let r = para.runs[i]
+            if !holds(run_rect(r, b.turn, ox, oy), x, y) { continue }
+            if owner_of(para, r) != layout.NONE { continue }
+            let at = id
+            while at != layout.NONE && l.boxes[at.to_u64()].anonymous { at = l.boxes[at.to_u64()].parent }
+            if at != layout.NONE && takes_hits(s, l, at) { out.push(at) }
+        }
+    }
+    let first = out.len()
+    for f in para.fragments {
+        if f.id < part.after || f.id > part.until || apart_of(l, p, f.id) != more || !takes_hits(s, l, f.id) { continue }
+        let q = piece_of(s, l.boxes[f.id.to_u64()], f, b.turn, ox, oy)
+        if in_rounded(area_shape(q.frame, .Border), x, y) { out.push(f.id) }
+    }
+    // Inner boxes are over outer ones.
+    let inner: Vec<u32> = []
+    for i in first..out.len() { inner.push(out[i]) }
+    inner.sort()
+    out.truncate(first)
+    for k in inner { out.push(k) }
+}
+
+/// A box's border box after its own and its ancestors' transforms: top left, top right, bottom
+/// right, bottom left. As `getBoundingClientRect`, it leaves out that a turned box is drawn from a whole px.
+pub fn quad(s: css.Styles, l: layout.Layout, id: u32) -> [f32; 8] { quad_of(s, l, id, l.boxes[id.to_u64()].border) }
+/// The same for each line an inline box is on, and for what stands in it like a letter: images and such.
+/// Empty for any other box.
+pub fn line_quads(s: css.Styles, l: layout.Layout, id: u32) -> Vec<[f32; 8]> {
+    let out: Vec<[f32; 8]> = []
+    if l.boxes[id.to_u64()].kind != .Inline { return out }
+    for p in inline_frames(s, l, id) { out.push(quad_of(s, l, id, layout.Rect { x: p.frame.x, y: p.frame.y, w: p.frame.w, h: p.frame.h })) }
+    // Boxes come after the ones they are in.
+    for i in id + 1..l.boxes.len().to_u32() {
+        if l.boxes[i.to_u64()].kind == .Inline { continue }
+        let up = l.boxes[i.to_u64()].parent
+        while up != layout.NONE && up > id && l.boxes[up.to_u64()].kind == .Inline { up = l.boxes[up.to_u64()].parent }
+        if up == id { out.push(quad(s, l, i)) }
+    }
+    out
+}
+priv fn quad_of(s: css.Styles, l: layout.Layout, id: u32, r: layout.Rect) -> [f32; 8] {
+    let o: [f32; 8] = [r.x, r.y, r.x + r.w, r.y, r.x + r.w, r.y + r.h, r.x, r.y + r.h]
+    let at = id
+    while at != layout.NONE {
+        let m = own_solid(s, l, at) ?? SOLID
+        let moved = is_moved_box(s, l, at)
+        let (nx, ny) = (l.boxes[at.to_u64()].nudge_x, l.boxes[at.to_u64()].nudge_y)
+        // In a 3D scene the matrices add up before the projection.
+        let up = holder_of(l, at)
+        while up != layout.NONE && keeps_3d(s, l, up) {
+            at = up
+            moved = moved || is_moved_box(s, l, at)
+            m = mul44(own_solid(s, l, at) ?? SOLID, m)
+            nx += l.boxes[at.to_u64()].nudge_x
+            ny += l.boxes[at.to_u64()].nudge_y
+            up = holder_of(l, at)
+        }
+        if moved {
+            for i in 0..4 {
+                if flat(m).map(o[i * 2], o[i * 2 + 1]) is .Some(q) {
+                    o[i * 2] = q.0 - nx
+                    o[i * 2 + 1] = q.1 - ny
+                }
+            }
+        } else {
+            for i in 0..4 {
+                o[i * 2] -= nx
+                o[i * 2 + 1] -= ny
+            }
+        }
+        at = up
+    }
+    o
+}

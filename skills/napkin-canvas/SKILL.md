@@ -5,7 +5,7 @@ description: Optional native macOS infinite HTML/CSS/SVG canvas with fast screen
 
 # Napkin Canvas
 
-`napkin-canvas` renders plain `.html`, `.css`, and `.svg` files as live artboards on a native GPU-accelerated infinite canvas (pure Rust + Skia + Blitz — no Electron, Chromium, or JS runtime).
+`napkin-canvas` renders plain `.html`, `.css`, and `.svg` files as live artboards on a native GPU-accelerated infinite canvas (its own HTML and CSS engine: no Electron, Chromium, or JS runtime).
 
 Use it for **any** visual artifact: UI screens, landing pages, slides and decks, posters, social cards, architecture diagrams, brand sheets, side-by-side design explorations, or print-ready vector PDFs.
 
@@ -14,7 +14,7 @@ Use it for **any** visual artifact: UI screens, landing pages, slides and decks,
 `napkin-canvas` is an **additive surface**, never a walled garden. Keep using whatever tools best fit the job:
 
 - Your normal file editor, shell commands, Python/Node scripts, SVG/chart generators, image generators, icon libraries, web search, browsers, or `curl`.
-- `napkin-canvas` simply watches plain files on disk and gives you ~10–20 ms native PNG screenshots, layout/overflow diagnostics, local font caching, live human selection context, multi-agent coordination, and vector PDF export.
+- `napkin-canvas` simply watches plain files on disk and gives you native PNG screenshots in about 11 ms, layout/overflow diagnostics, local font caching, live human selection context, multi-agent coordination, and vector PDF export.
 - No proprietary project format is required, and starter CSS/SVG templates (such as `recipes/`) are strictly optional.
 
 ---
@@ -61,7 +61,7 @@ Artboards are standard `.html` files. Saving any linked `.html`, `.css`, `.svg`,
 
 Always inspect what actually rendered rather than guessing from HTML alone.
 
-- `artboard_shot` — native headless PNG in ~10–20 ms. Pass `selector` to crop to a specific element and `scale` (`0.1`–`4`, e.g. `0.5` for fast previews, `2` for crisp detail).
+- `artboard_shot` — native headless PNG in about 11 ms. Pass `selector` to crop to a specific element and `scale` (`0.1`–`4`, e.g. `0.5` for fast previews, `2` for crisp detail).
 - `artboard_inspect` — returns laid-out boxes, selectors, computed styles, text, `file:line`, and byte spans (filter with `selector` or hit-test with `x`/`y`), plus two diagnostic arrays:
   - `overflows` — elements overflowing or clipping their container.
   - `netFailures` — blocked remote URLs or missing local assets.
@@ -73,7 +73,7 @@ Always inspect what actually rendered rather than guessing from HTML alone.
 ## Typography
 
 - `fonts_list` — lists locally installed system fonts and cached font families with their available weights and styles.
-- `font_install` — downloads and caches any Google Font (including Cyrillic and multi-script subsets) locally into `.canvas-data/fonts/` and returns a ready-to-paste `<link>` tag so fonts render offline in Blitz and embed cleanly in vector PDF export.
+- `font_install` — downloads and caches any Google Font (including Cyrillic and multi-script subsets) locally into `.canvas-data/fonts/` and returns a ready-to-paste `<link>` tag so fonts render offline and embed cleanly in vector PDF export.
 
 ---
 
@@ -104,7 +104,7 @@ When working on a shared board with a person or other agents:
 - `connect` — draw arrows between cards.
 - `show` — add a numbered contact sheet of images/artboards to the board (with optional layout/sizes).
 - `draw` — add lightweight annotations or shapes on the board.
-- `export_pdf` — export one or more artboards as a multi-page vector PDF with selectable text, clickable `http(s)`/`mailto`/`tel` links, and optional `compression` (`original` default, `lossless`, or `share`). Returns `path`, `pages`, `bytes`, `compression`, and `renderMs`.
+- `export_pdf` — export one or more artboards as a multi-page vector PDF with selectable text, clickable `http(s)`/`mailto`/`tel` links, and optional `compression`: `original` (default: JPEG files as they are, other photos as JPEG at quality 90, everything else exact), `lossless` (every pixel exact, larger when photos come as PNG or WebP) or `share` (photos scaled down to 2880×1620 at most, JPEG at quality 86). Returns `path`, `pages`, `bytes`, `compression`, and `renderMs`.
 
 ---
 
@@ -131,15 +131,17 @@ napkin api OP --fields                                   # What OP's JSON body t
 
 ---
 
-## Blitz Rendering Notes
+## Rendering Notes
 
-Artboards render through Blitz (`stylo` CSS, `taffy` layout, `parley` text, `usvg` SVG, Skia painting):
+Artboards render in Napkin Canvas's own HTML, CSS and SVG engine, which aims at what Chrome draws:
 
 - **No JavaScript runs.** Render static HTML/CSS/SVG. If you need data-driven charts, diagrams, or procedural graphics, generate the SVG/HTML/PNG with Python, Node, or another tool and include it locally.
 - **`http(s)://` URLs are blocked during render.** Keep CSS, images, and fonts local (download assets to disk, inline SVGs, or use `font_install`). Blocked URLs appear in `artboard_inspect` → `netFailures`.
-- **Works natively (Skia-backed):** Flexbox, CSS Grid, CSS custom properties, `linear-gradient` / `radial-gradient` / `conic-gradient`, `border-radius`, `box-shadow` (including `inset`), `backdrop-filter` (`blur`, `saturate`, `brightness`), `background-clip: text`, `mix-blend-mode` (`screen`, `multiply`, `overlay`, `difference`, …), CSS `filter` (`blur`, `drop-shadow`, `hue-rotate`, `contrast`, `saturate`), `clip-path`, `mask-image`, `text-shadow`, 2D `transform`, `@font-face`, inline and linked SVG (`usvg`, including `<filter>` `feGaussianBlur` and `feTurbulence` noise), and local raster images (PNG/JPEG/WebP).
-- **Does not work yet:** CSS rules that style SVG content (set `fill`, `stroke` and the like as attributes on the SVG elements), 3D transforms, `position: sticky`, subgrid and CSS counters. This is not a browser: if a design has to match Chrome pixel for pixel, check it in Chrome.
-- **PDF note & WebGL:** In vector PDF export, text and vector shapes stay selectable vectors while `filter`, `mix-blend-mode`, `box-shadow`, and `feTurbulence` rasterize selectively (note: Skia's PDF backend drops the blur behind `backdrop-filter`, though PNG shots and the live canvas render it faithfully). For the smallest pure-vector PDFs, prefer plain gradients/paths (e.g. `recipes/backgrounds.svg`). There is no WebGL runtime — for static aurora/mesh/grain backdrops use CSS `radial-gradient` + `filter: blur()` + `conic-gradient` + SVG `feTurbulence` (or pre-rendered PNGs).
+- **Works, compared with Chrome tile by tile:** flexbox, grid with `subgrid` and areas, tables, floats and `shape-outside`, columns, vertical writing, `position: sticky`, anchor positioning; container queries, nesting, `:has()`, `@layer`, `@scope`, `@property`, custom properties, `clamp()`, trigonometry, `if()`, `sibling-index()`; `oklch()`, `color-mix()`, relative colours, `light-dark()`, every gradient; `backdrop-filter`, `filter`, `mix-blend-mode`, `mask`, `clip-path` with `shape()`, `corner-shape`, `border-image`, shadows; 2D and 3D `transform`, `offset-path`; `text-wrap: balance`, `line-clamp`, `initial-letter`, hyphenation, `background-clip: text`, variable fonts, `@font-face`, every script and emoji; counters, `::marker`, `<ruby>`, form controls with `field-sizing`; SVG inline and linked, with CSS on it, `<filter>`, `<mask>`, `<pattern>`, `textPath`, markers and `<foreignObject>`; PNG, JPEG, WebP, GIF, BMP and ICO (no AVIF).
+- **Frames:** `<iframe>`, `<object>` and `<embed>` show `srcdoc`, `.html`, `.svg` and image files from the board's folder (never from outside it; a refused one is in `netFailures`). The page in a frame is laid out as a page of its own; `artboard_inspect` stops at the frame element, so inspect the framed file itself.
+- **Formulas:** write MathML (`<math display="block">`), or paste what KaTeX makes, with its CSS and fonts in the board's folder. Brackets, roots and sums grow as they should in a font with an OpenType `MATH` table, such as STIX Two Math; in others they keep their size. TeX itself (`\frac{a}{b}`) is not read.
+- **Does not work:** `<canvas>` and `<video>` stay empty. CSS animations and transitions do not run: an artboard shows the state they end in. If a design has to match Chrome pixel for pixel, check it in Chrome.
+- **PDF note & WebGL:** In a PDF, text, shapes, gradients, masks and `mix-blend-mode` stay vectors and text stays selectable; only `filter`, `backdrop-filter`, blurred shadows, `feTurbulence` and colour emoji become pixels. For the smallest PDFs, prefer plain gradients/paths (e.g. `recipes/backgrounds.svg`). There is no WebGL runtime — for static aurora/mesh/grain backdrops use CSS `radial-gradient` + `filter: blur()` + `conic-gradient` + SVG `feTurbulence` (or pre-rendered PNGs).
 
 ---
 

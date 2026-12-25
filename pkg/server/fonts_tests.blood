@@ -1,0 +1,94 @@
+namespace server
+
+test "a family name becomes a file name" {
+    assert font_slug("Manrope")? == "manrope"
+    assert font_slug("  Playfair Display  ")? == "playfair-display"
+    assert font_slug("M PLUS 1p")? == "m-plus-1p"
+    assert font_slug("Noto_Sans--Mono+2")? == "noto-sans-mono-2"
+    for bad in ["", "   ", "---", "../etc/passwd", "foo/bar", "foo\\bar", "a..b", "Шрифт", "a".repeat(81)] {
+        assert (try font_slug(bad)).is_err()
+    }
+    assert font_slug("A".repeat(80))? == "a".repeat(80)
+}
+
+test "weights are put in order" {
+    assert normalize_weights([]) == [400, 500, 600, 700]
+    assert normalize_weights([50, 999]) == [400, 500, 600, 700]
+    assert normalize_weights([700, 400, 700, 99, 901, 100, 900]) == [100, 400, 700, 900]
+}
+
+test "the stylesheet's address" {
+    assert google_fonts_css_url("Playfair Display", [700, 400], false)? == "https://fonts.googleapis.com/css2?family=Playfair+Display:wght@400;700&display=swap"
+    assert google_fonts_css_url("Playfair Display", [400, 700], true)? == "https://fonts.googleapis.com/css2?family=Playfair+Display:ital,wght@0,400;0,700;1,400;1,700&display=swap"
+    assert google_fonts_css_url("M+ 1p", [], false)? == "https://fonts.googleapis.com/css2?family=M%2B+1p:wght@400;500;600;700&display=swap"
+    assert (try google_fonts_css_url("../bad", [400], false)).is_err()
+}
+
+test "addresses in a stylesheet are found and replaced, quoted or not" {
+    let css = "src: url(https://fonts.gstatic.com/a.ttf) format('truetype');\nsrc: URL( 'https://fonts.gstatic.com/b.ttf' ) format('truetype');\nsrc: url(\"https://fonts.gstatic.com/a.ttf\"),\n url(\"https://example.com/untouched.ttf\");"
+    assert extract_font_urls(css) == ["https://fonts.gstatic.com/a.ttf", "https://fonts.gstatic.com/b.ttf", "https://example.com/untouched.ttf"]
+    let out = rewrite_css_urls(css, ["https://fonts.gstatic.com/a.ttf", "https://fonts.gstatic.com/b.ttf"], ["manrope-0.ttf", "manrope-1.ttf"])
+    assert out == "src: url(\"./manrope-0.ttf\") format('truetype');\nsrc: url(\"./manrope-1.ttf\") format('truetype');\nsrc: url(\"./manrope-0.ttf\"),\n url(\"https://example.com/untouched.ttf\");"
+}
+
+test "only Google's font hosts are asked" {
+    validate_google_font_host("https://fonts.gstatic.com/s/manrope/a.ttf")?
+    validate_google_font_host("https://fonts.googleapis.com/css2?family=Inter")?
+    for bad in [
+        "http://fonts.gstatic.com/a.ttf",
+        "https://fonts.gstatic.com.evil.com/a.ttf",
+        "https://127.0.0.1/a.ttf",
+        "https://user:pass@fonts.gstatic.com/a.ttf",
+        "https://fonts.gstatic.com:8443/a.ttf",
+        "https://evil.com\\@fonts.gstatic.com/a.ttf",
+        "file:///etc/passwd",
+    ] { assert (try validate_google_font_host(bad)).is_err() }
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write(path, std.bytes.of_str(text))? }
+
+test "installed fonts are listed and broken manifests passed over" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("fonts-list", { dir_given: str =>
+        let root = std.sys.Fs.resolve(dir_given)?
+        let data = join_path(root, ".canvas-data")
+        let dir = fonts_dir(data)
+        std.sys.Fs.make_dir_all(dir)?
+        put("$dir/manrope.json", manifest_json(FontManifest { family: "Manrope", slug: "manrope", weights: [400, 700], italic: false, styles: ["normal"], css_file: "manrope.css", files: ["manrope-0.ttf"] }))?
+        put("$dir/inter.json", manifest_json(FontManifest { family: "Inter", slug: "inter", weights: [400], italic: true, styles: ["normal", "italic"], css_file: "inter.css", files: ["inter-0.ttf"] }))?
+        put("$dir/corrupt.json", "{ not valid json")?
+        let listed = list_cached_fonts(data, .Some(root))
+        assert listed.len() == 2
+        assert listed[0].family == "Inter"
+        assert listed[0].css_rel_path == ".canvas-data/fonts/inter.css"
+        assert listed[0].link_tag == "<link rel=\"stylesheet\" href=\".canvas-data/fonts/inter.css\">"
+        assert listed[1].family == "Manrope"
+        assert listed[1].cached
+        let rootless = list_cached_fonts(data, .None)
+        assert rootless[0].css_rel_path == rootless[0].css_path
+        write_all_css(dir)?
+        assert std.sys.Fs.read_text("$dir/all.css")? == "@import url(\"./inter.css\");\n@import url(\"./manrope.css\");\n"
+        })?
+    }
+}
+
+test "an installed font is not fetched again" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.r#test.with_temp_dir("fonts-cache-hit", { dir_given: str =>
+        let root = std.sys.Fs.resolve(dir_given)?
+        let data = join_path(root, ".canvas-data")
+        let dir = fonts_dir(data)
+        std.sys.Fs.make_dir_all(dir)?
+        put("$dir/cached-fake-font.json", manifest_json(FontManifest { family: "Cached Fake Font", slug: "cached-fake-font", weights: [400, 500, 600, 700], italic: true, styles: ["normal", "italic"], css_file: "cached-fake-font.css", files: ["cached-fake-font-0.ttf"] }))?
+        put("$dir/cached-fake-font.css", "/* cached */")?
+        put("$dir/cached-fake-font-0.ttf", "x")?
+        // No such family exists, so any request would fail.
+        let font = install_google_font(data, .Some(root), "Cached Fake Font", [400, 700], false)?
+        assert font.cached
+        assert font.slug == "cached-fake-font"
+        assert font.weights == [400, 500, 600, 700]
+        assert font.italic
+        assert font.css_rel_path == ".canvas-data/fonts/cached-fake-font.css"
+        })?
+    }
+}

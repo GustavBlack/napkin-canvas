@@ -1,0 +1,592 @@
+/// Everything about a paragraph that does not depend on its width.
+namespace txt
+
+/// A face at a size, as an item uses it.
+@derive(Copy)
+pub struct Used {
+    inst: u32
+    face: sk.Face
+    /// `font-size`, and what glyphs are drawn at after `size-adjust`.
+    em: f32
+    size: f32
+    skew: f32
+    bold: bool
+    ascent: f32
+    descent: f32
+    /// `line-height: normal`
+    line: f32
+    /// Its em box above and below the baseline, in whole px.
+    em_up: f32 = 0.0
+    em_down: f32 = 0.0
+}
+
+@derive(Copy)
+pub struct AtomBox {
+    id: u32
+    w: f32
+    h: f32
+    baseline: f32
+    /// Index into `Prepared.combined`.
+    combined: u32 = NONE
+}
+
+/// A short text that is not in the source: a hyphen or the ellipsis.
+pub struct Extra {
+    look: u32
+    used: u32
+    upright: bool
+    glyphs: Vec<Glyph>
+    width: f32
+    /// Those of one group stand together unrounded.
+    group: u32 = 0
+}
+
+priv fn same_shaping(a: Look, b: Look) -> bool {
+    a.features == b.features && a.size == b.size && a.letter == b.letter && a.word == b.word && a.base == b.base && a.part == b.part
+}
+
+priv fn use_inst(mut p: Prepared, mut f: Fonts, inst: u32, size: f32) -> u32 needs { sk.Lib } {
+    for i in 0..p.used.len() { if p.used[i].inst == inst && p.used[i].em == size { return i.to_u32() } }
+    let h = heights(mut f, inst, size)
+    let i = if inst == NONE { Inst { face: sk.NO_FACE } } else { f.cache.insts[inst.to_u64()] }
+    let em = if inst == NONE { (h.ascent, h.descent) } else { em_of(typo_share(mut f, i.face), size, h.ascent, h.descent) }
+    p.used.push(Used { em_up: std.f32.ceil(em.0), em_down: std.f32.ceil(em.1), inst, face: i.face, em: size, size: drawn_size(size) * i.scale, skew: i.skew, bold: i.bold, ascent: h.ascent, descent: h.descent, line: h.ascent + h.descent + round_px(h.gap) })
+    (p.used.len() - 1).to_u32()
+}
+
+/// The paragraph's index of a style.
+priv fn local_look(mut p: Prepared, mut f: Fonts, s: css.Styles, style: u32) -> u32 needs { sk.Lib } {
+    for i in 0..p.styles.len() { if p.styles[i] == style { return i.to_u32() } }
+    let k = look_of(mut f, s.all[style.to_u64()].text)
+    p.styles.push(style)
+    let l = f.looks.looks[k.to_u64()]
+    if p.one_line {
+        if p.line != .AsSaid && !(s.all[style.to_u64()].text.line_height is .Normal) {
+            let t = s.all[style.to_u64()].text.clone()
+            t.line_height = .Normal
+            let m = look_of(mut f, t)
+            let least = f.looks.looks[m.to_u64()].line
+            if p.line == .Normal || l.line <= l.size { l.line = least }
+        }
+        // Buttons do as `white-space` says, which their own style sets to `pre`.
+        if p.line != .Normal {
+            l.wrap = false
+            l.collapse = .Preserve
+        }
+    }
+    p.looks.push(l)
+    let at = p.looks.len() - 1
+    if l.caps != .Normal {
+        let t = s.all[style.to_u64()].text.clone()
+        let whole = t.size
+        t.size = round_px(t.size * SMALL_CAPS)
+        t.caps = .Normal
+        // Drawn as cut for the whole size
+        let set = !t.optical_sizing
+        for v in t.variations { if v.tag == T_OPSZ { set = true } }
+        if !set { t.variations.push(css.Setting { tag: T_OPSZ, value: whole }) }
+        let m = look_of(mut f, t)
+        let q = f.looks.looks[m.to_u64()]
+        // The line is as high as with the whole font.
+        let copies: u32 = if l.caps is .AllSmall | .AllPetite { 2 } else { 1 }
+        for part in 0..copies {
+            p.styles.push(style)
+            p.looks.push(Look { set: q.set, inst: q.inst, size: q.size, features: q.features, caps: .Normal, part, ..l })
+        }
+        p.looks[at].small = (at + 1).to_u32()
+    }
+    at.to_u32()
+}
+/// The size of a made small capital, as in every browser.
+priv const SMALL_CAPS: f32 = 0.7
+
+/// `vertical-align` keeps glyphs from joining across the edge of an inline box, as its edges do.
+priv fn joins(p: Prepared, s: css.Styles, it: Item) -> bool {
+    let b = p.boxes[it.parent.to_u64()]
+    let edge = if (it.kind is .Open) != b.rtl { b.left } else { b.right }
+    edge == 0.0 && s.all[it.style.to_u64()].valign is .Baseline
+}
+
+priv fn build(mut p: Prepared, mut f: Fonts, s: css.Styles) needs { sk.Lib } {
+    if f.shapes.glyphs > 400_000 { f.shapes = ShapeCache {} }
+    if f.looks.looks.len() > 4096 { forget_styles(mut f) }
+    let root = local_look(mut p, mut f, s, p.style)
+    p.fits = !(s.all[p.style.to_u64()].text.fit.way is .None)
+    let look_at: Vec<u32> = Vec.with_capacity(p.pieces.len())
+    let last_style = p.style
+    let last = root
+    for i in 0..p.pieces.len() {
+        let style = match p.pieces[i] {
+            .Text { style, .. } => style
+            .Part { style, .. } => style
+            .Open { style, .. } => style
+            .Atom { style, .. } => style
+            .Break { style, .. } => style
+            .Base { style } => style
+            .Note { style } => style
+            _ => p.style
+        }
+        if style != last_style {
+            last = local_look(mut p, mut f, s, style)
+            last_style = style
+        }
+        look_at.push(last)
+    }
+    // Tabs are as wide as so many spaces of the block, whatever font they are in.
+    let space = p.looks[root.to_u64()].space
+    for l in mut p.looks {
+        if l.tabs > 0.0 { l.tab = l.tabs * space }
+        l.tab_least = space * 0.5
+    }
+    let c = Collector { tail: p.tail }
+    collect(mut c, p.pieces, p.looks, look_at, s, root, p.style)
+    if c.bidi && !c.columns.is_empty() {
+        c = Collector { isolate: true, tail: p.tail }
+        collect(mut c, p.pieces, p.looks, look_at, s, root, p.style)
+    }
+    p.columns = std.mem.take(mut c.columns)
+    p.text = c.out.to_str() ?? ""
+    p.spans = std.mem.take(mut c.spans)
+    p.boxes = std.mem.take(mut c.boxes)
+    let rtl = p.looks[root.to_u64()].rtl
+    if s.all[p.style.to_u64()].bidi is .Plaintext {
+        mark_plain(mut p)
+    } else {
+        mark(mut p.marks, p.text, c.wide, c.bidi && p.looks[root.to_u64()].way != UPRIGHT, rtl)
+    }
+    let asked = Asked {}
+    for it in c.items {
+        if it.kind is .Text && p.looks[it.look.to_u64()].styled {
+            mark_style(mut p.marks, mut asked, p.text, it.start.to_u64(), it.end.to_u64(), p.looks[it.look.to_u64()], s.all[it.style.to_u64()].text.lang)
+        }
+    }
+    // Where every space stays, a line may also end between a `<wbr>` and a space.
+    let after_wbr = false
+    for it in c.items {
+        if it.kind is .Control { after_wbr = is_wbr(p, it) } else if !(it.kind is .Open | .Close) {
+            if after_wbr && it.kind is .Text && p.looks[it.look.to_u64()].collapse is .BreakSpaces { p.marks.flags[it.start.to_u64()] = p.marks.flags[it.start.to_u64()] | B_SOFT }
+            after_wbr = false
+        }
+    }
+    for i in 0..c.items.len() { if c.items[i].kind is .Atom { combined_breaks(mut p, c.items, i) } }
+    if !p.marks.dashes.is_empty() {
+        let k = c.items.len()
+        for i in 0..c.items.len() { if c.items[i].kind is .Note && i < k { k = i } }
+        while k > 0 && c.items[k - 1].kind is .Open | .Close | .Control | .Base | .Noted { k -= 1 }
+        if k > 0 && c.items[k - 1].kind is .Text { p.last_text = trim_to(p, p.looks[0], 0, c.items[k - 1].start, c.items[k - 1].end) }
+    }
+    p.items = itemize(mut f, c.items, p.looks, p.text, p.marks)
+    for i in 0..p.items.len() {
+        let it = p.items[i]
+        if it.kind is .Text {
+            p.items[i].inst = use_inst(mut p, mut f, it.inst, p.looks[it.look.to_u64()].size)
+        } else if it.kind is .Tab | .Newline {
+            let l = p.looks[it.look.to_u64()]
+            p.items[i].inst = use_inst(mut p, mut f, l.inst, l.size)
+        } else if it.kind is .Atom {
+            if p.pieces[it.piece.to_u64()] is .Atom { id, w, h, baseline, .. } {
+                p.items[i].inst = p.atoms.len().to_u32()
+                p.atoms.push(AtomBox { id, w, h, baseline })
+                continue
+            }
+            let (raw, from): (str, u32) = match p.pieces[it.piece.to_u64()] {
+                .Text { text, .. } => (text.clone(), 0)
+                .Part { text, from, .. } => (text.clone(), from)
+                _ => ("", 0)
+            }
+            let l = p.looks[it.look.to_u64()]
+            let made = combine(mut p, mut f, s, it, raw, from)
+            p.items[i].inst = p.atoms.len().to_u32()
+            // A letter of the line as wide as its em.
+            p.atoms.push(AtomBox { id: css.NONE, w: floor64(l.size), h: l.ascent + l.descent, baseline: l.ascent, combined: p.combined.len().to_u32() })
+            p.combined.push(move made)
+        }
+    }
+    let loose: Vec<Fix> = []
+    for l in p.looks { if l.autospace { loose = script_gaps(mut p, c.items, s); break } }
+    shape_all(mut p, mut f, s)
+    if !loose.is_empty() { drop_gaps(mut p, loose) }
+    find_columns(mut p)
+    let every = false
+    for l in p.looks { if l.wrap && (l.word_break is .BreakAll || l.line_break is .Anywhere || breaks_anywhere(l, .Show)) { every = true } }
+    let exact = find_exact(mut p, s)
+    let all = every || s.all[p.style.to_u64()].text.wrap is .Balance | .Pretty || fit_of(s.all[p.style.to_u64()].text) is .Ends
+    if all || exact { loosen(mut p, mut f, every, all) }
+    find_colored(mut p, mut f)
+    if p.looks[root.to_u64()].ink { ink_edges(mut p, f) }
+    shape_marks(mut p, mut f, s)
+    let root_look = p.looks[root.to_u64()]
+    if root_look.inst != NONE {
+        let dots = if has_char(mut f, root_look.inst, 0x2026) { "\u{2026}" } else { "..." }
+        p.ellipsis.push(extra(mut p, mut f, s, root, dots))
+        if s.all[p.style.to_u64()].text_overflow is .Some(t) {
+            p.own_ending = true
+            p.ending = extras(mut p, mut f, s, root, t, false)
+        }
+        let auto = false
+        for l in p.looks { if l.hyphens is .Auto { auto = true } }
+        if auto || (c.wide && p.text.contains("\u{ad}")) {
+            for k in 0..p.looks.len() {
+                let l = p.looks[k]
+                if l.inst == NONE { continue }
+                let t = if s.all[p.styles[k].to_u64()].text.hyphen is .Some(own) { own.clone() } else if has_char(mut f, l.inst, 0x2010) { "\u{2010}" } else { "-" }
+                if t.is_empty() || t.len() < 4 && has_char(mut f, l.inst, decode(t, 0).0) {
+                    p.hyphens.push(extra(mut p, mut f, s, k.to_u32(), t))
+                } else {
+                    for x in extras(mut p, mut f, s, k.to_u32(), t, true) { p.hyphens.push(x.clone()) }
+                }
+            }
+        }
+    }
+}
+
+priv fn extra(mut p: Prepared, mut f: Fonts, s: css.Styles, look: u32, t: str) -> Extra needs { sk.Lib } {
+    let l = p.looks[look.to_u64()]
+    extra_of(mut p, mut f, s, look, l.inst, t, 0, t.len(), S_COMMON, false)
+}
+
+/// A string of any scripts, a piece for each font and direction, in the order seen. White space
+/// collapses as it does in the line, unless `every` space counts.
+priv fn extras(mut p: Prepared, mut f: Fonts, s: css.Styles, look: u32, t: str, every: bool) -> Vec<Extra> needs { sk.Lib } {
+    let plain: Vec<u8> = []
+    let i: u64 = 0
+    let b: [u8] = t
+    let spaced = false
+    while i < b.len() {
+        let (c, n) = decode(b, i)
+        if c <= 32 || c is 0x7F | 0x85 | 0x2028 | 0x2029 {
+            if !spaced || every { plain.push(' ') }
+            spaced = true
+        } else {
+            for k in i..i + n { plain.push(b[k]) }
+            spaced = false
+        }
+        i += n
+    }
+    let text = plain.to_str() ?? ""
+    if text.is_empty() { return [] }
+    let l = p.looks[look.to_u64()]
+    let m = Marks {}
+    mark(mut m, text, true, true, if p.sides.is_empty() { l.rtl } else { p.sides[0].rtl })
+    let whole = Item { kind: .Text, start: 0, end: text.len().to_u32(), look, style: p.styles[look.to_u64()], parent: 0, piece: 0, id: css.NONE }
+    let order: Vec<(u8, Extra)> = []
+    for it in itemize(mut f, [whole], p.looks, text, m) {
+        let script = if m.scripts.is_empty() { S_COMMON } else { m.scripts[it.start.to_u64()] }
+        let e = extra_of(mut p, mut f, s, look, it.inst, text, it.start.to_u64(), it.end.to_u64(), script, it.level & 1 == 1)
+        e.group = it.group
+        order.push((it.level, move e))
+    }
+    let deepest: u8 = 0
+    for q in order { deepest = std.num.max(deepest, q.0) }
+    while deepest > 0 {
+        let i: u64 = 0
+        while i < order.len() {
+            let j = i
+            while j < order.len() && order[j].0 >= deepest { j += 1 }
+            for k in 0..(j - i) / 2 { order.swap(i + k, j - 1 - k) }
+            i = j + 1
+        }
+        deepest -= 1
+    }
+    let out: Vec<Extra> = []
+    for q in order { out.push(q.1.clone()) }
+    out
+}
+
+priv fn extra_of(mut p: Prepared, mut f: Fonts, s: css.Styles, look: u32, inst: u32, t: str, from: u64, to: u64, script: u32, rtl: bool) -> Extra needs { sk.Lib } {
+    let l = p.looks[look.to_u64()]
+    let upright = to > from && stands(l.way, decode(t, from).0)
+    let used = use_inst(mut p, mut f, inst, l.size)
+    if inst == NONE { return Extra { look, used, upright, glyphs: [], width: 0.0 } }
+    let k = shape(mut f, inst, l, t, from, to, script, spoken(s.all[p.styles[look.to_u64()].to_u64()].text), rtl, upright)
+    let out = Extra { look, used, upright, glyphs: [], width: 0.0 }
+    let n = f.shapes.list[k.to_u64()].glyphs.len()
+    for i in 0..n {
+        // Shaped in reading order, wanted from left to right.
+        let g = f.shapes.list[k.to_u64()].glyphs[if rtl { n - 1 - i } else { i }]
+        let (dx, dy) = if upright { (g.dy, 0.0 - g.dx - l.middle) } else { (g.dx, g.dy) }
+        out.glyphs.push(Glyph { byte: from.to_u32() + g.cluster, id: g.id.to_u16(), dx, dy, ax: g.ax })
+        out.width += g.ax
+    }
+    out
+}
+
+/// The script of text that is only ASCII, but for objects and `<wbr>`. Without those Chrome takes digits
+/// and signs for Latin too.
+priv fn plain_script(p: Prepared) -> u32 {
+    if p.marks.scripts.is_empty() {
+        let b: [u8] = p.text
+        let plain = true
+        for c in b {
+            if is_alnum(c.to_u32()) && c > '9' { return S_LATN }
+            plain = plain && c < 128
+        }
+        if plain { return S_LATN }
+    }
+    S_COMMON
+}
+
+priv fn shape_all(mut p: Prepared, mut f: Fonts, s: css.Styles) needs { sk.Lib } {
+    let n = p.text.len()
+    p.x.reserve(n + 1)
+    p.glyph_at.reserve(n + 1)
+    p.glyphs.reserve(n)
+    let ascii = plain_script(p)
+    // Texts with letters that lines start with anew: which of `f.shapes`, its first byte and its look.
+    let anew: Vec<(u32, u32, Look)> = []
+    let pos: f64 = 0.0
+    let i: u64 = 0
+    while i < p.items.len() {
+        let it = p.items[i]
+        if !(it.kind is .Text) {
+            for _ in it.start..it.end {
+                p.x.push(pos)
+                p.glyph_at.push(p.glyphs.len().to_u32())
+            }
+            i += 1
+            continue
+        }
+        let look = p.looks[it.look.to_u64()]
+        let script = if p.marks.scripts.is_empty() { ascii } else { p.marks.scripts[it.start.to_u64()] }
+        // Neighbours that shape alike are shaped together.
+        let end = it.end
+        let j = i + 1
+        let next = i + 1
+        while j < p.items.len() {
+            let o = p.items[j]
+            if o.kind is .Open | .Close {
+                if !joins(p, s, o) { break }
+            } else if o.kind is .Text {
+                if o.inst != it.inst || o.level != it.level || o.upright != it.upright || !same_shaping(p.looks[o.look.to_u64()], look) { break }
+                if !p.marks.scripts.is_empty() && p.marks.scripts[o.start.to_u64()] != script { break }
+                end = o.end
+                next = j + 1
+            } else {
+                break
+            }
+            j += 1
+        }
+        let head = i
+        i = next
+        let inst = p.used[it.inst.to_u64()].inst
+        if inst == NONE {
+            for _ in it.start..end {
+                p.x.push(pos)
+                p.glyph_at.push(p.glyphs.len().to_u32())
+            }
+            continue
+        }
+        let k = shape(mut f, inst, look, p.text, it.start.to_u64(), end.to_u64(), script, spoken(s.all[it.style.to_u64()].text), it.level & 1 == 1, it.upright)
+        if !f.shapes.list[k.to_u64()].anew.is_empty() && look.wrap { anew.push((k, it.start, look)) }
+        for x in f.shapes.list[k.to_u64()].ends { p.ends.push(Fix { byte: x.byte + it.start, dx: x.dx }) }
+        for x in f.shapes.list[k.to_u64()].trims { p.trims.push(Fix { byte: x.byte + it.start, dx: x.dx }) }
+        for x in f.shapes.list[k.to_u64()].starts {
+            let byte = x.byte + it.start
+            if look.spacing_trim is .SpaceFirst && (byte == 0 || p.text.byte((byte - 1).to_u64()) == '\n') { continue }
+            p.starts.push(Fix { byte, dx: x.dx })
+        }
+        pos = pour(mut p, f.shapes.list[k.to_u64()].glyphs, it.start, end, look, is_unspaced(script), it.level & 1 == 1, it.upright, pos)
+        // A ligature over the edge of an inline box is all in the piece it starts in.
+        for m in head + 1..next {
+            if !(p.items[m].kind is .Text) { continue }
+            let at = p.items[m].start.to_u64()
+            let g = p.glyph_at[at].to_u64()
+            let to = if g < p.glyphs.len() { p.glyphs[g].byte.to_u64() } else { end.to_u64() }
+            let x = if to < p.x.len() { p.x[to] } else { pos }
+            for b in at..to { p.x[b] = x }
+        }
+    }
+    p.x.push(pos)
+    p.glyph_at.push(p.glyphs.len().to_u32())
+    if p.fits || !p.gaps.is_empty() || !p.leads.is_empty() { return }
+    for a in anew { for x in f.shapes.list[a.0.to_u64()].anew { put_fresh(mut p, x, a.1, a.2) } }
+}
+
+/// Chrome keeps the kerning of a word with the space that ends its line, where the start of the line does not
+/// move with it (see `fit_of`): but not under a background, a border or a decoration.
+priv fn find_exact(mut p: Prepared, s: css.Styles) -> bool {
+    let all = is_decorated(s, p.style)
+    let any = false
+    for i in 0..p.items.len() {
+        let it = p.items[i]
+        if !(it.kind is .Text) || !p.looks[it.look.to_u64()].wrap { continue }
+        let yes = all || is_filled(s, it.style)
+        let b = it.parent
+        while !yes && b != NONE {
+            yes = is_decorated(s, p.boxes[b.to_u64()].style)
+            b = p.boxes[b.to_u64()].parent
+        }
+        p.items[i].exact = yes
+        any = any || yes
+    }
+    any
+}
+priv fn is_decorated(s: css.Styles, style: u32) -> bool {
+    let d = s.all[style.to_u64()].decoration
+    d.underline || d.overline || d.line_through
+}
+priv fn is_filled(s: css.Styles, style: u32) -> bool {
+    let t = s.all[style.to_u64()]
+    if t.background.a > 0.0 { return true }
+    for l in t.backgrounds { if !(l.image is .None) { return true } }
+    for e in t.border { if e.width > 0.0 { return true } }
+    false
+}
+
+/// Adds to `ends` what words are kerned with the spaces after them, or for `every` pair of letters
+/// what a break between them undoes.
+priv fn loosen(mut p: Prepared, mut f: Fonts, every: bool, all: bool) needs { sk.Lib } {
+    let more: Vec<Fix> = []
+    let back: Vec<Fix> = []
+    let ascii = plain_script(p)
+    for it in p.items {
+        if !(it.kind is .Text) || p.used[it.inst.to_u64()].inst == NONE { continue }
+        let l = p.looks[it.look.to_u64()]
+        if it.upright || !all && !it.exact { continue }
+        let features = f.looks.features[l.features.to_u64()].clone()
+        let script = if p.marks.scripts.is_empty() { ascii } else { p.marks.scripts[it.start.to_u64()] }
+        let face = p.used[it.inst.to_u64()].face
+        let size = p.used[it.inst.to_u64()].size
+        for g in p.glyph_at[it.start.to_u64()] + 1..p.glyph_at[it.end.to_u64()] {
+            let at = p.glyphs[g.to_u64()].byte
+            if !every && !is_space_at(p, at) { continue }
+            let last = p.glyphs[g.to_u64() - 1]
+            let c = decode(p.text, last.byte.to_u64())
+            if last.byte.to_u64() + c.1 != at.to_u64() || is_space_at(p, last.byte) { continue }
+            let d = decode(p.text, at.to_u64()).0
+            let dx = first_kern(mut f, face, size, c.0, d, script, features)
+            if std.f32.abs(dx) > 0.001 { more.push(Fix { byte: last.byte, dx: 0.0 - dx }) }
+            if !every || d == ' ' { continue }
+            let dy = second_kern(mut f, face, size, c.0, d, script, features)
+            if std.f32.abs(dy) > 0.001 { back.push(Fix { byte: at, dx: 0.0 - dy }) }
+        }
+    }
+    if !more.is_empty() { p.ends = merge(p.ends, more) }
+    if !back.is_empty() { p.starts = merge(p.starts, back) }
+}
+/// Both lists in order; `more` wins.
+priv fn merge(old: Vec<Fix>, more: Vec<Fix>) -> Vec<Fix> {
+    let all: Vec<Fix> = []
+    let i: u64 = 0
+    for m in more {
+        while i < old.len() && old[i].byte < m.byte {
+            all.push(old[i])
+            i += 1
+        }
+        if i < old.len() && old[i].byte == m.byte { i += 1 }
+        all.push(m)
+    }
+    while i < old.len() {
+        all.push(old[i])
+        i += 1
+    }
+    all
+}
+
+/// Whether the letter at `at` is one with the half letter before it. That counts as one character, but where the
+/// font does not join them the spacing goes between.
+priv fn is_half(text: str, at: u64) -> bool {
+    let b: [u8] = text
+    if at < 3 || at + 2 >= b.len() { return false }
+    let v = decode(text, at - 3).0
+    v is 0x94d | 0x9cd | 0xacd | 0xb4d | 0xc4d | 0xd4d && !is_mark(decode(text, at).0) && !is_ignorable(decode(text, at).0)
+}
+
+/// Copies shaped glyphs in, spaced, and notes where every character begins.
+priv fn pour(mut p: Prepared, glyphs: Vec<sk.Glyph>, start: u32, end: u32, look: Look, cursive: bool, rtl: bool, upright: bool, from: f64) -> f64 {
+    let pos = from
+    let n = glyphs.len()
+    let spaced = look.letter != 0.0 || look.word != 0.0
+    let g: u64 = 0
+    // Bytes before the first cluster cannot happen; a run with no glyphs at all can.
+    if n == 0 {
+        for _ in start..end {
+            p.x.push(pos)
+            p.glyph_at.push(p.glyphs.len().to_u32())
+        }
+        return pos
+    }
+    while g < n {
+        let byte = start + glyphs[g].cluster
+        let first = p.glyphs.len().to_u32()
+        let wide: f32 = 0.0
+        let h = g
+        while h < n && glyphs[h].cluster == glyphs[g].cluster {
+            let x = glyphs[h]
+            // The origin of an upright letter, seen along the line and from its letters' baseline.
+            let (dx, dy) = if upright { (x.dy, 0.0 - x.dx - look.middle) } else { (x.dx, x.dy) }
+            p.glyphs.push(Glyph { byte, id: x.id.to_u16(), dx, dy, ax: x.ax })
+            wide += x.ax
+            h += 1
+        }
+        let stop = if h < n { start + glyphs[h].cluster } else { end }
+        // The room goes after the letter with its marks: right to left that is before them.
+        let edge = if rtl { byte } else { stop }
+        if spaced && (p.marks.flags[edge.to_u64()] & B_CLUSTER != 0 || is_half(p.text, edge.to_u64())) {
+            let at = byte.to_u64()
+            while at > start.to_u64() && p.marks.flags[at] & B_CLUSTER == 0 { at -= 1 }
+            let c = decode(p.text, at).0
+            let more: f32 = 0.0
+            let still_joined = cursive && c != ' ' && c != 0xa0
+            if !is_ignorable(c) && !still_joined { more = look.letter }
+            if c == ' ' || c == 0xa0 { more += look.word }
+            wide += more
+            let k = if rtl { first.to_u64() } else { p.glyphs.len() - 1 }
+            p.glyphs[k].ax += more
+            // The parts that are lengths do not grow with the text.
+            let still = (if more == 0.0 || (is_ignorable(c) || still_joined) { 0.0 } else { look.letter_px }) + if c == ' ' || c == 0xa0 { look.word_px } else { 0.0 }
+            if p.fits && still != 0.0 { p.still.push(Still { byte: stop, glyph: k.to_u32(), dx: still }) }
+        }
+        p.x.push(pos)
+        p.glyph_at.push(first)
+        if stop > byte + 1 {
+            let parts: u32 = 1
+            for b in byte + 1..stop { if p.marks.flags[b.to_u64()] & B_CLUSTER != 0 { parts += 1 } }
+            let k: u32 = 0
+            for b in byte + 1..stop {
+                if p.marks.flags[b.to_u64()] & B_CLUSTER != 0 { k += 1 }
+                p.x.push(pos + wide.to_f64() * k.to_f64() / parts.to_f64())
+                p.glyph_at.push(p.glyphs.len().to_u32())
+            }
+        }
+        while p.gap < p.gaps.len() && p.gaps[p.gap].byte < byte { p.gap += 1 }
+        if p.gap < p.gaps.len() && p.gaps[p.gap].byte < stop {
+            let k = if rtl { first.to_u64() } else { p.glyphs.len() - 1 }
+            p.glyphs[k].ax += p.gaps[p.gap].dx
+            wide += p.gaps[p.gap].dx
+        }
+        while p.lead < p.leads.len() && p.leads[p.lead].byte < byte { p.lead += 1 }
+        if p.lead < p.leads.len() && p.leads[p.lead].byte == byte {
+            let dx = p.leads[p.lead].dx
+            // Every glyph's place is counted from its own pen.
+            for k in first.to_u64()..p.glyphs.len() { p.glyphs[k].dx += dx }
+            let k = p.glyphs.len() - 1
+            p.glyphs[k].ax += dx
+            wide += dx
+        }
+        pos += wide.to_f64()
+        g = h
+    }
+    pos
+}
+
+/// Byte of the piece's own text that byte `at` of the string comes from.
+priv fn source_of(p: Prepared, at: u32) -> u32 {
+    let lo: u64 = 0
+    let hi = p.spans.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if p.spans[mid].out <= at { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return 0 }
+    p.spans[lo - 1].src + (at - p.spans[lo - 1].out)
+}
+/// Where the source character that ends before byte `end` of the string ends.
+priv fn source_end(p: Prepared, piece: u32, end: u32) -> u32 {
+    if end == 0 { return 0 }
+    let at = source_of(p, std.text.char_start_before(p.text, end.to_u64()).to_u32())
+    if p.pieces[piece.to_u64()] is .Text { text, .. } {
+        if at.to_u64() < text.len() && text.is_char_boundary(at.to_u64()) { return at + decode(text, at.to_u64()).1.to_u32() }
+    }
+    at
+}

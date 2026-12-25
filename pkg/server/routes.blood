@@ -1,0 +1,410 @@
+/// The HTTP routes: which request goes where, and every plain (not `/api/{op}`) one.
+namespace server
+
+/// Header naming the calling agent; the MCP bridge sends it with every request.
+pub const AGENT_HEADER: str = "x-canvas-agent"
+/// Largest body of an operation: `show` may carry base64 images.
+priv const MAX_BODY_BYTES: u64 = 67_108_864
+/// `ping` interval on the event stream.
+priv const HEARTBEAT_NS: u64 = 15_000_000_000
+
+priv const INDEX_CSP: str = "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'"
+priv const MEDIA_CSP: str = "default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox"
+
+/// Answers every request to a canvas server.
+layer Routes(state: AppState): web.Handler needs { OpServices, std.sys.Net, std.sys.Poll } {
+    fn body_limit(request: web.Request) -> u64 {
+        if request.path.starts_with("/api/") && !request.path.starts_with("/api/auth/") { MAX_BODY_BYTES } else { web.DEFAULT_BODY_LIMIT }
+    }
+
+    fn handle(request: web.Request, mut exchange: web.Exchange) {
+        route(state, request, mut exchange)
+    }
+}
+
+priv fn route(state: AppState, request: web.Request, mut exchange: web.Exchange) needs { OpServices, std.sys.Net, std.sys.Poll } {
+    let .Some(parts) = request.segments() else {
+        unreadable_path(request, mut exchange)
+        return
+    }
+    let path = request.path
+    if path == "/api/events" {
+        if allowed(request, "GET", mut exchange) { events_stream(state, request, mut exchange) }
+        return
+    }
+    if path == "/api/auth/login" || path == "/api/auth/logout" {
+        if allowed(request, "POST", mut exchange) { exchange.reply(if path == "/api/auth/login" { auth_login(state, request) } else { auth_logout(state, request) }) }
+        return
+    }
+    let fixed: Option<web.Response> = match path {
+        "/" => .Some(asset("text/html; charset=utf-8", INDEX_HTML, INDEX_CSP))
+        "/app.css" => .Some(asset("text/css; charset=utf-8", APP_CSS, ""))
+        "/app.js" => .Some(asset("text/javascript; charset=utf-8", APP_JS, ""))
+        "/health" => .Some(health(state))
+        "/api/auth/me" => .Some(auth_me(state, request))
+        _ => .None
+    }
+    if fixed is .Some(reply) {
+        if allowed(request, "GET", mut exchange) { exchange.reply(reply.clone()) }
+        return
+    }
+    if parts.len() == 2 && parts[0] == "api" && !parts[1].is_empty() {
+        if allowed(request, "POST", mut exchange) { api(state, parts[1], request, mut exchange) }
+        return
+    }
+    let kind: str = parts[0].clone()
+    if parts.len() == 3 && !parts[1].is_empty() && !parts[2].is_empty() && (kind == "media" || kind == "render" || kind == "export") {
+        if !allowed(request, "GET", mut exchange) { return }
+        if kind == "export" {
+            for field in ["compression", "cardIds"] {
+                if times_given(request, field) > 1 {
+                    exchange.reply(web.Response.text(400, "Failed to deserialize query string: duplicate field `$field`"))
+                    return
+                }
+            }
+        }
+        let reply: Result<web.Response, ServerError> = try {
+            match kind {
+                "media" => media(state, parts[1], parts[2])?
+                "render" => render_artboard(state, parts[1], parts[2], request, { => exchange.live() })?
+                _ => export_project_pdf(state, parts[1], parts[2], request, { => exchange.live() })?
+            }
+        }
+        match move reply {
+            .Ok(response) => exchange.reply(move response)
+            .Err(why) => exchange.reply(failure(why))
+        }
+        return
+    }
+    exchange.reply(web.not_found())
+}
+
+/// Answers a request whose path does not decode to UTF-8, naming the part of the route at fault.
+priv fn unreadable_path(request: web.Request, mut exchange: web.Exchange) {
+    let raw: Vec<str> = []
+    for part in request.path.split("/") { raw.push(part.clone()) }
+    let names: Vec<str> = match raw[1] {
+        "api" => if raw.len() == 3 { ["", "", "op"] } else { [] }
+        "media" => ["", "", "project", "file"]
+        "render" => ["", "", "project", "card_id"]
+        "export" => ["", "", "project", "filename"]
+        _ => []
+    }
+    if raw.len() != names.len() || raw[2].is_empty() || raw[raw.len() - 1].is_empty() {
+        exchange.reply(web.not_found())
+        return
+    }
+    if !allowed(request, if raw[1] == "api" { "POST" } else { "GET" }, mut exchange) { return }
+    for i in 2..raw.len() {
+        let one = request.clone()
+        one.path = "/${raw[i]}"
+        if one.segments().is_none() {
+            exchange.reply(web.Response.text(400, "Invalid URL: Invalid UTF-8 in `${names[i]}`"))
+            return
+        }
+    }
+}
+
+/// How often the query names `field`.
+priv fn times_given(request: web.Request, field: str) -> u64 {
+    let n: u64 = 0
+    for pair in request.query.split("&") { if pair == field || pair.starts_with("$field=") { n += 1 } }
+    n
+}
+
+/// Whether `request` uses the route's method (`HEAD` goes with `GET`); answers 405 when not.
+priv fn allowed(request: web.Request, method: str, mut exchange: web.Exchange) -> bool {
+    if request.is_method(method) || (method == "GET" && request.is_method("HEAD")) { return true }
+    exchange.reply(web.method_not_allowed(if method == "GET" { "GET,HEAD" } else { method }))
+    false
+}
+
+priv fn failure(why: ServerError) -> web.Response { web.Response.json(why.status(), why.body()) }
+
+priv fn asset(kind: str, body: str, policy: str) -> web.Response {
+    let r = web.Response.new(200)
+    r.add_header("content-type", kind)
+    if !policy.is_empty() { r.add_header("content-security-policy", policy) }
+    r.add_header("x-content-type-options", "nosniff")
+    r.add_header("cache-control", "no-cache")
+    r.body.push_bytes(std.bytes.of_str(body))
+    r
+}
+
+priv fn health(state: AppState) -> web.Response {
+    let o = Obj.new()
+    o.flag("ok", true)
+    o.text("service", "napkin-canvas")
+    o.text("version", "0.1.0")
+    o.flag("authRequired", state.config.token.is_some())
+    if state.config.public_url is .Some(url) { o.text("publicUrl", url) }
+    web.Response.json(200, o.finish())
+}
+
+// ----- signing in -----------------------------------------------------------------------
+
+priv fn auth_me(state: AppState, request: web.Request) -> web.Response {
+    let inside = true
+    if state.config.token is .Some(expected) { inside = web.is_authorized(request, expected) }
+    let o = Obj.new()
+    o.flag("ok", true)
+    o.flag("authRequired", state.config.token.is_some())
+    o.flag("authenticated", inside)
+    o.text("defaultProject", state.config.default_project)
+    o.text_or_null("publicUrl", state.config.public_url)
+    web.Response.json(200, o.finish())
+}
+
+priv fn signed_in(required: bool) -> web.Response {
+    let o = Obj.new()
+    o.flag("ok", true)
+    o.flag("authenticated", true)
+    o.flag("authRequired", required)
+    web.Response.json(200, o.finish())
+}
+
+priv fn auth_login(state: AppState, request: web.Request) -> web.Response {
+    let .Some(expected) = state.config.token else { return signed_in(false) }
+    let given: Result<Input, ServerError> = try {
+        match move parse_json(request.body.view_of()) {
+            .Ok(value) => read_input("LoginInput", move value) catch { why => fail ServerError.bad_request(login_refusal(request.body.view_of(), why.message)) }
+            .Err(why) => fail ServerError.bad_request("Invalid JSON body: $why")
+        }
+    }
+    match move given {
+        .Err(why) => failure(ServerError.bad_request(why.message))
+        .Ok(input) => {
+            if !web.constant_time_eq((input.text("token") ?? "").trim(), expected) { return failure(ServerError.unauthorized("Invalid token")) }
+            let reply = signed_in(true)
+            reply.add_header("set-cookie", web.build_session_cookie(expected, web.is_https_request(request, state.config.public_url)))
+            reply
+        }
+    }
+}
+
+// A sign-in is read straight into its shape, so its errors carry a position.
+priv fn login_refusal(body: [u8], why: str) -> str {
+    let what = if why.starts_with("Invalid input: ") { why["Invalid input: ".len()..].clone() } else { why.clone() }
+    "Invalid JSON body: ${located(body, what, refused_at(body, "token"))}"
+}
+
+priv fn auth_logout(state: AppState, request: web.Request) -> web.Response {
+    let o = Obj.new()
+    o.flag("ok", true)
+    o.flag("authenticated", false)
+    let reply = web.Response.json(200, o.finish())
+    reply.add_header("set-cookie", web.clear_session_cookie(web.is_https_request(request, state.config.public_url)))
+    reply
+}
+
+// ----- files, pictures and PDFs ---------------------------------------------------------
+
+priv fn is_safe_file_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 255 || name.starts_with(".") || name.contains("..") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(is_alnum(b) || b == '-' || b == '_' || b == '.') { return false }
+    }
+    true
+}
+
+priv fn content_type(path: str) -> str {
+    match extension(path) {
+        "png" => "image/png"
+        "jpg" | "jpeg" => "image/jpeg"
+        "gif" => "image/gif"
+        "webp" => "image/webp"
+        "avif" => "image/avif"
+        "svg" => "image/svg+xml"
+        "html" | "htm" => "text/html; charset=utf-8"
+        "css" => "text/css; charset=utf-8"
+        "pdf" => "application/pdf"
+        "json" => "application/json"
+        "woff2" => "font/woff2"
+        "woff" => "font/woff"
+        "ttf" => "font/ttf"
+        "otf" => "font/otf"
+        _ => "application/octet-stream"
+    }
+}
+
+/// `GET /media/{project}/{file}`: a file from the project's media folder. Scripts never run (a
+/// sandboxing policy), and nothing outside the media folder is reachable.
+priv fn media(state: AppState, said: str, file: str) -> web.Response needs { std.sys.Fs } fails { ServerError } {
+    let project = checked_name(said)?
+    if !is_safe_file_name(file) { fail ServerError.bad_request("Invalid media file name ${debug_str(file)}") }
+    let missing = ServerError.not_found("No media file $file in $project")
+    let dir = real_path(join_path(project_dir(state.store, project)?, "media")) catch { _ => fail missing }
+    let path = real_path(join_path(dir, file)) catch { _ => fail missing }
+    if !is_below(path, dir) || !is_file(path) { fail missing }
+    file_response(path, move missing)?
+}
+
+priv fn file_response(path: str, move missing: ServerError) -> web.Response needs { std.sys.Fs } fails { ServerError } {
+    let bytes = std.sys.Fs.read_os(std.path.OsPath.from_str(path)) catch { _ => fail missing }
+    let r = web.Response.new(200)
+    r.add_header("content-type", content_type(path))
+    r.add_header("cache-control", "no-cache")
+    r.add_header("content-security-policy", MEDIA_CSP)
+    r.add_header("x-content-type-options", "nosniff")
+    r.body.push_bytes(bytes)
+    r
+}
+
+priv fn asked_scale(request: web.Request) -> f32 fails { ServerError } {
+    let .Some(raw) = request.param("scale") else { return 1.0 }
+    let .Some(parsed) = parse_float(raw.trim()) else { fail ServerError.bad_request("Invalid scale ${debug_str(raw)}") }
+    let scale = parsed.to_f32()
+    if !std.f32.is_finite(scale) { fail ServerError.bad_request("scale must be a finite number") }
+    if scale < 0.25 { 0.25 } else if scale > 2.0 { 2.0 } else { scale }
+}
+
+/// The file a picture card shows, wherever it is on this machine. Of a card, not a path, so only what somebody put
+/// on the board can be asked for.
+priv fn picture_of(card: model.Card) -> web.Response needs { std.sys.Fs } fails { ServerError } {
+    let said = card.image ?? ""
+    let missing = ServerError.not_found("The picture of ${card.code ?? card.id} is not on this machine")
+    if is_url(said) || !is_image(said) { fail missing }
+    let path = real_path(said) catch { _ => fail missing }
+    if !is_image(path) || !is_file(path) { fail missing }
+    file_response(path, move missing)?
+}
+
+/// `GET /render/{project}/{card_id}?rev=REVISION&scale=N`: the artboard as raw PNG bytes, with an
+/// `ETag` and conditional 304 replies; of a picture card, the picture's own file.
+priv fn render_artboard(state: AppState, said: str, card_id: str, request: web.Request, live: () -> bool) -> web.Response
+needs { std.sys.Fs } fails { ServerError } {
+    let project = checked_name(said)?
+    let scale = asked_scale(request)?
+    let card = card_named(state.board(project)?, card_id)?
+    if card.kind is .Image { return picture_of(card)? }
+    let source = source_of(card, state.board_folder(project))?
+    let shot = state.worker.shot(source.page, .None, scale, live)?
+    let etag = "\"${shot.revision}-${std.f32.to_bits(scale)}\""
+    let settled = !shot.revision.is_empty() && filled(request.param("rev")) == .Some(shot.revision.clone())
+    let r = web.Response.new(200)
+    if has_tag(request, etag) { r.status = 304 } else { r.add_header("content-type", "image/png") }
+    r.add_header("etag", etag)
+    r.add_header("cache-control", if settled { "private, max-age=31536000, immutable" } else { "private, no-cache" })
+    r.add_header("x-content-type-options", "nosniff")
+    if r.status == 304 { return r }
+    match move decode_base64(shot.png_base64) {
+        .Ok(png) => r.body.push_bytes(png)
+        .Err(why) => fail ServerError.internal("Failed to decode rendered PNG: $why")
+    }
+    r
+}
+
+/// Whether the client already has the picture tagged `etag`.
+priv fn has_tag(request: web.Request, etag: str) -> bool {
+    let .Some(known) = request.header("if-none-match") else { return false }
+    for raw in known.split(",") {
+        let part: str = raw.trim().clone()
+        if part.starts_with("W/") { part = part[2..].clone() }
+        if part == "*" || part == etag { return true }
+    }
+    false
+}
+
+/// `GET /export/{project}/{filename}`: the project's artboards in deck order (or those in the
+/// comma-separated `cardIds`) as a PDF download. `compression` is `original` (the default),
+/// `lossless` or `share`.
+priv fn export_project_pdf(state: AppState, said: str, filename: str, request: web.Request, live: () -> bool) -> web.Response
+needs { std.sys.Fs, std.sys.Random } fails { ServerError } {
+    let project = checked_name(said)?
+    if !is_safe_file_name(filename) || !lower(filename).ends_with(".pdf") { fail ServerError.bad_request("Invalid PDF export filename ${debug_str(filename)}") }
+    let compression = parse_pdf_compression(request.param("compression"))?
+    let named: Vec<str> = []
+    for id in (request.param("cardIds") ?? "").split(",") { if !id.trim().is_empty() { named.push(id.trim().clone()) } }
+    let deck = deck_of(state.board(project)?, state.board_folder(project), named)?
+    let folder = join_path(state.config.data_dir, "exports")
+    make_folder(folder)?
+    let tmp = join_path(folder, "$project-${fresh_hex()}.pdf")
+    defer { std.sys.Fs.remove(tmp) ?? () }
+    let made = state.worker.export_pdf(deck.pages, tmp, compression, live)?
+    let bytes = std.sys.Fs.read_os(std.path.OsPath.from_str(tmp)) catch { e => fail ServerError.internal("Cannot read exported PDF: ${io_text(e)}") }
+    let r = web.Response.new(200)
+    r.add_header("content-type", "application/pdf")
+    r.add_header("content-disposition", "attachment; filename=\"$filename\"")
+    r.add_header("cache-control", "private, no-store")
+    r.add_header("x-content-type-options", "nosniff")
+    r.add_header("x-canvas-pdf-bytes", "${bytes.len()}")
+    r.add_header("x-canvas-pdf-pages", "${made.pages}")
+    r.add_header("x-canvas-pdf-compression", compression.as_str())
+    r.body.push_bytes(bytes)
+    r
+}
+
+// ----- events ---------------------------------------------------------------------------
+
+priv fn sse(seq: u64, event: model.BoardEvent) -> web.SseEvent { web.SseEvent { event: event_type(event), data: event_json(seq, event), id: seq } }
+
+/// `GET /api/events?project=NAME`: a snapshot (`board`, `presence`, `selection`), then every event
+/// as it happens, with a `ping` every 15 s. Reconnecting with `Last-Event-ID` replays what was
+/// missed instead of the snapshot.
+priv fn events_stream(state: AppState, request: web.Request, mut exchange: web.Exchange)
+needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let project = match move (try state.project_named(request.param("project"))) {
+        .Ok(name) => name
+        .Err(why) => {
+            exchange.reply(failure(why))
+            return
+        }
+    }
+    let hub = state.hub(project)
+    defer ProjectHub.release(move hub)
+    // Listening before the snapshot, so nothing falls in between.
+    let live = hub.subscribe()
+    defer Subscription.close(move live)
+    let first: Vec<web.SseEvent> = []
+    if last_event_id(request) is .Some(since) {
+        for missed in hub.events_since(since, []).0 { first.push(sse(missed.seq, missed.event)) }
+    } else {
+        let seq = hub.seq()
+        match move (try state.board(project)) {
+            .Ok(board) => first.push(sse(seq, board_event(project, board)))
+            .Err(why) => {
+                exchange.reply(failure(why))
+                return
+            }
+        }
+        first.push(sse(seq, hub.presence_event()))
+        first.push(sse(seq, .Selection { project: project.clone(), selection: hub.selection() }))
+    }
+    if !exchange.start_sse() { return }
+    for event in first { if !exchange.send_event(event) { return } }
+    // An event ends the rest below, as do the reader, when it leaves, and the stop.
+    if move exchange.waker() is .Some(waker) { live.wake_with(move waker) }
+    let due = std.sys.Clock.now() + HEARTBEAT_NS
+    while exchange.live() {
+        let now = std.sys.Clock.now()
+        if now >= due {
+            if !exchange.send_event(sse(0, .Ping { timestamp_ms: model.now_ms() })) { return }
+            due += HEARTBEAT_NS
+        }
+        match live.next(0) {
+            .Event(heard) => if !exchange.send_event(sse(heard.seq, heard.event)) { return }
+            // A slow reader missed events: hand it the current board instead.
+            .Lagged => if (try state.board(project)) is .Ok(board) { if !exchange.send_event(sse(hub.seq(), board_event(project, board))) { return } }
+            .Quiet => exchange.rest(due.saturating_sub(now) / 1_000_000 + 1)
+        }
+    }
+}
+
+priv fn last_event_id(request: web.Request) -> Option<u64> {
+    let raw = request.header("last-event-id")?
+    parse_whole(raw.trim())
+}
+
+// ----- operations -----------------------------------------------------------------------
+
+/// `POST /api/{op}`.
+priv fn api(state: AppState, op: str, request: web.Request, mut exchange: web.Exchange) needs { OpServices, std.sys.Net } {
+    let agent = request.header(AGENT_HEADER)
+    let caller = Caller { project: request.param("project"), agent, unreadable_agent: agent.is_none() && request.has_header(AGENT_HEADER) }
+    let done: Result<str, ServerError> = try state.run(op, caller, request.body.view_of(), { => exchange.live() })
+    match move done {
+        .Ok(answer) => exchange.reply(web.Response.json(200, answer))
+        .Err(why) => exchange.reply(failure(why))
+    }
+}

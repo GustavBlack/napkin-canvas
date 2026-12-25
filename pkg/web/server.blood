@@ -1,0 +1,478 @@
+/// Listening, accepting and the life of a connection.
+///
+/// One task per connection being served. Tasks are forked as connections arrive, up to
+/// `Config.max_connections`, and then reused; a task blocked on its socket or in a handler
+/// lends its pool slot to the others.
+namespace web
+
+/// Largest request head (request line and fields).
+const MAX_HEAD_BYTES: u64 = 65536
+
+/// Largest body of a refused request that is read and dropped to keep the connection.
+priv const DRAIN_LIMIT: u64 = 65536
+
+priv const TOO_LARGE: str = "Failed to buffer the request body: length limit exceeded"
+
+/// A bound server, not yet serving.
+pub struct Server {
+    /// Holds the listening socket until [[web.Server.serve]] takes it.
+    priv listener: std.sync.Channel<std.os.Fd>,
+    priv config: Config,
+    /// The IP address bound.
+    priv ip: str,
+    priv port: u16,
+    priv stop: Stop,
+}
+
+/// The addresses `host` stands for, the preferred one first. `localhost` is two, in the order
+/// macOS resolves it.
+priv fn socket_addresses(host: str, port: u16) -> Vec<(str, std.sys.SocketAddr)> {
+    if lower(host) == "localhost" {
+        return [("::1", std.sys.SocketAddr.localhost_v6(port)), ("127.0.0.1", std.sys.SocketAddr.localhost(port))]
+    }
+    let bare: str = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+    if (try std.sys.Ipv4Addr.parse(bare)) is .Ok(ip) { return [("$ip", std.sys.SocketAddr.v4(ip, port))] }
+    if (try std.sys.Ipv6Addr.parse(bare)) is .Ok(ip) { return [("$ip", std.sys.SocketAddr.v6(ip, port))] }
+    []
+}
+
+/// Binds `config.host:config.port`. Refuses a non-loopback host without a token unless
+/// `allow_insecure_no_auth` is set.
+pub fn Server.bind(config: Config) -> Server needs { std.sys.Net } fails { BindError } {
+    let settled: Config = config.normalized()
+    if !is_loopback_host(settled.host) && settled.token.is_none() && !settled.allow_insecure_no_auth {
+        fail BindError.Insecure { host: settled.host.clone() }
+    }
+    let slot: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(1)
+    let why: BindError = BindError.BadHost { host: settled.host.clone() }
+    for (ip, address) in socket_addresses(settled.host, settled.port) {
+        match move (try std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 1024 })) {
+            .Ok(listener) => {
+                let port: u16 = std.sys.Net.local_port(listener) ?? settled.port
+                match move slot.try_send(move listener) {
+                    .Ok(_) => {},
+                    .Err(unsent) => close_unsent(move unsent),
+                }
+                return Server { listener: slot, config: settled, ip: ip.clone(), port, stop: Stop.new() }
+            },
+            .Err(e) => why = BindError.Listen { host: settled.host.clone(), port: settled.port, source: e },
+        }
+    }
+    std.sync.Channel.close_drain(move slot) { move fd => std.sys.Net.close_quiet(move fd) }
+    fail why
+}
+
+/// The port actually bound.
+pub fn Server.port(s: Server) -> u16 { s.port }
+
+/// `http://ip:port`, with the address actually bound.
+pub fn Server.url(s: Server) -> str {
+    let host: str = if s.ip.contains(":") { "[${s.ip}]" } else { s.ip.clone() }
+    "http://$host:${s.port}"
+}
+
+/// A handle that ends [[web.Server.serve]] from another thread.
+pub fn Server.stop_handle(s: Server) -> Stop { s.stop.share() }
+
+/// Releases a server, served or not.
+pub fn Server.close(move s: Server) needs { std.sys.Net } {
+    let Server { listener, config: _, ip: _, port: _, stop } = move s
+    std.sync.Channel.close_drain(move listener) { move fd => std.sys.Net.close_quiet(move fd) }
+    stop.release()
+}
+
+/// Serves on the calling task until the stop handle is raised: then the listener is closed,
+/// idle connections are closed, long polls and streams see [[web.Exchange.live]] turn false,
+/// and requests still running after `shutdown_grace_ms` have their tasks cancelled. Returns
+/// once all have ended. When every place is taken, a new connection gets the place of the one that
+/// has gone longest without sending a whole request; those being answered are left alone, and
+/// if there are no others the answer is 503. To serve in the background, `fork { server.serve() }` (it borrows the
+/// server) and raise [[web.Server.stop_handle]] when done. A server serves once.
+pub fn Server.serve(s: Server)
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, web.Handler } {
+    let .Ok(listener) = s.listener.try_recv() else { return }
+    let .Some(doorway) = Conn.open(move listener, .None) else { return }
+    doorway.attend(s.stop)
+    let waiting: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(0)
+    let open: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let refused: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(64)
+    // How a new worker gets its seat: a fork cannot take one along.
+    let places: std.sync.Channel<Seat> = std.sync.Channel.new(0)
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let seats = Vec.new_linear<Seat>()
+        let crowd = Crowd.new()
+        let busy_since: u64 = 0
+        let doorman = fork { turn_away(refused) }
+        while !s.stop.is_stopped() && !std.tasks.scope_cancelled() {
+            let _ = doorway.wait(false, doorway.slice(ACCEPT_WAIT_MS))
+            loop {
+                match move (try doorway.accept()) {
+                    .Ok(fd) => {
+                        if !s.has_room(open, seats, crowd, mut busy_since) {
+                            // Past the doorman's queue, the connection is just dropped.
+                            match move refused.try_send(move fd) {
+                                .Ok(_) => {},
+                                .Err(unsent) => close_unsent(move unsent),
+                            }
+                            continue
+                        }
+                        let now: u64 = open.fetch_add(1, std.sync.Ordering.SeqCst) + 1
+                        // A task per open connection, so none waits behind another.
+                        if now > workers.len() && workers.len() < s.config.max_connections {
+                            let seat = Seat.new(crowd)
+                            seats.push_linear(seat.share())
+                            if move places.send(move seat) is .Err(unsent) { release_unsent(move unsent) }
+                            workers.push_linear(fork { worker(waiting, open, places, s.config, s.stop) })
+                        }
+                        match move waiting.send(move fd) {
+                            .Ok(_) => {},
+                            .Err(unsent) => close_unsent(move unsent),
+                        }
+                    },
+                    .Err(e) => {
+                        if !(e.kind is .WouldBlock) {
+                            // Out of descriptors, usually: give the open ones time to end.
+                            std.tasks.sleep(std.time.millis(50)) ?? ()
+                        }
+                        break
+                    },
+                }
+            }
+        }
+        s.stop.stop()
+        doorway.unattend(s.stop)
+        doorway.close()
+        std.sync.Channel.close(waiting)
+        std.sync.Channel.close(refused)
+        std.tasks.Task.cancel(move doorman)
+        let deadline: u64 = std.sys.Clock.now() + s.config.shutdown_grace_ms * 1000000
+        while open.load(std.sync.Ordering.SeqCst) > 0 && std.sys.Clock.now() < deadline {
+            std.tasks.sleep(std.time.millis(10)) ?? ()
+        }
+        if open.load(std.sync.Ordering.SeqCst) == 0 {
+            std.Vec.drain_with(move workers, { move t => std.tasks.Task.join_ok(move t) })
+        } else {
+            std.Vec.drain_with(move workers, { move t => std.tasks.Task.cancel(move t) })
+        }
+        std.Vec.drain_with(move seats, { move seat => seat.release() })
+        crowd.release()
+    }
+    std.sync.Channel.close_drain(move waiting) { move fd => std.sys.Net.close_quiet(move fd) }
+    std.sync.Channel.close_drain(move refused) { move fd => std.sys.Net.close_quiet(move fd) }
+    std.sync.Channel.close_drain(move places) { move seat => seat.release() }
+}
+
+/// How long the acceptor waits at a time; a connection and the stop end it.
+priv const ACCEPT_WAIT_MS: u64 = 60000
+
+/// How long a new connection waits for one of the others to count as slow.
+priv const ROOM_WAIT_MS: u64 = 1500
+
+/// How long every place must have been busy before connections are refused, at once from then on.
+priv const BUSY_WAIT_MS: u64 = 250
+
+/// Whether one more connection can be served, after taking a place from another if need be.
+/// `busy_since` is when all places were first seen busy, 0 while they are not.
+priv fn Server.has_room(s: Server, open: std.sync.Atomic<u64>, seats: Vec<Seat>, crowd: Crowd, mut busy_since: u64) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
+    let give_up: u64 = std.sys.Clock.now() / 1000000 + ROOM_WAIT_MS
+    while open.load(std.sync.Ordering.SeqCst) >= s.config.max_connections {
+        let now: u64 = std.sys.Clock.now() / 1000000
+        crowd.gather(now)
+        match make_room(seats, now) {
+            .Made => {
+                let _ = open.fetch_sub(1, std.sync.Ordering.SeqCst)
+                break
+            },
+            .Soon => {
+                busy_since = 0
+                if now > give_up { return false }
+            },
+            .Full => {
+                if busy_since == 0 { busy_since = now }
+                if now - busy_since > BUSY_WAIT_MS { return false }
+            },
+        }
+        if s.stop.is_stopped() || std.tasks.scope_cancelled() { return false }
+        std.tasks.sleep(std.time.millis(2)) ?? ()
+    }
+    busy_since = 0
+    true
+}
+
+priv fn close_unsent(move unsent: std.sync.SendError<std.os.Fd>) needs { std.sys.Net } {
+    match move unsent {
+        .Full { item } => std.sys.Net.close_quiet(move item),
+        .Closed { item } => std.sys.Net.close_quiet(move item),
+    }
+}
+
+priv fn release_unsent(move unsent: std.sync.SendError<Seat>) {
+    match move unsent {
+        .Full { item } => item.release(),
+        .Closed { item } => item.release(),
+    }
+}
+
+/// Answers the connections over the limit. Their requests are read before closing, or the
+/// reset would take the reply with it.
+priv fn turn_away(refused: std.sync.Channel<std.os.Fd>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let reply: std.bytes.Bytes = std.bytes.Bytes.new()
+    reply.push_bytes(std.bytes.of_str("HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"))
+    while (try refused.recv()).ok() is .Some(fd) {
+        let .Some(conn) = Conn.open(move fd, .None) else { continue }
+        let _ = conn.write(reply, 100)
+        conn.linger(100)
+        conn.close()
+    }
+}
+
+priv fn worker(waiting: std.sync.Channel<std.os.Fd>, open: std.sync.Atomic<u64>, places: std.sync.Channel<Seat>, config: Config, stop: Stop)
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock, web.Handler } {
+    let .Ok(seat) = try places.recv() else { return }
+    while (try waiting.recv()).ok() is .Some(fd) {
+        serve_connection(move fd, seat, config, stop)
+        // A place taken away was counted out by whoever took it.
+        if seat.leave() { let _ = open.fetch_sub(1, std.sync.Ordering.SeqCst) }
+    }
+    seat.release()
+}
+
+priv fn serve_connection(move fd: std.os.Fd, seat: Seat, config: Config, stop: Stop)
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock, web.Handler } {
+    let .Some(conn) = Conn.open(move fd, .Some(seat.share())) else { return }
+    let ex: Exchange = Exchange.open_on(move conn, stop.share(), config.write_timeout_ms)
+    ex.conn.attend(ex.stop)
+    let patience: u64 = config.header_timeout_ms
+    let _ = ex.conn.enter(.Head)
+    while ex.serve_one(config, patience) {
+        patience = config.idle_timeout_ms
+        if !ex.conn.enter(.Idle) { break }
+    }
+    ex.end()
+}
+
+priv fn Exchange.end(move ex: Exchange) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    // Answered already, so it can go when its place is needed.
+    if ex.unread && ex.conn.enter(.Idle) { ex.conn.linger(2000) }
+    ex.conn.unattend(ex.stop)
+    let Exchange { conn, stop, write_timeout_ms: _, cors: _, http11: _, head_only: _, keep_alive: _, answer: _, streaming: _, unread: _ } = move ex
+    conn.close()
+    stop.release()
+}
+
+/// Waits for a request to start; false when none will. Blank lines before it are skipped.
+priv fn Exchange.await_request(mut ex: Exchange, patience_ms: u64) -> bool
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline: u64 = std.sys.Clock.now() + patience_ms * 1000000
+    loop {
+        let blank: u64 = 0
+        while blank < ex.conn.inbox.len() && (ex.conn.inbox.byte(blank) == '\r' || ex.conn.inbox.byte(blank) == '\n') { blank += 1 }
+        if blank > 0 { ex.conn.consume(blank) }
+        if ex.conn.inbox.len() > 0 { return true }
+        if ex.stop.is_stopped() { return false }
+        if ex.conn.read_step(deadline) is .Over { return false }
+    }
+}
+
+/// Replies to a request that will not be handled, and gives up on the connection.
+priv fn Exchange.refuse(mut ex: Exchange, status: u16, why: str)
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !ex.conn.enter(.Busy) { return }
+    ex.keep_alive = false
+    ex.unread = true
+    let response: Response = if status == 413 { Response.text(413, TOO_LARGE) } else { Response.text(status, why) }
+    ex.write_response(response)
+}
+
+/// Serves one request. True when the connection is good for another.
+priv fn Exchange.serve_one(mut ex: Exchange, config: Config, patience_ms: u64) -> bool
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock, web.Handler } {
+    ex.cors = []
+    ex.http11 = true
+    ex.head_only = false
+    ex.keep_alive = false
+    ex.answer = .None
+    ex.streaming = false
+    if !ex.await_request(patience_ms) { return false }
+    // A first request has been awaited since the connection was made.
+    if ex.conn.stage is .Idle && !ex.conn.enter(.Head) { return false }
+
+    // The head, against one deadline however slowly it trickles in.
+    let deadline: u64 = std.sys.Clock.now() + config.header_timeout_ms * 1000000
+    let scanned: u64 = 0
+    let size: u64 = 0
+    loop {
+        if head_end(ex.conn.inbox.view_of(), scanned) is .Some(end) {
+            size = end
+            break
+        }
+        if ex.conn.inbox.len() > MAX_HEAD_BYTES { break }
+        scanned = ex.conn.inbox.len().saturating_sub(3)
+        if !ex.conn.read_more(deadline) {
+            if !ex.conn.closed { ex.refuse(408, "Request Timeout") }
+            return false
+        }
+    }
+    if size == 0 || size > MAX_HEAD_BYTES {
+        ex.refuse(431, "Request head too large")
+        return false
+    }
+    if !ex.conn.enter(.Busy) { return false }
+    let parsed: Result<Request, Reject> = try parse_head(ex.conn.inbox.view_of(), 0, size)
+    ex.conn.consume(size)
+    match move parsed {
+        .Ok(request) => ex.respond_to(move request, config),
+        .Err(bad) => {
+            ex.refuse(bad.status, bad.why)
+            false
+        },
+    }
+}
+
+priv fn Exchange.respond_to(mut ex: Exchange, move request: Request, config: Config) -> bool
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock, web.Handler } {
+    ex.http11 = request.minor == 1
+    ex.head_only = request.method == "HEAD"
+    let framed: Result<Framing, Reject> = try framing(request)
+    let layout: Framing = match move framed {
+        .Ok(found) => found,
+        .Err(bad) => {
+            ex.refuse(bad.status, bad.why)
+            return false
+        },
+    }
+    ex.keep_alive = !layout.close && !ex.stop.is_stopped()
+    let has_body: bool = layout.chunked || layout.length > 0
+
+    let verdict: Verdict = security_guard(config, request)
+    let Verdict { reply, cors } = move verdict
+    ex.cors = cors
+    if reply is .Some(refusal) {
+        if has_body {
+            let small: bool = !layout.chunked && layout.length <= DRAIN_LIMIT
+            let dropped: std.bytes.Bytes = std.bytes.Bytes.new()
+            if small { small = ex.read_body(layout, DRAIN_LIMIT, config, mut dropped) is .None }
+            if !small {
+                ex.keep_alive = false
+                ex.unread = true
+            }
+        }
+        ex.write_response(refusal)
+        return ex.keep_alive && !ex.conn.closed
+    }
+
+    let limit: u64 = web.Handler.body_limit(request)
+    if !layout.chunked && layout.length > limit {
+        ex.refuse(413, TOO_LARGE)
+        return false
+    }
+    if has_body && ex.http11 && ex.conn.inbox.is_empty() && lower(request.header("expect") ?? "") == "100-continue" {
+        let proceed: std.bytes.Bytes = std.bytes.Bytes.new()
+        proceed.push_bytes(std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n"))
+        let _ = ex.conn.write(proceed, ex.write_timeout_ms)
+    }
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    if ex.read_body(layout, limit, config, mut body) is .Some(bad) {
+        if !ex.conn.closed { ex.refuse(bad.status, bad.why) }
+        return false
+    }
+    request.body = body
+
+    web.Handler.handle(request, mut ex)
+    ex.complete()
+}
+
+/// Sends what the handler left to send.
+priv fn Exchange.complete(mut ex: Exchange) -> bool
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if ex.stop.is_stopped() || (!ex.streaming && ex.conn.is_crowded()) { ex.keep_alive = false }
+    if ex.streaming {
+        if ex.http11 && !ex.head_only && !ex.conn.closed {
+            let last: std.bytes.Bytes = std.bytes.Bytes.new()
+            last.push_bytes(std.bytes.of_str("0\r\n\r\n"))
+            let _ = ex.conn.write(last, ex.write_timeout_ms)
+        }
+    } else if !ex.conn.closed {
+        match move std.mem.replace<Option<Response>>(mut ex.answer, Option<Response>.None) {
+            .Some(response) => ex.write_response(response),
+            .None => ex.write_response(Response.new(500)),
+        }
+    }
+    ex.keep_alive && !ex.conn.closed
+}
+
+/// Reads the whole body into `body`; `.Some` says why it could not.
+priv fn Exchange.read_body(mut ex: Exchange, layout: Framing, limit: u64, config: Config, mut body: std.bytes.Bytes) -> Option<Reject>
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = ex.conn.enter(.Body)
+    let outcome: Result<(), Reject> = try {
+        if layout.chunked {
+            read_chunked(mut ex.conn, limit, config.body_timeout_ms, mut body)?
+        } else {
+            // Sized once: growing by doubling churns through several times the body.
+            body.reserve(std.num.min(layout.length, limit))
+            read_exactly(mut ex.conn, layout.length, config.body_timeout_ms, mut body)?
+        }
+    }
+    match move outcome {
+        .Ok(_) => if ex.conn.enter(.Busy) { .None } else { .Some(stalled()) },
+        .Err(bad) => .Some(bad),
+    }
+}
+
+priv fn stalled() -> Reject { Reject { status: 408, why: "request body incomplete" } }
+
+priv fn read_exactly(mut c: Conn, count: u64, timeout_ms: u64, mut body: std.bytes.Bytes)
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+fails { Reject } {
+    let left: u64 = count
+    while left > 0 {
+        if c.inbox.is_empty() {
+            if !c.read_more(std.sys.Clock.now() + timeout_ms * 1000000) { fail stalled() }
+        }
+        let take: u64 = std.num.min(left, c.inbox.len())
+        body.push_bytes(c.inbox.view_range(0, take))
+        c.consume(take)
+        left -= take
+    }
+}
+
+/// One line of chunked framing, without its end.
+priv fn read_line(mut c: Conn, timeout_ms: u64) -> str
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+fails { Reject } {
+    let deadline: u64 = std.sys.Clock.now() + timeout_ms * 1000000
+    let scanned: u64 = 0
+    loop {
+        while scanned < c.inbox.len() {
+            if c.inbox.byte(scanned) == '\n' {
+                let end: u64 = if scanned > 0 && c.inbox.byte(scanned - 1) == '\r' { scanned - 1 } else { scanned }
+                let line: str = std.text.from_utf8_lossy(c.inbox.view_range(0, end))
+                c.consume(scanned + 1)
+                return line
+            }
+            scanned += 1
+        }
+        if scanned > 4096 { fail Reject { status: 400, why: "chunk line too long" } }
+        if !c.read_more(deadline) { fail stalled() }
+    }
+}
+
+priv fn read_chunked(mut c: Conn, limit: u64, timeout_ms: u64, mut body: std.bytes.Bytes)
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+fails { Reject } {
+    loop {
+        let size: u64 = chunk_size(read_line(mut c, timeout_ms)?)?
+        if size == 0 { break }
+        if size > limit - body.len() { fail Reject { status: 413, why: TOO_LARGE } }
+        read_exactly(mut c, size, timeout_ms, mut body)?
+        if !read_line(mut c, timeout_ms)?.is_empty() { fail Reject { status: 400, why: "chunk longer than its size" } }
+    }
+    // Trailer fields are read and ignored.
+    let trailers: u64 = 0
+    while !read_line(mut c, timeout_ms)?.is_empty() {
+        trailers += 1
+        if trailers > MAX_HEADERS { fail Reject { status: 400, why: "too many trailer fields" } }
+    }
+}

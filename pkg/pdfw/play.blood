@@ -1,0 +1,258 @@
+/// Plays what `gfx.Canvas` recorded into a page.
+///
+/// Filters, backdrops, colour filters other than luminance to alpha, noise and perspective have no
+/// words in PDF. Whoever records for a PDF puts pictures in their place; here they are left out.
+namespace pdfw
+
+/// Something the document needs and only the caller has.
+@derive(Copy, Eq, Show)
+pub enum Want {
+    /// Answer with `give_pixels`, or with `give_jpeg` when it is not to be gray.
+    Image { image: gfx.Image, gray: bool }
+    /// Answer with `give_face`.
+    Face(gfx.Face)
+    /// Answer with `give_glyph_path` or `give_glyph_picture`, in which an em is `px` pixels; 0 when only a
+    /// path will do.
+    Glyph { face: gfx.Face, id: u16, px: i32 }
+}
+
+/// What `play` would lack. Glyphs are asked for once their face is known, so ask again when all has been
+/// given, until nothing is wanted.
+pub fn Canvas.wanted(mut c: Canvas, p: gfx.Picture) -> Vec<Want> {
+    let out: Vec<Want> = []
+    let had: Map<(u32, u32, u32), bool> = Map.new()
+    list_wants(mut c, p, c.m, gfx.Rect { l: 0.0, t: 0.0, r: c.w, b: c.h }, c.gray > 0, mut out, mut had)
+    out
+}
+priv fn list_wants(mut c: Canvas, p: gfx.Picture, base: gfx.Matrix, page: gfx.Rect, bright: bool, mut out: Vec<Want>, mut had: Map<(u32, u32, u32), bool>) {
+    let m = base
+    let before: Vec<(gfx.Matrix, bool)> = []
+    let seen = seen_by(base, page)
+    let gray = bright
+    let i = p.next(0, seen)
+    while i < p.ops.len() {
+        let inked: Option<u32> = .None
+        match p.ops[i] {
+            .Save { .. } => before.push((m, gray))
+            .Layer { layer, .. } => {
+                before.push((m, gray))
+                for s in p.paints[p.layers[layer.to_u64()].paint.to_u64()].color_filter.steps { if s is .Luma { gray = true } }
+            }
+            .Restore => {
+                if before.len() > 0 {
+                    let (was, shade) = before[before.len() - 1]
+                    m = was
+                    gray = shade
+                    before.truncate(before.len() - 1)
+                }
+            }
+            .Concat(k) => m = m.concat(k)
+            .SetMatrix(k) => m = base.concat(k)
+            .Image { image, .. } => want_image(c, p.images[image.to_u64()].image, gray, mut out, mut had)
+            .Glyphs { run, paint } => {
+                inked = .Some(paint)
+                let q = p.paints[paint.to_u64()]
+                want_glyphs(mut c, p, p.runs[run.to_u64()], if q.color.a > 0.0 || !q.shader.is_none() { .Some(m) } else { .None }, mut out, mut had)
+            }
+            .Picture(k) => list_wants(mut c, p.pictures[k.to_u64()], m, page, gray, mut out, mut had)
+            .Paint(paint) => inked = .Some(paint)
+            .Rect { paint, .. } => inked = .Some(paint)
+            .RRect { paint, .. } => inked = .Some(paint)
+            .Between { paint, .. } => inked = .Some(paint)
+            .Oval { paint, .. } => inked = .Some(paint)
+            .Line { paint, .. } => inked = .Some(paint)
+            .Points { paint, .. } => inked = .Some(paint)
+            .Path { paint, .. } => inked = .Some(paint)
+            _ => {}
+        }
+        if inked is .Some(k) {
+            match p.paints[k.to_u64()].shader {
+                .Image { image, .. } => want_image(c, image, gray, mut out, mut had)
+                .Picture { picture, tile, .. } => list_wants(mut c, picture.view(), gfx.Matrix.translate(-tile.l, -tile.t), gfx.Rect.xywh(0.0, 0.0, tile.width(), tile.height()), gray, mut out, mut had)
+                _ => {}
+            }
+        }
+        i = p.next(i + 1, seen)
+    }
+}
+priv fn want_image(c: Canvas, i: gfx.Image, gray: bool, mut out: Vec<Want>, mut had: Map<(u32, u32, u32), bool>) {
+    let key = (0u32, i.id, if gray { 1u32 } else { 0u32 })
+    if i.is_none() || c.given.contains((i.id, gray)) || had.contains(key) { return }
+    had.insert(key, true)
+    out.push(.Image { image: i, gray })
+}
+/// `m` is `.None` for text that is not seen.
+priv fn want_glyphs(mut c: Canvas, p: gfx.Picture, r: gfx.RunOp, m: Option<gfx.Matrix>, mut out: Vec<Want>, mut had: Map<(u32, u32, u32), bool>) {
+    let f = r.font.face
+    if f.is_none() { return }
+    if !c.fonts.known.contains(f.id) {
+        let key = (1u32, f.id, 0u32)
+        if had.contains(key) { return }
+        had.insert(key, true)
+        out.push(.Face(f))
+        return
+    }
+    let px = if m is .Some(m) { picture_size(c, f, r.font.size, m) } else { 0 }
+    let at = face_at(mut c, f, px)
+    if at == 0 || c.fonts.faces[at - 1].kind == F_OWN { return }
+    for id in p.run_ids(r) {
+        let key = (2u32 + px.to_u32(), f.id, id.to_u32())
+        if c.fonts.faces[at - 1].given.contains(id.to_u32()) || had.contains(key) { continue }
+        had.insert(key, true)
+        out.push(.Glyph { face: f, id, px })
+    }
+}
+/// What part of a picture drawn with `m` is inside `page`, two points larger.
+priv fn seen_by(m: gfx.Matrix, page: gfx.Rect) -> gfx.Rect {
+    let .Some(back) = m.invert() else { return gfx.NO_RECT }
+    back.map_rect(page.outset(2.0, 2.0))
+}
+
+/// Draws all of `p` with the matrix and clip there are now.
+pub fn Canvas.play(mut c: Canvas, p: gfx.Picture) {
+    if !c.m.is_finite() || c.box.is_empty() { return }
+    let base = c.m
+    let depth = c.save_count()
+    let seen = seen_by(base, c.box)
+    let i = p.next(0, seen)
+    while i < p.ops.len() {
+        match p.ops[i] {
+            .Save { .. } => { let _ = c.save() }
+            .Layer { layer, .. } => {
+                let l = p.layers[layer.to_u64()]
+                let _ = match l.bounds {
+                    .Some(r) => c.save_layer_in(r.l, r.t, r.width(), r.height(), p.paints[l.paint.to_u64()])
+                    .None => c.save_layer(p.paints[l.paint.to_u64()])
+                }
+            }
+            .Restore => c.restore()
+            .Concat(m) => c.concat(m)
+            // Nothing is drawn with a matrix that is none.
+            .Concat9(_) => c.m = gfx.Matrix { sx: std.f32.NAN }
+            .SetMatrix(m) => c.set_matrix(base.concat(m))
+            .ClipRect { r, out } => clip_shape(mut c, path_of_rect(r.l, r.t, r.width(), r.height()), out)
+            .ClipRRect { rrect: k, out } => clip_shape(mut c, round_path(p.rrects[k.to_u64()]), out)
+            .ClipPath { path, out, .. } => clip_shape(mut c, p.paths[path.to_u64()], out)
+            .Clear(color) => c.clear(color)
+            .Paint(k) => c.draw_paint(p.paints[k.to_u64()])
+            .Rect { r, paint } => c.draw_rect(r.l, r.t, r.width(), r.height(), p.paints[paint.to_u64()])
+            .RRect { rrect: k, paint } => c.draw_path(round_path(p.rrects[k.to_u64()]), p.paints[paint.to_u64()])
+            .Between { outer, paint } => c.draw_path(ring_path(p.rrects[outer.to_u64()], p.rrects[outer.to_u64() + 1]), p.paints[paint.to_u64()])
+            .Oval { r, paint } => c.draw_oval(r.l, r.t, r.width(), r.height(), p.paints[paint.to_u64()])
+            .Line { a, b, paint } => c.draw_line(a.x, a.y, b.x, b.y, p.paints[paint.to_u64()])
+            .Points { from, to, paint } => c.draw_points(flat(p.at[from.to_u64()..to.to_u64()]), p.paints[paint.to_u64()])
+            .Path { path, paint } => c.draw_path(p.paths[path.to_u64()], p.paints[paint.to_u64()])
+            .Image { image, paint } => {
+                let o = p.images[image.to_u64()]
+                let n = o.nine
+                if n != [0; 4] { c.draw_image_nine(o.image, n[0], n[1], n[2], n[3], o.dst, p.paints[paint.to_u64()]) } else { c.draw_image(o.image, o.src, o.dst, o.sampling, p.paints[paint.to_u64()]) }
+            }
+            .Glyphs { run, paint } => {
+                let r = p.runs[run.to_u64()]
+                if r.text_from != r.text_to { c.glyph_text(p.run_text(r), p.run_begins(r)) }
+                c.draw_glyphs(p.run_ids(r), flat(p.run_at(r)), r.x, r.y, r.font, p.paints[paint.to_u64()])
+            }
+            .Picture(k) => {
+                if !is_drawing(p.pictures[k.to_u64()]) || !place_drawing(mut c, p.pictures[k.to_u64()]) {
+                    let n = c.save()
+                    c.play(p.pictures[k.to_u64()])
+                    c.restore_to(n)
+                }
+            }
+            .Link(k) => {
+                let l = p.links[k.to_u64()]
+                c.annotate_url(l.r.l, l.r.t, l.r.width(), l.r.height(), p.link_text(l).to_owned())
+            }
+        }
+        i = p.next(i + 1, seen)
+    }
+    c.restore_to(depth)
+}
+/// Whether it is worth a form of its own, for the next time it is drawn: only shapes, which are many
+/// numbers, and nothing that changes what is under it.
+priv fn is_drawing(p: gfx.Picture) -> bool {
+    drawing_size(p, false) is .Some(size) && size >= 24
+}
+/// How many points it is made of, those of drawings in it as often as they are drawn; `.None` when it is not one.
+priv fn drawing_size(p: gfx.Picture, inside: bool) -> Option<u64> {
+    if p.runs.len() + p.images.len() + p.links.len() + p.matrices.len() > 0 { return .None }
+    for q in p.paints { if q.blend != gfx.SRC_OVER || q.blur > 0.0 { return .None } }
+    let size: u64 = 0
+    for q in p.paths { size += q.pts.len() }
+    if p.pictures.is_empty() && !inside { return .Some(size) }
+    let sizes: Vec<u64> = []
+    for q in p.pictures {
+        let .Some(n) = drawing_size(q, true) else { return .None }
+        sizes.push(n)
+    }
+    for o in p.ops {
+        if o is .Picture(k) { size += sizes[k.to_u64()] }
+        if o is .Rect { .. } { size += 2 }
+    }
+    .Some(size)
+}
+/// Draws `p` as a form in its own units, which is the same one wherever it goes. False when it cannot.
+priv fn place_drawing(mut c: Canvas, p: gfx.Picture) -> bool {
+    settle(mut c)
+    let (m, box) = (c.m, c.box)
+    let to = m.concat(c.to_unit)
+    let head = unit_to_page(c)
+    let .Some(back) = head.invert() else { return false }
+    let place = here(c).concat(back)
+    if !place.is_finite() || p.bounds.is_empty() { return false }
+    let l = new_layer(c.clips.len(), faded(1.0))
+    std.mem.swap(mut l, mut c.top)
+    c.below.push(l)
+    c.m = c.unit
+    c.box = c.unit.map_rect(p.bounds)
+    c.play(p)
+    let l = std.Vec.pop(mut c.below) catch { _ => return false }
+    std.mem.swap(mut l, mut c.top)
+    leave_levels(mut l, 0)
+    c.m = m
+    c.box = box
+    if l.body.is_empty() { return true }
+    let ink = to.map_rect(l.drawn.box)
+    let .Some(seen) = grown(to.map_rect(l.drawn.seen), 0.0).intersect(box) else { return true }
+    let body: Vec<u8> = []
+    put_matrix(mut body, head)
+    body.push_str("cm\n")
+    body.append_copy(l.body)
+    let o: Vec<u8> = []
+    o.push_str("/Type /XObject\n/Subtype /Form\n/BBox [")
+    let b = gfx.Matrix { sy: -1.0, ty: c.h }.map_rect(l.drawn.seen).outset(1.0, 1.0)
+    for v in [b.l, b.t, b.r, b.b] { put_places(mut o, v.to_f64(), 2); o.push(' ') }
+    o.push_str("]\n")
+    put_resources(mut o, l.res)
+    let form = c.f.shared_stream(o, body, false)
+    sync_clips(mut c, grown(ink, 0.0))
+    leave_text(mut c.top)
+    set_state(mut c.top, mut c.f, 1.0, gfx.SRC_OVER)
+    c.top.body.push_str("q ")
+    put_matrix(mut c.top.body, place)
+    c.top.body.push_str("cm ")
+    put_name(mut c.top, R_FORM, form)
+    c.top.body.push_str("Do Q\n")
+    if l.mixes { c.top.mixes = true }
+    note_ink(mut c, ink, seen)
+    true
+}
+priv fn round_path(q: gfx.RRect) -> gfx.Path {
+    let p = gfx.Path.new()
+    p.add_rrect(q, false)
+    p
+}
+priv fn ring_path(outer: gfx.RRect, inner: gfx.RRect) -> gfx.Path {
+    let p = round_path(outer)
+    if !inner.rect.is_empty() { p.add_rrect(inner, true) }
+    p.set_even_odd(true)
+    p
+}
+priv fn flat(p: [gfx.Point]) -> Vec<f32> {
+    let o: Vec<f32> = Vec.with_capacity(p.len() * 2)
+    for q in p {
+        o.push(q.x)
+        o.push(q.y)
+    }
+    o
+}

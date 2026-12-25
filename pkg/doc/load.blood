@@ -1,0 +1,551 @@
+/// Everything a document pulls in: stylesheets, `@import`s, fonts and images.
+namespace doc
+
+priv const MAX_IMPORT_ROUNDS: u64 = 16
+
+/// Collects the document's stylesheets in order and reads what they import.
+fn ArtboardDoc.load_sheets(mut d: ArtboardDoc) needs { std.sys.Fs } {
+    let root = d.tree.root()
+    let base = d.base.clone()
+    let base_seen = false
+    let id = root
+    while id != dom.NONE {
+        if d.tree.nodes[id.to_u64()].kind is .Element && d.tree.nodes[id.to_u64()].ns is .Html {
+            match d.tree.nodes[id.to_u64()].tag {
+                "base" => if !base_seen {
+                    if d.attr(id, "href") is .Some(href) && resolve_url(base, href) is .Some(url) {
+                        base = url
+                        base_seen = true
+                    }
+                }
+                "link" => d.load_link(id, base)
+                _ => ()
+            }
+        }
+        if d.tree.nodes[id.to_u64()].tag == "style" && css_type(d.attr(id, "type") ?? "") {
+            d.sheets.push(css.Sheet { text: d.tree.text_content(id), base: base.clone(), media: d.attr(id, "media") ?? "", owner: d.tree.nodes[id.to_u64()].parent })
+        }
+        id = d.tree.next_preorder(id, root)
+    }
+    d.base = base
+    let todo: Vec<str> = []
+    for s in d.sheets { todo.append_move(css.imports(s)) }
+    for _ in 0..MAX_IMPORT_ROUNDS {
+        if todo.len() == 0 { break }
+        let next: Vec<str> = []
+        for url in todo {
+            if d.imports.contains(url) || !d.tree.quirks && other_kind(url) { continue }
+            let text = d.load_text(url, "") ?? ""
+            next.append_move(css.imports(css.Sheet { text: text.clone(), base: url.clone() }))
+            d.imports.insert(url.clone(), text)
+        }
+        todo = next
+    }
+}
+
+priv fn css_type(kind: str) -> bool {
+    let k = kind.trim()
+    k == "" || k.eq_ignore_ascii_case("text/css")
+}
+
+/// The name of a file says that it is something else than a style sheet. Browsers go by the type a server
+/// gives, or for files by the same names, and take anything in quirks mode.
+priv fn other_kind(url: str) -> bool {
+    if url.starts_with("data:") { return false }
+    let end = url.find("?") ?? url.find("#") ?? url.len()
+    let file: str = url[0..end].clone()
+    let name = std.text.ascii_lower_str(file)
+    for x in [".txt", ".html", ".htm", ".xhtml", ".js", ".json", ".xml", ".svg", ".png", ".jpg", ".gif", ".md"] {
+        if name.ends_with(x) { return true }
+    }
+    false
+}
+
+fn ArtboardDoc.load_link(mut d: ArtboardDoc, id: u32, base: str) needs { std.sys.Fs } {
+    let rel = (d.attr(id, "rel") ?? "").ascii_lower_str().split_whitespace()
+    if !rel.contains("stylesheet") || rel.contains("alternate") || !css_type(d.attr(id, "type") ?? "") { return }
+    if d.attr(id, "disabled").is_some() { return }
+    let href = d.attr(id, "href") ?? ""
+    if href.trim() == "" { return }
+    let .Some(url) = resolve_url(base, href) else { return }
+    if !d.tree.quirks && other_kind(url) { return }
+    if d.load_text(url, d.attr(id, "charset") ?? "") is .Some(text) {
+        d.sheets.push(css.Sheet { text, base: url, media: d.attr(id, "media") ?? "", owner: d.tree.nodes[id.to_u64()].parent })
+    }
+}
+
+fn ArtboardDoc.attr(d: ArtboardDoc, id: u32, name: str) -> Option<str> {
+    match d.tree.attr(id, name) {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+}
+
+/// `said` is what the link says about its encoding.
+fn ArtboardDoc.load_text(mut d: ArtboardDoc, url: str, said: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(bytes) = d.net.load(url) else { return .None }
+    d.net.read += bytes.len()
+    .Some(sheet_text(bytes, said, if std.bytes.is_valid_utf8(bytes) { "" } else { page_charset(d.tree) }))
+}
+
+/// Computes styles and loads the fonts and images they name.
+fn ArtboardDoc.restyle(mut d: ArtboardDoc, mut e: Engine) needs { sk.Lib, std.sys.Fs } {
+    d.containers = []
+    d.scrolls = false
+    d.box_scrolls = false
+    let own_units: Vec<css.Units> = []
+    d.styles = d.cascade(e.units)
+    d.load_fonts(mut e)
+    if d.styles.wants.len() > 0 {
+        d.enter(mut e)
+        // Sizes in the document's own fonts are only true for it.
+        let own = d.web.len() > 0
+        let units: Vec<css.Units> = if own { [] } else { e.units.clone() }
+        // `font-size-adjust: from-font` needs a metric before the font it makes can be measured.
+        for _ in 0..3 {
+            if d.styles.wants.is_empty() { break }
+            for key in d.styles.wants { if !css.is_measured(units, key) { units.push(e.fonts.units(key)) } }
+            d.styles = d.cascade(units)
+        }
+        if own { own_units = units } else { e.units = units }
+    }
+    d.load_images(mut e)
+    let last_units = if d.web.len() > 0 { own_units } else { e.units.clone() }
+    if d.styles.asks_scroll {
+        d.relayout(mut e)
+        d.scrolls = d.layout.height > d.viewport[1].to_f32() + 0.5
+        d.box_scrolls = d.any_box_scrolls()
+        if d.scrolls || d.box_scrolls {
+            d.styles = d.cascade(last_units)
+            d.load_images(mut e)
+        }
+    }
+    d.settle_containers(mut e, last_units)
+    d.loaded_assets = d.net.loaded_files.clone()
+}
+
+/// Lays out and computes styles again until the containers asked for by `@container` and `cqw` keep
+/// their size. Each round settles one more level of nesting.
+fn ArtboardDoc.settle_containers(mut d: ArtboardDoc, mut e: Engine, units: Vec<css.Units>) needs { sk.Lib, std.sys.Fs } {
+    for _ in 0..8 {
+        if d.styles.containers.len() == 0 { return }
+        d.relayout(mut e)
+        let sizes: Vec<css.ContainerSize> = []
+        for node in d.styles.containers {
+            let b = d.layout.of_node[node.to_u64()]
+            if b == layout.NONE { continue }
+            let r = d.layout.boxes[b.to_u64()].content_box()
+            sizes.push(css.ContainerSize { node, width: r.w, height: r.h })
+        }
+        let same = sizes.len() == d.containers.len()
+        for i in 0..sizes.len() { same = same && i < d.containers.len() && sizes[i] == d.containers[i] }
+        if same { return }
+        d.containers = sizes
+        d.styles = d.cascade(units)
+        d.load_images(mut e)
+    }
+}
+
+/// Something reaches past the end of a scroll container around it.
+fn ArtboardDoc.any_box_scrolls(d: ArtboardDoc) -> bool {
+    for b in d.layout.boxes {
+        if b.kind == .Inline { continue }
+        let at = b.parent
+        while at != layout.NONE {
+            let q = d.layout.boxes[at.to_u64()]
+            let st = d.styles.all[q.style.to_u64()]
+            if !q.anonymous && q.parent != layout.NONE && (st.overflow_y is .Hidden | .Scroll | .Auto || st.overflow_x is .Hidden | .Scroll | .Auto) {
+                if b.border.y + b.border.h > q.border.y + q.border.h + 0.5 || b.border.x + b.border.w > q.border.x + q.border.w + 0.5 { return true }
+                break
+            }
+            at = q.parent
+        }
+    }
+    false
+}
+
+fn ArtboardDoc.env(d: ArtboardDoc) -> css.Env { css.Env { width: d.viewport[0].to_f32(), height: d.viewport[1].to_f32(), scale: d.scale, dark: d.dark } }
+
+fn ArtboardDoc.cascade(d: ArtboardDoc, units: Vec<css.Units>) -> css.Styles {
+    let env = d.env()
+    let out = css.compute(d.tree, css.Input {
+        sheets: d.sheets.clone(),
+        imports: d.imports.clone(),
+        env,
+        base: d.base.clone(),
+        target: d.target.clone(),
+        units: units.clone(),
+        containers: d.containers.clone(),
+        scrolls: d.scrolls,
+        box_scrolls: d.box_scrolls,
+    })
+    out.lost = d.lost.clone()
+    out
+}
+
+fn ArtboardDoc.relayout(mut d: ArtboardDoc, mut e: Engine) needs { sk.Lib } {
+    d.enter(mut e)
+    d.layout = layout.compute(d.tree, d.styles, mut e.fonts, d.natural, d.viewport[0].to_f32(), d.viewport[1].to_f32())
+    if d.layout.find_live(mut d.styles, d.viewport[0].to_f32(), d.viewport[1].to_f32()) {
+        d.layout = layout.compute(d.tree, d.styles, mut e.fonts, d.natural, d.viewport[0].to_f32(), d.viewport[1].to_f32())
+    }
+    if has_foreign(d.tree) { fill_parts(d.tree, d.styles, mut e.fonts, d.natural, mut d.layout, 0) }
+}
+
+priv fn has_foreign(t: dom.Tree) -> bool {
+    for n in t.nodes {
+        if n.tag == "foreignObject" { return true }
+    }
+    false
+}
+
+/// The same for a file that is `w` by `h` px when it says so. Images in there have no size yet.
+priv fn layout_foreign(mut d: vg.SvgDoc, mut fonts: txt.Fonts, w: f32, h: f32) needs { sk.Lib } {
+    for p in vg.doc_places(d, if w > 0.0 { w } else { 300.0 }, if h > 0.0 { h } else { 150.0 }) {
+        let part = layout.compute_part(d.tree, d.styles, mut fonts, natural_svgs(d.tree, d.styles), p.node, p.w, p.h)
+        fill_parts(d.tree, d.styles, mut fonts, natural_svgs(d.tree, d.styles), mut part, 1)
+        d.foreign.insert(p.node, part)
+    }
+}
+priv fn natural_svgs(t: dom.Tree, s: css.Styles) -> Vec<layout.Natural> {
+    let out: Vec<layout.Natural> = []
+    for i in 0..t.nodes.len() {
+        if t.nodes[i].tag != "svg" { continue }
+        let size = vg.natural(t, s, i.to_u32())
+        out.push(layout.Natural { node: i.to_u32(), w: size.w, h: size.h, ratio: size.ratio })
+    }
+    out
+}
+
+/// Lays out what the `<svg>`s have in `<foreignObject>`s.
+priv fn fill_parts(t: dom.Tree, s: css.Styles, mut fonts: txt.Fonts, natural: Vec<layout.Natural>, mut l: layout.Layout, depth: u32) needs { sk.Lib } {
+    if depth > 8 { return }
+    for i in 0..l.boxes.len() {
+        if l.boxes[i].kind != .Replaced || l.boxes[i].node == dom.NONE || !t.is_element(l.boxes[i].node, "svg") { continue }
+        let r = l.boxes[i].content_box()
+        for p in vg.foreign_places(t, s, l.boxes[i].node, r.w, r.h) {
+            let part = layout.compute_part(t, s, mut fonts, natural, p.node, p.w, p.h)
+            fill_parts(t, s, mut fonts, natural, mut part, depth + 1)
+            l.parts.insert(p.node, part)
+        }
+    }
+}
+
+/// Puts the document's own fonts into the engine.
+fn ArtboardDoc.enter(d: ArtboardDoc, mut e: Engine) {
+    if e.current == d.id { return }
+    e.fonts.clear_web()
+    for w in d.web { e.fonts.add_web(w.face, w.rule.clone()) }
+    e.current = d.id
+}
+
+fn ArtboardDoc.load_fonts(mut d: ArtboardDoc, mut e: Engine) needs { sk.Lib, std.sys.Fs } {
+    d.web = web_faces(mut d.net, mut e, d.styles.fonts, false)
+    if e.current == d.id { e.current = 0 }
+}
+
+/// The faces of some `@font-face`s. `inlined`: only what is in the file itself, as pictures may.
+priv fn web_faces(mut net: FileNet, mut e: Engine, fonts: Vec<css.FontFace>, inlined: bool) -> Vec<txt.WebFace> needs { sk.Lib, std.sys.Fs } {
+    let out: Vec<txt.WebFace> = []
+    for f in fonts {
+        for s in f.sources {
+            let face = sk.NO_FACE
+            match s {
+                .Url { url, format } => if known_font_format(format) && (!inlined || url.starts_with("data:")) && net.load(url) is .Some(bytes) { face = e.face(bytes) }
+                .Local(name) => { face = e.fonts.local_face(name) }
+            }
+            if !face.is_none() {
+                out.push(txt.WebFace { face, rule: f.clone() })
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn known_font_format(format: str) -> bool {
+    match format.ascii_lower_str() {
+        "" | "truetype" | "opentype" | "woff" | "woff2" | "collection" | "truetype-variations" | "opentype-variations"
+        | "woff-variations" | "woff2-variations" => true
+        _ => false
+    }
+}
+
+/// Loads `url` once as a raster or an SVG.
+fn ArtboardDoc.load_image(mut d: ArtboardDoc, mut e: Engine, url: str) needs { sk.Lib, std.sys.Fs } {
+    if url == "" || url.starts_with("#") || d.assets.find(url).is_some() { return }
+    let .Some(bytes) = d.net.load(url) else { return }
+    match e.raster(bytes, true) {
+        .Some(r) => {
+            d.assets.add(raster_asset(url.clone(), r, d.keep_image(r.image)))
+            if any_as_taken(d.styles) && pix.orientation_of(bytes) != 1 && e.raster(bytes, false) is .Some(raw) {
+                d.assets.add(raster_asset(vg.as_taken(url), raw, d.keep_image(raw.image)))
+            }
+        }
+        .None => {
+            if !d.load_svg(mut e, bytes, url, false) {
+                d.net.fail_with(url, "not an image this build can decode")
+                return
+            }
+            if any_dark(d.styles) && asks_scheme(bytes) { let _ = d.load_svg(mut e, bytes, url, true) }
+            let links: Vec<str> = []
+            if d.assets.find(url) is .Some(a) {
+                if a.svg is .Some(svg) { links = svg_links(svg.tree, url) }
+            }
+            for link in links { d.load_image(mut e, link) }
+        }
+    }
+}
+
+/// Adds an SVG as light or dark elements show it. False when the bytes are not one.
+fn ArtboardDoc.load_svg(mut d: ArtboardDoc, mut e: Engine, bytes: [u8], url: str, dark: bool) -> bool needs { sk.Lib, std.sys.Fs } {
+    let .Some(svg) = vg.open(bytes, url, dark) else { return false }
+    let size = vg.doc_size(svg)
+    if !svg.styles.fonts.is_empty() { svg.web = web_faces(mut d.net, mut e, svg.styles.fonts, true) }
+    if has_foreign(svg.tree) {
+        let page = e.fonts.put_on(svg.web)
+        layout_foreign(mut svg, mut e.fonts, size.w, size.h)
+        e.fonts.put_back(page)
+    }
+    d.assets.add(vg.Asset { url: if dark { vg.in_dark(url) } else { url.clone() }, image: gfx.NO_IMAGE, svg: .Some(svg), w: size.w, h: size.h, ratio: size.ratio })
+    true
+}
+priv fn any_dark(s: css.Styles) -> bool {
+    for st in s.all { if st.dark { return true } }
+    false
+}
+/// Whether an SVG may look different to somebody who prefers dark.
+priv fn asks_scheme(bytes: [u8]) -> bool {
+    let text = std.text.from_utf8_lossy(bytes)
+    text.contains("color-scheme") || text.contains("light-dark(")
+}
+
+/// Its number in recorded pages.
+priv fn ArtboardDoc.keep_image(mut d: ArtboardDoc, i: sk.Image) -> gfx.Image needs { sk.Lib } {
+    d.images.push(i)
+    d.handles.image(i)
+}
+priv fn raster_asset(move url: str, r: Raster, image: gfx.Image) -> vg.Asset {
+    vg.Asset { url, image, w: r.w.to_f32(), h: r.h.to_f32(), ratio: if r.h == 0 { 0.0f32 / 0.0f32 } else { r.w.to_f32() / r.h.to_f32() } }
+}
+/// Some element has `image-orientation: none`.
+priv fn any_as_taken(s: css.Styles) -> bool {
+    for st in s.all {
+        if !st.upright { return true }
+    }
+    false
+}
+
+/// Images inside an SVG. Files it names are its own business only as `data:` URLs, as in browsers.
+priv fn svg_links(t: dom.Tree, base: str) -> Vec<str> { image_links(t, base).filter { u => u.starts_with("data:") } }
+priv fn image_links(t: dom.Tree, base: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..t.nodes.len() {
+        let id = i.to_u32()
+        if t.nodes[i].tag is "image" | "feImage" {
+            let href: str = match t.attr(id, "href") {
+                .Some(v) => v.to_owned()
+                .None => match t.attr(id, "xlink:href") {
+                    .Some(v) => v.to_owned()
+                    .None => ""
+                }
+            }
+            if resolve_url(base, href) is .Some(url) { out.push(url) }
+        }
+    }
+    out
+}
+
+/// Loads every image of the page and measures the replaced elements.
+fn ArtboardDoc.load_images(mut d: ArtboardDoc, mut e: Engine) needs { sk.Lib, std.sys.Fs } {
+    let root = d.tree.root()
+    d.natural = []
+    d.framing = []
+    let id = root
+    while id != dom.NONE {
+        let link = ""
+        let density: f32 = 1.0
+        let drawing = false
+        match d.tree.nodes[id.to_u64()].tag {
+            "img" => {
+                let picked = d.image_source(id)
+                link = picked.url.clone()
+                density = picked.density
+            }
+            "video" => link = d.attr(id, "poster") ?? ""
+            "image" | "feImage" => link = d.attr(id, "href") ?? (d.attr(id, "xlink:href") ?? "")
+            "iframe" | "frame" => d.add_framing(id)
+            "embed" | "object" => {
+                let shown = d.framed_by(id)
+                if shown is .Nothing || shown is .File(url) && !is_page(d.attr(id, "type") ?? "", url) {
+                    // A drawing is as large as it says, which only images tell.
+                    link = d.attr(id, if d.tree.nodes[id.to_u64()].tag == "object" { "data" } else { "src" }) ?? ""
+                    // The image shows the part its fragment names.
+                    drawing = !(shown is .Nothing) && !link.contains("#")
+                } else { d.add_framing(id) }
+            }
+            "input" => if (d.attr(id, "type") ?? "").eq_ignore_ascii_case("image") { link = d.attr(id, "src") ?? "" }
+            _ => ()
+        }
+        if link.trim() != "" && resolve_url(d.base, link) is .Some(url) {
+            d.load_image(mut e, url)
+            d.add_natural(id, .None, 0, d.styles.entry(id).style, url, density)
+            d.assets.show(id, url)
+            let found = d.assets.find(url).is_some()
+            if !found && d.tree.nodes[id.to_u64()].tag == "object" { d.lose(id) }
+            if found && drawing { d.add_framing(id) }
+        }
+        // Files on the network are not asked for, so nobody knows that those are missing.
+        if (d.tree.nodes[id.to_u64()].tag == "img" || d.tree.nodes[id.to_u64()].tag == "input" && (d.attr(id, "type") ?? "").eq_ignore_ascii_case("image")) && !link.trim().starts_with("http") {
+            let shown = match resolve_url(d.base, link) { .Some(url) => link.trim() != "" && (url.starts_with("http") || d.assets.find(url).is_some()), .None => false }
+            if !shown { d.lose(id) }
+        }
+        let entry = d.styles.entry(id)
+        d.add_content_images(mut e, id, .None, entry.style)
+        d.add_content_images(mut e, id, .Before, entry.before)
+        d.add_content_images(mut e, id, .After, entry.after)
+        if d.styles.scroller_of(id) is .Some(k) {
+            let names: [css.Pseudo; 4] = [.BackBlock, .BackInline, .NextInline, .NextBlock]
+            for i in 0..4 {
+                let style = d.styles.scrollers[k].buttons[i]
+                d.add_content_images(mut e, id, names[i], style)
+            }
+            for i in 0..d.styles.scrollers[k].markers.len() {
+                let (node, style) = d.styles.scrollers[k].markers[i]
+                d.add_content_images(mut e, node, .ScrollMarker, style)
+            }
+        }
+        if entry.marker != dom.NONE && d.styles.all[entry.marker.to_u64()].text.list_image is .Url(image) {
+            let url = image.clone()
+            d.load_image(mut e, url)
+            let density = d.styles.all[entry.marker.to_u64()].text.list_density
+            d.add_styled(id, .Marker, 0, entry.marker, url, density)
+        }
+        let up = d.tree.nodes[id.to_u64()].parent.to_u64()
+        if d.tree.nodes[id.to_u64()].tag == "svg" && (!(d.tree.nodes[up].ns is .Svg) || d.tree.nodes[up].tag == "foreignObject") {
+            let size = vg.natural(d.tree, d.styles, id)
+            let zoom = d.styles.zoom_of(id)
+            if id == root {
+                // On its own it fills the window it is in.
+                size = vg.Size { w: if size.w.is_nan() { d.viewport[0].to_f32() / zoom } else { size.w }, h: if size.h.is_nan() { d.viewport[1].to_f32() / zoom } else { size.h }, ratio: std.f32.NAN }
+            }
+            d.natural.push(layout.Natural { node: id, w: size.w * zoom, h: size.h * zoom, ratio: size.ratio })
+        }
+        id = d.tree.next_preorder(id, root)
+    }
+    for url in style_images(d.styles) { d.load_image(mut e, url) }
+    for url in far_links(d.tree, d.styles, d.base) { d.load_part(mut e, url) }
+    for i in 0..d.tree.nodes.len() {
+        // A file with `:target` looks different for each fragment.
+        if d.tree.nodes[i].tag != "use" { continue }
+        let link = d.attr(i.to_u32(), "href") ?? (d.attr(i.to_u32(), "xlink:href") ?? "")
+        let u: str = link.trim()
+        let at = u.find("#") ?? u.len()
+        if at == 0 || at == u.len() { continue }
+        let .Some(url) = resolve_url(d.base, u[0..at]) else { continue }
+        let asks = false
+        if d.assets.find(url) is .Some(a) {
+            if a.svg is .Some(svg) { asks = svg.styles.asks_target }
+        }
+        if asks && resolve_url(d.base, u) is .Some(whole) { d.load_image(mut e, whole) }
+    }
+}
+
+/// Loads an SVG file that something refers into, and what it refers to in turn.
+fn ArtboardDoc.load_part(mut d: ArtboardDoc, mut e: Engine, url: str) needs { sk.Lib, std.sys.Fs } {
+    if d.assets.find(url).is_some() { return }
+    d.load_image(mut e, url)
+    let links: Vec<str> = []
+    let images: Vec<str> = []
+    if d.assets.find(url) is .Some(a) {
+        if a.svg is .Some(svg) {
+            links = far_links(svg.tree, svg.styles, url)
+            images = image_links(svg.tree, url)
+        }
+    }
+    for i in images { d.load_image(mut e, i) }
+    for l in links { d.load_part(mut e, l) }
+}
+
+/// The files that `<use>`, filters, clips and masks refer into, without the `#id`.
+priv fn far_links(t: dom.Tree, s: css.Styles, base: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..t.nodes.len() {
+        let id = i.to_u32()
+        if t.nodes[i].tag == "use" { push_file(mut out, base, (t.attr(id, "href") ?? (t.attr(id, "xlink:href") ?? "")).to_owned()) }
+    }
+    for u in s.urls { push_file(mut out, base, u) }
+    for st in s.all {
+        if st.clip_path is .Url(u) { push_file(mut out, base, u) }
+        for l in st.masks {
+            if l.image is .Url(u) { if u.contains("#") { push_file(mut out, base, u) } }
+        }
+    }
+    out
+}
+priv fn push_file(mut out: Vec<str>, base: str, link: str) {
+    let u = link.trim()
+    if u == "" || u.starts_with("#") { return }
+    if resolve_url(base, u[0..u.find("#") ?? u.len()]) is .Some(url) { if !out.contains(url) { out.push(url) } }
+}
+
+/// Loads and measures the images `content` puts in the place of an element or into a pseudo-element.
+fn ArtboardDoc.add_content_images(mut d: ArtboardDoc, mut e: Engine, id: u32, pseudo: css.Pseudo, style: u32) needs { sk.Lib, std.sys.Fs } {
+    if style == dom.NONE { return }
+    let urls: Vec<(u32, str)> = []
+    if d.styles.all[style.to_u64()].content is .Some(items) {
+        for i in 0..items.len() {
+            if items[i] is .Image(p) { if p is .Url(url) { urls.push((i.to_u32(), url.clone())) } }
+        }
+    }
+    for (item, url) in urls {
+        d.load_image(mut e, url)
+        let dense = d.styles.all[style.to_u64()].content_density
+        let density = if item.to_u64() < dense.len() { dense[item.to_u64()] } else { 1.0 }
+        d.add_styled(id, pseudo, item, style, url, density)
+    }
+}
+
+/// `add_natural` for an image a style names: there a resolution counts for bitmaps only, as in Chrome.
+fn ArtboardDoc.add_styled(mut d: ArtboardDoc, id: u32, pseudo: css.Pseudo, item: u32, style: u32, url: str, density: f32) {
+    let vector = d.assets.shown(url, true, false) is .Some(a) && a.svg is .Some(_)
+    d.add_natural(id, pseudo, item, style, url, if vector { 1.0 } else { density })
+}
+
+/// The unit Chrome lays out in: a size just short of whole is whole.
+priv fn grid(v: f32) -> f32 { std.f32.round(v * 64.0) / 64.0 }
+
+/// How large an image is by itself, of which `object-view-box` may show only a part.
+fn ArtboardDoc.add_natural(mut d: ArtboardDoc, id: u32, pseudo: css.Pseudo, item: u32, style: u32, url: str, density: f32) {
+    let upright = style == dom.NONE || d.styles.all[style.to_u64()].upright
+    let .Some(a) = d.assets.shown(url, upright, false) else { return }
+    let n = layout.Natural { node: id, pseudo, item, w: grid(a.w / density), h: grid(a.h / density), ratio: a.ratio }
+    if style != dom.NONE && d.styles.view_box(d.styles.all[style.to_u64()], a.w, a.h) is .Some(v) {
+        n.w = v[2] / density
+        n.h = v[3] / density
+        n.ratio = v[2] / v[3]
+    }
+    if style != dom.NONE {
+        n.w = n.w * d.styles.all[style.to_u64()].zoom
+        n.h = n.h * d.styles.all[style.to_u64()].zoom
+    }
+    d.natural.push(n)
+}
+
+priv fn style_images(s: css.Styles) -> Vec<str> {
+    let out: Vec<str> = []
+    for st in s.all {
+        for l in st.backgrounds { push_picture(mut out, l.image) }
+        for l in st.masks { push_picture(mut out, l.image) }
+        push_picture(mut out, st.text.list_image)
+        push_picture(mut out, st.border_image.source)
+        if st.content is .Some(items) {
+            for c in items { if c is .Image(p) { push_picture(mut out, p) } }
+        }
+    }
+    out
+}
+
+priv fn push_picture(mut out: Vec<str>, p: css.Picture) {
+    if p is .Url(url) { if !out.contains(url) { out.push(url.clone()) } }
+}

@@ -1,0 +1,700 @@
+namespace css
+
+// Custom properties: the environments elements see, and `var()` and `env()` put in their place.
+
+/// What one element sets, in front of what it inherits. Most elements share their parent's.
+@derive(Copy)
+priv struct EnvNode {
+    parent: u32
+    at: u32
+    n: u32
+    /// How many nodes are above it.
+    depth: u32
+    frame: EnvKind = .Element
+}
+/// What a node is for: an element, or the parameters or own properties of a call.
+@derive(Copy, Eq)
+priv enum EnvKind { Element, Params, Locals }
+@derive(Copy, Eq)
+priv enum VarState { Waiting, Busy, Good, Bad }
+@derive(Copy)
+priv struct Var {
+    name: u32
+    /// Tokens, references already replaced.
+    from: u32
+    to: u32
+    state: VarState
+    /// The type it has in a function, or `NONE`.
+    syntax: u32 = NONE
+}
+
+priv fn registered(d: Db, name: u32) -> Option<u64> {
+    for i in 0..d.registered.len() {
+        if d.registered[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Index into `vars` of what `name` is in environment `env`, or `NONE`.
+priv fn find_var(e: Eng, env: u32, name: u32) -> u32 {
+    let at = env
+    while at != NONE {
+        let n = e.envs[at.to_u64()]
+        for i in n.at..n.at + n.n {
+            if e.vars[i.to_u64()].name == name {
+                return i
+            }
+        }
+        at = n.parent
+    }
+    NONE
+}
+
+/// The environment of an element whose winning custom declarations are `own` (indices into
+/// `Db.customs`).
+priv fn make_env(mut e: Eng, parent: u32, own: Vec<u32>) -> u32 {
+    e.up_env = parent
+    let resets: Vec<u32> = []
+    for i in 0..e.d.registered.len() {
+        if !e.d.registered[i].inherits && find_var(e, parent, e.d.registered[i].name) != NONE {
+            resets.push(e.d.registered[i].name)
+        }
+    }
+    if own.len() == 0 && resets.len() == 0 {
+        return parent
+    }
+    let id = e.envs.len().to_u32()
+    let at = e.vars.len().to_u32()
+    let from: Vec<u32> = []
+    for c in own {
+        let x = e.d.customs[c.to_u64()]
+        let r = registered(e.d, x.name)
+        let inherits = if r is .Some(i) { e.d.registered[i].inherits } else { true }
+        match x.wide {
+            .Nil => {
+                e.vars.push(Var { name: x.name, from: x.from, to: x.to, state: if x.has_var { .Waiting } else { .Good } })
+                from.push(c)
+            }
+            .Initial => add_initial(mut e, x.name, r)
+            .Inherit => if !inherits && find_var(e, parent, x.name) != NONE {
+                let v = e.vars[find_var(e, parent, x.name).to_u64()]
+                e.vars.push(v)
+            }
+            _ => if !inherits {
+                add_initial(mut e, x.name, r)
+            }
+        }
+    }
+    for name in resets {
+        let set = false
+        for i in at.to_u64()..e.vars.len() {
+            set = set || e.vars[i].name == name
+        }
+        if !set {
+            add_initial(mut e, name, registered(e.d, name))
+        }
+    }
+    let n = e.vars.len().to_u32() - at
+    let depth = e.envs[parent.to_u64()].depth + 1
+    e.envs.push(EnvNode { parent, at, n, depth })
+    let stack: Vec<u32> = []
+    for i in at..at + n {
+        settle(mut e, id, i, mut stack)
+    }
+    for i in at..at + n {
+        check_registered(mut e, i, parent)
+    }
+    // A long chain is copied into one node, so that looking up stays quick.
+    if depth > 6 {
+        flatten(mut e, id)
+    }
+    id
+}
+priv fn add_initial(mut e: Eng, name: u32, r: Option<u64>) {
+    if r is .Some(i) && e.d.registered[i].has_initial {
+        e.vars.push(Var { name, from: e.d.registered[i].from, to: e.d.registered[i].to, state: .Good })
+    } else {
+        e.vars.push(Var { name, from: 0, to: 0, state: .Bad })
+    }
+}
+priv fn flatten(mut e: Eng, id: u32) {
+    let at = e.vars.len().to_u32()
+    let node = id
+    while node != NONE {
+        let n = e.envs[node.to_u64()]
+        for i in n.at..n.at + n.n {
+            let v = e.vars[i.to_u64()]
+            let seen = false
+            for k in at.to_u64()..e.vars.len() {
+                seen = seen || e.vars[k].name == v.name
+            }
+            if !seen {
+                e.vars.push(v)
+            }
+        }
+        node = n.parent
+    }
+    e.envs[id.to_u64()] = EnvNode { parent: NONE, at, n: e.vars.len().to_u32() - at, depth: 0 }
+}
+
+/// Replaces the references of variable `i`. What takes part in a cycle becomes invalid.
+priv fn settle(mut e: Eng, env: u32, i: u32, mut stack: Vec<u32>) {
+    let v = e.vars[i.to_u64()]
+    if v.state == .Busy {
+        for k in 0..stack.len() {
+            let at = stack.len() - 1 - k
+            e.vars[stack[at].to_u64()].state = .Bad
+            if stack[at] == i {
+                break
+            }
+        }
+        return
+    }
+    if v.state != .Waiting {
+        return
+    }
+    if stack.len() > 400 {
+        e.vars[i.to_u64()].state = .Bad
+        return
+    }
+    e.vars[i.to_u64()].state = .Busy
+    stack.push(i)
+    let out: Vec<Tok> = []
+    let ok = expand(mut e, env, v.from, v.to, mut out, mut stack, 0)
+    let _ = stack.try_pop()
+    if ok && e.vars[i.to_u64()].state == .Busy {
+        // What is not registered stays as it is written, to count wherever it is used.
+        if v.syntax != NONE || registered(e.d, v.name) is .Some(_) {
+            put_places(e, mut out)
+        }
+        let r = keep_tokens(mut e.d, out)
+        // `var(--a, inherit)` comes to the keyword itself.
+        if out.len() == 1 && out[0].kind == .Ident && is_wide(out[0].word) {
+            settle_wide(mut e, env, i, out[0].word)
+            return
+        }
+        if v.syntax != NONE {
+            let syntax = e.d.names[v.syntax.to_u64()].clone()
+            if !settle_type(mut e.d, mut r, syntax) {
+                e.vars[i.to_u64()].state = .Bad
+                return
+            }
+        }
+        e.vars[i.to_u64()] = Var { from: r.0, to: r.1, state: .Good, ..v }
+    } else {
+        e.vars[i.to_u64()].state = .Bad
+    }
+}
+
+/// Variable `i` of environment `env` turned out to be a CSS-wide keyword.
+priv fn settle_wide(mut e: Eng, env: u32, i: u32, w: W) {
+    let name = e.vars[i.to_u64()].name
+    if e.envs[env.to_u64()].frame != .Element {
+        let old = e.vars[i.to_u64()]
+        let v = wide_in_call(e, env, name, w)
+        e.vars[i.to_u64()] = if v is .Some(x) { Var { syntax: old.syntax, ..x } } else { Var { state: .Bad, ..old } }
+        return
+    }
+    let r = registered(e.d, name)
+    let inherits = if r is .Some(k) { e.d.registered[k].inherits } else { true }
+    let up = e.envs[env.to_u64()].parent
+    let from = NONE
+    if w == .Inherit || (w != .Initial && inherits) {
+        from = if up == NONE { NONE } else { find_var(e, up, name) }
+    } else if r is .Some(k) && e.d.registered[k].has_initial {
+        e.vars[i.to_u64()] = Var { name, from: e.d.registered[k].from, to: e.d.registered[k].to, state: .Good }
+        return
+    }
+    e.vars[i.to_u64()] = if from == NONE { Var { name, from: 0, to: 0, state: .Bad } } else { e.vars[from.to_u64()] }
+}
+
+/// Stores tokens put together from several places, with their closers found again.
+priv fn keep_tokens(mut d: Db, toks: Vec<Tok>) -> (u32, u32) {
+    let from = d.toks.len()
+    let open: Vec<u64> = []
+    for k in 0..toks.len() {
+        let t = toks[k]
+        if t.kind is .Function | .Open {
+            open.push(k)
+            t.skip = 0
+        }
+        d.toks.push(t)
+        if t.kind == .Close && open.len() > 0 {
+            let o = open[open.len() - 1]
+            d.toks[from + o].skip = (k - o).to_u32()
+            let _ = open.try_pop()
+        }
+    }
+    for o in open {
+        d.toks[from + o].skip = (toks.len() - o).to_u32()
+    }
+    (from.to_u32(), d.toks.len().to_u32())
+}
+
+/// Copies `from..to` to `out` with every reference replaced; false when one has nothing to stand for.
+priv fn expand(mut e: Eng, env: u32, from: u32, to: u32, mut out: Vec<Tok>, mut stack: Vec<u32>, depth: u32) -> bool {
+    if depth > 32 {
+        return false
+    }
+    let i = from
+    while i < to {
+        let t = e.d.toks[i.to_u64()]
+        if !is_reference(t) {
+            out.push(t)
+            i += 1
+            continue
+        }
+        if out.len() > 200000 {
+            return false
+        }
+        let close = std.num.min(i + t.skip, to)
+        if t.word == .If {
+            if !if_tokens(mut e, env, i + 1, close, mut out, mut stack, depth) {
+                return false
+            }
+            i = close + 1
+            continue
+        }
+        if t.word == .DashedFunction {
+            let first = out.len()
+            if !call_tokens(mut e, env, i, close, mut out, mut stack, depth) {
+                return false
+            }
+            if first < out.len() {
+                out[first].flags |= t.flags & F_SPACE
+            }
+            i = close + 1
+            continue
+        }
+        let name = i + 1
+        let comma = name + 1
+        while comma < close && e.d.toks[comma.to_u64()].kind != .Comma {
+            comma += e.d.toks[comma.to_u64()].skip + 1
+        }
+        let first = out.len()
+        let done = false
+        if t.word is .Var | .Inherit {
+            let n = intern_tok(mut e.d, e.d.toks[name.to_u64()])
+            let k = find_var(e, if t.word == .Var { env } else { outer_env(e, env) }, n)
+            if k != NONE {
+                settle(mut e, env, k, mut stack)
+                let v = e.vars[k.to_u64()]
+                if v.state == .Good {
+                    for x in v.from..v.to {
+                        let tok = e.d.toks[x.to_u64()]
+                        out.push(tok)
+                    }
+                    done = true
+                }
+            } else if registered(e.d, n) is .Some(r) && e.d.registered[r].has_initial {
+                for x in e.d.registered[r].from..e.d.registered[r].to {
+                    let tok = e.d.toks[x.to_u64()]
+                    out.push(tok)
+                }
+                done = true
+            }
+        } else if t.word == .Attr {
+            done = attr_tokens(mut e, env, name, close, comma, mut out, mut stack, depth)
+        } else if e.d.toks[name.to_u64()].word is .SafeAreaInsetTop | .SafeAreaInsetRight | .SafeAreaInsetBottom | .SafeAreaInsetLeft {
+            out.push(Tok { kind: .Dimension, flags: 0, ch: 0, word: .Px, start: 0, end: 0, num: 0.0, skip: 0 })
+            done = true
+        }
+        if !done {
+            if comma >= close || !expand(mut e, env, comma + 1, close, mut out, mut stack, depth + 1) {
+                return false
+            }
+        }
+        if first < out.len() {
+            out[first].flags |= t.flags & F_SPACE
+        }
+        // What follows must not grow together with what was put in.
+        if close + 1 < to {
+            let next = e.d.toks[(close + 1).to_u64()]
+            next.flags |= F_SPACE
+            if !is_reference(next) && next.kind is .Ident | .Number | .Dimension | .Percent | .Function {
+                out.push(next)
+                i = close + 2
+                continue
+            }
+        }
+        i = close + 1
+    }
+    true
+}
+
+/// Puts in what `attr()` stands for: `from..comma` is its name and type, and `comma < close` when it
+/// says what to use instead.
+priv fn attr_tokens(mut e: Eng, env: u32, from: u32, close: u32, comma: u32, mut out: Vec<Tok>, mut stack: Vec<u32>, depth: u32) -> bool {
+    let old = (e.d.at, e.d.end)
+    e.d.at = from
+    e.d.end = std.num.min(comma, close)
+    let first = e.d.toks.len()
+    let ok = attr_value(mut e, env, comma < close, mut out, mut stack, depth)
+    if e.d.toks.len() > first + 100000 {
+        ok = false
+    }
+    e.d.at = old.0
+    e.d.end = old.1
+    ok
+}
+priv fn attr_value(mut e: Eng, env: u32, has_other: bool, mut out: Vec<Tok>, mut stack: Vec<u32>, depth: u32) -> bool {
+    let .Some(name) = attr_name(mut e.d) else { return false }
+    let value = NONE
+    for i in 0..e.attr_values.len() {
+        if e.d.attr_names[i] == name {
+            value = e.attr_values[i]
+        }
+    }
+    let kind = peek(e.d)
+    if done(e.d) || kind.word == .RawString {
+        if value == NONE && has_other {
+            return false
+        }
+        let text: str = if value == NONE { "" } else { e.d.names[value.to_u64()].clone() }
+        let at = stash(mut e.d, text)
+        out.push(Tok { kind: .Str, flags: 0, ch: 0, word: .Nil, start: at.0, end: at.1, num: 0.0, skip: 0 })
+        return true
+    }
+    if value == NONE {
+        return false
+    }
+    let text = e.d.names[value.to_u64()].clone()
+    if kind.kind == .Function {
+        let syntax = type_syntax(mut e.d)
+        let r = tokenize(mut e.d, text)
+        let refers = false
+        for i in r.0..r.1 { refers = refers || is_reference(e.d.toks[i.to_u64()]) }
+        if refers {
+            // An attribute that asks for itself has no value.
+            if e.reading.contains(name) { return false }
+            e.reading.push(name)
+            let toks: Vec<Tok> = []
+            let ok = expand(mut e, env, r.0, r.1, mut toks, mut stack, depth + 1)
+            let _ = e.reading.try_pop()
+            if !ok { return false }
+            r = keep_tokens(mut e.d, toks)
+        }
+        e.d.at = r.0
+        e.d.end = r.1
+        // A page may not load what an attribute says.
+        for i in r.0..r.1 {
+            let t = e.d.toks[i.to_u64()]
+            if t.kind is .Url || (t.kind == .Function && t.word is .Url | .Src | .Image | .ImageSet) {
+                return false
+            }
+        }
+        if (try check_value(e.d)) is .Err(_) || !fits_syntax(mut e.d, syntax) {
+            return false
+        }
+        for i in r.0..r.1 {
+            let t = e.d.toks[i.to_u64()]
+            out.push(t)
+        }
+        return true
+    }
+    let r = tokenize(mut e.d, text)
+    // As in Chrome, a number after a space is not one.
+    if text.trim_start().len() != text.len() || r.1 != r.0 + 1 || e.d.toks[r.0.to_u64()].kind != .Number {
+        return false
+    }
+    let n = e.d.toks[r.0.to_u64()]
+    if is_delim(kind, '%') {
+        out.push(Tok { kind: .Percent, num: n.num / 100.0, ..n })
+    } else if kind.word == .Number {
+        out.push(n)
+    } else {
+        out.push(Tok { kind: .Dimension, word: kind.word, start: kind.start, end: kind.end, ..n })
+    }
+    true
+}
+/// Looks up what `attr()` and `sibling-index()` need of an element.
+priv fn see_attrs(mut e: Eng, t: dom.Tree, el: u32, index: u32) {
+    if e.d.attr_names.len() == 0 && !e.d.any_place {
+        return
+    }
+    let values: Vec<u32> = []
+    let key = ""
+    for i in 0..e.d.attr_names.len() {
+        let v = NONE
+        if attr_of(t, el, e.d.names[e.d.attr_names[i].to_u64()]) is .Some(x) {
+            v = intern(mut e.d, x)
+        }
+        key.push("$v ")
+        values.push(v)
+    }
+    if e.d.any_place {
+        let up = t.nodes[el.to_u64()].parent
+        let n = e.counts.get_cloned(up) ?? 0
+        if n == 0 {
+            let c = t.nodes[up.to_u64()].first_child
+            while c != dom.NONE {
+                if t.nodes[c.to_u64()].kind == .Element {
+                    n += 1
+                }
+                c = t.nodes[c.to_u64()].next
+            }
+            e.counts.insert(up, n)
+        }
+        e.place = [index, n]
+        key.push("/$index/$n")
+        if e.d.any_random { key.push("/$el") }
+        e.node = el
+    }
+    e.attr_values = move values
+    e.attr_key = intern(mut e.d, key)
+}
+/// An attribute by the name a sheet gives it: HTML's are in lower case.
+priv fn attr_of(t: dom.Tree, el: u32, name: str) -> Option<str> {
+    if t.nodes[el.to_u64()].ns == .Html {
+        let lower = std.text.ascii_lower_str(name)
+        return if dom.Tree.attr(t, el, lower) is .Some(v) { .Some(v.to_owned()) } else { .None }
+    }
+    if dom.Tree.attr(t, el, name) is .Some(v) { .Some(v.to_owned()) } else { .None }
+}
+
+/// Lengths of registered properties count in the font of the element that sets them, not of those that inherit them.
+priv fn fix_lengths(mut e: Eng, tx: TextStyle) {
+    let n = e.envs[e.env.to_u64()]
+    for i in n.at..n.at + n.n {
+        let v = e.vars[i.to_u64()]
+        if v.state != .Good || v.to == v.from { continue }
+        let .Some(r) = registered(e.d, v.name) else { continue }
+        if !e.d.registered[r].inherits || std.text.trim(e.d.registered[r].syntax) == "*" { continue }
+        let any = false
+        for k in v.from..v.to {
+            let t = e.d.toks[k.to_u64()]
+            any = any || t.kind == .Dimension && is_own_unit(mut e.d, t.word)
+        }
+        if !any { continue }
+        let toks: Vec<Tok> = []
+        for k in v.from..v.to {
+            let t = e.d.toks[k.to_u64()]
+            if t.kind == .Dimension && is_own_unit(mut e.d, t.word) {
+                t.num = t.num * unit_px(mut e, t.word, tx) / e.zoom
+                t.word = .Px
+                t.start = 0
+                t.end = 0
+            }
+            toks.push(t)
+        }
+        let r = keep_tokens(mut e.d, toks)
+        e.vars[i.to_u64()] = Var { from: r.0, to: r.1, ..v }
+    }
+}
+
+/// A registered property holds a value of its syntax, or else what it inherits or starts with.
+priv fn check_registered(mut e: Eng, i: u32, parent: u32) {
+    let v = e.vars[i.to_u64()]
+    let .Some(r) = registered(e.d, v.name) else { return }
+    if v.state == .Good {
+        let syntax = e.d.registered[r].syntax.clone()
+        let at = e.d.at
+        let end = e.d.end
+        e.d.at = v.from
+        e.d.end = v.to
+        let ok = fits_syntax(mut e.d, syntax)
+        e.d.at = at
+        e.d.end = end
+        if ok {
+            return
+        }
+    }
+    if e.d.registered[r].inherits {
+        let k = find_var(e, parent, v.name)
+        if k != NONE {
+            e.vars[i.to_u64()] = e.vars[k.to_u64()]
+            return
+        }
+    }
+    if e.d.registered[r].has_initial {
+        e.vars[i.to_u64()] = Var { name: v.name, from: e.d.registered[r].from, to: e.d.registered[r].to, state: .Good }
+    } else {
+        e.vars[i.to_u64()].state = .Bad
+    }
+}
+priv fn fits_syntax(mut d: Db, syntax: str) -> bool {
+    if std.text.trim(syntax) == "*" {
+        return true
+    }
+    let from = d.at
+    for part in syntax.split("|") {
+        let s = std.text.trim(part)
+        let many = s.ends_with("+") || s.ends_with("#")
+        let commas = s.ends_with("#")
+        let one = if many { s[0..s.len() - 1].clone() } else { s.clone() }
+        d.at = from
+        let ok = true
+        loop {
+            if !fits_one(mut d, one) {
+                ok = false
+                break
+            }
+            if done(d) || !many || (commas && !eat_comma(mut d)) {
+                break
+            }
+        }
+        if ok && done(d) {
+            return true
+        }
+    }
+    false
+}
+priv fn fits_one(mut d: Db, s: str) -> bool {
+    match s {
+        "<length>" => length_or(mut d, false, true) is .Some(_)
+        "<length-percentage>" => length_or(mut d, true, true) is .Some(_)
+        "<percentage>" => {
+            if peek(d).kind != .Percent { return (try math_value(mut d)) is .Ok(r) && r.1 == .Pct }
+            d.at += 1
+            true
+        }
+        "<number>" => (try number(mut d)) is .Ok(_)
+        "<integer>" => (try integer(mut d)) is .Ok(_)
+        "<angle>" => (try angle(mut d, false)) is .Ok(_)
+        "<color>" => (try color(mut d)) is .Ok(_)
+        "<image>" => (try picture(mut d)) is .Ok(_)
+        "<url>" => (try url_value(mut d)) is .Ok(_)
+        "<transform-function>" | "<transform-list>" => (try transforms(mut d)) is .Ok(_)
+        "<string>" => (try string_value(mut d)) is .Ok(_)
+        "<custom-ident>" => (try custom_ident(mut d)) is .Ok(_)
+        "<time>" | "<resolution>" => {
+            let ok = peek(d).kind == .Dimension
+            d.at += 1
+            ok
+        }
+        _ => {
+            let t = peek(d)
+            let ok = t.kind == .Ident && std.slice.eq(tok_text(d, t), s)
+            d.at += 1
+            ok
+        }
+    }
+}
+
+/// The value of property `p` out of a declaration with references, or `.Nil` when it comes to
+/// nothing. `way` is for the logical properties of a shorthand.
+priv fn settle_pending(mut e: Eng, i: u32, p: u16, way: u8) -> V {
+    let k = i.to_u64()
+    let q = e.d.pending[k]
+    if q.font || q.memo_env != e.env || q.memo_attrs != e.attr_key {
+        let out: Vec<Tok> = []
+        let stack: Vec<u32> = []
+        let from = e.d.decls.len().to_u32()
+        if expand(mut e, e.env, q.from, q.to, mut out, mut stack, 0) {
+            put_places(e, mut out)
+            let r = keep_tokens(mut e.d, out)
+            let old = (e.d.at, e.d.end, e.d.base)
+            e.d.at = r.0
+            e.d.end = r.1
+            e.d.base = q.base
+            e.d.unit_px.clear()
+            for again in 0..2 {
+                if r.0 == r.1 || again == 1 && !e.d.font_math { break }
+                if again == 1 {
+                    q.font = true
+                    e.d.any_font_math = true
+                    e.d.decls.truncate(from.to_u64())
+                    e.d.at = r.0
+                    find_units(mut e, r.0, r.1)
+                }
+                e.d.font_math = false
+                declare_now(mut e.d, q.prop, false) catch { Bad {} => { e.d.decls.truncate(from.to_u64()) } }
+            }
+            e.d.font_math = false
+            e.d.at = old.0
+            e.d.end = old.1
+            e.d.base = old.2
+        }
+        q.memo_env = e.env
+        q.memo_attrs = e.attr_key
+        q.memo_from = from
+        q.memo_to = e.d.decls.len().to_u32()
+        e.d.pending[k] = q
+    }
+    let j = q.memo_to
+    while j > q.memo_from {
+        j -= 1
+        let c = e.d.decls[j.to_u64()]
+        if c.prop == p || physical(c.prop, way) == p {
+            return c.v
+        }
+    }
+    .Nil
+}
+
+/// Which way lines and blocks run: bit 0 is right to left, the rest the writing mode.
+priv fn way(rtl: bool, mode: WritingMode) -> u8 {
+    (if rtl { 1 } else { 0 }) | (match mode {
+        .Horizontal => 0
+        .VerticalRl | .SidewaysRl => 2
+        .VerticalLr => 4
+        .SidewaysLr => 6
+    })
+}
+/// The physical side (top, right, bottom, left) of a logical one (block start, inline end, block
+/// end, inline start).
+priv fn side_of(k: u16, way: u8) -> u16 {
+    let i = if way & 1 != 0 && k % 2 == 1 { 4 - k } else { k }
+    match way >> 1 {
+        0 => i
+        1 => (i + 1) % 4
+        2 => 3 - i
+        _ => (i + 3) % 4
+    }
+}
+/// The physical corner (from the top left, clockwise) between two logical sides.
+priv fn corner_of(block: u16, line: u16, way: u8) -> u16 {
+    let a = side_of(block, way)
+    let b = side_of(line, way)
+    let (y, x) = if a % 2 == 0 { (a, b) } else { (b, a) }
+    if y == 0 { if x == 3 { 0 } else { 1 } } else { if x == 1 { 2 } else { 3 } }
+}
+
+/// The physical longhand a logical one stands for.
+priv fn physical(q: u16, way: u8) -> u16 {
+    let p = q & ~FLOW
+    if way == 0 && q == p && !(p >= P_INSET_INLINE_START && p <= P_BORDER_END_START_RADIUS) { return p }
+    if q != p {
+        if p >= P_CORNER_TOP_LEFT_SHAPE && p <= P_CORNER_BOTTOM_LEFT_SHAPE {
+            let k = p - P_CORNER_TOP_LEFT_SHAPE
+            return P_CORNER_TOP_LEFT_SHAPE + corner_of(if k < 2 { 0 } else { 2 }, if k is 0 | 3 { 3 } else { 1 }, way)
+        }
+        if way < 2 { return p }
+        let turned: u16 = if p >= P_TOP && p <= P_LEFT { P_TOP } else if p >= P_MARGIN_TOP && p <= P_MARGIN_LEFT { P_MARGIN_TOP } else if p >= P_PADDING_TOP && p <= P_PADDING_LEFT { P_PADDING_TOP } else if p >= P_BORDER_TOP_WIDTH && p <= P_BORDER_LEFT_WIDTH { P_BORDER_TOP_WIDTH } else if p >= P_BORDER_TOP_STYLE && p <= P_BORDER_LEFT_STYLE { P_BORDER_TOP_STYLE } else if p >= P_BORDER_TOP_COLOR && p <= P_BORDER_LEFT_COLOR { P_BORDER_TOP_COLOR } else { P_NONE }
+        if turned != P_NONE { return turned + side_of(p - turned, way) }
+        return match p {
+            P_WIDTH => P_HEIGHT
+            P_HEIGHT => P_WIDTH
+            P_MIN_WIDTH => P_MIN_HEIGHT
+            P_MIN_HEIGHT => P_MIN_WIDTH
+            P_MAX_WIDTH => P_MAX_HEIGHT
+            P_MAX_HEIGHT => P_MAX_WIDTH
+            P_OVERFLOW_X => P_OVERFLOW_Y
+            P_OVERFLOW_Y => P_OVERFLOW_X
+            P_CONTAIN_INTRINSIC_WIDTH => P_CONTAIN_INTRINSIC_HEIGHT
+            P_CONTAIN_INTRINSIC_HEIGHT => P_CONTAIN_INTRINSIC_WIDTH
+            _ => p
+        }
+    }
+    match p {
+        P_INSET_INLINE_START => P_TOP + side_of(3, way)
+        P_INSET_INLINE_END => P_TOP + side_of(1, way)
+        P_MARGIN_INLINE_START => P_MARGIN_TOP + side_of(3, way)
+        P_MARGIN_INLINE_END => P_MARGIN_TOP + side_of(1, way)
+        P_PADDING_INLINE_START => P_PADDING_TOP + side_of(3, way)
+        P_PADDING_INLINE_END => P_PADDING_TOP + side_of(1, way)
+        P_BORDER_INLINE_START_WIDTH => P_BORDER_TOP_WIDTH + side_of(3, way)
+        P_BORDER_INLINE_END_WIDTH => P_BORDER_TOP_WIDTH + side_of(1, way)
+        P_BORDER_INLINE_START_STYLE => P_BORDER_TOP_STYLE + side_of(3, way)
+        P_BORDER_INLINE_END_STYLE => P_BORDER_TOP_STYLE + side_of(1, way)
+        P_BORDER_INLINE_START_COLOR => P_BORDER_TOP_COLOR + side_of(3, way)
+        P_BORDER_INLINE_END_COLOR => P_BORDER_TOP_COLOR + side_of(1, way)
+        P_BORDER_START_START_RADIUS => P_BORDER_TOP_LEFT_RADIUS + corner_of(0, 3, way)
+        P_BORDER_START_END_RADIUS => P_BORDER_TOP_LEFT_RADIUS + corner_of(0, 1, way)
+        P_BORDER_END_END_RADIUS => P_BORDER_TOP_LEFT_RADIUS + corner_of(2, 1, way)
+        P_BORDER_END_START_RADIUS => P_BORDER_TOP_LEFT_RADIUS + corner_of(2, 3, way)
+        _ => p
+    }
+}

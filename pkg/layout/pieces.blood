@@ -1,0 +1,481 @@
+/// From the strips of columns to the page: called by `finish`, which goes from parents to children.
+namespace layout
+
+/// The box around strip `k` that is not in a strip of the same frame itself. Places in the strips
+/// are turned to the page from there.
+priv fn strip_base(e: Eng, k: u32) -> u64 {
+    let o = e.strips[k.to_u64()].owner.to_u64()
+    while e.nd[o].flow != NONE && e.nd[o].mode == e.nd[o].outer {
+        o = e.strips[e.nd[o].flow.to_u64()].owner.to_u64()
+    }
+    o
+}
+
+/// A rect that counts from the corner of the base of strip `k`, in its frame, on the page.
+priv fn strip_page(e: Eng, k: u32, r: Rect) -> Rect {
+    let o = strip_base(e, k)
+    let b = e.boxes[o].border
+    let p = out_of(r, e.nd[o].mode, b.w, b.h)
+    Rect { x: p.x + b.x, y: p.y + b.y, ..p }
+}
+priv fn strip_back(e: Eng, k: u32, r: Rect) -> Rect {
+    let o = strip_base(e, k)
+    let b = e.boxes[o].border
+    into(Rect { x: r.x - b.x, y: r.y - b.y, ..r }, e.nd[o].mode, b.w, b.h)
+}
+
+/// How far what is in a cell moves from its place in the strip to that in the strip's base.
+priv fn cell_place(e: Eng, k: u32, c: u32) -> (f32, f32) {
+    let i = k.to_u64()
+    let q = e.strips[i].cells[std.num.min(c.to_u64(), e.strips[i].cells.len() - 1)]
+    let o = e.strips[i].owner.to_u64()
+    if e.nd[o].flow == NONE || e.nd[o].mode != e.nd[o].outer { return (q.x, q.y + q.lead - q.start) }
+    let (x, y) = cell_place(e, e.nd[o].flow, if q.up == NONE { e.nd[o].cell0 } else { q.up })
+    let (mx, my) = shift_into(e.nd[o].move_x, e.nd[o].move_y, e.nd[o].mode)
+    (x + e.nd[o].strip.x + mx + q.x, y + e.nd[o].strip.y + my + q.y + q.lead - q.start)
+}
+
+/// The strip the children of `up` are placed in, the corner they go by, and what else moves them on
+/// the page. A box with another writing mode than around it is whole: what is in it goes by its border.
+priv fn strip_under(e: Eng, up: u64, spanner: bool) -> (u32, f32, f32, f32, f32) {
+    if e.nd[up].disp == .Columns && !spanner { return (e.nd[up].plan, 0.0, 0.0, 0.0, 0.0) }
+    if e.nd[up].mode != e.nd[up].outer { return (NONE, 0.0, 0.0, 0.0, 0.0) }
+    (e.nd[up].flow, e.nd[up].strip.x, e.nd[up].strip.y, e.nd[up].move_x, e.nd[up].move_y)
+}
+
+/// Places a box in flow whose origin is in a strip; false for others.
+priv fn land(mut e: Eng, s: css.Styles, id: u64) -> bool {
+    let up_ = e.nd[id].origin
+    if up_ == NONE { return false }
+    let up = up_.to_u64()
+    let (k, x, y, mx, my) = strip_under(e, up, e.nd[id].spanner)
+    if k == NONE { return false }
+    if e.nd[up].solid && e.nd[up].disp != .Columns {
+        e.nd[id].solid = true
+        e.nd[id].cell0 = e.nd[up].cell0
+    }
+    if e.nd[id].disp == .Marker { e.nd[id].cell0 = e.nd[up].cell0 }
+    let b = e.boxes[id].border
+    e.nd[id].flow = k
+    e.nd[id].strip = Rect { x: x + b.x, y: y + b.y, w: b.w, h: b.h }
+    e.nd[id].move_x = mx
+    e.nd[id].move_y = my
+    if e.nd[id].disp == .Columns && !e.nd[id].solid && b.h > HAIR && e.strips[e.nd[id].plan.to_u64()].up == NONE {
+        // Its own cells go by the one it begins in.
+        let n = e.strips[k.to_u64()].cells.len().to_u32()
+        while y + b.y >= cell_end(e, k, e.nd[id].cell0) - HAIR && e.nd[id].cell0 + 1 < n { e.nd[id].cell0 += 1 }
+    }
+    if e.nd[id].disp == .Inline {
+        land_inline(mut e, id)
+    } else {
+        put_pieces(mut e, id)
+        without_captions(mut e, id)
+    }
+    if e.boxes[id].text != NONE && e.nd[id].disp == .Lines { land_text(mut e, id) }
+    true
+}
+
+/// Moves a box in a strip, and what is in it, on the page.
+priv fn move_landed(mut e: Eng, id: u64, dx: f32, dy: f32) {
+    e.boxes[id].border.x += dx
+    e.boxes[id].border.y += dy
+    if e.nd[id].flow == NONE || e.nd[id].disp == .Inline { return }
+    e.nd[id].move_x += dx
+    e.nd[id].move_y += dy
+    if e.boxes[id].pieces != NONE {
+        for p in mut e.pieces[e.boxes[id].pieces.to_u64()] {
+            p.rect.x += dx
+            p.rect.y += dy
+            p.whole.x += dx
+            p.whole.y += dy
+        }
+    }
+}
+
+/// `border` and `pieces` from the place in the strip.
+priv fn put_pieces(mut e: Eng, id: u64) {
+    let k = e.nd[id].flow
+    let r = e.nd[id].strip
+    // A box with nothing but spanners in it is below the last of them.
+    if r.h <= HAIR && e.nd[id].beyond > e.nd[id].cell0 { e.nd[id].cell0 = e.nd[id].beyond }
+    let c = e.nd[id].cell0
+    let end = r.y + r.h
+    let out: Vec<Piece> = []
+    let n = e.strips[k.to_u64()].cells.len().to_u32()
+    while true {
+        let last = e.nd[id].solid || end <= cell_end(e, k, c) + HAIR || c + 1 >= n
+        let from = if c == e.nd[id].cell0 { r.y } else { max(r.y, cell_start(e, k, c)) }
+        let to = if last { end } else { cell_end(e, k, c) }
+        if !last && r.y + e.nd[id].edge_at < to && r.y + e.nd[id].edge_at > from { to = r.y + e.nd[id].edge_at }
+        if !e.strips[k.to_u64()].holes.is_empty() {
+            let (a, b) = without_holes(e, k, c, id, from, to)
+            from = a
+            to = b
+        }
+        if to - from > HAIR || last && out.is_empty() {
+            let (dx, dy) = cell_place(e, k, c)
+            // It goes on under the repeated edges of what is in it.
+            let (over, under) = insets_out(e, k, c, id)
+            if c == e.nd[id].cell0 { over = 0.0 }
+            if last { under = e.nd[id].dips }
+            let q = strip_page(e, k, Rect { x: r.x + dx, y: from + dy - over, w: r.w, h: max(0.0, to - from) + over + under })
+            let all = strip_page(e, k, Rect { x: r.x + dx, y: r.y + dy, w: r.w, h: r.h + e.nd[id].dips })
+            let (mx, my) = (e.nd[id].move_x, e.nd[id].move_y)
+            out.push(Piece { rect: Rect { x: q.x + mx, y: q.y + my, ..q }, whole: Rect { x: all.x + mx, y: all.y + my, ..all } })
+        }
+        if last { break }
+        c += 1
+    }
+    let all = out[0].rect
+    for p in out { all = join(all, p.rect) }
+    e.boxes[id].border = all
+    if out.len() > 1 {
+        e.boxes[id].pieces = e.pieces.len().to_u32()
+        e.pieces.push(out)
+    }
+}
+
+/// Rewrites a paragraph so that its coordinates count from the box's content corner on the page again.
+priv fn land_text(mut e: Eng, id: u64) {
+    let at = e.boxes[id].text.to_u64()
+    let k = e.nd[id].flow
+    // What is whole has moved with its box.
+    if e.nd[id].solid || e.nd[id].mode != e.nd[id].outer { return }
+    let (x, y) = (e.nd[id].strip.x + left_of(e, id), e.nd[id].strip.y + top_of(e, id))
+    let faced = e.nd[id].facing
+    face(mut e, id, FLAT)
+    let corner = e.boxes[id].content_box()
+    face(mut e, id, faced)
+    corner = strip_back(e, k, Rect { x: corner.x - e.nd[id].move_x, y: corner.y - e.nd[id].move_y, ..corner })
+    x -= corner.x
+    y -= corner.y
+    let by: Vec<(f32, f32)> = []
+    for i in 0..std.num.max(e.text[at].lines.len(), 1) {
+        let (cell, down) = fall_of(e, id, i.to_u32())
+        let (dx, dy) = cell_place(e, k, cell)
+        by.push((x + dx, y + dy + down))
+    }
+    let n = by.len() - 1
+    for i in 0..e.text[at].lines.len() {
+        e.text[at].lines[i].x += by[i].0
+        e.text[at].lines[i].y += by[i].1
+        e.text[at].lines[i].baseline += by[i].1
+    }
+    for r in mut e.text[at].runs {
+        let d = by[std.num.min(r.line.to_u64(), n)]
+        r.x += d.0
+        r.y += d.1
+    }
+    for r in mut e.text[at].fragments {
+        let d = by[std.num.min(r.line.to_u64(), n)]
+        r.x += d.0
+        r.y += d.1
+    }
+    for r in mut e.text[at].atoms {
+        let d = by[std.num.min(r.line.to_u64(), n)]
+        r.x += d.0
+        r.y += d.1
+    }
+    for r in mut e.text[at].floats {
+        let d = by[std.num.min(r.line.to_u64(), n)]
+        r.x += d.0
+        r.y += d.1
+    }
+}
+
+/// An inline box is around its fragments, whose lines are on the page already.
+priv fn land_inline(mut e: Eng, id: u64) {
+    let up = e.nd[id].origin.to_u64()
+    let at = e.boxes[up].text
+    if at == NONE { return }
+    let c = e.boxes[up].content_box()
+    let found = false
+    for i in 0..e.text[at.to_u64()].fragments.len() {
+        let f = e.text[at.to_u64()].fragments[i]
+        if f.id != id.to_u32() { continue }
+        let q = out_of(Rect { x: f.x, y: f.y, w: f.w, h: f.h }, text_frame(e.nd[up].mode), c.w, c.h)
+        let r = Rect { x: c.x + q.x, y: c.y + q.y, ..q }
+        e.boxes[id].border = if found { join(e.boxes[id].border, r) } else { r }
+        if !found { e.nd[id].cell0 = if e.nd[up].solid { e.nd[up].cell0 } else { fall_of(e, up, f.line).0 } }
+        found = true
+    }
+    if !found {
+        let (dx, dy) = cell_place(e, e.nd[id].flow, e.nd[up].cell0)
+        e.boxes[id].border = strip_page(e, e.nd[id].flow, Rect { x: e.nd[id].strip.x + dx, y: e.nd[id].strip.y + dy, w: 0.0, h: 0.0 })
+    }
+}
+
+/// Whether the box `id` is in the inline box `up`, or in a block that interrupts that.
+priv fn inside_inline(e: Eng, id: u64, up: u64) -> bool {
+    let p = id.to_u32()
+    while p != NONE && p.to_u64() > up { p = if e.nd[p.to_u64()].span != NONE { e.nd[p.to_u64()].span } else { e.boxes[p.to_u64()].parent } }
+    p != NONE && p.to_u64() == up && e.nd[up].disp == .Inline
+}
+
+/// The static position of a positioned box in the coordinates of the strip `want`, without the relative
+/// shift of its containing block `cb`, or on the page.
+priv fn static_place(e: Eng, id: u64, want: u32, cb: u64) -> (f32, f32) {
+    let x = e.nd[id].static_x
+    let y = e.nd[id].static_y
+    let up_ = e.nd[id].origin
+    if up_ == NONE { return (x, y) }
+    let up = up_.to_u64()
+    let (k, x0, y0, mx, my) = strip_under(e, up, false)
+    let at = Rect { x: x + x0, y: y + y0, w: 0.0, h: 0.0 }
+    if k != NONE && k == want {
+        // What is in an inline box moves with it.
+        if inside_inline(e, up, cb) {
+            let (sx, sy) = (e.nd[cb].shift_x, e.nd[cb].shift_y)
+            mx -= sx
+            my -= sy
+        }
+        return (at.x + mx - e.nd[cb].move_x, at.y + my - e.nd[cb].move_y)
+    }
+    let cell = e.nd[id].cell0
+    if k == NONE {
+        let b = e.boxes[up].border
+        at = out_of(at, e.nd[up].mode, b.w, b.h)
+        at.x += b.x
+        at.y += b.y
+    } else {
+        cell = if e.nd[up].solid && e.nd[up].disp != .Columns { e.nd[up].cell0 } else { e.nd[id].cell0 }
+        let (dx, dy) = cell_place(e, k, cell)
+        at = strip_page(e, k, Rect { x: at.x + dx, y: at.y + dy, ..at })
+        at.x += mx
+        at.y += my
+    }
+    if want == NONE { return (at.x, at.y) }
+    // Back into the strip around it, by the cell what it is in is in.
+    let outer: u32 = 0
+    if k != NONE && e.nd[e.strips[k.to_u64()].owner.to_u64()].flow == want && e.strips[k.to_u64()].cells[cell.to_u64()].up != NONE {
+        outer = e.strips[k.to_u64()].cells[cell.to_u64()].up
+    } else {
+        let p = up
+        while e.nd[p].flow != want && e.nd[p].origin != NONE { p = e.nd[p].origin.to_u64() }
+        if e.nd[p].flow == want { outer = e.nd[p].cell0 }
+    }
+    at.x -= e.nd[cb].move_x
+    at.y -= e.nd[cb].move_y
+    at = strip_back(e, want, at)
+    let (ox, oy) = cell_place(e, want, outer)
+    (at.x - ox, at.y - oy)
+}
+
+/// Where in the strip `k` the boxes from `up` out clip what is in them.
+priv fn clip_end(e: Eng, k: u32, up: u64) -> f32 {
+    let out = std.f32.INFINITY
+    let p = up
+    while e.nd[p].flow == k && e.nd[p].disp != .Columns {
+        if e.nd[p].disp != .Inline && e.st[p].over_y != .Visible { out = min(out, e.nd[p].strip.y + e.nd[p].strip.h) }
+        if e.nd[p].level == .Abs || e.boxes[p].parent == NONE { break }
+        p = e.boxes[p].parent.to_u64()
+    }
+    out
+}
+
+/// Puts a positioned box, whose `border` is its place in the strip of its containing block, on the page.
+priv fn land_abs(mut e: Eng, s: css.Styles, id: u64, k: u32, up: u64, sp: Space) {
+    e.nd[id].flow = k
+    e.nd[id].solid = e.nd[up].solid || stays_whole(e, s, id) || e.nd[id].mode != e.nd[up].mode
+    let cell = e.nd[up].cell0
+    let b = e.boxes[id].border
+    let n: u32 = 0
+    if !e.nd[up].solid && e.strips[k.to_u64()].grown {
+        // For it all columns are as high as they should be.
+        for i in cell.to_u64()..e.strips[k.to_u64()].cells.len() {
+            let q = e.strips[k.to_u64()].cells[i]
+            let over = b.y - (q.start + q.h - q.more)
+            if q.more <= HAIR || over < 0.0 - HAIR || over >= q.more - HAIR { continue }
+            b.y = cell_start(e, k, next_cell(mut e, k, i.to_u32())) + over
+        }
+        e.boxes[id].border = b
+        n = open_beside(mut e, k, cell, id, id, true)
+    }
+    if !e.nd[up].solid {
+        while b.y >= cell_end(e, k, cell) - HAIR {
+            let row = e.strips[k.to_u64()].cells[cell.to_u64()].row.to_u64()
+            let last = e.strips[k.to_u64()].cells.len().to_u32() == cell + 1 || e.strips[k.to_u64()].cells[cell.to_u64() + 1].row.to_u64() != row
+            // What is at the end of a box above a spanner stays above it.
+            if last && e.nd[id].cell0 <= cell && e.strips[k.to_u64()].rows[row].ended && e.nd[up].strip.h > 0.0 && e.nd[up].strip.y + e.nd[up].strip.h <= cell_end(e, k, cell) + HAIR { break }
+            let next = next_cell(mut e, k, cell)
+            if next == cell { break }
+            cell = next
+        }
+        while cell > 0 && b.y < cell_start(e, k, cell) - HAIR { cell -= 1 }
+    }
+    e.nd[id].cell0 = cell
+    let i = k.to_u64()
+    let low = e.strips[i].low
+    let end = b.y + b.h
+    let clip = clip_end(e, k, up)
+    let short = e.strips[i].short
+    e.strips[i].short = std.f32.INFINITY
+    if e.nd[id].solid && !e.nd[up].solid && end > cell_end(e, k, cell) + HAIR && end < clip + HAIR {
+        e.strips[i].short = end - cell_end(e, k, cell)
+    }
+    if !e.nd[id].solid {
+        let deaf = e.strips[i].deaf
+        e.strips[i].deaf = min(deaf, clip)
+        let o = layout(mut e, s, id, Space { ctx: k, cell, cy: b.y, stays: !(e.st[up].height is .Auto) && e.nd[up].strip.y + e.nd[up].strip.h <= cell_end(e, k, cell) + HAIR, ..sp })
+        e.strips[i].deaf = deaf
+        e.boxes[id].border = Rect { h: o.h, ..b }
+        end = max(b.y + o.h, if e.strips[i].low > low { e.strips[i].low } else { 0.0 })
+        end = min(end, clip)
+        let to = cell_of_end(mut e, k, cell, min(clip, end))
+        // Enough columns are there for it.
+        if to < e.strips[i].rows[e.strips[i].cells[cell.to_u64()].row.to_u64()].first + e.strips[i].cols { e.strips[i].short = std.f32.INFINITY }
+    }
+    close_holes(mut e, k, n)
+    let from = up
+    if e.nd[up].disp == .Inline {
+        from = e.nd[up].origin.to_u64()
+        // One with blocks in it goes on after those.
+        if e.boxes[from].anonymous && e.nd[from].origin != NONE && e.nd[from].flow == k && e.nd[e.nd[from].origin.to_u64()].flow == k { from = e.nd[from].origin.to_u64() }
+    }
+    let r = span_after(e, i, cell)
+    let row = e.strips[i].rows[r]
+    if r + 1 < e.strips[i].rows.len() {
+        low = e.strips[i].cells[e.strips[i].rows[r + 1].first.to_u64()].start
+        // It goes on below the spanner with the box it is in, and needs no more room above.
+        if e.nd[from].strip.y + e.nd[from].strip.h > low + HAIR { e.strips[i].short = std.f32.INFINITY }
+    }
+    let more = e.strips[i].short
+    e.strips[i].short = short
+    if !e.nd[up].solid && (row.up != NONE || row.h < row.limit - HAIR) {
+        let w = Want { k, id: id.to_u32(), up: from.to_u32(), y: b.y - e.nd[from].strip.y, h: end - b.y }
+        let known = false
+        for q in e.wants { if q.id == id.to_u32() && q.tall == 0.0 { known = true } }
+        let longer = !known && end > low + HAIR
+        if longer { e.found.push(w) }
+        let at = e.strips[i].cells[cell.to_u64()].row
+        if !longer && more < std.f32.INFINITY && e.strips[i].rows[at.to_u64()].h < row.limit - HAIR {
+            e.found.push(Want { row: at, tall: min(row.limit, e.strips[i].rows[at.to_u64()].h + more), ..w })
+        }
+    }
+    e.nd[id].strip = e.boxes[id].border
+    let inline = e.nd[up].disp == .Inline
+    e.nd[id].move_x = e.nd[up].move_x + if inline { e.nd[up].shift_x } else { 0.0 }
+    e.nd[id].move_y = e.nd[up].move_y + if inline { e.nd[up].shift_y } else { 0.0 }
+    put_pieces(mut e, id)
+    if e.boxes[id].text != NONE && e.nd[id].disp == .Lines { land_text(mut e, id) }
+}
+
+/// Where else on the page the headers and footers of tables are shown.
+priv fn repeats_of(e: Eng) -> Vec<Repeat> {
+    let out: Vec<Repeat> = []
+    for i in 0..e.strips.len() {
+        let before: f32 = 0.0
+        for j in 0..e.strips[i].insets.len() {
+            let p = e.strips[i].insets[j]
+            if j > 0 && e.strips[i].insets[j - 1].cell != p.cell { before = 0.0 }
+            let q = e.strips[i].cells[p.cell.to_u64()]
+            if p.head != NONE && p.lead > 0.0 { again(mut out, e, i, p.head, p.cell, q.start - q.lead + before) }
+            if p.foot != NONE && p.tail > 0.0 {
+                let r = e.nd[p.foot.to_u64()].strip
+                again(mut out, e, i, p.foot, p.cell, q.start + q.h + p.tail - r.h)
+            }
+            before += p.lead
+        }
+    }
+    out
+}
+
+/// `id` once more in cell `c`, at `y` in the strip.
+priv fn again(mut out: Vec<Repeat>, e: Eng, i: u64, id: u32, c: u32, y: f32) {
+    let k = i.to_u32()
+    let at = id.to_u64()
+    if e.nd[at].flow != k { return }
+    let r = e.nd[at].strip
+    let (x0, y0) = cell_place(e, k, e.nd[at].cell0)
+    let (x1, y1) = cell_place(e, k, c)
+    let a = strip_page(e, k, Rect { x: r.x + x0, y: r.y + y0, ..r })
+    let b = strip_page(e, k, Rect { x: r.x + x1, y: y + y1, ..r })
+    out.push(Repeat { id, x: b.x - a.x, y: b.y - a.y })
+}
+
+priv const WIDE: f32 = 100000.0
+
+/// What goes on after the last piece of a box that clips only downwards is not seen; the rest may be
+/// beside its column.
+priv fn hide_past(mut e: Eng) {
+    if e.strips.is_empty() { return }
+    for id in 0..e.boxes.len() {
+        let k = e.nd[id].flow
+        if k == NONE || e.nd[id].solid || !one_axis(e, id) || e.st[id].over_y is .Visible { continue }
+        let end = e.nd[id].strip.y + e.nd[id].strip.h
+        for j in id + 1..e.boxes.len() {
+            if !inside_of(e, j, id.to_u32()) { break }
+            if e.nd[j].flow != k || e.boxes[j].cut { continue }
+            let c = e.nd[j].cell0
+            while e.nd[j].strip.y >= cell_end(e, k, c) - HAIR && c.to_u64() + 1 < e.strips[k.to_u64()].cells.len() { c += 1 }
+            if cell_start(e, k, c) >= end - HAIR && c > e.nd[id].cell0 { e.boxes[j].cut = true }
+        }
+    }
+}
+
+/// The parts of boxes that are transformed or clip along one axis only.
+priv fn shards_of(e: Eng, s: css.Styles) -> Vec<Shard> {
+    let out: Vec<Shard> = []
+    if e.strips.is_empty() { return out }
+    let some = false
+    let n = e.boxes.len()
+    for id in 0..n { some = some || has_shards(e, s, id) }
+    if !some { return out }
+    // The last cell with anything of a box or what is in it.
+    let last: Vec<u32> = Vec.filled(n, 0)
+    for i in 0..n {
+        let id = n - 1 - i
+        let k = e.nd[id].flow
+        if k == NONE { continue }
+        let c = e.nd[id].cell0
+        let end = e.nd[id].strip.y + e.nd[id].strip.h
+        if e.boxes[id].cut { continue }
+        while !e.nd[id].solid && end > cell_end(e, k, c) + HAIR && c.to_u64() + 1 < e.strips[k.to_u64()].cells.len() { c += 1 }
+        last[id] = std.num.max(last[id], c)
+        let up = e.boxes[id].parent
+        if up != NONE && e.nd[up.to_u64()].flow == k { last[up.to_u64()] = std.num.max(last[up.to_u64()], last[id]) }
+    }
+    for id in 0..n {
+        if !has_shards(e, s, id) || last[id] == e.nd[id].cell0 && !one_axis(e, id) { continue }
+        let k = e.nd[id].flow
+        let r = e.nd[id].strip
+        let owner = e.strips[k.to_u64()].owner.to_u64()
+        let half = e.strips[k.to_u64()].gap / 2.0
+        let left = left_of(e, owner)
+        for c in e.nd[id].cell0..last[id] + 1 {
+            let q = e.strips[k.to_u64()].cells[c.to_u64()]
+            let row = e.strips[k.to_u64()].rows[q.row.to_u64()]
+            let (dx, dy) = cell_place(e, k, c)
+            let from = std.f32.clamp(q.start, r.y, r.y + r.h)
+            if c == e.nd[id].cell0 { from = r.y } else if q.start > r.y + r.h { from = q.start }
+            let to = max(from, min(r.y + r.h, q.start + q.h))
+            if c == last[id] && r.y + r.h > from { to = r.y + r.h }
+            let at = (left + dx - half, left + dx + e.strips[k.to_u64()].w + half)
+            // Beside the first and the last part there is no other to keep clear of.
+            let edges = (c == e.nd[id].cell0 || c == row.first, c == last[id] || e.strips[k.to_u64()].cells[c.to_u64() + 1].row != q.row)
+            if e.strips[k.to_u64()].rtl { edges = (edges.1, edges.0) }
+            if edges.0 { at.0 -= WIDE }
+            if edges.1 { at.1 += WIDE }
+            let up = (q.start - q.lead + dy, q.start + q.h + dy)
+            if q.row == 0 { up.0 -= WIDE }
+            if c + 1 == e.strips[k.to_u64()].cells.len().to_u32() || q.row.to_u64() + 1 == e.strips[k.to_u64()].rows.len() { up.1 += WIDE }
+            let (mx, my) = (e.nd[id].move_x, e.nd[id].move_y)
+            out.push(Shard {
+                id: id.to_u32()
+                rect: shifted(strip_page(e, k, Rect { x: r.x + dx, y: from + dy, w: r.w, h: to - from }), mx, my)
+                whole: shifted(strip_page(e, k, Rect { x: r.x + dx, y: r.y + dy, ..r }), mx, my)
+                room: strip_page(e, k, Rect { x: at.0, y: up.0, w: at.1 - at.0, h: up.1 - up.0 })
+            })
+        }
+    }
+    out
+}
+
+priv fn shifted(r: Rect, x: f32, y: f32) -> Rect { Rect { x: r.x + x, y: r.y + y, ..r } }
+
+priv fn one_axis(e: Eng, id: u64) -> bool { (e.st[id].over_x is .Visible) != (e.st[id].over_y is .Visible) }
+
+priv fn has_shards(e: Eng, s: css.Styles, id: u64) -> bool {
+    if e.nd[id].flow == NONE || e.nd[id].solid || e.boxes[id].anonymous || e.nd[id].disp is .Inline | .Replaced | .Marker { return false }
+    one_axis(e, id) || !s.all[e.boxes[id].style.to_u64()].transforms.is_empty()
+}

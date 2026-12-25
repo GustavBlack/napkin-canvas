@@ -1,0 +1,526 @@
+/// The same frames through `gpu` and through `ras`, on the CPU.
+namespace render
+
+/// How two pictures of a frame differ.
+@derive(Copy, Show)
+struct Apart {
+    /// Pixels that differ by more than 2, 16 and 64 of 255 in some channel.
+    a: u64 = 0
+    b: u64 = 0
+    c: u64 = 0
+    most: i32 = 0
+    mean: f64 = 0.0
+    /// How far apart the means of 8 by 8 px are at the worst place: small where only edges differ, large
+    /// where something is moved, missing, or of another colour or weight.
+    place: f64 = 0.0
+    x: u64 = 0
+    y: u64 = 0
+}
+fn apart(x: [u8], y: [u8], w: u64) -> Apart {
+    let o = Apart {}
+    let sum: i64 = 0
+    let across = w / 8 + 1
+    let places = Vec.filled((x.len() / 4 / w / 8 + 1) * across * 3, 0i32)
+    for p in 0..x.len() / 4 {
+        let k = p * 4
+        let d: i32 = 0
+        for i in 0..3u64 {
+            let e = x[k + i].to_i32() - y[k + i].to_i32()
+            if e == 0 { continue }
+            sum += e.to_i64()
+            places[((p / w / 8) * across + p % w / 8) * 3 + i] += e
+            d = std.num.max(d, if e < 0 { -e } else { e })
+        }
+        if d > 2 { o.a += 1 }
+        if d > 16 { o.b += 1 }
+        if d > 64 { o.c += 1 }
+        o.most = std.num.max(o.most, d)
+    }
+    o.mean = sum.to_f64() / std.num.max(x.len(), 1).to_f64()
+    for i in 0..places.len() {
+        let m = std.f64.abs(places[i].to_f64()) / 64.0
+        if m > o.place { o = Apart { place: m, x: i / 3 % across * 8, y: i / 3 / across * 8, ..o } }
+    }
+    o
+}
+
+/// Both ways of drawing, on one device without a window.
+struct Pair {
+    device: u64
+    queue: u64
+    ours: gpu.Gpu
+    /// What the CPU had to draw of the last one.
+    by_hand: gpu.ByHand = gpu.ByHand {}
+    /// Frames asked for.
+    asked: u64 = 0
+}
+fn Pair.new() -> Option<Pair> needs { gpu.Metal, sk.Lib } {
+    let device = mac.metal.new_device()
+    if device == 0 { return .None }
+    let queue = mac.metal.new_queue(device)
+    let ours = gpu.Gpu.new(device, queue) catch {
+        gpu.GpuError.Refused(why) => {
+            assert why == ""
+            return .None
+        }
+    }
+    .Some(Pair { device, queue, ours: move ours })
+}
+fn Pair.free(move p: Pair) needs { gpu.Metal, sk.Lib } {
+    let Pair { device, queue, ours, .. } = move p
+    ours.free()
+    mac.metal.free(queue)
+    mac.metal.free(device)
+}
+
+/// Draws `p` through `gpu`, and on the CPU, which works edges out more exactly.
+fn Pair.shoot(mut t: Pair, p: gfx.Picture, images: sk.Handles, w: i32, h: i32) -> (Vec<u8>, Vec<u8>) needs { gpu.Metal, sk.Lib } {
+    let target = mac.metal.new_texture(t.device, mac.PX_COLOR, w.to_u32(), h.to_u32(), 0, 1)
+    let ours = Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4)
+    provide { CpuPixels(images) } { assert t.ours.draw(target, w, h, p, gfx.IDENTITY) }
+    t.ours.wait()
+    t.by_hand = t.ours.by_hand()
+    assert mac.metal.read_texture(target, 0, 0, w.to_u32(), h.to_u32(), mut ours) == 1
+    mac.metal.free(target)
+    let i = shot.image_of_picture(p, images, w, h)
+    let exact = i.bgra()
+    i.free()
+    (move ours, move exact)
+}
+
+/// Pictures of both and of the difference, eight times as strong, side by side.
+fn keep(name: str, b: [u8], e: [u8], w: i32, h: i32) needs { sk.Lib, std.sys.Fs, std.sys.Env } {
+    let dir = std.sys.Env.var("GPU_PICTURES") ?? ""
+    if dir == "" { return }
+    for (what, px) in [("ours", b), ("exact", e)] { save_png("$dir/$name-$what.png", px, w, h) }
+    let d: Vec<u8> = Vec.with_capacity(b.len())
+    for i in 0..b.len() {
+        if i % 4 == 3 { d.push(255) } else { d.push(std.num.min((std.num.max(e[i], b[i]) - std.num.min(e[i], b[i])).to_i32() * 8, 255).to_u8()) }
+    }
+    save_png("$dir/$name-diff.png", d, w, h)
+}
+fn save_png(path: str, bgra: [u8], w: i32, h: i32) needs { sk.Lib, std.sys.Fs } {
+    let px: Vec<u8> = Vec.with_capacity(bgra.len())
+    for i in 0..(bgra.len() / 4) {
+        px.push(bgra[4 * i + 2])
+        px.push(bgra[4 * i + 1])
+        px.push(bgra[4 * i])
+        px.push(255)
+    }
+    let i = sk.Image.from_rgba(w, h, true, px)
+    if i.png() is .Some(file) { std.sys.Fs.write(path, file) ?? () }
+    i.free()
+}
+fn told(name: str, d: Apart, all: u64) needs { std.sys.Stdio } {
+    let line = "$name: >2 ${d.a}, >16 ${d.b}, >64 ${d.c} of $all, most ${d.most}, mean ${d.mean}, place ${d.place} at ${d.x} ${d.y}\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(line).view_of()) ?? ()
+}
+
+/// One frame of the board at `scale` px to the point.
+fn scene_frame(state: SceneState, scale: f32, mut ui: Ui) -> gfx.Picture needs { sk.Lib } {
+    let c = frame_canvas(state.viewport, scale)
+    let _ = draw_canvas_scene(mut c, state, mut ui)
+    c.finish()
+}
+
+/// Draws a frame each way, and checks that they are the same.
+fn Pair.judge(mut t: Pair, name: str, p: gfx.Picture, images: sk.Handles, w: i32, h: i32) needs { gpu.Metal, sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    t.asked += 1
+    // One in seven is enough for every day; all of them, and their pictures, with
+    // `GPU_PICTURES=DIR blood test pkg/render/gpu_tests.blood --release`
+    if t.asked % 7 != 1 && std.sys.Env.var("GPU_PICTURES") is .None { return }
+    t.compare(name, p, images, w, h, false)
+}
+/// `whole`: the CPU may draw all of it.
+fn Pair.compare(mut t: Pair, name: str, p: gfx.Picture, images: sk.Handles, w: i32, h: i32, whole: bool) needs { gpu.Metal, sk.Lib, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let (b, e) = t.shoot(p, images, w, h)
+    let d = apart(e, b, w.to_u64())
+    if std.sys.Env.var("GPU_PICTURES") is .Some(_) {
+        told("$name ${t.by_hand}", d, b.len() / 4)
+        keep(name, b, e, w, h)
+        return
+    }
+    assert whole || !t.by_hand.whole
+    let most = most_apart(name)
+    if d.place >= most || d.c >= b.len() / 2000 { told(name, d, b.len() / 4) }
+    assert d.place < most && d.c < b.len() / 2000
+}
+/// How far apart both may be at the worst place. A shadow that falls between pixels stays there on a graphics card and
+/// goes to whole pixels on the CPU, in Chrome as here: its own two pictures of `shadow-outer` and
+/// `shadow-transparent`, drawn where this test draws them, are 16.9 and 16.5 apart. Of `shadow-outer` `gpu` is 4.3
+/// from the first and `ras` 2.4 from the second. On whole pixels all agree.
+fn most_apart(name: str) -> f64 { if name.ends_with("-whole") { 8.0 } else if name.contains("shadow") { 17.0 } else { 13.0 } }
+
+test "a full board looks the same through gpu and on the CPU" {
+    provide { sk.Lib, gpu.Metal, std.sys.Host } {
+        if Pair.new() is .Some(pair) {
+            let f = Fixture.new()
+            let ui = Ui.new()
+            for (theme, tone) in [(Theme.DARK, "dark"), (Theme.LIGHT, "light")] {
+                for (z, at) in [(0.02f64, "2"), (0.1, "10"), (0.5, "50"), (1.0, "100"), (3.0, "300"), (8.0, "800")] {
+                    for scale in [1.0f32, 2.0] {
+                        let state = f.state(theme, at_camera(60.0, 60.0, z), (1280.0, 800.0))
+                        let p = scene_frame(state, scale, mut ui)
+                        pair.judge("board-$tone-$at-${scale.to_u32()}x", p, ui.images, (1280.0 * scale).to_i32(), (800.0 * scale).to_i32())
+                    }
+                }
+            }
+            ui.free()
+            f.free()
+            pair.free()
+        }
+    }
+}
+
+priv const SCRIPTS: [str; 18] = [
+    "The quick brown fox jumps over the lazy dog. AVATAR Wo. fi ffl", "Съешь же ещё этих мягких французских булок, да выпей чаю", "Ξεσκεπάζω την ψυχοφθόρα βδελυγμία",
+    "نص حكيم له سر قاطع وذو شأن عظيم مكتوب على ثوب أخضر", "דג סקרן שט בים מאוכזב ולפתע מצא חברה", "ऋषियों को सताने वाले दुष्ट राक्षसों के राजा रावण", "বিষণ্ন ঔদাসীন্যে ঊষাবৌদি বাংলাভাষায়",
+    "เป็นมนุษย์สุดประเสริฐเลิศคุณค่า กว่าบรรดาฝูงสัตว์", "いろはにほへと ちりぬるを 漢字カタカナ", "視野無限廣，窗外有藍天。我能吞下玻璃", "키스의 고유조건은 입술끼리 만나야 하고", "யாமறிந்த மொழிகளிலே தமிழ்மொழி",
+    "ཨ་ཡིག་དཀར་མཛེས་ལས་འཁྲུངས་ཡེ་ཤེས", "Բել դղյակի ձախ ժամն օֆ ազգությանը", "👩‍👩‍👧‍👦 🇰🇿 👍🏽 😀 ❤️ ☕ 🏳️‍🌈 1️⃣ mixed with text", "Zalgo: h̷̢̛͓e̸̜͝l̴̹̚l̵̰̈ǫ̶́ ệ ộ ñ", "∑∫√∞≈≠ ← ↑ → ↓ ⌘⌥⇧ ①②③ ½ ¾", "ជនណាជួញដូរ မြန်မာစာ ລາວ ქართული",
+]
+priv const ALL_FIGURES: [model.Figure; 7] = [.Rect, .Ellipse, .Triangle, .Diamond, .Star, .Line, .Arrow]
+priv const ALL_INKS: [model.InkColor; 5] = [.Ink, .Red, .Blue, .Green, .Yellow]
+
+test "notes in every script, all figures and pens look the same" {
+    provide { sk.Lib, gpu.Metal, std.sys.Host } {
+        if Pair.new() is .Some(pair) {
+            let ui = Ui.new()
+            let art = NoArt {}
+            let words = model.Board {}
+            for i in 0..SCRIPTS.len() {
+                let kind: model.CardKind = if i % 3 == 0 { .Text } else if i % 3 == 1 { .Note } else { .Idea }
+                let c = at_rect(kind, "t$i", (i % 6).to_f64() * 220.0, (i / 6).to_f64() * 260.0, 200.0, 230.0)
+                c.text = .Some(SCRIPTS[i])
+                if i % 3 != 0 { c.title = .Some(SCRIPTS[(i + 7) % SCRIPTS.len()]) }
+                words.cards.push(c)
+            }
+            let figures = model.Board {}
+            for i in 0..ALL_FIGURES.len() {
+                for k in 0..4u64 {
+                    let c = at_rect(.Shape, "s$i$k", i.to_f64() * 180.0 + 0.37, k.to_f64() * 130.0, 150.0, 100.0)
+                    c.figure = .Some(ALL_FIGURES[i])
+                    c.color = .Some(ALL_INKS[(i + k) % 5])
+                    c.fill = .Some(k % 2 == 0)
+                    if k > 1 { c.text = .Some("Внутри $i") }
+                    figures.cards.push(c)
+                }
+            }
+            for k in 0..10u64 {
+                let c = at_rect(.Ink, "i$k", (k % 5).to_f64() * 250.0, 540.0 + (k / 5).to_f64() * 110.0, 220.0, 90.0)
+                let pts: Vec<f64> = []
+                for i in 0..120u64 {
+                    let t = i.to_f64() / 12.0
+                    pts.push(110.0 + std.f64.cos(t * (1.0 + k.to_f64() * 0.3)) * t * 10.0)
+                    pts.push(45.0 + std.f64.sin(t * 2.1) * 40.0)
+                }
+                c.points = .Some(pts)
+                c.ink = .Some(if k < 5 { .Pen } else { .Marker })
+                c.color = .Some(ALL_INKS[k % 5])
+                figures.cards.push(c)
+            }
+            for (board, what) in [(words, "words"), (figures, "figures")] {
+                for (theme, tone) in [(Theme.DARK, "dark"), (Theme.LIGHT, "light")] {
+                    for (z, at) in [(0.05f64, "5"), (0.33, "33"), (0.73, "73"), (1.0, "100"), (2.4, "240"), (8.0, "800")] {
+                        for scale in [1.0f32, 2.0] {
+                            let state = empty_state(board, theme, art)
+                            state.camera = at_camera(20.0, 60.0, z)
+                            state.viewport = (1400.0, 860.0)
+                            let p = scene_frame(state, scale, mut ui)
+                            pair.judge("$what-$tone-$at-${scale.to_u32()}x", p, ui.images, (1400.0 * scale).to_i32(), (860.0 * scale).to_i32())
+                        }
+                    }
+                }
+            }
+            ui.free()
+            pair.free()
+        }
+    }
+}
+
+test "the home screen and the menus look the same" {
+    provide { sk.Lib, gpu.Metal, std.sys.Host } {
+        if Pair.new() is .Some(pair) {
+            let ui = Ui.new()
+            let connect = some_connect()
+            let shot = solid_image(640, 400, gfx.rgb(0x336699))
+            let cards: Vec<HomeCard> = []
+            let names: Vec<str> = ["Доска", "Deck", "漢字", "gone", "blank", "عربي"]
+            for i in 0..names.len() { cards.push(some_card(names[i])) }
+            for i in 0..3u64 { cards[i].preview = .Some(shot) }
+            cards[3].missing = true
+            cards[3].preview = .Some(shot)
+            cards[4].blank = true
+            cards[1].open_now = true
+            let none: Vec<HomeCard> = []
+            let f = Fixture.new()
+            let menu = some_boards(4, 2)
+            for (theme, tone) in [(Theme.DARK, "dark"), (Theme.LIGHT, "light")] {
+                for scale in [1.0f32, 2.0] {
+                    let (w, h) = ((1200.0 * scale).to_i32(), (800.0 * scale).to_i32())
+                    for k in 0..4u64 {
+                        let home = some_home(theme, (1200.0, 800.0), if k == 3 { none } else { cards }, connect)
+                        home.back = .Some("deck")
+                        home.selected = .Some(1)
+                        home.hovered = .Some("home:card:2")
+                        home.scroll = 13.0
+                        if k == 1 { home.menu = .Some(1) }
+                        if k == 1 { home.toast = .Some("Скопировано") }
+                        if k == 2 {
+                            home.dialog = .Some(HomeDialog { name: HomeField { text: "Презентация", caret: 0, selection: .Some((0, 10)) }, folder: "~/Napkin/Презентация", problem: .Some("There is one already") })
+                        }
+                        let c = frame_canvas(home.viewport, scale)
+                        let _ = draw_home(mut c, home, mut ui)
+                        let p = c.finish()
+                        pair.judge("home$k-$tone-${scale.to_u32()}x", p, ui.images, w, h)
+                    }
+                    for tool in ActiveTool.ALL {
+                        let state = f.state(theme, at_camera(200.0, 120.0, 0.4), (1200.0, 800.0))
+                        state.tool = tool
+                        state.pdf_menu_open = tool is .Select || tool is .Hand
+                        state.pdf_selected_only = tool is .Hand
+                        if tool is .Note { state.boards_menu = .Some(menu) }
+                        state.status_toast = .Some("Exported 4 slides to deck.pdf")
+                        let p = scene_frame(state, scale, mut ui)
+                        pair.judge("${tool.hit_id()}-$tone-${scale.to_u32()}x", p, ui.images, w, h)
+                    }
+                }
+            }
+            shot.free()
+            f.free()
+            ui.free()
+            pair.free()
+        }
+    }
+}
+
+test "slides look the same as images and live, a few and two hundred" {
+    provide { sk.Lib, gpu.Metal, std.sys.Host } {
+        if Pair.new() is .Some(pair) {
+            let cache = ArtboardCache.new()
+            let docs: Vec<doc.ArtboardDoc> = []
+            for i in 0..4u64 { docs.push(slide(mut cache, i, 1.0)?) }
+            let ui = Ui.new()
+            let b = bench_board(mut cache, docs)?
+            // The same four pictures, fifty times
+            let all = BenchBoard {}
+            for i in 0..200u64 {
+                let c = b.board.cards[i % 4].clone()
+                let from = c.id.clone()
+                c.id = "many-$i"
+                c.x = (i % 20).to_f64() * (c.w + 48.0)
+                c.y = (i / 20).to_f64() * (c.h + 80.0)
+                if b.pictures.lookup(from) is .Some(p) { all.pictures.insert(c.id.clone(), p) }
+                if b.thumbs.lookup(from) is .Some(p) { all.thumbs.insert(c.id.clone(), p) }
+                all.board.cards.push(c)
+            }
+            let none: Map<str, Blit> = Map.new()
+            let no_cards: Map<str, CardImage> = Map.new()
+            for (theme, tone) in [(Theme.DARK, "dark"), (Theme.LIGHT, "light")] {
+                for k in 0..7u64 {
+                    let z = [0.05f64, 0.12, 0.31, 0.6, 1.0, 2.3, 8.0][k]
+                    for live in [false, true] {
+                        if live && (k == 0 || k == 1 || k == 3) { continue }
+                        let state = SceneState {
+                            board: if live { b.board } else { all.board }, camera: at_camera(-70.0 * z, -40.0 * z, z), viewport: (1280.0, 800.0), theme, selected_cards: [], agents: [], claims: [], broadcasts: [],
+                            artboard_pictures: if live { b.pictures } else { all.pictures }, artboard_images: if live { none } else { all.thumbs }, card_images: no_cards, project_name: "deck", fast_camera: !live,
+                        }
+                        for scale in [1.0f32, 2.0] {
+                            let p = scene_frame(state, scale, mut ui)
+                            pair.judge("${if live { "live" } else { "slides" }}-$tone-${(z * 100.0).to_i32()}-${scale.to_u32()}x", p, ui.images, (1280.0 * scale).to_i32(), (800.0 * scale).to_i32())
+                        }
+                    }
+                }
+            }
+            ui.free()
+            pair.free()
+            for d in move docs { d.free() }
+            cache.free()
+        }
+    }
+}
+
+test "pages drawn live look the same" {
+    provide { sk.Lib, gpu.Metal, std.sys.Host } {
+        if Pair.new() is .Some(pair) {
+            let cache = ArtboardCache.new()
+            let ui = Ui.new()
+            for (dir, side) in [("examples/demo-deck", [1920u32, 1080]), ("examples/tideline", [1440, 900]), ("pkg/paint/fixtures", [200, 200])] {
+                for f in std.sys.Fs.list(dir)? {
+                    if !f.name.ends_with(".html") { continue }
+                    let page = doc.ArtboardDoc.from_file(mut cache.engine, "$dir/${f.name}", side, 1.0)?
+                    let picture = cache.paint_to_picture(page)?
+                    page.free()
+                    let (w, h) = (side[0].to_f32(), side[1].to_f32())
+                    for (k, x, y, what) in [(1.0f32, 3.3f32, 2.6f32, "1.0"), (1.7, 3.3, 2.6, "1.7"), (1.0, 3.0, 3.0, "whole")] {
+                        if what == "whole" && !f.name.contains("shadow") { continue }
+                        ui.begin_frame()
+                        let c = frame_canvas((w, h), 1.0)
+                        c.clear(gfx.rgb(0x808080))
+                        c.save()
+                        c.translate(x, y)
+                        c.scale(k, k)
+                        c.clip_rect(0.0, 0.0, w, h)
+                        ui.draw_live(mut c, picture, (w, h), k)
+                        c.restore()
+                        pair.compare("page-${f.name.replace(".html", "")}-$what", c.finish(), ui.images, side[0].to_i32(), side[1].to_i32(), true)
+                    }
+                    picture.free()
+                }
+            }
+            ui.free()
+            pair.free()
+            cache.free()
+        }
+    }
+}
+
+test "one pixel without smoothing stays one pixel at every offset" {
+    provide { sk.Lib, gpu.Metal, std.sys.Host } {
+        if Pair.new() is .Some(pair) {
+            // A row for each tenth down, a column for each tenth across
+            let c = gfx.Canvas.new(gfx.Rect.xywh(0.0, 0.0, 80.0, 80.0))
+            c.clear(gfx.BLACK)
+            let dot = gfx.Paint { aa: 0, ..gfx.Paint.fill(gfx.WHITE) }
+            for i in 0..100u64 {
+                c.draw_rect((i % 10 * 8).to_f32() + 3.03 + (i % 10).to_f32() / 10.0, (i / 10 * 8).to_f32() + 3.03 + (i / 10).to_f32() / 10.0, 1.0, 1.0, dot)
+            }
+            let ui = Ui.new()
+            let (ours, exact) = pair.shoot(c.finish(), ui.images, 80, 80)
+            let white = 0u64
+            for i in 0..ours.len() / 4 { if ours[i * 4] == 255 { white += 1 } }
+            assert white == 100
+            assert ours == exact
+            ui.free()
+            pair.free()
+        }
+    }
+}
+
+test "wild numbers, sizes and pictures neither stop gpu nor break it" {
+    provide { sk.Lib, gpu.Metal, std.sys.Host } {
+        if Pair.new() is .Some(pair) {
+            let ui = Ui.new()
+            let art = NoArt {}
+            let board = model.Board {}
+            let c0 = at_rect(.Note, "n", 0.0, 0.0, 300.0, 200.0)
+            c0.text = .Some("漢字 👩‍👩‍👧‍👦 الخط Zalgo h̷̢̛͓e̸̜͝l̴̹̚")
+            board.cards.push(c0)
+            let nan: f32 = 0.0 / 0.0
+            let endless: f32 = 1.0 / 0.0
+            let odd = [0.0f32, -1.0, 0.001, 1.0e9, -1.0e30, 3.0e38, endless, nan]
+            // Text at more sizes than letters are kept for, and windows of other sizes, with three frames under way
+            for i in 0..60u64 {
+                let state = empty_state(board, Theme.DARK, art)
+                state.camera = at_camera(5.0, 5.0, 0.02 * std.f64.pow(1.13, i.to_f64()))
+                let (w, h) = (1 + (i * 131 % 900).to_i32(), 1 + (i * 77 % 700).to_i32())
+                state.viewport = (w.to_f32(), h.to_f32())
+                let p = scene_frame(state, 1.0, mut ui)
+                let target = mac.metal.new_texture(pair.device, mac.PX_COLOR, w.to_u32(), h.to_u32(), 0, 1)
+                provide { CpuPixels(ui.images) } { assert pair.ours.draw(target, w, h, p, gfx.IDENTITY) }
+                mac.metal.free(target)
+            }
+            let target = mac.metal.new_texture(pair.device, mac.PX_COLOR, 300, 200, 0, 1)
+            for a in odd {
+                for b in odd {
+                    let c = gfx.Canvas.new(gfx.Rect.xywh(0.0, 0.0, 300.0, 200.0))
+                    let red = gfx.Paint.fill(gfx.rgb(0xff0000))
+                    let pen = gfx.Paint.stroke(gfx.rgb(0x00ff00), a)
+                    let dashes = gfx.Paint { dash_on: a, dash_off: b, ..gfx.Paint.stroke(gfx.rgb(0x0000ff), 2.0) }
+                    let soft = gfx.Paint { blur: a, ..gfx.Paint.fill(gfx.BLACK) }
+                    c.draw_rect(a, b, 50.0, 50.0, red)
+                    c.draw_round_rect(10.0, 10.0, a, b, a, red)
+                    c.draw_oval(b, a, b, 40.0, pen)
+                    c.draw_line(a, 5.0, 100.0, b, pen)
+                    c.draw_line(0.0, 5.0, 300.0, 190.0, dashes)
+                    c.draw_round_rect(30.0, 30.0, 100.0, b, 8.0, soft)
+                    let path = gfx.Path.new()
+                    path.move_to(a, b)
+                    for k in 0..50u64 { path.line_to((k * 37 % 300).to_f32(), if k == 20 { a } else { (k * 91 % 200).to_f32() }) }
+                    c.draw_path(path, red)
+                    c.draw_path(path, pen)
+                    c.save()
+                    c.clip_path(path)
+                    c.concat(gfx.Matrix { sx: a, kx: b, tx: a, ky: 0.3, sy: b, ty: b })
+                    c.draw_rect(0.0, 0.0, 50.0, 50.0, red)
+                    c.draw_circle(5.0, 5.0, 3.0, pen)
+                    c.restore()
+                    let p = c.finish()
+                    provide { CpuPixels(ui.images) } {
+                        let _ = pair.ours.draw(target, 300, 200, p, gfx.IDENTITY)
+                        let _ = pair.ours.draw(target, 300, 200, p, gfx.Matrix { sx: a, sy: b })
+                        assert !pair.ours.draw(target, 0, -5, p, gfx.IDENTITY) && !pair.ours.draw(0, 300, 200, p, gfx.IDENTITY)
+                    }
+                }
+            }
+            pair.ours.wait()
+            // After all that, a plain picture is still what it should be
+            let c = gfx.Canvas.new(gfx.Rect.xywh(0.0, 0.0, 300.0, 200.0))
+            c.clear(gfx.rgb(0x204060))
+            let px = Vec.zeroed_u8(300 * 200 * 4)
+            provide { CpuPixels(ui.images) } { assert pair.ours.draw(target, 300, 200, c.finish(), gfx.IDENTITY) }
+            pair.ours.wait()
+            assert !pair.ours.is_broken()
+            assert mac.metal.read_texture(target, 0, 0, 300, 200, mut px) == 1
+            assert px[0] == 0x60 && px[1] == 0x40 && px[2] == 0x20 && px[px.len() - 2] == 0x20
+            mac.metal.free(target)
+            ui.free()
+            pair.free()
+        }
+    }
+}
+
+test "textures made by workers are drawn until they are let go" {
+    provide { sk.Lib, gpu.Metal, std.sys.Host } {
+        if Pair.new() is .Some(pair) {
+            let none = sk.Handles.new()
+            let most = mac.metal.max_size(pair.device).to_i32()
+            assert gpu.make_image(pair.device, pair.queue, gfx.Image { id: 1, w: 9, h: 9 }, gpu.Pixels { w: most + 1, h: 1, bytes: [] }, true).is_none()
+            assert gpu.make_image(pair.device, pair.queue, gfx.Image { id: 1, w: 9, h: 9 }, gpu.Pixels { w: 9, h: 9, bytes: [0, 0, 0] }, true).is_none()
+            let .Texture(m) = Painted.of(solid_image(64, 64, gfx.rgb(0xff8000)), pair.device, pair.queue, true) else {
+                assert false
+                return
+            }
+            let name = pair.ours.take(m)
+            let target = mac.metal.new_texture(pair.device, mac.PX_COLOR, 16, 16, 0, 1)
+            let ids: Vec<u32> = [name.id]
+            for there in [true, false] {
+                pair.ours.keep_only(ids)
+                let c = gfx.Canvas.new(gfx.Rect.xywh(0.0, 0.0, 16.0, 16.0))
+                c.clear(gfx.rgb(0x000000))
+                c.draw_image(name, gfx.Rect.xywh(0.0, 0.0, 64.0, 64.0), gfx.Rect.xywh(0.0, 0.0, 16.0, 16.0), gfx.MIPMAP, gfx.Paint.fill(gfx.BLACK))
+                provide { CpuPixels(none) } { let _ = pair.ours.draw(target, 16, 16, c.finish(), gfx.IDENTITY) }
+                pair.ours.wait()
+                let px = Vec.zeroed_u8(16 * 16 * 4)
+                assert mac.metal.read_texture(target, 0, 0, 16, 16, mut px) == 1
+                let red = px[8 * 16 * 4 + 32 + 2]
+                assert if there { red > 250 } else { red == 0 }
+                ids.clear()
+            }
+            assert !pair.ours.is_broken()
+            mac.metal.free(target)
+            pair.free()
+        }
+    }
+}
+
+test "a picture painted straight to a texture has the pixels it has in memory" {
+    provide { sk.Lib, gpu.Metal, std.sys.Host } {
+        if Pair.new() is .Some(pair) {
+            let c = gfx.Canvas.new(gfx.Rect.xywh(0.0, 0.0, 100.0, 60.0))
+            c.draw_rect(0.0, 0.0, 100.0, 60.0, gfx.Paint.fill(gfx.rgb(0x3366cc)))
+            c.draw_round_rect(20.0, 10.0, 50.0, 40.0, 12.0, gfx.Paint.fill(gfx.rgb(0xff8000)))
+            let picture = sk.Recorded.new(c.finish(), 100.0, 60.0, [])
+            let source = sk.Rect { x: 10.0, y: 5.0, w: 80.0, h: 50.0 }
+            let (made, _) = paint_region(picture, source, (160, 100), pair.device, pair.queue, false)
+            let .Some(i) = rasterize_region(picture, source, (160, 100)) else { assert false; return }
+            let .Some(.Texture(m)) = made else { assert false; return }
+            let there: Vec<u8> = Vec.filled(160 * 100 * 4, 0)
+            assert mac.metal.read_texture(m.raw(), 0, 0, 160, 100, mut there[..]) == 1
+            assert there == i.bgra()
+            i.free()
+            m.free()
+            picture.free()
+            pair.free()
+        }
+    }
+}

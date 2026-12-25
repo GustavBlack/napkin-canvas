@@ -1,0 +1,520 @@
+/// Recordings for players that know shapes, gradients, images, letters and layers but no filters, noise or perspective:
+/// the graphics card and PDFs. What they do not know becomes images and flat shapes.
+namespace render
+
+/// Good until it is freed.
+pub struct Flat {
+    picture: gfx.Picture
+    /// The images of the recording, and those made here.
+    handles: sk.Handles
+    priv made: Vec<sk.Image>
+}
+pub fn Flat.free(move f: Flat) needs { sk.Lib } { for i in f.made { i.free() } }
+
+@derive(Copy)
+pub struct FlatHow {
+    /// How many pixels an image gets for one px, and for its longer side at most.
+    scale: f32
+    most: f32 = 8000.0
+    /// For a PDF: text that became pixels or shapes is there a second time, unseen, to be found and copied, and so are
+    /// links. What throws a shadow stays what it is, and only the shadow becomes an image.
+    text: bool
+    /// How many px images end inside their place on each side. Some PDF readers take the pixel after the last one too when an
+    /// image ends right between two.
+    inset: f32 = 0.0
+}
+
+/// Whether there is something in it that has to change: filters, backdrops, noise, perspective, and colour filters other
+/// than the one for luminance masks.
+priv fn needs_pixels(p: gfx.Picture, h: sk.Handles) -> bool needs { sk.Lib } {
+    if p.matrices.len() > 0 { return true }
+    for l in p.layers {
+        let q = p.paints[l.paint.to_u64()]
+        if !l.backdrop.is_none() || !q.filter.is_none() || !is_luma(q.color_filter) { return true }
+    }
+    for i in 0..p.ops.len() {
+        if p.ops[i] is .Layer { .. } { continue }
+        if p.paint_of(i) is .Some(k) { if !stays(p, i, p.paints[k.to_u64()], h) || tile_of_paint(p.paints[k.to_u64()], h) { return true } }
+    }
+    for k in p.pictures { if needs_pixels(k, h) { return true } }
+    false
+}
+/// Whether an operation that is no layer can stay as it is, but for the tile of a pattern.
+priv fn stays(p: gfx.Picture, i: u64, q: gfx.Paint, h: sk.Handles) -> bool needs { sk.Lib } {
+    if !q.filter.is_none() || !q.color_filter.is_none() || q.shader is .Noise { .. } || (q.blur > 0.0 && !q.shader.is_none()) { return false }
+    // Blurred emoji
+    if q.blur > 0.0 { if p.ops[i] is .Glyphs { run, .. } { return !has_colors(p.runs[run.to_u64()].font.face) } }
+    true
+}
+priv fn tile_of_paint(q: gfx.Paint, h: sk.Handles) -> bool needs { sk.Lib } { if q.shader is .Picture { picture, .. } { needs_pixels(picture.view(), h) } else { false } }
+/// No colour filter, or brightness as alpha.
+priv fn is_luma(f: gfx.ColorFilter) -> bool { f.steps.is_empty() || (f.steps.len() == 1 && f.steps[0] is .Luma) }
+
+priv struct Flattener {
+    c: gfx.Canvas
+    own: sk.Handles
+    made: Vec<sk.Image>
+    how: FlatHow
+    /// The matrix of the recording. With perspective in it that of `c` is none, and shapes go in as they appear.
+    m: gfx.Matrix
+    deep: bool
+}
+/// As large as anything gets.
+priv const EVERYWHERE: gfx.Rect = gfx.Rect { l: -1.0e9, t: -1.0e9, r: 1.0e9, b: 1.0e9 }
+
+/// `w` by `h` px, from 0, 0, is what of `p` matters. `known` says which images its numbers are; they have to live as long.
+pub fn flattened(p: gfx.Picture, known: sk.Handles, w: f32, h: f32, how: FlatHow) -> Flat needs { sk.Lib } {
+    let own = sk.Handles.new()
+    own.add(known)
+    let f = Flattener { c: gfx.Canvas.new(gfx.Rect.xywh(0.0, 0.0, w, h)), own: move own, made: [], how, m: gfx.IDENTITY, deep: false }
+    walk(mut f, p)
+    let Flattener { c, own: handles, made, .. } = move f
+    Flat { picture: c.finish(), handles: move handles, made: move made }
+}
+
+priv fn walk(mut f: Flattener, p: gfx.Picture) needs { sk.Lib } {
+    let base = f.m
+    let before: Vec<(gfx.Matrix, bool)> = []
+    // Layers that end with a second one of ours around them, by how deep they are
+    let doubled: Vec<u64> = []
+    let i: u64 = 0
+    while i < p.ops.len() {
+        let o = p.ops[i]
+        if p.paint_of(i) is .Some(k) {
+            let q = p.paints[k.to_u64()]
+            if o is .Layer { layer, end } {
+                let l = p.layers[layer.to_u64()]
+                if !q.filter.is_none() || !is_luma(q.color_filter) {
+                    let after = end.to_u64() + 1
+                    if !f.how.text || f.deep || !l.backdrop.is_none() || !q.color_filter.is_none() || !throws_shadow(q.filter, p, i + 1, after - 1) {
+                        put_part(mut f, p, i, after, base)
+                        i = after
+                        continue
+                    }
+                    // Shadows first, the last one lowest
+                    f.c.save_layer(gfx.Paint { blend: q.blend, ..gfx.Paint.alpha(q.color.a) })
+                    let own = gfx.Paint { blend: gfx.SRC_OVER, color: gfx.Color { a: 1.0, ..q.color }, ..q.clone() }
+                    while shadow_apart(own.filter) is .Some(part) {
+                        if !part.shadow.is_none() { put_part_as(mut f, p, i, after, base, gfx.Paint { filter: part.shadow, ..own.clone() }) }
+                        if part.crop is .Some(r) { f.c.clip_rect(r.l, r.t, r.width(), r.height()) }
+                        own.filter = part.rest
+                    }
+                    if !own.filter.is_none() {
+                        put_part_as(mut f, p, i, after, base, own)
+                        put_unseen(mut f, p, i, after, base)
+                        f.c.restore()
+                        i = after
+                        continue
+                    }
+                    before.push((f.m, f.deep))
+                    doubled.push(before.len())
+                    if l.bounds is .Some(b) {
+                        f.c.save_layer_in(b.l, b.t, b.width(), b.height(), own, gfx.NO_FILTER)
+                        // Under a filter nothing outside is seen, and the shadow has none of it
+                        f.c.clip_rect(b.l, b.t, b.width(), b.height())
+                    } else { f.c.save_layer(own) }
+                    i += 1
+                    continue
+                }
+                let behind = seen_through(mut f, l)
+                before.push((f.m, f.deep))
+                if l.bounds is .Some(b) && !f.deep { f.c.save_layer_in(b.l, b.t, b.width(), b.height(), q, gfx.NO_FILTER) } else { f.c.save_layer(q) }
+                if behind is .Some((image, at)) { put_image(mut f.c, image, at, gfx.SRC_OVER) }
+            } else if !stays(p, i, q, f.own) { put_part(mut f, p, i, i + 1, base) }
+            else if f.deep { put_deep(mut f, p, i, q, base) }
+            else if tile_of_paint(q, f.own) { f.c.redo_with(p, i, with_flat_tile(mut f, q)) }
+            else { f.c.redo_with(p, i, q) }
+            i += 1
+            continue
+        }
+        match o {
+            .Save { .. } => {
+                before.push((f.m, f.deep))
+                f.c.save()
+            }
+            .Restore => {
+                f.c.restore()
+                if doubled.len() > 0 && doubled[doubled.len() - 1] == before.len() {
+                    f.c.restore()
+                    doubled.truncate(doubled.len() - 1)
+                }
+                let n = before.len() - 1
+                f.m = before[n].0
+                f.deep = before[n].1
+                before.truncate(n)
+            }
+            .Concat(m) => {
+                f.m = f.m.concat(m)
+                if !f.deep { f.c.concat(m) }
+            }
+            .Concat9(k) => {
+                f.m = f.m.concat(nine(p.matrices[k.to_u64()]))
+                if !f.deep { f.c.set_matrix(if f.m.is_deep() { gfx.IDENTITY } else { f.m }) }
+                f.deep = f.deep || f.m.is_deep()
+            }
+            .SetMatrix(m) => {
+                f.m = base.concat(m)
+                f.deep = f.m.is_deep()
+                f.c.set_matrix(if f.deep { gfx.IDENTITY } else { f.m })
+            }
+            .ClipRect { out, .. } => clip(mut f, p, i, base, out, true)
+            .ClipRRect { out, .. } => clip(mut f, p, i, base, out, true)
+            .ClipPath { out, aa, .. } => clip(mut f, p, i, base, out, aa)
+            .Picture(k) => {
+                let inner = p.pictures[k.to_u64()]
+                if !f.deep && !needs_pixels(inner, f.own) { f.c.draw_picture(inner) } else {
+                    let was = (f.m, f.deep)
+                    f.c.save()
+                    walk(mut f, inner)
+                    f.c.restore()
+                    f.m = was.0
+                    f.deep = was.1
+                }
+            }
+            .Link(k) => put_link(mut f.c, p, p.links[k.to_u64()], f.m, f.deep)
+            _ => f.c.redo_one(p, i, base)
+        }
+        i += 1
+    }
+}
+priv fn nine(v: [f32; 9]) -> gfx.Matrix { gfx.Matrix { sx: v[0], kx: v[1], tx: v[2], ky: v[3], sy: v[4], ty: v[5], p0: v[6], p1: v[7], p2: v[8] } }
+priv fn clip(mut f: Flattener, p: gfx.Picture, i: u64, base: gfx.Matrix, out: bool, aa: bool) {
+    if !f.deep { return f.c.redo_one(p, i, base) }
+    if p.shape_of(i) is .Some(s) { f.c.clip_shape(s.transformed(f.m), out, aa) }
+}
+priv fn put_link(mut c: gfx.Canvas, p: gfx.Picture, l: gfx.LinkOp, m: gfx.Matrix, flat: bool) {
+    let r = if flat { m.map_rect(l.r) } else { l.r }
+    c.annotate_url(r.l, r.t, r.width(), r.height(), p.link_text(l).to_owned())
+}
+
+/// What lies under perspective, as it appears.
+priv fn put_deep(mut f: Flattener, p: gfx.Picture, i: u64, q: gfx.Paint, base: gfx.Matrix) needs { sk.Lib } {
+    if p.ops[i] is .Paint(_) && q.shader.is_none() { return f.c.draw_paint(q) }
+    let shape: Option<gfx.Path> = .None
+    if q.shader.is_none() {
+        shape = if p.ops[i] is .Glyphs { run, .. } { letters_of(p, p.runs[run.to_u64()], f.own) } else { p.shape_of(i) }
+    }
+    let .Some(s) = move shape else { return put_part(mut f, p, i, i + 1, base) }
+    let pen = q.clone()
+    if q.blur > 0.0 {
+        let .Some(k) = size_around(f.m, s.bounds().center()) else { return put_part(mut f, p, i, i + 1, base) }
+        pen.blur = q.blur * k
+    }
+    if p.ops[i] is .Line { .. } && q.style == gfx.FILL { pen.style = gfx.STROKE }
+    if (pen.style != gfx.FILL && pen.width > 0.0) || pen.has_dash() {
+        s = s.outline(pen)
+        if pen.style == gfx.FILL || pen.width > 0.0 { pen.style = gfx.FILL }
+        pen.dash = gfx.NO_DASH
+        pen.dash_on = 0.0
+        pen.dash_off = 0.0
+    }
+    f.c.draw_path(s.transformed(f.m), pen)
+    put_unseen(mut f, p, i, i + 1, base)
+}
+/// A run as one shape; none when glyphs of it are pictures or nobody knows its font.
+priv fn letters_of(p: gfx.Picture, r: gfx.RunOp, h: sk.Handles) -> Option<gfx.Path> needs { sk.Lib } {
+    if has_colors(r.font.face) { return .None }
+    let .Some(l) = txt.Letters.open(r.font) else { return .None }
+    let o = gfx.Path.new()
+    let at = p.run_at(r)
+    let ids = p.run_ids(r)
+    for k in 0..ids.len() { let _ = l.add(ids[k], at[k].x + r.x, at[k].y + r.y, mut o) }
+    l.done()
+    .Some(move o)
+}
+/// The paint with a pattern whose tile has no filters.
+priv fn with_flat_tile(mut f: Flattener, q: gfx.Paint) -> gfx.Paint needs { sk.Lib } {
+    let o = q.clone()
+    if q.shader is .Picture { picture, tile, m } {
+        let (was_m, was_how) = (f.m, f.how)
+        let c = gfx.Canvas.new(tile)
+        std.mem.swap(mut c, mut f.c)
+        f.how.scale = was_how.scale * largest(was_m.concat(m))
+        f.m = gfx.IDENTITY
+        walk(mut f, picture.view())
+        std.mem.swap(mut c, mut f.c)
+        f.m = was_m
+        f.how = was_how
+        o.shader = gfx.Shader.picture(c.finish(), tile, m)
+        // An empty pattern shows nothing, not the colour
+        if o.shader.is_none() { o.color.a = 0.0 }
+    }
+    o
+}
+/// How much larger a matrix with perspective makes things around a place, as `ras` counts it for blurs; none where nothing is seen.
+priv fn size_around(m: gfx.Matrix, at: gfx.Point) -> Option<f32> {
+    let mid = m.map(at)
+    let (a, b) = (m.map(gfx.Point { x: at.x + 0.5, y: at.y }), m.map(gfx.Point { x: at.x, y: at.y + 0.5 }))
+    let (ax, ay, bx, by) = (a.x - mid.x, a.y - mid.y, b.x - mid.x, b.y - mid.y)
+    let k = 2.0 * std.f32.sqrt(std.f32.sqrt(ax * ax + ay * ay) * std.f32.sqrt(bx * bx + by * by))
+    if k > 0.0 && k < 1.0e6 { .Some(k) } else { .None }
+}
+/// How much larger a matrix makes things at most, about.
+priv fn largest(m: gfx.Matrix) -> f32 { std.f32.max(0.001, std.f32.max(std.f32.sqrt(m.sx * m.sx + m.ky * m.ky), std.f32.sqrt(m.kx * m.kx + m.sy * m.sy))) }
+
+// Pixels
+
+/// The last part of a filter, and what is left of the filter without it.
+priv struct LastPart {
+    /// A shadow without what throws it, or nothing.
+    shadow: gfx.Filter
+    /// What goes for the rest: nothing outside is seen.
+    crop: Option<gfx.Rect>
+    rest: gfx.Filter
+    /// The shadow is under it in linear light, which is the same only for what nothing shows through.
+    linear: bool
+}
+/// Whether step `i` reads the one before it, and no other.
+priv fn follows(f: gfx.Filter, i: u64) -> bool { f.steps[i].from.len() == 1 && f.steps[i].from[0].to_u64() == i }
+priv fn first_steps(f: gfx.Filter, n: u64) -> gfx.Filter {
+    let steps = f.steps.clone()
+    steps.truncate(n)
+    gfx.Filter { steps: move steps }
+}
+/// Takes a drop shadow or a crop off the end of a filter.
+priv fn shadow_apart(f: gfx.Filter) -> Option<LastPart> {
+    let n = f.steps.len()
+    if n == 0 || !follows(f, n - 1) { return .None }
+    if f.steps[n - 1].kind is .Crop(r) {
+        let crop = if f.steps[n - 1].crop is .Some(q) { r.intersect(q) ?? gfx.NO_RECT } else { r }
+        return .Some(LastPart { shadow: gfx.NO_FILTER, crop: .Some(crop), rest: first_steps(f, n - 1), linear: false })
+    }
+    // SVG's filters turn colours into linear light and back.
+    let linear = n >= 2 && f.steps[n - 1].crop.is_none() && f.steps[n - 1].kind == .Color(gfx.ColorFilter.linear_to_srgb()) && follows(f, n - 2)
+    let at = if linear { n - 2 } else { n - 1 }
+    let .Shadow { dx, dy, sx, sy, color, only: false } = f.steps[at].kind else { return .None }
+    let shadow = f.steps.clone()
+    shadow[at].kind = .Shadow { dx, dy, sx, sy, color, only: true }
+    let rest = first_steps(f, at)
+    if linear {
+        if at > 0 && follows(f, at - 1) && f.steps[at - 1].crop.is_none() && f.steps[at - 1].kind == .Color(gfx.ColorFilter.srgb_to_linear()) { rest.steps.truncate(at - 1) } else {
+            rest.steps.push(gfx.FilterStep { kind: .Color(gfx.ColorFilter.linear_to_srgb()), from: [at.to_u32()], crop: .None })
+        }
+    }
+    .Some(LastPart { shadow: gfx.Filter { steps: move shadow }, crop: f.steps[at].crop, rest, linear })
+}
+/// Whether a filter ends in a shadow that can be drawn on its own, under operations `from..to`.
+priv fn throws_shadow(f: gfx.Filter, p: gfx.Picture, from: u64, to: u64) -> bool {
+    let left = f.clone()
+    while shadow_apart(left) is .Some(a) {
+        if !a.shadow.is_none() { return !a.linear || all_solid(p, from, to) }
+        left = a.rest
+    }
+    false
+}
+/// Whether nothing shows through what is drawn, but at its edges.
+priv fn all_solid(p: gfx.Picture, from: u64, to: u64) -> bool {
+    for i in from..to {
+        if p.ops[i] is .Image { .. } | .Picture(_) { return false }
+        if p.paint_of(i) is .Some(k) {
+            let q = p.paints[k.to_u64()]
+            if q.color.a < 1.0 || !q.shader.is_none() || !q.filter.is_none() || !q.color_filter.is_none() || q.blur > 0.0 || q.blend != gfx.SRC_OVER { return false }
+        }
+    }
+    true
+}
+/// Operations `from` up to `to`, a layer or a single one, as an image.
+priv fn put_part(mut f: Flattener, p: gfx.Picture, from: u64, to: u64, base: gfx.Matrix) needs { sk.Lib } {
+    let .Some(k) = p.paint_of(from) else { return }
+    put_part_as(mut f, p, from, to, base, p.paints[k.to_u64()].clone())
+    put_unseen(mut f, p, from, to, base)
+}
+/// The same with another paint, and without its text.
+priv fn put_part_as(mut f: Flattener, p: gfx.Picture, from: u64, to: u64, base: gfx.Matrix, move q: gfx.Paint) needs { sk.Lib } {
+    let blend = q.blend
+    q.blend = gfx.SRC_OVER
+    let layer: Option<gfx.LayerOp> = if p.ops[from] is .Layer { layer, .. } { .Some(p.layers[layer.to_u64()].clone()) } else { .None }
+
+    // How far it goes, first without the filter
+    let k = gfx.Canvas.new(EVERYWHERE)
+    k.place(f.m)
+    if layer is .Some(l) {
+        k.redo(p, from + 1, to - 1, base)
+        if !l.backdrop.is_none() { if l.bounds is .Some(b) { k.draw_rect(b.l, b.t, b.width(), b.height(), gfx.Paint.fill(gfx.BLACK)) } else { k.draw_paint(gfx.Paint.fill(gfx.BLACK)) } }
+    } else { k.redo_with(p, from, gfx.Paint { filter: gfx.NO_FILTER, ..q.clone() }) }
+    let reach = k.finish().bounds
+    if !f.deep {
+        if layer is .Some(l) { if l.bounds is .Some(b) { reach = reach.intersect(f.m.map_rect(b)) ?? gfx.NO_RECT } }
+        if !q.filter.is_none() {
+            reach = match f.m.invert() {
+                .Some(back) => match q.filter.reach(back.map_rect(reach)) { .Some(r) => f.m.map_rect(r), .None => EVERYWHERE }
+                .None => gfx.NO_RECT
+            }
+        }
+    }
+    let wipes = blend == gfx.CLEAR || blend == gfx.SRC || blend == gfx.SRC_IN || blend == gfx.DST_IN || blend == gfx.SRC_OUT || blend == gfx.DST_ATOP || blend == gfx.MODULATE
+    let image: Option<(gfx.Image, gfx.Rect)> = .None
+    if reach.intersect(f.c.clip_reach()) is .Some(box) {
+        let d = gfx.Canvas.new(EVERYWHERE)
+        d.place(f.m)
+        if layer is .Some(l) {
+            let behind = seen_through(mut f, l)
+            if l.bounds is .Some(b) { d.save_layer_in(b.l, b.t, b.width(), b.height(), q, gfx.NO_FILTER) } else { d.save_layer(q) }
+            if behind is .Some((i, at)) { put_image(mut d, i, at, gfx.SRC_OVER) }
+            d.redo(p, from + 1, to - 1, base)
+            d.restore()
+        } else { d.redo_with(p, from, q) }
+        image = in_pixels(mut f, d.finish(), box, true)
+    }
+    if wipes {
+        // It also takes away where it has nothing
+        f.c.save_layer(gfx.Paint { blend, ..gfx.Paint.alpha(1.0) })
+        if image is .Some((i, at)) { put_image(mut f.c, i, at, gfx.SRC_OVER) }
+        f.c.restore()
+    } else if image is .Some((i, at)) { put_image(mut f.c, i, at, blend) }
+}
+/// An image at a place on the page, whatever the matrix.
+priv fn put_image(mut c: gfx.Canvas, i: gfx.Image, at: gfx.Rect, blend: i32) {
+    c.save()
+    c.set_matrix(gfx.IDENTITY)
+    c.draw_image(i, gfx.Rect.xywh(0.0, 0.0, i.w.to_f32(), i.h.to_f32()), at, gfx.LINEAR, gfx.Paint { blend, ..gfx.Paint.alpha(1.0) })
+    c.restore()
+}
+/// What the backdrop filter of a layer that is about to be opened makes of what is there; none without one.
+priv fn seen_through(mut f: Flattener, l: gfx.LayerOp) -> Option<(gfx.Image, gfx.Rect)> needs { sk.Lib } {
+    if l.backdrop.is_none() { return .None }
+    let seen = f.c.clip_reach()
+    if l.bounds is .Some(b) && !f.deep { seen = seen.intersect(f.m.map_rect(b)) ?? gfx.NO_RECT }
+    if seen.is_empty() { return .None }
+    let (ground, in_layer) = f.c.ground()
+    // Filters read beside what is seen
+    let room = if l.bounds is .Some(b) && !f.deep { f.m.map_rect(b) } else { seen }
+    let d = gfx.Canvas.new(EVERYWHERE)
+    if !in_layer { d.clear(gfx.WHITE) }
+    d.draw_picture(ground)
+    d.place(f.m)
+    let paint = gfx.Paint { blend: gfx.SRC, ..gfx.Paint.alpha(1.0) }
+    if l.bounds is .Some(b) { d.save_layer_in(b.l, b.t, b.width(), b.height(), paint, l.backdrop) } else {
+        d.save_layer_in(room.l, room.t, room.width(), room.height(), paint, l.backdrop)
+    }
+    d.restore()
+    in_pixels(mut f, d.finish(), room.intersect(ground.bounds) ?? seen, false)
+}
+/// `box` of a picture in page px as an image, and where that goes; none when there is nothing on it. With `loose` the image
+/// may be larger or smaller, as long as all that is there is on it.
+priv fn in_pixels(mut f: Flattener, p: gfx.Picture, box: gfx.Rect, loose: bool) -> Option<(gfx.Image, gfx.Rect)> needs { sk.Lib } {
+    let k = std.f32.min(f.how.scale, f.how.most / std.f32.max(box.width(), box.height()))
+    // Between two whole numbers every edge would lie between two pixels
+    if k < f.how.scale && k > 1.0 { k = std.f32.floor(k) }
+    // Images begin and end on a whole px: PDF readers put them on one of theirs, and would move or stretch others
+    let step = if loose { whole_step(k) } else { 0 }
+    let by = std.num.max(step, 1).to_f32()
+    let (l, t) = (std.f32.floor(box.l / by) * by, std.f32.floor(box.t / by) * by)
+    let (wide, tall) = (std.f32.ceil(box.r / by) * by - l, std.f32.ceil(box.b / by) * by - t)
+    let (w, h) = (std.f32.round(wide * k), std.f32.round(tall * k))
+    if !(w >= 1.0 && h >= 1.0) { return .None }
+    let d = gfx.Canvas.new(gfx.Rect.xywh(0.0, 0.0, w, h))
+    d.scale(w / wide, h / tall)
+    d.translate(-l, -t)
+    d.draw_picture(p)
+    let shot = shot.image_of_picture(d.finish(), f.own, w.to_i32(), h.to_i32())
+    if shot.is_none() { return .None }
+    let at = gfx.Rect.xywh(l, t, wide, tall)
+    if step > 0 {
+        let px = shot.words()
+        let part = ink_box(px, gfx.IRect { l: 0, t: 0, r: w.to_i32(), b: h.to_i32() })
+        if part.is_empty() {
+            shot.free()
+            return .None
+        }
+        // So many pixels are `step` px
+        let n = std.f32.round(by * k).to_i32()
+        part = gfx.IRect { l: part.l / n * n, t: part.t / n * n, r: std.num.min((part.r + n - 1) / n * n, w.to_i32()), b: std.num.min((part.b + n - 1) / n * n, h.to_i32()) }
+        if part.width().to_f32() * part.height().to_f32() < w * h * 0.8 {
+            shot.free()
+            shot = cut_out(px, w.to_i32(), part)
+            let one = by / n.to_f32()
+            at = gfx.Rect { l: l + part.l.to_f32() * one, t: t + part.t.to_f32() * one, r: l + part.r.to_f32() * one, b: t + part.b.to_f32() * one }
+        }
+    }
+    f.made.push(shot)
+    let i = f.how.inset
+    .Some((f.own.image(shot), gfx.Rect { l: at.l + i, t: at.t + i, r: at.r - i, b: at.b - i }))
+}
+/// The least number of px that are whole pixels at `k` pixels each; 0 when it is large.
+priv fn whole_step(k: f32) -> i32 {
+    for n in 1..33i32 {
+        let v = n.to_f32() * k
+        if v >= 1.0 && std.f32.abs(v - std.f32.round(v)) < 0.0005 { return n }
+    }
+    0
+}
+/// Around the pixels that are not clear.
+priv fn ink_box(px: [u32], all: gfx.IRect) -> gfx.IRect {
+    let w = all.r.to_u64()
+    let o = gfx.IRect { l: all.r, t: all.b, r: 0, b: 0 }
+    for y in 0..all.b.to_u64() {
+        let row = px[y * w..(y + 1) * w]
+        let a: u64 = 0
+        while a < w && row[a] >> 24 == 0 { a += 1 }
+        if a == w { continue }
+        let b = w
+        while row[b - 1] >> 24 == 0 { b -= 1 }
+        o = gfx.IRect { l: std.num.min(o.l, a.to_i32()), t: std.num.min(o.t, y.to_i32()), r: std.num.max(o.r, b.to_i32()), b: y.to_i32() + 1 }
+    }
+    if o.l >= o.r { gfx.IRect { l: 0, t: 0, r: 0, b: 0 } } else { o }
+}
+priv fn cut_out(px: [u32], w: i32, part: gfx.IRect) -> sk.Image needs { sk.Lib } {
+    let o: Vec<u8> = Vec.with_capacity(part.width().to_u64() * part.height().to_u64() * 4)
+    for y in part.t..part.b {
+        let at = y.to_u64() * w.to_u64()
+        for v in px[at + part.l.to_u64()..at + part.r.to_u64()] { o.push_u32_le(v) }
+    }
+    sk.Image.from_rgba(part.width(), part.height(), true, o)
+}
+
+// Text and links in what became pixels
+
+priv fn put_unseen(mut f: Flattener, p: gfx.Picture, from: u64, to: u64, base: gfx.Matrix) needs { sk.Lib } { if f.how.text { unseen(mut f.c, p, from, to, base, f.m) } }
+priv fn unseen(mut c: gfx.Canvas, p: gfx.Picture, from: u64, to: u64, base: gfx.Matrix, now: gfx.Matrix) {
+    let m = now
+    let before: Vec<gfx.Matrix> = []
+    for i in from..to {
+        match p.ops[i] {
+            .Save { .. } => before.push(m)
+            .Layer { .. } => before.push(m)
+            .Restore => { if before.len() > 0 { m = before[before.len() - 1]; before.truncate(before.len() - 1) } }
+            .Concat(k) => m = m.concat(k)
+            .Concat9(k) => m = m.concat(nine(p.matrices[k.to_u64()]))
+            .SetMatrix(k) => m = base.concat(k)
+            .Picture(k) => unseen(mut c, p.pictures[k.to_u64()], 0, p.pictures[k.to_u64()].ops.len(), m, m)
+            .Link(k) => {
+                c.save()
+                c.set_matrix(gfx.IDENTITY)
+                put_link(mut c, p, p.links[k.to_u64()], m, true)
+                c.restore()
+            }
+            .Glyphs { run, paint } => {
+                let r = p.runs[run.to_u64()]
+                let q = p.paints[paint.to_u64()]
+                // Not shadows
+                if r.text_from == r.text_to || q.blur > 0.0 || q.color.a <= 0.0 { continue }
+                let flat = if m.is_deep() { along(m, p.run_at(r), r) } else { m }
+                if !flat.is_finite() { continue }
+                c.save()
+                c.set_matrix(flat)
+                c.redo_with(p, i, gfx.Paint.fill(gfx.TRANSPARENT))
+                c.restore()
+            }
+            _ => {}
+        }
+    }
+}
+/// The matrix without perspective that agrees with `m` at both ends of a line of text and one line up.
+priv fn along(m: gfx.Matrix, at: [gfx.Point], r: gfx.RunOp) -> gfx.Matrix {
+    let h = r.font.size
+    let a = gfx.Point { x: at[0].x + r.x, y: at[0].y + r.y }
+    let w = std.f32.max(at[at.len() - 1].x - at[0].x, h)
+    let o = m.map(a)
+    let e = m.map(gfx.Point { x: a.x + w, y: a.y })
+    let u = m.map(gfx.Point { x: a.x, y: a.y - h })
+    let (xx, xy) = ((e.x - o.x) / w, (e.y - o.y) / w)
+    let (yx, yy) = ((o.x - u.x) / h, (o.y - u.y) / h)
+    // Much taller than wide, two equal letters are one that was drawn twice, to some readers
+    let (wide, tall) = (std.f32.sqrt(xx * xx + xy * xy), std.f32.sqrt(yx * yx + yy * yy))
+    if tall > wide * 2.0 {
+        yx = yx * wide * 2.0 / tall
+        yy = yy * wide * 2.0 / tall
+    }
+    gfx.Matrix { sx: xx, kx: yx, tx: o.x - xx * a.x - yx * a.y, ky: xy, sy: yy, ty: o.y - xy * a.x - yy * a.y }
+}

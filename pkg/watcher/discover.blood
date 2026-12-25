@@ -1,0 +1,1223 @@
+/// HTML artboard discovery, natural ordering and lightweight source analysis.
+///
+/// No DOM parser: it only needs titles, viewport hints and the local files an artboard pulls in,
+/// which a tolerant tag/CSS scanner does reliably and cheaply enough to run on every save.
+namespace watcher
+
+/// Viewport used when an artboard carries no size hint (16:9 Full HD slide).
+pub const DEFAULT_VIEWPORT: [u32; 2] = [1920, 1080]
+
+/// Maximum path depth (in components, file name included) below the workspace root that is
+/// searched for artboards: `a.html` is depth 1, `x/y/a.html` is depth 3.
+pub const MAX_DEPTH: u64 = 3
+
+/// How deep `@import` / `url()` chains inside stylesheets are followed.
+priv const MAX_CSS_DEPTH: u64 = 4
+
+/// Largest accepted viewport edge; anything bigger is treated as a bogus hint.
+priv const MAX_VIEWPORT_EDGE: u32 = 32768
+
+/// An `.html` / `.htm` artboard found on disk.
+@derive(Eq, Show)
+pub struct DiscoveredArtboard {
+    /// Absolute path of the source file.
+    pub path: str,
+    /// Path relative to the discovery root, `/`-separated (e.g. `appendix/01-intro.html`).
+    pub rel_path: str,
+    /// `<title>` text (entities decoded, whitespace collapsed) or the file stem.
+    pub title: str,
+    /// Design viewport `[width, height]` in CSS px.
+    pub viewport: [u32; 2],
+    /// Lowercase hex SHA-256 of the file bytes.
+    pub revision: str,
+    /// 1-based position in natural `rel_path` order.
+    pub order: u32,
+}
+
+/// Lowercase hex SHA-256 digest of `bytes`.
+pub fn sha256_hex(bytes: [u8]) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(bytes)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    for byte in digest {
+        out.push_byte(hex_digit(byte >> 4))
+        out.push_byte(hex_digit(byte & 15))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn hex_digit(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'a' + (n - 10) }
+}
+
+/// Recursively discovers artboards under `dir` (up to [[watcher.MAX_DEPTH]], skipping hidden
+/// directories, `node_modules`, `target` and `.canvas-data`) and returns them in natural
+/// `rel_path` order with `order` numbered from 1.
+///
+/// Files that vanish or cannot be read mid-scan are skipped; an unreadable or missing `dir` is an
+/// error.
+pub fn discover_artboards(dir: str) -> Vec<DiscoveredArtboard> needs { std.sys.Fs } fails { WatchError } {
+    let skipped: Vec<(str, str)> = []
+    discover_artboards_noting(dir, mut skipped)?
+}
+
+/// As [[watcher.discover_artboards]], adding the path of each skipped file and why it was.
+pub fn discover_artboards_noting(dir: str, mut skipped: Vec<(str, str)>) -> Vec<DiscoveredArtboard>
+    needs { std.sys.Fs }
+    fails { WatchError }
+{
+    let root: str = absolute_normalized(dir)
+    require_directory(root)?
+    let boards: Vec<DiscoveredArtboard> = []
+    for path in collect_html_files(root)? {
+        let read: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+        match read {
+            .Ok(bytes) => {
+                let revision: str = sha256_hex(bytes)
+                let analysis = analyze_artboard(root, path, bytes, revision)
+                boards.push(analysis.artboard.clone())
+            }
+            .Err(why) => skipped.push((path.clone(), "$why"))
+        }
+    }
+    sort_and_number(mut boards)
+    boards
+}
+
+priv fn require_directory(root: str) needs { std.sys.Fs } fails { WatchError } {
+    let stat = try { stat_following(root)? } catch {
+        e => fail WatchError.Io { path: root.clone(), source: e },
+    }
+    if !(stat.kind is .Dir) { fail WatchError.NotADirectory { path: root.clone() } }
+}
+
+/// Local files referenced by an HTML document, resolved against `html_path`'s directory.
+///
+/// Covers `<link href>`, `<img src/srcset>`, `<source>`, `<video poster>`, SVG
+/// `<image>/<use href>`, `<iframe>/<embed src>`, `<object data>`, `url(...)` in `<style>` blocks
+/// and `style="..."` attributes, and `@import` rules. Remote URLs (`http:`, `data:`, `//cdn`,
+/// fragments, ...) are dropped, `?query`/`#fragment` suffixes stripped, `%xx` escapes decoded,
+/// and `.`/`..` segments normalized lexically. `file://` URLs and absolute paths are kept.
+/// Results are de-duplicated in document order; files are not checked for existence.
+pub fn extract_linked_assets(html_path: str, html: str) -> Vec<str> {
+    let tags: Vec<Tag> = scan_tags(html)
+    let assets: Vec<str> = linked_assets_from_tags(parent_path(html_path), tags)
+    without(assets, normalize_path(html_path))
+}
+
+priv fn without(paths: Vec<str>, own: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in paths {
+        if p != own { out.push(p.clone()) }
+    }
+    out
+}
+
+/// Local files referenced by a stylesheet (`@import "x.css"`, `@import url(x.css)`, and every
+/// `url(...)` such as fonts and background images), resolved against `css_path`'s directory.
+pub fn extract_css_assets(css_path: str, css: str) -> Vec<str> {
+    resolve_unique(parent_path(css_path), css_references(css))
+}
+
+priv fn resolve_unique(base: str, raw_refs: Vec<str>) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for raw in raw_refs {
+        if resolve_local_ref(base, raw) is .Some(path) {
+            if seen.insert(path.clone()) { out.push(path.clone()) }
+        }
+    }
+    out
+}
+
+/// Detects an artboard file's declared viewport `[width, height]` in CSS px from
+/// `<meta name="canvas-viewport">`, `<meta name="viewport">`, or `html`/`body`/`:root` CSS rules
+/// (including linked stylesheets), falling back to `.None` if unreadable or unspecified.
+pub fn detect_viewport(path: str) -> Option<[u32; 2]> needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read(path) else { return .None }
+    let html: str = std.text.from_utf8_lossy(bytes)
+    let tags: Vec<Tag> = scan_tags(html)
+    if viewport_from_meta(tags) is .Some(size) { return .Some(size) }
+    let cache: CssCache = CssCache.new()
+    viewport_from_css(parent_path(path), tags, mut cache)
+}
+
+/// Natural string ordering: ASCII digit runs compare numerically (`2 < 10`), the rest
+/// case-insensitively, with exact byte order as the final tie-break so the order is total.
+pub fn natural_cmp(a: str, b: str) -> Ordering {
+    let folded: Ordering = natural_cmp_with(a, b, true)
+    if !(folded is .Equal) { return folded }
+    let exact: Ordering = natural_cmp_with(a, b, false)
+    if !(exact is .Equal) { return exact }
+    a.cmp(b)
+}
+
+/// [[watcher.natural_cmp]] applied per `/`-separated path component, so a directory's files stay
+/// together (`a/2.html < a/10.html < a-b.html`).
+pub fn natural_path_cmp(a: str, b: str) -> Ordering {
+    let left: Vec<str> = a.split("/")
+    let right: Vec<str> = b.split("/")
+    let shared: u64 = std.num.min(left.len(), right.len())
+    for i in 0..shared {
+        let order: Ordering = natural_cmp(left[i], right[i])
+        if !(order is .Equal) { return order }
+    }
+    left.len().cmp(right.len())
+}
+
+// Helpers shared with the watcher.
+
+/// One artboard's metadata plus its transitive local dependencies.
+struct ArtboardAnalysis {
+    artboard: DiscoveredArtboard,
+    /// Direct references plus files pulled in through stylesheets, de-duplicated.
+    deps: Vec<str>,
+}
+
+/// Analyses `bytes` (the content of `path`, whose SHA-256 is `revision`). `order` is left at 0.
+fn analyze_artboard(root: str, path: str, bytes: [u8], revision: str) -> ArtboardAnalysis needs { std.sys.Fs } {
+    let html: str = std.text.from_utf8_lossy(bytes)
+    let tags: Vec<Tag> = scan_tags(html)
+    let base: str = parent_path(path)
+    let cache: CssCache = CssCache.new()
+
+    let title: str = match title_from_tags(tags) {
+        .Some(found) => found.clone(),
+        .None => file_stem_of(path),
+    }
+    let viewport: [u32; 2] = match viewport_from_meta(tags) {
+        .Some(size) => size,
+        .None => viewport_from_css(base, tags, mut cache) ?? DEFAULT_VIEWPORT,
+    }
+
+    let closure: Vec<str> = dependency_closure(linked_assets_from_tags(base, tags), framed_pages(base, tags), mut cache)
+    let deps: Vec<str> = without(closure, normalize_path(path))
+
+    ArtboardAnalysis {
+        artboard: DiscoveredArtboard {
+            path: path.clone(),
+            rel_path: rel_path_string(root, path),
+            title,
+            viewport,
+            revision: revision.clone(),
+            order: 0,
+        },
+        deps,
+    }
+}
+
+/// Sorts by natural `rel_path` order and renumbers `order` from 1.
+fn sort_and_number(mut boards: Vec<DiscoveredArtboard>) {
+    boards.sort_by { a, b => natural_path_cmp(a.rel_path, b.rel_path) }
+    for i in 0..boards.len() {
+        boards[i].order = (i + 1).to_u32()
+    }
+}
+
+/// All artboard files under `root` (unsorted).
+fn collect_html_files(root: str) -> Vec<str> needs { std.sys.Fs } fails { WatchError } {
+    let entries = try { std.sys.Fs.list(root)? } catch {
+        e => fail WatchError.Io { path: root.clone(), source: e },
+    }
+    let out: Vec<str> = []
+    walk_entries(root, 1, entries, mut out)
+    out
+}
+
+/// Artboard files inside `dir`, which must lie under `root`; depth is measured from `root`.
+fn collect_html_files_under(root: str, dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if components_below(root, dir) is .Some(rel) {
+        walk_directories(dir, rel.len() + 1, mut out)
+    }
+    out
+}
+
+/// Whether `path` (absolute, normalized) is an artboard location under `root`: `.html`/`.htm`,
+/// not hidden, within [[watcher.MAX_DEPTH]], and not inside an ignored or hidden directory.
+fn is_artboard_path(root: str, path: str) -> bool {
+    let .Some(names) = components_below(root, path) else { return false }
+    if names.is_empty() || names.len() > MAX_DEPTH { return false }
+    for i in 0..names.len() - 1 {
+        if is_ignored_dir_name(names[i]) { return false }
+    }
+    is_artboard_file_name(names[names.len() - 1])
+}
+
+/// Whether `path` sits inside an ignored or hidden directory below `root` (or is one).
+fn is_in_ignored_dir(root: str, path: str) -> bool {
+    let .Some(names) = components_below(root, path) else { return true }
+    for name in names {
+        if name == ".." || is_ignored_dir_name(name) { return true }
+    }
+    false
+}
+
+/// Whether a page can frame this file and see through it to others.
+fn is_framed_kind(path: str) -> bool { lower_ascii(extension_of(path)) is "html" | "htm" | "xhtml" | "xht" | "svg" }
+
+fn is_css_path(path: str) -> bool {
+    lower_ascii(extension_of(path)) == "css"
+}
+
+/// Re-derives the dependency list and viewport of an artboard after a stylesheet changed.
+fn reanalyze_dependencies(path: str, bytes: [u8]) -> (Vec<str>, [u32; 2]) needs { std.sys.Fs } {
+    let analysis = analyze_artboard("", path, bytes, "")
+    (analysis.deps.clone(), analysis.artboard.viewport)
+}
+
+// Directory walking.
+
+/// `root` and the directories below it that [[watcher.collect_html_files]] looks into.
+fn collect_directories(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = [root.clone()]
+    let from: u64 = 0
+    for _ in 1..MAX_DEPTH {
+        let to: u64 = out.len()
+        for i in from..to {
+            let dir: str = out[i].clone()
+            if (try std.sys.Fs.list(dir)) is .Ok(entries) {
+                for entry in entries {
+                    if entry.kind is .Dir && !is_ignored_dir_name(entry.name) { out.push(join_path(dir, entry.name)) }
+                }
+            }
+        }
+        from = to
+    }
+    out
+}
+
+priv fn walk_directories(dir: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if depth > MAX_DEPTH { return }
+    if (try std.sys.Fs.list(dir)) is .Ok(entries) {
+        walk_entries(dir, depth, entries, mut out)
+    }
+}
+
+priv fn walk_entries(dir: str, depth: u64, entries: Vec<std.sys.DirEntry>, mut out: Vec<str>) needs { std.sys.Fs } {
+    if depth > MAX_DEPTH { return }
+    for entry in entries {
+        let path: str = join_path(dir, entry.name)
+        if entry.kind is .Dir {
+            if depth < MAX_DEPTH && !is_ignored_dir_name(entry.name) {
+                walk_directories(path, depth + 1, mut out)
+            }
+        } else if is_artboard_file_name(entry.name) && (entry.kind is .File || is_regular_file(path)) {
+            out.push(path)
+        }
+    }
+}
+
+priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    if (try stat_following(path)) is .Ok(stat) {
+        stat.kind is .File
+    } else {
+        false
+    }
+}
+
+priv fn is_ignored_dir_name(name: str) -> bool {
+    name.starts_with(".") || name == "node_modules" || name == "target"
+}
+
+priv fn is_artboard_file_name(name: str) -> bool {
+    if name.starts_with(".") { return false }
+    let ext: str = lower_ascii(extension_of(name))
+    ext == "html" || ext == "htm"
+}
+
+priv fn rel_path_string(root: str, path: str) -> str {
+    match components_below(root, path) {
+        .Some(parts) => std.text.join(parts, "/"),
+        .None => {
+            let parts: Vec<str> = []
+            for part in path.split("/") {
+                if !part.is_empty() && part != "." && part != ".." { parts.push(part.clone()) }
+            }
+            std.text.join(parts, "/")
+        },
+    }
+}
+
+// Natural ordering.
+
+priv fn is_scalar(c: u32) -> bool { c < 1114112 && (c < 55296 || c > 57343) }
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn digit_run_end(s: str, from: u64) -> u64 {
+    let at: u64 = from
+    while at < s.len() && is_digit(s.byte(at)) { at += 1 }
+    at
+}
+
+priv fn skip_zeros(s: str, from: u64, to: u64) -> u64 {
+    let at: u64 = from
+    while at < to && s.byte(at) == '0' { at += 1 }
+    at
+}
+
+/// Rust's `char::to_lowercase`, which differs from the simple mapping only for `İ`.
+priv fn push_lowercase(c: u32, mut out: Vec<u32>) {
+    if c == 304 {
+        out.push(105)
+        out.push(775)
+    } else if is_scalar(c) {
+        let low: u32 = std.text.lower_char(std.text.Char(c))
+        out.push(low)
+    } else {
+        out.push(c)
+    }
+}
+
+priv fn cmp_lowercase(a: u32, b: u32) -> Ordering {
+    let left: Vec<u32> = []
+    let right: Vec<u32> = []
+    push_lowercase(a, mut left)
+    push_lowercase(b, mut right)
+    let shared: u64 = std.num.min(left.len(), right.len())
+    for i in 0..shared {
+        if left[i] != right[i] { return left[i].cmp(right[i]) }
+    }
+    left.len().cmp(right.len())
+}
+
+priv fn natural_cmp_with(a: str, b: str, fold_case: bool) -> Ordering {
+    let i: u64 = 0
+    let j: u64 = 0
+    loop {
+        if i >= a.len() || j >= b.len() {
+            // The shorter remainder sorts first.
+            if i < a.len() { return .Greater }
+            if j < b.len() { return .Less }
+            return .Equal
+        }
+        if is_digit(a.byte(i)) && is_digit(b.byte(j)) {
+            let end_a: u64 = digit_run_end(a, i)
+            let end_b: u64 = digit_run_end(b, j)
+            let num_a: u64 = skip_zeros(a, i, end_a)
+            let num_b: u64 = skip_zeros(b, j, end_b)
+            if end_a - num_a != end_b - num_b { return (end_a - num_a).cmp(end_b - num_b) }
+            for k in 0..end_a - num_a {
+                if a.byte(num_a + k) != b.byte(num_b + k) { return a.byte(num_a + k).cmp(b.byte(num_b + k)) }
+            }
+            i = end_a
+            j = end_b
+        } else {
+            let x = std.text.decode_char(a, i)
+            let y = std.text.decode_char(b, j)
+            let cx: u32 = x.c
+            let cy: u32 = y.c
+            let order: Ordering = if fold_case { cmp_lowercase(cx, cy) } else { cx.cmp(cy) }
+            if !(order is .Equal) { return order }
+            i += x.len
+            j += y.len
+        }
+    }
+}
+
+// Tolerant HTML tag scanner.
+
+priv struct Attr {
+    priv name: str,
+    /// Still entity-encoded.
+    priv value: str,
+}
+
+priv struct Tag {
+    /// Lowercase tag name.
+    priv name: str,
+    priv attrs: Vec<Attr>,
+    /// Text content of `<style>`, `<title>`, `<script>`, `<textarea>`; empty for other tags.
+    priv raw_text: str,
+}
+
+priv fn Tag.attr(t: Tag, name: str) -> Option<str> {
+    for a in t.attrs {
+        if a.name == name { return .Some(a.value.clone()) }
+    }
+    .None
+}
+
+priv fn is_ascii_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool { is_ascii_alpha(b) || is_digit(b) }
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn find_byte(hay: str, from: u64, needle: u8) -> Option<u64> {
+    let at: u64 = from
+    while at < hay.len() {
+        if hay.byte(at) == needle { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+priv fn matches_at(hay: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > hay.len() { return false }
+    for k in 0..needle.len() {
+        if hay.byte(at + k) != needle.byte(k) { return false }
+    }
+    true
+}
+
+priv fn matches_ignore_case_at(hay: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > hay.len() { return false }
+    for k in 0..needle.len() {
+        if ascii_lower(hay.byte(at + k)) != ascii_lower(needle.byte(k)) { return false }
+    }
+    true
+}
+
+priv fn find_ascii(hay: str, from: u64, needle: str) -> Option<u64> {
+    let at: u64 = from
+    while at + needle.len() <= hay.len() {
+        if matches_at(hay, at, needle) { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+priv fn find_ascii_ci(hay: str, from: u64, needle: str) -> Option<u64> {
+    let at: u64 = from
+    while at + needle.len() <= hay.len() {
+        if matches_ignore_case_at(hay, at, needle) { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+priv fn is_raw_text_element(name: str) -> bool {
+    name == "style" || name == "title" || name == "script" || name == "textarea"
+}
+
+/// Start tags in document order. Comments, doctype, end tags and processing instructions are
+/// skipped; raw-text elements carry their content so `<` inside CSS or scripts is not misread.
+priv fn scan_tags(html: str) -> Vec<Tag> {
+    let len: u64 = html.len()
+    let tags: Vec<Tag> = []
+    let i: u64 = 0
+    while find_byte(html, i, '<') is .Some(lt) {
+        if matches_at(html, lt + 1, "!--") {
+            i = match find_ascii(html, lt + 4, "-->") {
+                .Some(p) => p + 3,
+                .None => len,
+            }
+            continue
+        }
+        let first: u8 = if lt + 1 < len { html.byte(lt + 1) } else { 0 }
+        if !is_ascii_alpha(first) {
+            if first == '/' || first == '!' || first == '?' {
+                i = match find_byte(html, lt + 1, '>') {
+                    .Some(p) => p + 1,
+                    .None => len,
+                }
+            } else {
+                i = lt + 1
+            }
+            continue
+        }
+
+        let name_start: u64 = lt + 1
+        let j: u64 = name_start
+        while j < len && !is_ascii_space(html.byte(j)) && html.byte(j) != '>' && html.byte(j) != '/' { j += 1 }
+        let name: str = lower_ascii(cut(html, name_start, j))
+
+        let attrs: Vec<Attr> = []
+        j = scan_attrs(html, j, mut attrs)
+
+        let raw_text: str = ""
+        if is_raw_text_element(name) {
+            let close: Option<u64> = find_ascii_ci(html, j, "</$name")
+            raw_text = cut(html, j, close ?? len)
+            i = match close {
+                .Some(c) => match find_byte(html, c, '>') {
+                    .Some(p) => p + 1,
+                    .None => len,
+                },
+                .None => len,
+            }
+        } else {
+            i = j
+        }
+        tags.push(Tag { name, attrs, raw_text })
+        if i >= len { break }
+    }
+    tags
+}
+
+/// Reads the attributes of a start tag from `from` and returns where the tag ends.
+priv fn scan_attrs(html: str, from: u64, mut attrs: Vec<Attr>) -> u64 {
+    let len: u64 = html.len()
+    let j: u64 = from
+    loop {
+        while j < len && (is_ascii_space(html.byte(j)) || html.byte(j) == '/') { j += 1 }
+        if j >= len { break }
+        if html.byte(j) == '>' {
+            j += 1
+            break
+        }
+        let attr_start: u64 = j
+        while j < len && !is_ascii_space(html.byte(j)) && html.byte(j) != '=' && html.byte(j) != '>' && html.byte(j) != '/' {
+            j += 1
+        }
+        if j == attr_start {
+            // A stray `=`: step over it so the scan always advances.
+            j += 1
+            while j < len && !html.is_char_boundary(j) { j += 1 }
+            continue
+        }
+        let name: str = lower_ascii(cut(html, attr_start, j))
+        let k: u64 = j
+        while k < len && is_ascii_space(html.byte(k)) { k += 1 }
+        let value: str = ""
+        if k < len && html.byte(k) == '=' {
+            k += 1
+            while k < len && is_ascii_space(html.byte(k)) { k += 1 }
+            if k < len && (html.byte(k) == '"' || html.byte(k) == '\'') {
+                let quote: u8 = html.byte(k)
+                let value_start: u64 = k + 1
+                let value_end: u64 = find_byte(html, value_start, quote) ?? len
+                value = cut(html, value_start, value_end)
+                j = std.num.min(value_end + 1, len)
+            } else {
+                let value_start: u64 = k
+                while k < len && !is_ascii_space(html.byte(k)) && html.byte(k) != '>' { k += 1 }
+                value = cut(html, value_start, k)
+                j = k
+            }
+        }
+        attrs.push(Attr { name, value })
+    }
+    j
+}
+
+/// Rust's `str::trim`: Unicode white space, not only ASCII.
+priv fn trim_unicode(s: str) -> str {
+    let start: u64 = s.len()
+    let end: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        if !std.text.is_whitespace(d.c) {
+            if at < start { start = at }
+            end = at + d.len
+        }
+        at += d.len
+    }
+    if start >= end { "" } else { cut(s, start, end) }
+}
+
+priv fn collapse_whitespace(s: str) -> str {
+    let out: str = ""
+    let pending: bool = false
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        if std.text.is_whitespace(d.c) {
+            pending = !out.is_empty()
+        } else {
+            if pending { out.push(" ") }
+            pending = false
+            out.push(cut(s, at, at + d.len))
+        }
+        at += d.len
+    }
+    out
+}
+
+priv fn title_from_tags(tags: Vec<Tag>) -> Option<str> {
+    for tag in tags {
+        if tag.name == "title" {
+            let title: str = collapse_whitespace(decode_entities(tag.raw_text))
+            return if title.is_empty() { .None } else { .Some(title) }
+        }
+    }
+    .None
+}
+
+/// Decodes numeric references and the named entities that show up in titles and URLs.
+priv fn decode_entities(s: str) -> str {
+    if !s.contains("&") { return s.clone() }
+    let out: str = ""
+    let at: u64 = 0
+    while find_byte(s, at, '&') is .Some(amp) {
+        out.push(cut(s, at, amp))
+        let after: u64 = amp + 1
+        if find_byte(s, after, ';') is .Some(semi) && semi - after <= 32 && decode_entity(cut(s, after, semi)) is .Some(c) {
+            out.push(std.text.from_scalar(c))
+            at = semi + 1
+        } else {
+            out.push("&")
+            at = after
+        }
+    }
+    out.push(cut(s, at, s.len()))
+    out
+}
+
+priv fn hex_value(b: u8) -> Option<u32> {
+    if is_digit(b) { return .Some((b - '0').to_u32()) }
+    let low: u8 = ascii_lower(b)
+    if low >= 'a' && low <= 'f' { return .Some((low - 'a').to_u32() + 10) }
+    .None
+}
+
+/// Rust's `u32::from_str_radix`: an optional `+`, then at least one digit, no overflow.
+priv fn parse_radix(s: str, radix: u32) -> Option<u32> {
+    let at: u64 = if s.starts_with("+") { 1 } else { 0 }
+    if at >= s.len() { return .None }
+    let total: u64 = 0
+    for k in at..s.len() {
+        let .Some(digit) = hex_value(s.byte(k)) else { return .None }
+        if digit >= radix { return .None }
+        total = total * radix.to_u64() + digit.to_u64()
+        if total > 4294967295 { return .None }
+    }
+    .Some(total.to_u32())
+}
+
+priv fn decode_entity(name: str) -> Option<u32> {
+    if name.starts_with("#") {
+        let num: str = cut(name, 1, name.len())
+        let code: Option<u32> = if num.starts_with("x") || num.starts_with("X") {
+            parse_radix(cut(num, 1, num.len()), 16)
+        } else {
+            parse_radix(num, 10)
+        }
+        let .Some(c) = code else { return .None }
+        return if is_scalar(c) { .Some(c) } else { .None }
+    }
+    let c: u32 = if name == "amp" { 38 }
+        else if name == "lt" { 60 }
+        else if name == "gt" { 62 }
+        else if name == "quot" { 34 }
+        else if name == "apos" { 39 }
+        else if name == "nbsp" { 160 }
+        else if name == "middot" { 183 }
+        else if name == "mdash" { 8212 }
+        else if name == "ndash" { 8211 }
+        else if name == "hellip" { 8230 }
+        else if name == "laquo" { 171 }
+        else if name == "raquo" { 187 }
+        else if name == "lsquo" { 8216 }
+        else if name == "rsquo" { 8217 }
+        else if name == "ldquo" { 8220 }
+        else if name == "rdquo" { 8221 }
+        else if name == "bull" { 8226 }
+        else if name == "times" { 215 }
+        else if name == "copy" { 169 }
+        else if name == "reg" { 174 }
+        else if name == "trade" { 8482 }
+        else if name == "deg" { 176 }
+        else if name == "rarr" { 8594 }
+        else if name == "larr" { 8592 }
+        else { 0 }
+    if c == 0 { .None } else { .Some(c) }
+}
+
+// Viewport hints.
+
+/// `<meta name="canvas-viewport" content="1920x1080">`, falling back to a numeric
+/// `<meta name="viewport" content="width=1920, height=1080">`.
+priv fn viewport_from_meta(tags: Vec<Tag>) -> Option<[u32; 2]> {
+    for tag in tags {
+        if named_meta_content(tag, "canvas-viewport") is .Some(content) && parse_size(content) is .Some(size) {
+            return .Some(size)
+        }
+    }
+    for tag in tags {
+        if named_meta_content(tag, "viewport") is .Some(content) && parse_viewport_meta(content) is .Some(size) {
+            return .Some(size)
+        }
+    }
+    .None
+}
+
+priv fn named_meta_content(tag: Tag, wanted: str) -> Option<str> {
+    if tag.name != "meta" { return .None }
+    let .Some(name) = tag.attr("name") else { return .None }
+    if lower_ascii(trim_unicode(name)) != wanted { return .None }
+    let .Some(content) = tag.attr("content") else { return .None }
+    .Some(decode_entities(content))
+}
+
+/// `1920x1080`, `1920×1080`, `1920 x 1080`, `1920,1080`, `1920px x 1080px`.
+priv fn parse_size(s: str) -> Option<[u32; 2]> {
+    let parts: Vec<str> = s.replace("X", "x").replace("×", "x").replace(",", "x").replace("*", "x").split("x")
+    if parts.len() != 2 { return .None }
+    let .Some(width) = parse_px_number(parts[0]) else { return .None }
+    let .Some(height) = parse_px_number(parts[1]) else { return .None }
+    .Some([width, height])
+}
+
+priv fn parse_viewport_meta(s: str) -> Option<[u32; 2]> {
+    let width: Option<u32> = .None
+    let height: Option<u32> = .None
+    for pair in s.replace(";", ",").split(",") {
+        let .Some(eq) = find_byte(pair, 0, '=') else { continue }
+        let key: str = lower_ascii(trim_unicode(cut(pair, 0, eq)))
+        let value: str = cut(pair, eq + 1, pair.len())
+        if key == "width" {
+            width = parse_px_number(value)
+        } else if key == "height" {
+            height = parse_px_number(value)
+        }
+    }
+    let .Some(w) = width else { return .None }
+    let .Some(h) = height else { return .None }
+    .Some([w, h])
+}
+
+priv fn parse_px_number(s: str) -> Option<u32> {
+    let trimmed: str = trim_unicode(s)
+    let number: str = if trimmed.ends_with("px") { trim_unicode(cut(trimmed, 0, trimmed.len() - 2)) } else { trimmed }
+    let .Ok(value) = try std.num.parse_f64(number) else { return .None }
+    if !(value >= 1.0 && value <= MAX_VIEWPORT_EDGE.to_f64()) { return .None }
+    .Some((value + 0.5).to_u32())
+}
+
+/// Stylesheet contents, read at most once per analysis.
+priv struct CssCache {
+    priv files: Map<str, str>,
+    priv missing: Set<str>,
+}
+
+priv fn CssCache.new() -> CssCache {
+    CssCache { files: Map.new(), missing: Set.new() }
+}
+
+priv fn CssCache.get(mut cache: CssCache, path: str) -> Option<str> needs { std.sys.Fs } {
+    if cache.files.lookup(path.clone()) is .Some(css) { return .Some(css.clone()) }
+    if cache.missing.contains(path.clone()) { return .None }
+    if (try std.sys.Fs.read(path)) is .Ok(bytes) {
+        let css: str = std.text.from_utf8_lossy(bytes)
+        cache.files.insert(path.clone(), css.clone())
+        return .Some(css)
+    }
+    let _ = cache.missing.insert(path.clone())
+    .None
+}
+
+/// `html` / `body` / `:root` `width` + `height` in px from linked stylesheets and `<style>`
+/// blocks, applied in document order so later rules win.
+priv fn viewport_from_css(base: str, tags: Vec<Tag>, mut cache: CssCache) -> Option<[u32; 2]> needs { std.sys.Fs } {
+    let width: Option<u32> = .None
+    let height: Option<u32> = .None
+    for tag in tags {
+        let css: str = ""
+        if tag.name == "link" && is_stylesheet_link(tag) {
+            let .Some(href) = tag.attr("href") else { continue }
+            let .Some(path) = resolve_local_ref(base, href) else { continue }
+            let .Some(found) = cache.get(path) else { continue }
+            css = found.clone()
+        } else if tag.name == "style" {
+            css = tag.raw_text.clone()
+        } else {
+            continue
+        }
+        let (w, h) = root_size_in_css(css)
+        if w is .Some(value) { width = .Some(value) }
+        if h is .Some(value) { height = .Some(value) }
+    }
+    let .Some(w) = width else { return .None }
+    let .Some(h) = height else { return .None }
+    .Some([w, h])
+}
+
+priv fn is_stylesheet_link(tag: Tag) -> bool {
+    if tag.attr("rel") is .Some(rel) {
+        let tokens: str = lower_ascii(rel).replace("\t", " ").replace("\n", " ").replace("\r", " ")
+        for token in tokens.split(" ") {
+            if token == "stylesheet" { return true }
+        }
+    }
+    if tag.attr("href") is .Some(href) {
+        return is_css_href(href)
+    }
+    false
+}
+
+priv fn is_css_href(href: str) -> bool {
+    let end: u64 = 0
+    while end < href.len() && href.byte(end) != '?' && href.byte(end) != '#' { end += 1 }
+    end > 4 && matches_ignore_case_at(href, end - 4, ".css")
+}
+
+priv fn root_size_in_css(css: str) -> (Option<u32>, Option<u32>) {
+    let width: Option<u32> = .None
+    let height: Option<u32> = .None
+    for rule in top_level_rules(strip_css_comments(css)) {
+        if !targets_root(rule.selector) { continue }
+        for declaration in rule.body.split(";") {
+            let .Some(colon) = find_byte(declaration, 0, ':') else { continue }
+            let property: str = lower_ascii(trim_unicode(cut(declaration, 0, colon)))
+            let value: str = trim_unicode(cut(declaration, colon + 1, declaration.len()))
+            if value.ends_with("!important") { value = trim_unicode(cut(value, 0, value.len() - 10)) }
+            if !lower_ascii(value).ends_with("px") { continue }
+            if property == "width" {
+                if parse_px_number(value) is .Some(found) { width = .Some(found) }
+            } else if property == "height" {
+                if parse_px_number(value) is .Some(found) { height = .Some(found) }
+            }
+        }
+    }
+    (width, height)
+}
+
+priv fn targets_root(selector: str) -> bool {
+    for part in selector.split(",") {
+        let sel: str = lower_ascii(trim_unicode(part))
+        if sel == "html" || sel == "body" || sel == ":root" { return true }
+    }
+    false
+}
+
+priv struct CssRule {
+    priv selector: str,
+    priv body: str,
+}
+
+/// Selector and declarations of every top-level style rule. At-rule blocks (`@media`,
+/// `@font-face`, ...) and statements (`@import ...;`) are skipped.
+priv fn top_level_rules(css: str) -> Vec<CssRule> {
+    let rules: Vec<CssRule> = []
+    let prelude_start: u64 = 0
+    let i: u64 = 0
+    while i < css.len() {
+        let b: u8 = css.byte(i)
+        if b == '"' || b == '\'' {
+            i = skip_css_string(css, i)
+        } else if b == ';' {
+            prelude_start = i + 1
+            i += 1
+        } else if b == '{' {
+            let body_end: u64 = matching_brace(css, i)
+            let prelude: str = trim_unicode(cut(css, prelude_start, i))
+            if !prelude.starts_with("@") {
+                rules.push(CssRule { selector: prelude, body: cut(css, i + 1, std.num.min(body_end, css.len())) })
+            }
+            i = body_end + 1
+            prelude_start = i
+        } else if b == '}' {
+            // Unbalanced close brace: resynchronise after it.
+            i += 1
+            prelude_start = i
+        } else {
+            i += 1
+        }
+    }
+    rules
+}
+
+/// Index of the `}` matching the `{` at `open` (or the length if unterminated).
+priv fn matching_brace(css: str, open: u64) -> u64 {
+    let depth: u64 = 0
+    let i: u64 = open
+    while i < css.len() {
+        let b: u8 = css.byte(i)
+        if b == '"' || b == '\'' {
+            i = skip_css_string(css, i)
+            continue
+        }
+        if b == '{' {
+            depth += 1
+        } else if b == '}' {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+        i += 1
+    }
+    css.len()
+}
+
+/// Index just past the CSS string starting at `start` (honours backslash escapes).
+priv fn skip_css_string(css: str, start: u64) -> u64 {
+    let quote: u8 = css.byte(start)
+    let i: u64 = start + 1
+    while i < css.len() {
+        let b: u8 = css.byte(i)
+        if b == '\\' {
+            i += 2
+        } else if b == quote || b == '\n' {
+            return i + 1
+        } else {
+            i += 1
+        }
+    }
+    css.len()
+}
+
+priv fn strip_css_comments(css: str) -> str {
+    if !css.contains("/*") { return css.clone() }
+    let out: str = ""
+    let at: u64 = 0
+    while find_ascii(css, at, "/*") is .Some(start) {
+        out.push(cut(css, at, start))
+        out.push(" ")
+        at = match find_ascii(css, start + 2, "*/") {
+            .Some(end) => end + 2,
+            .None => css.len(),
+        }
+    }
+    out.push(cut(css, at, css.len()))
+    out
+}
+
+// Asset references.
+
+/// Attribute names that load a sub-resource, per tag.
+priv fn resource_attrs(tag: str) -> Vec<str> {
+    if tag == "link" { return ["href"] }
+    if tag == "img" || tag == "source" { return ["src", "srcset"] }
+    if tag == "video" { return ["src", "poster"] }
+    if tag == "audio" || tag == "track" || tag == "iframe" || tag == "frame" || tag == "embed" || tag == "input" { return ["src"] }
+    if tag == "object" { return ["data"] }
+    if tag == "image" || tag == "use" || tag == "feimage" { return ["href", "xlink:href"] }
+    if tag == "body" || tag == "table" || tag == "td" || tag == "th" { return ["background"] }
+    []
+}
+
+/// The first whitespace-separated word of `s`.
+priv fn first_word(s: str) -> str {
+    let words: str = collapse_whitespace(s)
+    match find_byte(words, 0, ' ') {
+        .Some(space) => cut(words, 0, space),
+        .None => words.clone(),
+    }
+}
+
+/// `srcdoc`s in `srcdoc`s are followed this far.
+priv const MAX_SRCDOC_DEPTH: u32 = 4
+
+priv fn linked_assets_from_tags(base: str, tags: Vec<Tag>, depth: u32 = 0) -> Vec<str> {
+    let raw_refs: Vec<str> = []
+    for tag in tags {
+        for attr in resource_attrs(tag.name) {
+            let .Some(encoded) = tag.attr(attr) else { continue }
+            let value: str = decode_entities(encoded)
+            if attr == "srcset" {
+                for candidate in value.split(",") {
+                    let word: str = first_word(candidate)
+                    if !word.is_empty() { raw_refs.push(word) }
+                }
+            } else {
+                raw_refs.push(value)
+            }
+        }
+        if tag.attr("style") is .Some(style) {
+            for found in css_references(decode_entities(style)) { raw_refs.push(found.clone()) }
+        }
+        if tag.name == "style" {
+            for found in css_references(tag.raw_text) { raw_refs.push(found.clone()) }
+        }
+    }
+    let out: Vec<str> = resolve_unique(base, raw_refs)
+    if depth >= MAX_SRCDOC_DEPTH { return out }
+    for tag in tags {
+        if tag.name != "iframe" { continue }
+        // Its base is that of the page around it.
+        let .Some(text) = tag.attr("srcdoc") else { continue }
+        for found in linked_assets_from_tags(base, scan_tags(decode_entities(text)), depth + 1) {
+            if !contains_path(out, found) { out.push(found.clone()) }
+        }
+    }
+    out
+}
+
+priv struct CssRef {
+    priv at: u64,
+    priv raw: str,
+}
+
+/// Raw `url(...)` targets and `@import "..."` strings in a stylesheet, in source order.
+priv fn css_references(source: str) -> Vec<str> {
+    let css: str = strip_css_comments(source)
+    let lower: str = lower_ascii(css)
+    let found: Vec<CssRef> = []
+
+    let from: u64 = 0
+    while find_ascii(lower, from, "url(") is .Some(at) {
+        let start: u64 = at + 4
+        from = start
+        if at > 0 {
+            let before: u8 = css.byte(at - 1)
+            if is_ascii_alnum(before) || before == '-' || before == '_' { continue }
+        }
+        let .Some(close) = find_byte(css, start, ')') else { break }
+        let inner: str = trim_unicode(trim_quotes(trim_unicode(cut(css, start, close))))
+        if !inner.is_empty() { found.push(CssRef { at, raw: inner }) }
+        from = close + 1
+    }
+
+    from = 0
+    while find_ascii(lower, from, "@import") is .Some(at) {
+        let i: u64 = at + 7
+        from = i
+        while i < css.len() && is_ascii_space(css.byte(i)) { i += 1 }
+        if i < css.len() && (css.byte(i) == '"' || css.byte(i) == '\'') {
+            let end: u64 = skip_css_string(css, i)
+            let stop: u64 = if end > i + 2 { end - 1 } else { i + 1 }
+            while stop < css.len() && !css.is_char_boundary(stop) { stop += 1 }
+            let inner: str = trim_unicode(cut(css, i + 1, stop))
+            if !inner.is_empty() { found.push(CssRef { at, raw: inner }) }
+        }
+    }
+
+    found.sort_by { a, b => a.at.cmp(b.at) }
+    let out: Vec<str> = []
+    for reference in found { out.push(reference.raw.clone()) }
+    out
+}
+
+priv fn trim_quotes(s: str) -> str {
+    let start: u64 = 0
+    let end: u64 = s.len()
+    while start < end && (s.byte(start) == '"' || s.byte(start) == '\'') { start += 1 }
+    while end > start && (s.byte(end - 1) == '"' || s.byte(end - 1) == '\'') { end -= 1 }
+    cut(s, start, end)
+}
+
+/// Resolves a reference to a local filesystem path, or `.None` for remote/inline/fragment refs.
+priv fn resolve_local_ref(base: str, reference: str) -> Option<str> {
+    let raw: str = trim_unicode(decode_entities(trim_unicode(reference)))
+    if raw.is_empty() || raw.starts_with("#") || raw.starts_with("//") { return .None }
+    let is_file_url: bool = matches_ignore_case_at(raw, 0, "file:")
+    let rest: str = raw.clone()
+    if is_file_url {
+        rest = cut(raw, 5, raw.len())
+        if rest.starts_with("//") {
+            // Drop an optional host (`file://localhost/x`).
+            let after: str = cut(rest, 2, rest.len())
+            rest = match find_byte(after, 0, '/') {
+                .Some(slash) => cut(after, slash, after.len()),
+                .None => "",
+            }
+        }
+    } else if has_url_scheme(raw) {
+        return .None
+    }
+    let end: u64 = 0
+    while end < rest.len() && rest.byte(end) != '?' && rest.byte(end) != '#' { end += 1 }
+    if end == 0 { return .None }
+    let decoded: str = percent_decode(cut(rest, 0, end))
+    if is_file_url || is_absolute_path(decoded) {
+        .Some(normalize_path(decoded))
+    } else {
+        .Some(normalize_path(join_path(base, decoded)))
+    }
+}
+
+/// `scheme:` per RFC 3986 (letter, then letters/digits/`+`/`-`/`.`), at least two characters so
+/// a Windows drive letter is not mistaken for one.
+priv fn has_url_scheme(s: str) -> bool {
+    let .Some(colon) = find_byte(s, 0, ':') else { return false }
+    if colon < 2 || !is_ascii_alpha(s.byte(0)) { return false }
+    for i in 0..colon {
+        let b: u8 = s.byte(i)
+        if !(is_ascii_alnum(b) || b == '+' || b == '-' || b == '.') { return false }
+    }
+    true
+}
+
+priv fn percent_decode(s: str) -> str {
+    if !s.contains("%") { return s.clone() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '%' && i + 2 < s.len() && percent_byte(s.byte(i + 1), s.byte(i + 2)) is .Some(byte) {
+            out.push_byte(byte)
+            i += 3
+            continue
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn percent_byte(high: u8, low: u8) -> Option<u8> {
+    let .Some(l) = hex_value(low) else { return .None }
+    if high == '+' { return .Some(l.to_u8()) }
+    let .Some(h) = hex_value(high) else { return .None }
+    .Some((h * 16 + l).to_u8())
+}
+
+/// Pages looked into for one artboard.
+priv const MAX_FRAMED_PAGES: u64 = 64
+
+/// The pages and drawings that `<iframe>`, `<embed>` and `<object>` show.
+priv fn framed_pages(base: str, tags: Vec<Tag>) -> Vec<str> {
+    let raw: Vec<str> = []
+    for tag in tags {
+        let name: str = if tag.name == "object" { "data" } else if tag.name is "iframe" | "frame" | "embed" { "src" } else { continue }
+        if tag.attr(name) is .Some(encoded) { raw.push(decode_entities(encoded)) }
+        if tag.attr("srcdoc") is .Some(text) { for p in framed_in(text) { raw.push(p.clone()) } }
+    }
+    let out: Vec<str> = []
+    for path in resolve_unique(base, raw) {
+        if is_framed_kind(path) { out.push(path.clone()) }
+    }
+    out
+}
+/// What the page in a `srcdoc` frames, one level down.
+priv fn framed_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for tag in scan_tags(decode_entities(text)) {
+        if tag.name is "iframe" | "frame" | "embed" { if tag.attr("src") is .Some(link) { out.push(decode_entities(link)) } }
+        if tag.name == "object" { if tag.attr("data") is .Some(link) { out.push(decode_entities(link)) } }
+    }
+    out
+}
+
+/// Direct references plus everything reachable through stylesheets and framed pages, breadth-first.
+priv fn dependency_closure(direct: Vec<str>, pages_in: Vec<str>, mut cache: CssCache) -> Vec<str> needs { std.sys.Fs } {
+    let framed: Set<str> = Set.new()
+    for p in pages_in { let _ = framed.insert(p.clone()) }
+    let pages: u64 = 0
+    let queue: Vec<str> = []
+    let depths: Vec<u64> = []
+    for p in direct {
+        queue.push(p.clone())
+        depths.push(0)
+    }
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    let head: u64 = 0
+    while head < queue.len() {
+        let path: str = queue[head].clone()
+        let depth: u64 = depths[head]
+        head += 1
+        if !seen.insert(path.clone()) { continue }
+        if depth < MAX_CSS_DEPTH && is_css_path(path) {
+            if cache.get(path) is .Some(css) {
+                for child in extract_css_assets(path, css) {
+                    queue.push(child.clone())
+                    depths.push(depth + 1)
+                }
+            }
+        }
+        // What a framed page links to is seen in the page around it.
+        if depth < MAX_CSS_DEPTH && framed.contains(path) && pages < MAX_FRAMED_PAGES {
+            pages += 1
+            if (try std.sys.Fs.read(path)) is .Ok(bytes) {
+                let tags: Vec<Tag> = scan_tags(std.text.from_utf8_lossy(bytes))
+                for child in linked_assets_from_tags(parent_path(path), tags) {
+                    queue.push(child.clone())
+                    depths.push(depth + 1)
+                }
+                for page in framed_pages(parent_path(path), tags) { let _ = framed.insert(page.clone()) }
+            }
+        }
+        out.push(path)
+    }
+    out
+}

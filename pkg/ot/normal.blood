@@ -1,0 +1,398 @@
+/// Takes characters apart and puts them together to suit what the font has.
+namespace ot
+
+priv fn put_char(mut b: Buffer, u: u32, g: u32) {
+    set_normal_glyph(mut b.info[b.idx], g)
+    b.output_glyph(u)
+    if !b.ok { return }
+    let i = b.out_at(b.out_len - 1)
+    i.uni = unicode_props(u, mut b.scratch)
+    b.set_out(b.out_len - 1, i)
+}
+priv fn next_char(mut b: Buffer, g: u32) {
+    set_normal_glyph(mut b.info[b.idx], g)
+    b.next()
+}
+
+/// Puts out the parts of `u`; returns how many, 0 when it stays whole.
+priv fn take_apart(f: Face, p: Plan, mut e: Eng, shortest: bool, u: u32) -> u64 {
+    match split_char(p, u) {
+        .None => 0,
+        .Some((a, b)) => {
+            let bg = if b != 0 { e.glyph(f, b) } else { 0 }
+            if b != 0 && bg == 0 { return 0 }
+            let ag = e.glyph(f, a)
+            if !(shortest && ag != 0) {
+                let n = take_apart(f, p, mut e, shortest, a)
+                if n > 0 {
+                    if b != 0 { put_char(mut e.b, b, bg); return n + 1 }
+                    return n
+                }
+            }
+            if ag == 0 { return 0 }
+            put_char(mut e.b, a, ag)
+            if b != 0 { put_char(mut e.b, b, bg); return 2 }
+            1
+        },
+    }
+}
+priv fn normal_char(f: Face, p: Plan, mut e: Eng, shortest: bool) {
+    let u = e.b.cur().id
+    let g = e.glyph(f, u)
+    if shortest && g != 0 { next_char(mut e.b, g); return }
+    if take_apart(f, p, mut e, shortest, u) > 0 { e.b.idx += 1; return }
+    if g != 0 { next_char(mut e.b, g); return }
+    if general(e.b.cur()) == GC_ZS {
+        let kind = space_kind(u)
+        let space = e.glyph(f, ' ')
+        if kind != 0 && space != 0 {
+            let i = e.b.idx
+            e.b.info[i].uni = (e.b.info[i].uni & 255) | (kind.to_u16() << 8)
+            next_char(mut e.b, space)
+            e.b.scratch |= S_SPACE_FALLBACK
+            return
+        }
+    }
+    if u == 0x2011 {
+        let other = e.glyph(f, 0x2010)
+        if other != 0 { next_char(mut e.b, other); return }
+    }
+    next_char(mut e.b, 0)
+}
+
+priv fn char_as_is(f: Face, mut e: Eng) {
+    let g = e.glyph(f, e.b.cur().id)
+    if g != 0 { set_normal_glyph(mut e.b.info[e.b.idx], g) }
+    e.b.next()
+}
+/// A cluster with a variation selector in it is not normalized.
+priv fn normal_variants(f: Face, mut e: Eng, end: u64) {
+    while e.b.idx + 1 < end && e.b.ok {
+        let selector = e.b.info[e.b.idx + 1].id
+        if !is_variation_selector(selector) { char_as_is(f, mut e); continue }
+        let u = e.b.cur().id
+        let g = cmap_variant(f.t(T_CMAP), f.cmap, u, selector)
+        if g == 0 { g = e.glyph(f, u); if g == 0 { g = VARIANT_NONE } }
+        if g != VARIANT_NONE {
+            set_normal_glyph(mut e.b.info[e.b.idx], g)
+            e.b.replace_glyphs(2, [u])
+        } else {
+            char_as_is(f, mut e)
+            e.b.scratch |= S_VS_FALLBACK
+            let i = e.b.idx
+            e.b.info[i].uni = set_general(e.b.info[i].uni, GC_CF) | U_VS
+            char_as_is(f, mut e)
+        }
+        while e.b.idx < end && e.b.ok && is_variation_selector(e.b.cur().id) { char_as_is(f, mut e) }
+    }
+    if e.b.idx < end { char_as_is(f, mut e) }
+}
+
+priv fn normalize(f: Face, p: Plan, mut e: Eng) {
+    for i in 0..e.b.len { set_normal_glyph(mut e.b.info[i], 0) }
+    let never = p.shaper == SH_HANGUL || p.shaper == SH_ZAWGYI
+    let short = never || !(p.shaper == SH_INDIC || p.shaper == SH_KHMER || p.shaper == SH_MYANMAR || p.shaper == SH_USE)
+    let simple = true
+    e.b.clear_output()
+    let n = e.b.len
+    while e.b.idx < n && e.b.ok {
+        let end = e.b.idx + 1
+        while end < n && !is_unicode_mark(e.b.info[end]) { end += 1 }
+        if end < n { end -= 1 }
+        if short {
+            while e.b.idx < end {
+                let g = e.glyph(f, e.b.info[e.b.idx].id)
+                if g == 0 { break }
+                next_char(mut e.b, g)
+            }
+        }
+        while e.b.idx < end && e.b.ok { normal_char(f, p, mut e, short) }
+        if e.b.idx == n || !e.b.ok { break }
+        simple = false
+        end = e.b.idx + 1
+        while end < n && is_unicode_mark(e.b.info[end]) { end += 1 }
+        let variants = false
+        for i in e.b.idx..end { if is_variation_selector(e.b.info[i].id) { variants = true; break } }
+        if variants { normal_variants(f, mut e, end) } else { while e.b.idx < end && e.b.ok { normal_char(f, p, mut e, never) } }
+    }
+    let _ = e.b.sync()
+
+    if !simple {
+        let i: u64 = 0
+        while i < e.b.len {
+            if combining_class(e.b.info[i]) == 0 { i += 1; continue }
+            let end = i + 1
+            while end < e.b.len && combining_class(e.b.info[end]) != 0 { end += 1 }
+            if end - i <= 32 {
+                e.b.sort_by_key(i, end, true)
+                if p.shaper == SH_HEBREW { reorder_hebrew(mut e.b, i, end) }
+                if p.shaper == SH_ARABIC { reorder_arabic(mut e.b, i, end) }
+            }
+            i = end + 1
+        }
+    }
+    if (e.b.scratch & S_CGJ) != 0 && e.b.len > 2 {
+        for i in 1..e.b.len - 1 {
+            if e.b.info[i].id != 0x34f { continue }
+            let after = combining_class(e.b.info[i + 1])
+            if after == 0 || combining_class(e.b.info[i - 1]) <= after { e.b.info[i].uni &= ~U_HIDDEN }
+        }
+    }
+    if simple || never || !e.b.ok { return }
+
+    e.b.clear_output()
+    n = e.b.len
+    let starter: u64 = 0
+    e.b.next()
+    while e.b.idx < n {
+        let cur = e.b.cur()
+        if is_unicode_mark(cur) && (starter == e.b.out_len - 1 || combining_class(e.b.out_at(e.b.out_len - 1)) < combining_class(cur)) {
+            let whole = join_chars(p, e.b.out_at(starter).id, cur.id)
+            let g = if whole != 0 { e.glyph(f, whole) } else { 0 }
+            if g != 0 {
+                e.b.next()
+                e.b.merge_out_clusters(starter, e.b.out_len)
+                e.b.out_len -= 1
+                let i = e.b.out_at(starter)
+                i.id = whole
+                set_normal_glyph(mut i, g)
+                i.uni = unicode_props(whole, mut e.b.scratch)
+                e.b.set_out(starter, i)
+                continue
+            }
+        }
+        e.b.next()
+        if combining_class(e.b.out_at(e.b.out_len - 1)) == 0 { starter = e.b.out_len - 1 }
+    }
+    let _ = e.b.sync()
+}
+
+/// Decomposition as the plan's shaper wants it.
+priv fn split_char(p: Plan, u: u32) -> Option<(u32, u32)> {
+    match p.shaper {
+        SH_INDIC => split_indic(u),
+        SH_KHMER => split_khmer(u),
+        _ => decompose_char(u),
+    }
+}
+/// Composition as the plan's shaper wants it, 0 for none.
+priv fn join_chars(p: Plan, a: u32, b: u32) -> u32 {
+    match p.shaper {
+        SH_HEBREW => join_hebrew(a, b, p.has_mark),
+        SH_INDIC => if is_mark_gc(gc_of(a)) { 0 } else if a == 0x9af && b == 0x9bc { 0x9df } else { compose_chars(a, b) },
+        SH_KHMER | SH_USE => if is_mark_gc(gc_of(a)) { 0 } else { compose_chars(a, b) },
+        _ => compose_chars(a, b),
+    }
+}
+
+// ---- standing in for what a font lacks
+
+priv fn fit_spaces(f: Face, at: Instance, mut e: Eng) {
+    let flat = horizontal(e.b.dir)
+    let em = f.units_per_em.to_i32() * FINE
+    for i in 0..e.b.len {
+        let c = e.b.info[i]
+        if general(c) != GC_ZS || (c.props & LIGATED) != 0 { continue }
+        let kind = (c.uni >> 8).to_u32()
+        if kind == 0 || kind == SPACE { continue }
+        if kind <= 16 {
+            let w = (em + kind.to_i32() / 2) / kind.to_i32()
+            if flat { e.b.pos[i].xa = w } else { e.b.pos[i].ya = -w }
+        } else if kind == SPACE_4_EM_18 {
+            if flat { e.b.pos[i].xa = em * 4 / 18 } else { e.b.pos[i].ya = -(em * 4) / 18 }
+        } else if kind == SPACE_NARROW {
+            if flat { e.b.pos[i].xa = e.b.pos[i].xa / 2 } else { e.b.pos[i].ya = e.b.pos[i].ya / 2 }
+        } else {
+            let g: u32 = 0
+            if kind == SPACE_FIGURE {
+                for d in 0..10u32 { g = e.glyph(f, 0x30 + d); if g != 0 { break } }
+            } else {
+                g = e.glyph(f, '.')
+                if g == 0 { g = e.glyph(f, ',') }
+            }
+            if g == 0 { continue }
+            if flat { e.b.pos[i].xa = e.h_advance(f, at, g) } else { e.b.pos[i].ya = f.v_advance(at, g) }
+        }
+    }
+}
+
+/// Where a mark of a combining class goes when the font does not say.
+priv fn mark_place(u: u32, class: u32) -> u32 {
+    if class >= 200 { return class }
+    let c = class
+    if (u & ~0xff) == 0xe00 {
+        if c == 0 {
+            c = match u {
+                0xe31 | 0xe34 | 0xe35 | 0xe36 | 0xe37 | 0xe47 | 0xe4c | 0xe4d | 0xe4e => 232,
+                0xeb1 | 0xeb4 | 0xeb5 | 0xeb6 | 0xeb7 | 0xebb | 0xecc | 0xecd => 230,
+                0xebc => 220,
+                _ => 0,
+            }
+        } else if u == 0xe3a {
+            c = 222
+        }
+    }
+    match c {
+        22 | 15 | 16 | 17 | 23 | 18 | 19 | 20 | 21 | 24 | 25 => 220,
+        13 => 214,
+        10 => 232,
+        11 | 14 => 228,
+        26 => 230,
+        28 | 29 | 31 | 32 | 27 | 34 | 35 | 36 => 230,
+        30 | 33 => 220,
+        3 => 222,
+        107 => 232,
+        118 => 220,
+        122 => 230,
+        129 => 220,
+        132 => 230,
+        131 => 220,
+        _ => c,
+    }
+}
+priv fn recategorize_marks(mut b: Buffer) {
+    for i in 0..b.len {
+        let c = b.info[i]
+        if general(c) != GC_MN { continue }
+        set_combining_class(mut c, mark_place(c.id, combining_class(c)))
+        b.info[i] = c
+    }
+}
+
+/// Bounds of a glyph in font units: its upper left corner, its width, and its height as a negative number.
+@derive(Copy, Eq, Show)
+pub struct Extents { x: i32, y: i32, w: i32, h: i32 }
+
+/// `Face.extents` in `FINE`ths, kept for the next time.
+fn Eng.extents(mut e: Eng, f: Face, at: Instance, g: u32) -> Option<Extents> {
+    let slot = (g & 255).to_u64()
+    if e.boxes[slot].0 != g { let v = match f.extents_with(at, g, mut e.pen) { .Some(b) => Option<Extents>.Some(Extents { x: b.x * FINE, y: b.y * FINE, w: b.w * FINE, h: b.h * FINE }), .None => Option<Extents>.None }; e.boxes[slot] = (g, v) }
+    e.boxes[slot].1
+}
+
+priv fn place_mark(m: Extents, gap: i32, mut b: Buffer, mut base: Extents, i: u64, class: u32) {
+    let x: i64 = 0
+    let bx = base.x.to_i64()
+    let bw = base.w.to_i64()
+    let double = class == 233 || class == 234
+    if double && b.dir == LTR {
+        x = bx + bw - (m.w / 2).to_i64() - m.x.to_i64()
+    } else if double && b.dir == RTL {
+        x = bx - (m.w / 2).to_i64() - m.x.to_i64()
+    } else if class == 200 || class == 218 || class == 228 {
+        x = bx - m.x.to_i64()
+    } else if class == 216 || class == 222 || class == 232 {
+        x = bx + bw - m.w.to_i64() - m.x.to_i64()
+    } else {
+        x = bx + (bw - m.w.to_i64()) / 2 - m.x.to_i64()
+    }
+    b.pos[i].xo = clamp_i32(x)
+    b.pos[i].yo = 0
+    if class == 233 || class == 218 || class == 220 || class == 222 || class == 200 || class == 202 {
+        if class >= 218 { base.h = sat_sub(base.h, gap) }
+        let y = clamp_i32(base.y.to_i64() + base.h.to_i64() - m.y.to_i64())
+        if (gap > 0) == (y > 0) { base.h = sat_sub(base.h, y); y = 0 }
+        b.pos[i].yo = y
+        base.h = sat_add(base.h, m.h)
+    } else if class == 234 || class == 228 || class == 230 || class == 232 || class == 214 || class == 216 {
+        if class >= 228 {
+            base.y = sat_add(base.y, gap)
+            base.h = sat_sub(base.h, gap)
+        }
+        let y = clamp_i32(base.y.to_i64() - m.y.to_i64() - m.h.to_i64())
+        if (gap > 0) != (y > 0) {
+            let fix = -(y / 2)
+            base.y = sat_add(base.y, fix)
+            base.h = sat_sub(base.h, fix)
+            y = sat_add(y, fix)
+        }
+        b.pos[i].yo = y
+        base.y = sat_sub(base.y, m.h)
+        base.h = sat_add(base.h, m.h)
+    }
+}
+
+priv fn place_around(f: Face, at: Instance, p: Plan, mut e: Eng, base: u64, end: u64, adjust: bool) {
+    e.b.unsafe_to_break(base, end)
+    let own = match e.extents(f, at, e.b.info[base].id) {
+        .Some(x) => x,
+        .None => {
+            for i in base + 1..end {
+                if general(e.b.info[i]) != GC_MN { continue }
+                let q = e.b.pos[i]
+                if adjust { q.xo = sat_sub(q.xo, q.xa); q.yo = sat_sub(q.yo, q.ya) }
+                q.xa = 0
+                q.ya = 0
+                e.b.pos[i] = q
+            }
+            return
+        },
+    }
+    own.y = sat_add(own.y, e.b.pos[base].yo)
+    own.x = 0
+    own.w = e.h_advance(f, at, e.b.info[base].id)
+    let id = lig_id(e.b.info[base])
+    let parts = lig_comps(e.b.info[base]).to_i32()
+    let forward = !backward(e.b.dir)
+    let xo: i32 = 0
+    let yo: i32 = 0
+    if forward { xo = sat_sub(0, e.b.pos[base].xa); yo = sat_sub(0, e.b.pos[base].ya) }
+    let part = own
+    let last_part: i32 = -1
+    let last_class: u32 = 255
+    let area = own
+    for i in base + 1..end {
+        let c = e.b.info[i]
+        let class = combining_class(c)
+        if class == 0 {
+            if forward {
+                xo = sat_sub(xo, e.b.pos[i].xa)
+                yo = sat_sub(yo, e.b.pos[i].ya)
+            } else {
+                xo = sat_add(xo, e.b.pos[i].xa)
+                yo = sat_add(yo, e.b.pos[i].ya)
+            }
+            continue
+        }
+        if parts > 1 {
+            let k = lig_comp(c).to_i32() - 1
+            if id == 0 || id != lig_id(c) || k >= parts { k = parts - 1 }
+            if k != last_part {
+                last_part = k
+                last_class = 255
+                part = own
+                let run = if horizontal(p.dir) { p.dir } else { script_direction(p.script) }
+                let steps = if run == LTR { k } else { parts - 1 - k }
+                part.x = clamp_i32(part.x.to_i64() + steps.to_i64() * part.w.to_i64() / parts.to_i64())
+                part.w = part.w / parts
+            }
+        }
+        if class != last_class { last_class = class; area = part }
+        match e.extents(f, at, c.id) { .Some(m) => place_mark(m, f.units_per_em.to_i32() * FINE / 16, mut e.b, mut area, i, class), .None => {} }
+        let q = e.b.pos[i]
+        q.xa = 0
+        q.ya = 0
+        q.xo = sat_add(q.xo, xo)
+        q.yo = sat_add(q.yo, yo)
+        e.b.pos[i] = q
+    }
+}
+priv fn stands_aside(i: Info) -> bool { is_unicode_mark(i) || (i.uni & U_HIDDEN) != 0 || is_ignorable(i) }
+priv fn place_marks(f: Face, at: Instance, p: Plan, mut e: Eng, adjust: bool) {
+    let start: u64 = 0
+    let n = e.b.len
+    for i in 1..n + 1 {
+        if i < n && stands_aside(e.b.info[i]) { continue }
+        if i - start >= 2 {
+            let k = start
+            while k < i {
+                if is_unicode_mark(e.b.info[k]) { k += 1; continue }
+                let j = k + 1
+                while j < i && stands_aside(e.b.info[j]) { j += 1 }
+                place_around(f, at, p, mut e, k, j, adjust)
+                k = j
+            }
+        }
+        start = i
+    }
+}

@@ -1,0 +1,275 @@
+/// Running one operation: who asks, about which project, and what every operation uses.
+///
+/// Field names match the `mcp` tool schemas (camelCase). Every call an agent makes refreshes its
+/// live presence: its status, the card it is on and its cursor.
+namespace server
+
+/// Every `POST /api/{op}` operation.
+pub const OPERATIONS: [str; 37] = [
+    "board.get", "card.add", "card.update", "card.delete", "connect", "disconnect", "board.restore", "show", "draw",
+    "artboard.list", "artboard.open", "artboard.create", "artboard.duplicate", "artboard.inspect", "artboard.tree",
+    "artboard.patch", "artboard.shot", "export.pdf", "fonts.list", "font.install", "selection.get", "selection.set",
+    "agents.list", "agent.join", "agent.cursor", "agent.claim", "agent.release", "agent.broadcast", "mentions",
+    "mention.reply", "mention.done", "mention.wait", "events.wait", "projects.list", "projects.create", "file.read",
+    "file.write",
+]
+
+/// What running an operation needs. `std.sys.Host`, `std.tasks.PoolTasks` and
+/// [[server.StoreEvents]] provide it.
+pub bundle OpServices = {
+    model.StoreListener,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Random,
+    std.tasks.Tasks,
+}
+
+/// One request's context.
+priv struct Ctx {
+    state: view AppState
+    project: str
+    agent: Option<str>
+    hub: view ProjectHub
+}
+
+/// Who asks for an operation, where it is not said in the body.
+pub struct Caller {
+    pub project: Option<str> = .None
+    pub agent: Option<str> = .None
+    /// An agent was named in a way that cannot be read.
+    unreadable_agent: bool = false
+}
+
+priv fn is_operation(op: str) -> bool {
+    for known in OPERATIONS { if known == op { return true } }
+    false
+}
+
+/// Runs operation `op` with the JSON object `body` (empty means `{}`) and returns the JSON it
+/// answers. `live` is asked now and then during a wait or a render; when it turns false the
+/// operation gives up.
+pub fn AppState.run(s: AppState, op: str, caller: Caller, body: [u8], live: () -> bool) -> str needs { OpServices } fails { ServerError } {
+    if !is_operation(op) {
+        let names: Vec<str> = []
+        for known in OPERATIONS { names.push(known.clone()) }
+        fail ServerError.not_found("Unknown operation `$op`. Operations: ${std.text.join(names, ", ")}")
+    }
+    let raw = read_body(body)?
+    if !(raw is .Object { .. }) { fail ServerError.bad_request("The request body must be a JSON object") }
+    let value = normalize_presets(move raw)?
+    let project = s.project_named(if caller.project.is_some() { caller.project.clone() } else { member_text(value, "project") })?
+    if caller.unreadable_agent { fail ServerError.bad_request("The X-Canvas-Agent header must be plain ASCII") }
+    let agent = agent_named(if caller.agent.is_some() { caller.agent.clone() } else { member_text(value, "agent") })?
+    let hub = s.hub(project)
+    defer ProjectHub.release(move hub)
+    let ctx = Ctx { state: s, project, agent, hub }
+    touch(ctx, op)
+    dispatch(ctx, op, move value, live)?
+}
+
+priv fn read_body(body: [u8]) -> std.json.Value fails { ServerError } {
+    let blank = true
+    for b in body { if !(b == ' ' || (b >= 9 && b <= 13 && b != 11)) { blank = false } }
+    if blank { return .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() } }
+    match move parse_json(body) {
+        .Ok(value) => value
+        .Err(why) => fail ServerError.bad_request("Invalid JSON body: $why")
+    }
+}
+
+priv fn member_text(v: std.json.Value, name: str) -> Option<str> {
+    let found = v.get_view(name)?
+    found.as_str()
+}
+
+/// The project a request is about, the default one when it does not say.
+fn AppState.project_named(s: AppState, said: Option<str>) -> str fails { ServerError } {
+    let name = filled(said) ?? s.config.default_project
+    if name.len() > 64 { fail ServerError.bad_request("project must be at most 64 characters") }
+    checked_name(name)?
+}
+
+priv fn checked_name(name: str) -> str fails { ServerError } {
+    match (try model.safe_name(name)) {
+        .Ok(safe) => safe
+        .Err(why) => fail ServerError.from_model(why)
+    }
+}
+
+priv fn agent_named(said: Option<str>) -> Option<str> fails { ServerError } {
+    let .Some(raw) = filled(said) else { return .None }
+    let name = model.sanitize_agent_name(raw)
+    if name.is_none() { fail ServerError.bad_request("Agent name ${debug_str(raw)} is not usable: use letters, digits, `.`, `_` or `-`") }
+    name
+}
+
+priv fn dispatch(ctx: Ctx, op: str, move body: std.json.Value, live: () -> bool) -> str needs { OpServices } fails { ServerError } {
+    match op {
+        "board.get" => board_get(ctx)?
+        "card.add" => card_add(ctx, read_input("CardAddInput", move body)?)?
+        "card.update" => card_update(ctx, read_input("CardUpdate", move body)?)?
+        "card.delete" => card_delete(ctx, read_input("DeleteInput", move body)?)?
+        "connect" => connect(ctx, read_input("ConnectInput", move body)?)?
+        "disconnect" => disconnect(ctx, read_input("DisconnectInput", move body)?)?
+        "board.restore" => board_restore(ctx, read_input("RestoreInput", move body)?)?
+        "show" => show(ctx, read_input("ShowInput", move body)?)?
+        "draw" => draw(ctx, read_input("DrawInput", move body)?)?
+        "artboard.list" => artboard_list(ctx)?
+        "artboard.open" => artboard_open(ctx, open_input(read_input("OpenInput", move body)?))?.finish()
+        "artboard.create" => artboard_create(ctx, read_input("CreateInput", move body)?)?
+        "artboard.duplicate" => artboard_duplicate(ctx, read_input("DuplicateInput", move body)?)?
+        "artboard.inspect" => artboard_inspect(ctx, read_input("InspectInput", move body)?, live)?
+        "artboard.tree" => artboard_tree(ctx, read_input("TreeInput", move body)?, live)?
+        "artboard.patch" => artboard_patch(ctx, read_input("PatchInput", move body)?, live)?
+        "artboard.shot" => artboard_shot(ctx, read_input("ShotInput", move body)?, live)?
+        "export.pdf" => export_pdf(ctx, read_input("PdfInput", move body)?, live)?
+        "fonts.list" => fonts_list(ctx, read_input("FontsListInput", move body)?, live)?
+        "font.install" => font_install(ctx, read_input("FontInstallInput", move body)?)?
+        "selection.get" => selection_get(ctx, read_input("SelectionGetInput", move body)?, live)?
+        "selection.set" => selection_set(ctx, read_input("SelectionSetInput", move body)?)
+        "agents.list" => agents_list(ctx)
+        "agent.join" => agent_join(ctx, read_input("JoinInput", move body)?)?
+        "agent.cursor" => agent_cursor(ctx, read_input("CursorInput", move body)?, live)?
+        "agent.claim" => agent_claim(ctx, read_input("ClaimInput", move body)?)?
+        "agent.release" => agent_release(ctx, read_input("ReleaseInput", move body)?)?
+        "agent.broadcast" => agent_broadcast(ctx, read_input("BroadcastInput", move body)?)?
+        "mentions" => mentions(ctx, read_input("MentionsInput", move body)?)?
+        "mention.reply" => mention_reply(ctx, read_input("ReplyInput", move body)?)?
+        "mention.done" => mention_done(ctx, read_input("DoneInput", move body)?)?
+        "mention.wait" => mention_wait(ctx, read_input("WaitInput", move body)?, live)?
+        "events.wait" => events_wait(ctx, read_input("EventsWaitInput", move body)?, live)?
+        "projects.list" => projects_list(ctx)?
+        "projects.create" => projects_create(ctx, read_input("ProjectCreateInput", move body)?)?
+        "file.read" => file_read(ctx, read_input("FileReadInput", move body)?)?
+        "file.write" => file_write(ctx, read_input("FileWriteInput", move body)?)?
+        _ => fail ServerError.not_found("Unknown operation `$op`")
+    }
+}
+
+// ----- presence -------------------------------------------------------------------------
+
+/// What an agent is doing while it runs `op`.
+priv fn status_of(op: str) -> Option<model.AgentStatus> {
+    match op {
+        "artboard.inspect" | "artboard.tree" | "fonts.list" | "selection.get" | "projects.list" | "file.read" => .Some(.Inspecting)
+        "artboard.patch" | "artboard.create" | "artboard.duplicate" | "font.install" | "card.add" | "card.update" | "card.delete" => .Some(.Editing)
+        "connect" | "disconnect" | "board.restore" | "show" | "draw" | "artboard.open" | "mention.reply" | "mention.done" => .Some(.Editing)
+        "projects.create" | "file.write" => .Some(.Editing)
+        "artboard.shot" | "export.pdf" => .Some(.Rendering)
+        "mention.wait" => .Some(.WaitingForTag)
+        _ => .None
+    }
+}
+
+priv fn touch(ctx: Ctx, op: str) needs { std.sys.Clock } {
+    if ctx.agent is .Some(agent) {
+        ctx.hub.touch(agent, status_of(op), op == "events.wait" || op == "agents.list" || op == "mentions")
+    }
+}
+
+/// Puts the calling agent's cursor on `card` (and `selector` inside it).
+priv fn focus(ctx: Ctx, card: model.Card, selector: Option<str>) needs { std.sys.Clock } {
+    if ctx.agent is .Some(agent) { ctx.hub.focus(agent, card.id, selector, card.rect().center()) }
+}
+
+priv fn require_agent(ctx: Ctx) -> str fails { ServerError } {
+    let .Some(agent) = ctx.agent else { fail ServerError.bad_request("Say which agent you are: pass agent (or the X-Canvas-Agent header)") }
+    agent.clone()
+}
+
+// ----- boards and files -----------------------------------------------------------------
+
+priv fn board_of(ctx: Ctx) -> model.Board needs { std.sys.Fs } fails { ServerError } { ctx.state.board(ctx.project)? }
+
+/// The value of a board operation, or its failure as the server reports it.
+priv fn from_board<T>(move outcome: Result<T, model.ModelError>) -> T fails { ServerError } {
+    match move outcome {
+        .Ok(value) => value
+        .Err(why) => fail ServerError.from_model(why)
+    }
+}
+
+/// An existing file: absolute, `~/`-relative, or relative to the project folder.
+priv fn resolve_file(ctx: Ctx, said: str) -> str needs { std.sys.Fs } fails { ServerError } {
+    let raw: str = said.trim().clone()
+    if raw.is_empty() { fail ServerError.bad_request("The file path is empty") }
+    let path: str = raw.clone()
+    if raw.starts_with("~/") { path = join_path(ctx.state.home, raw[2..].clone()) }
+    if !path.starts_with("/") { path = join_path(ctx.state.project_root(ctx.project)?, path) }
+    let found: Option<str> = try real_path(path)
+    let .Some(file) = found else { fail ServerError.not_found("No file at $path: write it first, then pass its path") }
+    if !is_file(file) { fail ServerError.bad_request("$file is not a file") }
+    file
+}
+
+priv fn html_file(ctx: Ctx, raw: str) -> str needs { std.sys.Fs } fails { ServerError } {
+    let file = resolve_file(ctx, raw)?
+    if !is_html(file) { fail ServerError.bad_request("$file is not an .html file") }
+    file
+}
+
+/// An image for a card: an http(s) URL as it is, else an existing local file.
+priv fn image_ref(ctx: Ctx, raw: str) -> str needs { std.sys.Fs } fails { ServerError } {
+    if is_url(raw) { return raw.trim().clone() }
+    let file = resolve_file(ctx, raw)?
+    if !is_image(file) { fail ServerError.bad_request("$file is not an image (png, jpg, gif, webp, avif or svg)") }
+    file
+}
+
+priv fn probe(ctx: Ctx, file: str) -> Probe needs { std.sys.Fs } fails { ServerError } {
+    let html = page_text(file)?
+    let title = html_title(html)
+    let viewport = meta_viewport(html)
+    for artboard in ctx.state.discovered_artboards() {
+        if artboard.path == file {
+            title = .Some(artboard.title.clone())
+            viewport = .Some(artboard.viewport)
+            break
+        }
+    }
+    Probe { revision: doc.content_revision(html), title, viewport }
+}
+
+priv fn page_text(file: str) -> str needs { std.sys.Fs } fails { ServerError } {
+    let bytes = std.sys.Fs.read_os(std.path.OsPath.from_str(file)) catch { e => fail ServerError.internal("Cannot read $file: ${io_text(e)}") }
+    let .Some(html) = text_of(move bytes) else { fail ServerError.bad_request("$file is not UTF-8") }
+    html
+}
+
+/// An artboard card with the file and viewport it shows.
+priv struct Source { card: model.Card, page: Page }
+
+/// The artboard card `id_or_code`, its source file and viewport.
+priv fn artboard(ctx: Ctx, id_or_code: str) -> Source needs { std.sys.Fs } fails { ServerError } {
+    source_of(card_named(board_of(ctx)?, id_or_code)?, ctx.state.board_folder(ctx.project))?
+}
+
+priv fn card_named(board: model.Board, id_or_code: str) -> model.Card fails { ServerError } {
+    match (try board.find_card(id_or_code)) {
+        .Ok(card) => card.to_owned()
+        .Err(why) => fail ServerError.from_model(why)
+    }
+}
+
+priv fn source_of(card: model.Card, folder: str) -> Source fails { ServerError } {
+    let label = card.code ?? card.id
+    if !(card.kind is .Artboard) { fail ServerError.bad_request("$label is not an HTML artboard") }
+    let .Some(path) = card.html_path else { fail ServerError.bad_request("Artboard $label has no htmlPath") }
+    Source { card: card.clone(), page: Page { path: path.clone(), viewport: card.viewport_or_default(), folder: folder.clone() } }
+}
+
+/// `cardId` and `code`, which answers about one artboard begin with.
+priv fn about(card: model.Card) -> Obj {
+    let o = Obj.new()
+    o.text("cardId", card.id)
+    o.text_or_null("code", card.code)
+    o
+}
+
+priv fn check_viewport(viewport: Option<[u32; 2]>) fails { ServerError } {
+    let .Some(size) = viewport else { return }
+    if size[0] < 1 || size[0] > 16_384 || size[1] < 1 || size[1] > 16_384 {
+        fail ServerError.bad_request("viewport ${size[0]}x${size[1]} is out of range (1-16384 px)")
+    }
+}

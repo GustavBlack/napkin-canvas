@@ -1,0 +1,171 @@
+/// `napkin api`: one server operation from the command line.
+namespace napkin
+
+/// `board.get` stays as is; MCP tool names (`board_get`) map to their operation.
+fn normalize_op(raw: str) -> str fails { Failure } {
+    let op = trimmed(raw)
+    while op.starts_with("/") { op = op[1..].clone() }
+    if op.starts_with("api/") { op = op[4..].clone() }
+    if mcp.tool_to_op(op) is .Some(mapped) { return mapped }
+    let valid = !op.is_empty()
+    for i in 0..op.len() {
+        let b = op.byte(i)
+        if !is_alphanumeric(b) && b != '.' && b != '_' && b != '-' { valid = false }
+    }
+    if !valid { fail failure("`$op` is not an operation name (e.g. board.get, artboard.inspect, agent.claim)") }
+    op
+}
+
+fn read_stdin() -> str needs { std.sys.Stdio } fails { Failure } {
+    let got: std.bytes.Bytes = std.bytes.Bytes.new()
+    let refused = "cannot read the JSON body from stdin"
+    try {
+        while std.sys.Stdio.read_in(mut got)? > 0 {}
+        got.to_str()?
+    } catch {
+        std.Malformed { .. } => fail failure("$refused: stream did not contain valid UTF-8")
+        e => fail failure("$refused: ${reason(e)}")
+    }
+}
+
+fn read_body(body: Option<str>) -> std.json.Value needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let text = trimmed(body ?? "")
+    if text == "-" {
+        text = read_stdin()?
+    } else if text.starts_with("@") {
+        text = read_text(text[1..].clone())?
+    }
+    if trimmed(text).is_empty() { return jobject([]) }
+    match mcp.parse_json(std.bytes.of_str(text)) {
+        .Err(why) => fail failure("the body is not valid JSON: $why")
+        .Ok(value) => {
+            if !value.is_object() { fail failure("the body must be a JSON object, e.g. '{\"cardId\": \"1A\"}'") }
+            rust_numbers(value)
+        }
+    }
+}
+
+/// Seconds to wait. Long-polls wait their own `seconds` plus slack; PDF export gets extra time.
+fn api_timeout(op: str, body: std.json.Value) -> u64 {
+    match op {
+        "mention.wait" | "events.wait" => {
+            let seconds = mcp.DEFAULT_WAIT_SECONDS
+            if body.get_view("seconds") is .Some(asked) {
+                if asked.as_u64() is .Some(n) { seconds = n }
+            }
+            std.num.min(seconds, mcp.MAX_WAIT_SECONDS) + 30
+        }
+        "export.pdf" => 600
+        _ => 120
+    }
+}
+
+fn text_of(value: std.json.Value, key: str) -> Option<str> {
+    if value.get_view(key) is .Some(found) { found.as_str() } else { .None }
+}
+
+/// What `op` takes, from the catalog the MCP bridge serves (`napkin api OP --fields`).
+fn api_fields(op: str) -> str fails { Failure } {
+    let tool = ""
+    let known: Vec<str> = []
+    for pair in mcp.TOOL_OPS {
+        known.push(pair.1.clone())
+        if tool.is_empty() && pair.1 == op { tool = pair.0.clone() }
+    }
+    if tool.is_empty() {
+        fail failure("`$op` is not an operation this build describes. Operations: ${std.text.join(known, ", ")}")
+    }
+    let out = "$op\n"
+    for definition in mcp.tool_definitions() {
+        if (text_of(definition, "name") ?? "") != tool { continue }
+        out.push("  ${text_of(definition, "description") ?? ""}\n")
+        let schema = (try definition.get("inputSchema")).ok() ?? .Null
+        let required: Vec<str> = []
+        if (try schema.get("required")).ok() is .Some(names) {
+            for i in 0..names.len() {
+                if names.at_view(i) is .Some(name) { required.push(name.as_str() ?? "") }
+            }
+        }
+        out.push(field_lines((try schema.get("properties")).ok() ?? .Null, required))
+        break
+    }
+    out
+}
+
+/// `project` and `agent` are the --project and --agent flags here, not body fields.
+fn field_lines(properties: std.json.Value, required: Vec<str>) -> str {
+    let names: Vec<str> = []
+    let width: u64 = 0
+    if properties is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let name = keys.get(i).clone()
+            if name == "project" || name == "agent" { continue }
+            width = std.num.max(width, name.len())
+            names.push(name)
+        }
+    }
+    if names.is_empty() { return "\nTakes no fields.\n" }
+    names.sort()
+    let out = "\nFields of the JSON body:\n"
+    for name in names {
+        let field = (try properties.get(name)).ok() ?? .Null
+        let kind = text_of(field, "type") ?? "any"
+        if field.get_view("enum") is .Some(values) && values.is_array() {
+            let choices: Vec<str> = []
+            for i in 0..values.len() {
+                if values.at_view(i) is .Some(choice) {
+                    if choice.as_str() is .Some(word) { choices.push(word) }
+                }
+            }
+            kind = std.text.join(choices, "|")
+        }
+        let must = if required.contains(name) { ", required" } else { "" }
+        out.push("  ${padded(name, width)}  ($kind$must) ${text_of(field, "description") ?? ""}\n")
+    }
+    out
+}
+
+/// A trimmed value, or `.None` when nothing is left of it.
+fn normalize_optional(value: Option<str>) -> Option<str> {
+    let clean = trimmed(value ?? "")
+    if clean.is_empty() { .None } else { .Some(clean) }
+}
+
+fn run_api(args: ApiArgs)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Process }
+    fails { Failure }
+{
+    let op = normalize_op(args.op)?
+    if args.fields {
+        print(api_fields(op)?)
+        return
+    }
+    let body = read_body(args.body)?
+    let url = api_url(args.url, op, args.project)?
+    let seconds = api_timeout(op, body)
+    let headers: Vec<(str, str)> = [("content-type", "application/json")]
+    if args.agent is .Some(agent) { headers.push(("x-canvas-agent", agent.clone())) }
+    if normalize_optional(args.token) is .Some(token) { headers.push(("authorization", "Bearer $token")) }
+    let call = Post { url: url.clone(), headers: move headers, body: std.json.encode(body), seconds }
+    let answer = try { post(call)? } catch {
+        PostError.Connect => fail failure("cannot reach the canvas server at ${args.url} — start it with `napkin serve` or `napkin open`, or pass --url / NAPKIN_URL")
+        PostError.Timeout => fail failure("`$op` timed out after ${seconds}s")
+        PostError.Broken(why) => fail failure("request to ${url.shown()} failed: $why for url (${url.shown()})")
+    }
+
+    let good = answer.status >= 200 && answer.status <= 299
+    let text = std.text.from_utf8_lossy(answer.body.view_of())
+    let value = if trimmed(text).is_empty() {
+        jobject([("ok", jbool(good))])
+    } else {
+        match mcp.parse_json(std.bytes.of_str(text)) {
+            .Ok(parsed) => rust_numbers(parsed)
+            .Err(_) => jstr(text)
+        }
+    }
+    print_json(value)
+    if !good {
+        let message = text_of(value, "error") ?? status_words(answer.status)
+        fail failure("$op: HTTP ${answer.status}: $message")
+    }
+}

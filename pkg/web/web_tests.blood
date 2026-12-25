@@ -1,0 +1,942 @@
+/// Tests of the parsing, guard and auth code, and of a running server over real sockets on
+/// loopback ports 4510-4549.
+namespace web
+
+// ----- pure: parsing --------------------------------------------------------------------
+
+priv fn parsed(text: str) -> Request {
+    let data = std.bytes.of_str(text)
+    let end: u64 = head_end(data, 0) ?? data.len()
+    match (try parse_head(data, 0, end)) {
+        .Ok(request) => request,
+        .Err(_) => {
+            assert false
+            parsed("GET / HTTP/1.1\r\n\r\n")
+        },
+    }
+}
+
+/// The status a head or its framing is refused with; 0 when it is accepted.
+priv fn refusal(text: str) -> u16 {
+    let data = std.bytes.of_str(text)
+    let end: u64 = head_end(data, 0) ?? data.len()
+    match (try { framing(parse_head(data, 0, end)?)? }) {
+        .Ok(_) => 0,
+        .Err(bad) => bad.status,
+    }
+}
+
+test "a request head is split into method, path, query and fields" {
+    let r: Request = parsed("POST /api/a%20b/c?x=1&y=a+b%21&x=2 HTTP/1.1\r\nHost: localhost:4318\r\nX-Two:  one \r\nx-two: two\r\n\r\n")
+    assert r.method == "POST"
+    assert r.path == "/api/a%20b/c"
+    assert r.query == "x=1&y=a+b%21&x=2"
+    assert r.segments() == .Some(["api", "a b", "c"])
+    assert r.param("x") == .Some("2")
+    assert r.param("y") == .Some("a b!")
+    assert r.param("z") == .None
+    assert r.header("HOST") == .Some("localhost:4318")
+    assert r.header("x-two") == .Some("one")
+    assert r.header_values("X-Two") == ["one", "two"]
+    assert parsed("GET http://localhost:1/x?q HTTP/1.0\r\n\r\n").path == "/x"
+    assert parsed("GET /%ff HTTP/1.1\r\n\r\n").segments() == .None
+    assert !parsed("GET / HTTP/1.1\r\nHost: caf\u{e9}\r\n\r\n").header("host").is_some()
+    assert parsed("HEAD / HTTP/1.1\r\n\r\n").is_method("GET")
+}
+
+test "malformed heads and framings are refused with a status" {
+    assert refusal("GET / HTTP/1.1\r\n\r\n") == 0
+    assert refusal("GET\r\n\r\n") == 400
+    assert refusal("GET /\r\n\r\n") == 400
+    assert refusal("G(T / HTTP/1.1\r\n\r\n") == 400
+    assert refusal("GET  / HTTP/1.1\r\n\r\n") == 400
+    assert refusal("GET relative HTTP/1.1\r\n\r\n") == 400
+    assert refusal("GET / HTTP/2.0\r\n\r\n") == 505
+    assert refusal("GET / SMTP\r\n\r\n") == 400
+    assert refusal("GET / HTTP/1.1\r\nno colon\r\n\r\n") == 400
+    assert refusal("GET / HTTP/1.1\r\nName : v\r\n\r\n") == 400
+    assert refusal("GET / HTTP/1.1\r\n folded: v\r\n\r\n") == 400
+    assert refusal("GET / HTTP/1.1\r\nX: a\u{1}b\r\n\r\n") == 400
+    assert refusal("POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n") == 400
+    assert refusal("POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n") == 400
+    assert refusal("POST / HTTP/1.1\r\nContent-Length: 99999999999999999999999\r\n\r\n") == 413
+    assert refusal("POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n") == 400
+    assert refusal("POST / HTTP/1.1\r\nTransfer-Encoding: chunked, gzip\r\n\r\n") == 400
+    assert refusal("POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n") == 400
+    let many: str = "GET / HTTP/1.1\r\n"
+    for i in 0..101 { many.push("h$i: v\r\n") }
+    many.push("\r\n")
+    assert refusal(many) == 431
+    assert (try chunk_size("1a;ext=1")) is .Ok(26)
+    assert (try chunk_size("")) is .Err(_)
+    assert (try chunk_size("fffffffffffffffffff")) is .Err(_)
+    assert (try chunk_size("12z")) is .Err(_)
+}
+
+test "JSON error bodies are escaped and carry authRequired on 401" {
+    assert body_of(Response.error(400, "a \"b\" \\ c\n\u{1}é")) == "{\"error\":\"a \\\"b\\\" \\\\ c\\n\\u0001é\"}"
+    assert body_of(Response.error(401, "no")) == "{\"authRequired\":true,\"error\":\"no\"}"
+    assert sse_text(SseEvent { event: "board", data: "a\nb", id: 7 }) == "event: board\ndata: a\ndata: b\nid: 7\n\n"
+    assert sse_text(SseEvent { event: "ping", data: "{}", id: 0 }) == "event: ping\ndata: {}\n\n"
+}
+
+priv fn body_of(r: Response) -> str { std.text.from_utf8_lossy(r.body.view_of()) }
+
+// ----- pure: auth -----------------------------------------------------------------------
+
+priv fn with_header(name: str, value: str) -> Request {
+    parsed("GET /x HTTP/1.1\r\n$name: $value\r\n\r\n")
+}
+
+test "session digest and constant-time equality" {
+    let d1: str = session_digest("secret-token")
+    assert d1.len() == 64
+    assert constant_time_eq(d1, session_digest("secret-token"))
+    assert !constant_time_eq(d1, session_digest("other-token"))
+    assert !constant_time_eq("abc", "abcd")
+    assert !constant_time_eq("abcd", "abc")
+    assert constant_time_eq("", "")
+}
+
+test "cookie extraction and the three ways to authorize" {
+    let digest: str = session_digest("tok")
+    let cookie: Request = with_header("Cookie", "foo=bar; canvas_session=$digest; baz=1")
+    assert extract_cookie(cookie, SESSION_COOKIE) == .Some(digest.clone())
+    assert is_authorized(cookie, "tok")
+    assert !is_authorized(cookie, "wrong")
+    assert is_authorized(with_header("Authorization", "Bearer my-secret"), "my-secret")
+    assert is_authorized(with_header("authorization", "bEaReR   my-secret"), "my-secret")
+    assert !is_authorized(with_header("Authorization", "Bearer my-secret"), "nope")
+    assert !is_authorized(with_header("Authorization", "Basic my-secret"), "my-secret")
+    assert is_authorized(with_header("X-Canvas-Token", "my-secret"), "my-secret")
+    assert !is_authorized(with_header("X-Canvas-Token", "my-secret"), "nope")
+}
+
+test "HTTPS detection and session cookies" {
+    let bare: Request = parsed("GET / HTTP/1.1\r\n\r\n")
+    assert !is_https_request(bare, .None)
+    assert is_https_request(bare, .Some("https://canvas.example.com"))
+    assert !is_https_request(bare, .Some("http://canvas.example.com"))
+    assert is_https_request(with_header("X-Forwarded-Proto", "https, http"), .None)
+    assert !is_https_request(with_header("Host", "127.0.0.1:4318"), .Some("https://canvas.example.com"))
+    assert build_session_cookie("tok", false).ends_with("HttpOnly; SameSite=Lax; Max-Age=2592000")
+    assert build_session_cookie("tok", true).ends_with("; Secure")
+    assert clear_session_cookie(true).ends_with("Max-Age=0; Secure")
+}
+
+// ----- pure: the guard ------------------------------------------------------------------
+
+test "loopback hosts" {
+    for yes in ["localhost", "LocalHost", " 127.0.0.1 ", "127.9.9.9", "::1", "[::1]", "0:0:0:0:0:0:0:1"] {
+        assert is_loopback_host(yes)
+    }
+    // The forms Rust's address parsers refuse are refused here too.
+    for no in ["0.0.0.0", "::", "example.com", "128.0.0.1", "127.0.0.1.evil.com", "", "::ffff:127.0.0.1", "127.1", "127.0.0.01", "0x7f.0.0.1", "2130706433", "::1%lo0"] {
+        assert !is_loopback_host(no)
+    }
+}
+
+priv fn status_of(move verdict: Verdict) -> u16 {
+    let Verdict { reply, cors: _ } = move verdict
+    match reply {
+        .Some(response) => response.status,
+        .None => 0,
+    }
+}
+
+priv fn guarded(config: Config, method: str, path: str, fields: str) -> u16 {
+    status_of(security_guard(config, parsed("$method $path HTTP/1.1\r\n$fields\r\n")))
+}
+
+test "the guard refuses rebinding and foreign origins, and answers preflights" {
+    let config: Config = Config.new(4318)
+    let local: str = "Host: 127.0.0.1:4318\r\n"
+    assert guarded(config, "GET", "/api/x", local) == 0
+    assert guarded(config, "GET", "/api/x", "") == 0
+    assert guarded(config, "GET", "/api/x", "Host: evil.example\r\n") == 403
+    assert guarded(config, "POST", "/api/x", "${local}Origin: http://127.0.0.1:4318\r\n") == 0
+    assert guarded(config, "POST", "/api/x", "${local}Origin: http://127.0.0.1:4318/\r\n") == 0
+    assert guarded(config, "POST", "/api/x", "${local}Origin: http://evil.example\r\n") == 403
+    assert guarded(config, "POST", "/api/x", "${local}Origin: null\r\n") == 403
+    assert guarded(config, "POST", "/api/x", "${local}Origin: http://caf\u{e9}\r\n") == 403
+    assert guarded(config, "POST", "/api/x", "${local}Origin: http://proxy:9\r\nX-Forwarded-Host: proxy:9, other\r\n") == 0
+    assert guarded(config, "OPTIONS", "/api/x", local) == 204
+    assert guarded(config, "OPTIONS", "/api/x", "${local}Origin: http://evil.example\r\n") == 403
+
+    config.public_url = .Some("https://Canvas.Example.com")
+    assert guarded(config, "GET", "/api/x", "Host: canvas.example.com\r\n") == 0
+    assert guarded(config, "POST", "/api/x", "${local}Origin: https://canvas.example.com\r\n") == 0
+    assert guarded(config, "POST", "/api/x", "${local}Origin: https://canvas.example.com:443\r\n") == 0
+    assert guarded(config, "POST", "/api/x", "${local}Origin: http://canvas.example.com\r\n") == 403
+
+    // A wildcard bind answers to any Host.
+    config.host = "0.0.0.0"
+    assert guarded(config, "GET", "/api/x", "Host: anything\r\n") == 0
+}
+
+priv fn cors_names(move verdict: Verdict) -> Vec<str> {
+    let Verdict { reply: _, cors } = move verdict
+    let out: Vec<str> = []
+    for field in cors { out.push("${field.name}: ${field.value}") }
+    out
+}
+
+test "allowed origins get CORS fields, preflights get the allow lists" {
+    let config: Config = Config.new(4318)
+    config.allowed_origins = ["http://app.example/"]
+    let fields: str = "Host: localhost\r\nOrigin: http://app.example\r\n"
+    assert cors_names(security_guard(config, parsed("GET /x HTTP/1.1\r\n$fields\r\n"))) == [
+        "access-control-allow-origin: http://app.example",
+        "access-control-allow-credentials: true",
+        "vary: Origin",
+    ]
+    assert cors_names(security_guard(config, parsed("OPTIONS /x HTTP/1.1\r\n$fields\r\n"))) == [
+        "access-control-allow-origin: http://app.example",
+        "access-control-allow-credentials: true",
+        "vary: Origin",
+        "access-control-allow-headers: Content-Type, Authorization, X-Canvas-Token, X-Canvas-Agent",
+        "access-control-allow-methods: GET, POST, OPTIONS",
+    ]
+    // A same-origin request needs none.
+    assert cors_names(security_guard(config, parsed("GET /x HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\n\r\n"))).is_empty()
+}
+
+test "a configured token guards every path but the public ones" {
+    let config: Config = Config.new(4318)
+    config.token = .Some("s3cret")
+    assert guarded(config, "GET", "/api/x", "") == 401
+    assert guarded(config, "GET", "/health", "") == 0
+    assert guarded(config, "GET", "/api/auth/me", "") == 0
+    assert guarded(config, "GET", "/health/", "") == 401
+    assert guarded(config, "OPTIONS", "/api/x", "") == 204
+    assert guarded(config, "GET", "/api/x", "Authorization: Bearer s3cret\r\n") == 0
+}
+
+// ----- live server ----------------------------------------------------------------------
+
+priv fn count_one(counter: std.sync.Shared<std.sync.Atomic<u32>>) {
+    let _ = std.sync.Shared.with(counter, { a => a.fetch_add(1, std.sync.Ordering.SeqCst) })
+}
+
+/// Echo, long poll and event stream, counting the clients it saw leave.
+priv layer Demo(left: std.sync.Shared<std.sync.Atomic<u32>>): web.Handler needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    fn body_limit(request: web.Request) -> u64 {
+        if request.path == "/big" { 67108864 } else { web.DEFAULT_BODY_LIMIT }
+    }
+
+    fn handle(request: web.Request, mut exchange: web.Exchange) {
+        let ms: u64 = number(request, "ms")
+        if request.path == "/wait" {
+            if exchange.pause(ms) {
+                exchange.reply(web.Response.text(200, "waited"))
+            } else if exchange.client_gone() {
+                count_one(left)
+            } else {
+                exchange.reply(web.Response.text(503, "stopping"))
+            }
+        } else if request.path == "/events" {
+            if exchange.start_sse() {
+                let events: std.sync.Channel<u64> = std.sync.Channel.new(0)
+                defer std.sync.Channel.release(move events)
+                let _ = events.try_send(1)
+                let _ = events.try_send(2)
+                exchange.pump(
+                    events,
+                    ms,
+                    { n => web.SseEvent { event: "item", data: "$n", id: n } },
+                    { => web.SseEvent { event: "ping", data: "{}", id: 0 } },
+                )
+                if exchange.client_gone() {
+                    count_one(left)
+                }
+            }
+        } else if request.path == "/silent" {
+            // No reply at all.
+        } else {
+            let response: web.Response = web.Response.text(
+                200,
+                "${request.method} ${request.path} ${request.body.len()} ${sum(request.body.view_of())}",
+            )
+            response.add_header("x-evil", "a\r\nb")
+            response.add_header("x-fine", "yes")
+            exchange.reply(move response)
+        }
+    }
+}
+
+priv fn number(request: web.Request, name: str) -> u64 {
+    std.num.parse_u64(request.param(name) ?? "0") ?? 0
+}
+
+priv fn sum(data: [u8]) -> u64 {
+    let total: u64 = 0
+    for i in 0..data.len { total += data[i].to_u64() }
+    total
+}
+
+priv fn open_to(port: u16) -> std.os.Fd from {} needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+}
+
+priv fn send_text(fd: std.os.Fd, text: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(fd, std.bytes.of_str(text))?
+}
+
+/// Reads until the reply holds `marker` or the server closes.
+priv fn read_until(fd: std.os.Fd, marker: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let got: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let text: str = std.text.from_utf8_lossy(got.view_of())
+        if !marker.is_empty() && text.contains(marker) { return text }
+        if std.sys.Net.recv(fd, mut got)? == 0 { return std.text.from_utf8_lossy(got.view_of()) }
+    }
+}
+
+/// Sends `raw` on a new connection and returns everything until it is closed.
+priv fn talk(port: u16, raw: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd: std.os.Fd = open_to(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    send_text(fd, raw)?
+    read_until(fd, "")?
+}
+
+priv fn get(port: u16, path: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    talk(port, "GET $path HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?
+}
+
+priv fn status_line(reply: str) -> str {
+    let end: u64 = 0
+    while end < reply.len() && reply.byte(end) != '\r' { end += 1 }
+    reply[0..end].clone()
+}
+
+/// A bound server for a test; a failure to bind fails the test.
+priv fn bound(config: Config) -> Server needs { std.sys.Net } {
+    match move (try Server.bind(config)) {
+        .Ok(server) => server,
+        .Err(e) => {
+            assert "bound" == "${e}"
+            bound(Config.new(0))
+        },
+    }
+}
+
+priv fn seen(left: std.sync.Shared<std.sync.Atomic<u32>>) -> u32 {
+    std.sync.Shared.with(left, { a => a.load(std.sync.Ordering.SeqCst) })
+}
+
+/// Waits up to two seconds for `count` clients to have been seen leaving.
+priv fn saw_leave(left: std.sync.Shared<std.sync.Atomic<u32>>, count: u32) -> bool needs { std.tasks.Tasks } {
+    for _ in 0..200 {
+        if seen(left) >= count { return true }
+        let _ = try std.tasks.sleep(std.time.millis(10))
+    }
+    false
+}
+
+test "requests are answered, kept alive, and errors are replies" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let left = std.sync.Shared.new_atomic<u32>(0)
+        let config: Config = Config.new(4510)
+        config.body_timeout_ms = 200
+        let server: Server = bound(config)
+        let port: u16 = server.port()
+        let stop: Stop = server.stop_handle()
+        provide { web.Handler = Demo(left) } {
+            scope {
+                let running = fork { server.serve() }
+                let failure: str = try {
+                    let first: str = get(port, "/a?q=1")?
+                    assert status_line(first) == "HTTP/1.1 200 OK"
+                    assert first.contains("content-length: 10\r\n")
+                    assert first.contains("x-fine: yes\r\n")
+                    assert !first.contains("x-evil")
+                    assert first.contains("date: ")
+                    assert first.ends_with("\r\n\r\nGET /a 0 0")
+
+                    // Two requests on one connection, the second pipelined behind the first.
+                    let fd: std.os.Fd = open_to(port)?
+                    defer std.sys.Net.close_quiet(move fd)
+                    send_text(fd, "GET /one HTTP/1.1\r\n\r\nPOST /two HTTP/1.1\r\nContent-Length: 2\r\n\r\nhi")?
+                    let both: str = read_until(fd, "POST /two 2 209")?
+                    assert both.contains("GET /one 0 0")
+                    assert !both.contains("connection: close")
+                    send_text(fd, "GET /three HTTP/1.1\r\nConnection: close\r\n\r\n")?
+                    assert read_until(fd, "")?.contains("GET /three 0 0")
+
+                    let head: str = talk(port, "HEAD /h HTTP/1.1\r\nConnection: close\r\n\r\n")?
+                    assert head.contains("content-length: 11\r\n")
+                    assert head.ends_with("\r\n\r\n")
+
+                    let chunked: str = talk(port, "POST /c HTTP/1.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n2;x=y\r\nde\r\n0\r\nTrailer: t\r\n\r\n")?
+                    assert chunked.ends_with("POST /c 5 495")
+
+                    assert status_line(get(port, "/silent")?) == "HTTP/1.1 500 Internal Server Error"
+                    assert status_line(talk(port, "OPTIONS /a HTTP/1.1\r\nConnection: close\r\n\r\n")?) == "HTTP/1.1 204 No Content"
+                    assert status_line(talk(port, "GET / HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n")?) == "HTTP/1.1 403 Forbidden"
+                    let continued: str = talk(port, "POST /e HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 2\r\nConnection: close\r\n\r\n")?
+                    assert continued.starts_with("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 408")
+                    ""
+                } catch {
+                    e => "${e}",
+                }
+                stop.stop()
+                std.tasks.Task.join_ok(move running)
+                assert failure == ""
+            }
+        }
+        stop.release()
+        server.close()
+        std.sync.Shared.release_atomic(move left)
+    }
+}
+
+test "garbage and oversized requests are refused without harm" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let left = std.sync.Shared.new_atomic<u32>(0)
+        let config: Config = Config.new(4511)
+        config.body_timeout_ms = 200
+        let server: Server = bound(config)
+        let port: u16 = server.port()
+        let stop: Stop = server.stop_handle()
+        provide { web.Handler = Demo(left) } {
+            scope {
+                let running = fork { server.serve() }
+                let failure: str = try {
+                    for raw in [
+                        "\u{0}\u{1}\u{2}\r\n\r\n",
+                        "GET / HTTP/9\r\n\r\n",
+                        "POST / HTTP/1.1\r\nContent-Length: abc\r\n\r\n",
+                        "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
+                        "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nabcd\r\n0\r\n\r\n",
+                    ] {
+                        let reply: str = talk(port, raw)?
+                        assert reply.starts_with("HTTP/1.1 4") || reply.starts_with("HTTP/1.1 505")
+                    }
+                    let long: str = "GET / HTTP/1.1\r\nX: "
+                    for _ in 0..7000 { long.push("aaaaaaaaaa") }
+                    assert status_line(talk(port, long)?) == "HTTP/1.1 431 Request Header Fields Too Large"
+
+                    let declared: str = talk(port, "POST / HTTP/1.1\r\nContent-Length: 2097153\r\n\r\n")?
+                    assert status_line(declared) == "HTTP/1.1 413 Payload Too Large"
+                    assert declared.ends_with("Failed to buffer the request body: length limit exceeded")
+                    let chunk: str = talk(port, "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n200001\r\n")?
+                    assert status_line(chunk) == "HTTP/1.1 413 Payload Too Large"
+                    assert status_line(talk(port, "POST /x HTTP/1.1\r\nContent-Length: 9\r\n\r\nshort")?) == "HTTP/1.1 408 Request Timeout"
+                    assert get(port, "/still")?.ends_with("GET /still 0 0")
+                    ""
+                } catch {
+                    e => "${e}",
+                }
+                stop.stop()
+                std.tasks.Task.join_ok(move running)
+                assert failure == ""
+            }
+        }
+        stop.release()
+        server.close()
+        std.sync.Shared.release_atomic(move left)
+    }
+}
+
+test "a slow head times out without holding up others" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let left = std.sync.Shared.new_atomic<u32>(0)
+        let config: Config = Config.new(4512)
+        config.header_timeout_ms = 400
+        let server: Server = bound(config)
+        let port: u16 = server.port()
+        let stop: Stop = server.stop_handle()
+        provide { web.Handler = Demo(left) } {
+            scope {
+                let running = fork { server.serve() }
+                let failure: str = try {
+                    let slow: std.os.Fd = open_to(port)?
+                    defer std.sys.Net.close_quiet(move slow)
+                    let started: u64 = std.sys.Clock.now()
+                    send_text(slow, "GET / HTTP/1.1\r\nHost: ")?
+                    assert get(port, "/quick")?.ends_with("GET /quick 0 0")
+                    assert status_line(read_until(slow, "")?) == "HTTP/1.1 408 Request Timeout"
+                    let took: u64 = (std.sys.Clock.now() - started) / 1000000
+                    assert took >= 350 && took < 3000
+                    ""
+                } catch {
+                    e => "${e}",
+                }
+                stop.stop()
+                std.tasks.Task.join_ok(move running)
+                assert failure == ""
+            }
+        }
+        stop.release()
+        server.close()
+        std.sync.Shared.release_atomic(move left)
+    }
+}
+
+test "long polls run side by side and notice a client that leaves" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let left = std.sync.Shared.new_atomic<u32>(0)
+        let watched = left.share()
+        let server: Server = bound(Config.new(4513))
+        let port: u16 = server.port()
+        let stop: Stop = server.stop_handle()
+        provide { web.Handler = Demo(left) } {
+            scope {
+                let running = fork { server.serve() }
+                let failure: str = try {
+                    hold_many(port)?
+                    leave_long_poll(port)?
+                    assert saw_leave(watched, 1)
+                    ""
+                } catch {
+                    e => "${e}",
+                }
+                stop.stop()
+                std.tasks.Task.join_ok(move running)
+                assert failure == ""
+            }
+        }
+        stop.release()
+        server.close()
+        std.sync.Shared.release_atomic(move watched)
+        std.sync.Shared.release_atomic(move left)
+    }
+}
+
+test "event streams carry events and pings, and end when the client leaves" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let left = std.sync.Shared.new_atomic<u32>(0)
+        let watched = left.share()
+        let server: Server = bound(Config.new(4514))
+        let port: u16 = server.port()
+        let stop: Stop = server.stop_handle()
+        provide { web.Handler = Demo(left) } {
+            scope {
+                let running = fork { server.serve() }
+                let failure: str = try {
+                    watch_stream(port)?
+                    assert saw_leave(watched, 1)
+                    ""
+                } catch {
+                    e => "${e}",
+                }
+                stop.stop()
+                std.tasks.Task.join_ok(move running)
+                assert failure == ""
+            }
+        }
+        stop.release()
+        server.close()
+        std.sync.Shared.release_atomic(move watched)
+        std.sync.Shared.release_atomic(move left)
+    }
+}
+
+test "200 rapid connections are all answered" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let left = std.sync.Shared.new_atomic<u32>(0)
+        let server: Server = bound(Config.new(4515))
+        let port: u16 = server.port()
+        let stop: Stop = server.stop_handle()
+        provide { web.Handler = Demo(left) } {
+            scope {
+                let running = fork { server.serve() }
+                let failure: str = try {
+                    for i in 0..200 {
+                        assert get(port, "/r/$i")?.ends_with("GET /r/$i 0 0")
+                    }
+                    ""
+                } catch {
+                    e => "${e}",
+                }
+                stop.stop()
+                std.tasks.Task.join_ok(move running)
+                assert failure == ""
+            }
+        }
+        stop.release()
+        server.close()
+        std.sync.Shared.release_atomic(move left)
+    }
+}
+
+test "over the connection limit the answer is 503" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let left = std.sync.Shared.new_atomic<u32>(0)
+        let config: Config = Config.new(4516)
+        config.max_connections = 2
+        let server: Server = bound(config)
+        let port: u16 = server.port()
+        let stop: Stop = server.stop_handle()
+        provide { web.Handler = Demo(left) } {
+            scope {
+                let running = fork { server.serve() }
+                let failure: str = try {
+                    let a: std.os.Fd = open_to(port)?
+                    defer std.sys.Net.close_quiet(move a)
+                    let b: std.os.Fd = open_to(port)?
+                    defer std.sys.Net.close_quiet(move b)
+                    let c: std.os.Fd = open_to(port)?
+                    defer std.sys.Net.close_quiet(move c)
+                    send_text(a, "GET /wait?ms=5000 HTTP/1.1\r\n\r\n")?
+                    send_text(b, "GET /events?ms=5000 HTTP/1.1\r\n\r\n")?
+                    // With its request already sent, the reply must still arrive.
+                    send_text(c, "GET / HTTP/1.1\r\n\r\n") ?? ()
+                    assert status_line(read_until(c, "")?) == "HTTP/1.1 503 Service Unavailable"
+                    // Neither lost its place for it.
+                    assert status_line(read_until(b, "event: item")?) == "HTTP/1.1 200 OK"
+                    assert seen(left) == 0
+                    ""
+                } catch {
+                    e => "${e}",
+                }
+                stop.stop()
+                std.tasks.Task.join_ok(move running)
+                assert failure == ""
+            }
+        }
+        stop.release()
+        server.close()
+        std.sync.Shared.release_atomic(move left)
+    }
+}
+
+test "slow and idle connections make room when the server is full" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let left = std.sync.Shared.new_atomic<u32>(0)
+        let config: Config = Config.new(4523)
+        config.max_connections = 4
+        let server: Server = bound(config)
+        let port: u16 = server.port()
+        let stop: Stop = server.stop_handle()
+        provide { web.Handler = Demo(left) } {
+            scope {
+                let running = fork { server.serve() }
+                let failure: str = try {
+                    let started: u64 = std.sys.Clock.now()
+                    let busy: std.os.Fd = open_to(port)?
+                    defer std.sys.Net.close_quiet(move busy)
+                    send_text(busy, "GET /wait?ms=1500 HTTP/1.1\r\nConnection: close\r\n\r\n")?
+                    let half: std.os.Fd = open_to(port)?
+                    defer std.sys.Net.close_quiet(move half)
+                    send_text(half, "GET /hea")?
+                    let body: std.os.Fd = open_to(port)?
+                    defer std.sys.Net.close_quiet(move body)
+                    send_text(body, "POST /x HTTP/1.1\r\nContent-Length: 9\r\n\r\nabc")?
+                    let idle: std.os.Fd = open_to(port)?
+                    defer std.sys.Net.close_quiet(move idle)
+                    send_text(idle, "GET /one HTTP/1.1\r\n\r\n")?
+                    let _ = read_until(idle, "GET /one 0 0")?
+
+                    // Once all have had their moment of grace, the idle one goes first: the half
+                    // request can still be finished.
+                    std.tasks.sleep(std.time.millis(400)) ?? ()
+                    assert status_line(get(port, "/a")?) == "HTTP/1.1 200 OK"
+                    assert read_until(idle, "")? == ""
+                    send_text(half, "lth HTTP/1.1\r\n\r\n")?
+                    assert read_until(half, "GET /health 0 0")?.contains("200 OK")
+
+                    // A crowd of half requests, three times the places.
+                    let crowd = Vec.new_linear<std.os.Fd>()
+                    defer std.Vec.drain_with(move crowd, { move fd => std.sys.Net.close_quiet(move fd) })
+                    for _ in 0..12 {
+                        let one: std.os.Fd = open_to(port)?
+                        send_text(one, "GET /hea") ?? ()
+                        crowd.push_linear(move one)
+                    }
+                    assert status_line(get(port, "/b")?) == "HTTP/1.1 200 OK"
+                    // The request being answered kept its place through it all.
+                    assert read_until(busy, "")?.contains("waited")
+                    assert std.sys.Clock.now() - started < 5000000000
+                    ""
+                } catch {
+                    e => "${e}",
+                }
+                stop.stop()
+                std.tasks.Task.join_ok(move running)
+                assert failure == ""
+            }
+        }
+        stop.release()
+        server.close()
+        std.sync.Shared.release_atomic(move left)
+    }
+}
+
+test "seats go in order: idle, slow head, stalled body, never a busy one" {
+    let crowd = Crowd.new()
+    let seats = Vec.new_linear<Seat>()
+    for _ in 0..4 { seats.push_linear(Seat.new(crowd)) }
+    assert make_room(seats, 10000) is .Full
+    assert seats[0].enter(.Body, 1000) && seats[1].enter(.Head, 3000) && seats[2].enter(.Head, 2000) && seats[3].enter(.Idle, 9700)
+    let order: str = ""
+    for _ in 0..4 {
+        assert make_room(seats, 10000) is .Made
+        for i in 0..4 {
+            if seats[i].is_taken() && !order.contains("$i") { order.push("$i") }
+        }
+    }
+    assert order == "3210"
+    // A place taken stays taken for its holder, and counts as room to come.
+    assert !seats[1].enter(.Busy, 10000)
+    assert make_room(seats, 10000) is .Soon
+    for i in 0..4 { assert !seats[i].leave() }
+    // What has only just begun is left in peace, a moving upload too.
+    assert seats[0].enter(.Head, 9900)
+    assert make_room(seats, 10000) is .Soon
+    assert seats[0].leave() && seats[0].enter(.Idle, 9900)
+    assert make_room(seats, 10000) is .Soon
+    assert seats[0].leave() && seats[0].enter(.Body, 9500)
+    assert make_room(seats, 10000) is .Soon
+    assert !seats[0].is_taken()
+    assert !seats[0].is_crowded(10000)
+    crowd.gather(10000)
+    assert seats[0].is_crowded(10999) && !seats[0].is_crowded(11000)
+    std.Vec.drain_with(move seats, { move seat => seat.release() })
+    crowd.release()
+}
+
+test "more busy clients than places all get their answers" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let left = std.sync.Shared.new_atomic<u32>(0)
+        let config: Config = Config.new(4524)
+        config.max_connections = 3
+        let server: Server = bound(config)
+        let port: u16 = server.port()
+        let stop: Stop = server.stop_handle()
+        let served = std.sync.Atomic.new<u64>(0)
+        provide { web.Handler = Demo(left) } {
+            scope {
+                let running = fork { server.serve() }
+                scope {
+                    let clients = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                    for _ in 0..12 { clients.push_linear(fork { ask_on_and_on(port, 10, served) }) }
+                    std.Vec.drain_with(move clients, { move t => std.tasks.Task.join_ok(move t) })
+                }
+                stop.stop()
+                std.tasks.Task.join_ok(move running)
+            }
+        }
+        assert served.load(std.sync.Ordering.SeqCst) == 120
+        stop.release()
+        server.close()
+        std.sync.Shared.release_atomic(move left)
+    }
+}
+
+/// Asks `count` times, on one connection for as long as the server keeps it.
+priv fn ask_on_and_on(port: u16, count: u64, served: std.sync.Atomic<u64>) needs { std.sys.Net, std.tasks.Tasks } {
+    let done: u64 = 0
+    let _ = try {
+        while done < count {
+            let fd: std.os.Fd = open_to(port)?
+            defer std.sys.Net.close_quiet(move fd)
+            let kept: bool = true
+            while kept && done < count {
+                send_text(fd, "GET /go HTTP/1.1\r\n\r\n")?
+                let reply: str = read_until(fd, "GET /go 0 0")?
+                // Without an answer the request was lost.
+                if !reply.contains("200 OK") { return }
+                done += 1
+                let _ = served.fetch_add(1, std.sync.Ordering.SeqCst)
+                kept = !reply.contains("connection: close")
+                std.tasks.sleep(std.time.millis(5)) ?? ()
+            }
+        }
+    }
+}
+
+test "a 20 MB body arrives whole" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let left = std.sync.Shared.new_atomic<u32>(0)
+        let server: Server = bound(Config.new(4517))
+        let port: u16 = server.port()
+        let stop: Stop = server.stop_handle()
+        provide { web.Handler = Demo(left) } {
+            scope {
+                let running = fork { server.serve() }
+                let failure: str = try {
+                    let size: u64 = 20971520
+                    let fd: std.os.Fd = open_to(port)?
+                    defer std.sys.Net.close_quiet(move fd)
+                    send_text(fd, "POST /big HTTP/1.1\r\nContent-Length: $size\r\nConnection: close\r\n\r\n")?
+                    let block: std.bytes.Bytes = std.bytes.Bytes.zeroed(1048576)
+                    for i in 0..1048576 { block.set(i, 3) }
+                    for _ in 0..20 { std.sys.Net.send(fd, block.view_of())? }
+                    assert read_until(fd, "")?.ends_with("POST /big 20971520 62914560")
+                    ""
+                } catch {
+                    e => "${e}",
+                }
+                stop.stop()
+                std.tasks.Task.join_ok(move running)
+                assert failure == ""
+            }
+        }
+        stop.release()
+        server.close()
+        std.sync.Shared.release_atomic(move left)
+    }
+}
+
+test "stopping ends idle connections, long polls and streams promptly" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let left = std.sync.Shared.new_atomic<u32>(0)
+        let fds: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(0)
+        let started: u64 = 0
+        let server: Server = bound(Config.new(4518))
+        let port: u16 = server.port()
+        let stop: Stop = server.stop_handle()
+        provide { web.Handler = Demo(left) } {
+            scope {
+                let running = fork { server.serve() }
+                let failure: str = try {
+                    keep(fds, open_to(port)?)
+                    open_and_keep(fds, port, "GET /wait?ms=60000 HTTP/1.1\r\n\r\n")?
+                    // Once the stream speaks, the requests sent before it are being served.
+                    let stream: std.os.Fd = open_to(port)?
+                    let first: Result<str, std.sys.IoError> = try ask(stream, "GET /events?ms=10000 HTTP/1.1\r\n\r\n", "id: 2")
+                    keep(fds, move stream)
+                    match first {
+                        .Ok(text) => assert text.contains("event: item"),
+                        .Err(e) => assert "" == "${e.kind}",
+                    }
+                    started = std.sys.Clock.now()
+                    ""
+                } catch {
+                    e => "${e}",
+                }
+                stop.stop()
+                std.tasks.Task.join_ok(move running)
+                assert failure == ""
+            }
+        }
+        stop.release()
+        server.close()
+        assert (std.sys.Clock.now() - started) / 1000000 < 2000
+        std.sync.Channel.close_drain(move fds) { move fd => std.sys.Net.close_quiet(move fd) }
+        std.sync.Shared.release_atomic(move left)
+    }
+}
+
+priv fn ask(fd: std.os.Fd, request: str, marker: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    send_text(fd, request)?
+    read_until(fd, marker)?
+}
+
+priv fn open_and_keep(fds: std.sync.Channel<std.os.Fd>, port: u16, request: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd: std.os.Fd = open_to(port)?
+    let sent: Result<(), std.sys.IoError> = try send_text(fd, request)
+    keep(fds, move fd)
+    if sent is .Err(e) { fail e }
+}
+
+priv fn keep(fds: std.sync.Channel<std.os.Fd>, move fd: std.os.Fd) needs { std.sys.Net } {
+    match move fds.send(move fd) {
+        .Ok(_) => {},
+        .Err(unsent) => close_unsent_fd(move unsent),
+    }
+}
+
+priv fn close_unsent_fd(move unsent: std.sync.SendError<std.os.Fd>) needs { std.sys.Net } {
+    match move unsent {
+        .Full { item } => std.sys.Net.close_quiet(move item),
+        .Closed { item } => std.sys.Net.close_quiet(move item),
+    }
+}
+
+test "port 0 reports the port bound, and a public bind needs a token" {
+    provide { std.sys.Net.Live } {
+        let config: Config = Config.new(0)
+        match move (try Server.bind(config)) {
+            .Ok(server) => {
+                assert server.port() > 0
+                assert server.url() == "http://127.0.0.1:${server.port()}"
+                server.close()
+            },
+            .Err(_) => assert false,
+        }
+        config.host = "0.0.0.0"
+        match move (try Server.bind(config)) {
+            .Ok(server) => {
+                server.close()
+                assert false
+            },
+            .Err(e) => assert "${e}".starts_with("Refusing to bind to non-loopback host `0.0.0.0`"),
+        }
+    }
+}
+
+test "the url has the address bound, and a refused bind says why like the system" {
+    provide { std.sys.Net.Live } {
+        let config: Config = Config.new(0)
+        for (host, ip) in [("localhost", "[::1]"), ("127.0.0.1", "127.0.0.1"), ("[0:0:0:0:0:0:0:1]", "[::1]")] {
+            config.host = host.clone()
+            let server: Server = bound(config)
+            assert server.url() == "http://$ip:${server.port()}"
+            let taken: Config = Config.new(server.port())
+            taken.host = host.clone()
+            if host == "localhost" {
+                // With one of its two addresses taken, the other serves.
+                let second: Server = bound(taken)
+                assert second.url() == "http://127.0.0.1:${server.port()}"
+                second.close()
+            } else {
+                match move (try Server.bind(taken)) {
+                    .Ok(second) => {
+                        second.close()
+                        assert false
+                    },
+                    .Err(e) => assert "${e}" == "Cannot listen on $host:${server.port()}: Address already in use (os error ${if std.os.target() is .MacOs { "48" } else { "98" }})",
+                }
+            }
+            server.close()
+        }
+    }
+}
+
+/// Reads a stream until its first ping, then hangs up.
+priv fn watch_stream(port: u16) needs { std.sys.Net, std.test.Asserts } fails { std.sys.IoError } {
+    let fd: std.os.Fd = open_to(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    send_text(fd, "GET /events?ms=50 HTTP/1.1\r\n\r\n")?
+    let got: str = read_until(fd, "event: ping")?
+    assert got.starts_with("HTTP/1.1 200 OK\r\n")
+    assert got.contains("content-type: text/event-stream\r\n")
+    assert got.contains("cache-control: no-cache\r\n")
+    assert got.contains("transfer-encoding: chunked\r\n")
+    assert got.contains("event: item\ndata: 1\nid: 1\n\n")
+    assert got.contains("event: item\ndata: 2\nid: 2\n\n")
+    assert got.contains("event: ping\ndata: {}\n\n")
+}
+
+/// Asks for a long poll and hangs up while it waits.
+priv fn leave_long_poll(port: u16) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let fd: std.os.Fd = open_to(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    send_text(fd, "GET /wait?ms=30000 HTTP/1.1\r\n\r\n")?
+    let _ = try std.tasks.sleep(std.time.millis(100))
+}
+
+/// 64 requests held open at once, and another is still served.
+priv fn hold_many(port: u16) needs { std.sys.Net, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+    let held: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(0)
+    defer std.sync.Channel.close_drain(move held) { move fd => std.sys.Net.close_quiet(move fd) }
+    for _ in 0..64 {
+        open_and_keep(held, port, "GET /wait?ms=700 HTTP/1.1\r\nConnection: close\r\n\r\n")?
+    }
+    let started: u64 = std.sys.Clock.now()
+    assert get(port, "/meanwhile")?.ends_with("GET /meanwhile 0 0")
+    assert (std.sys.Clock.now() - started) / 1000000 < 500
+    while held.try_recv() is .Ok(fd) {
+        let reply: Result<str, std.sys.IoError> = try read_until(fd, "")
+        std.sys.Net.close_quiet(move fd)
+        match reply {
+            .Ok(text) => assert text.ends_with("waited"),
+            .Err(e) => assert "" == "${e.kind}",
+        }
+    }
+    // One after another they would take 45 seconds.
+    assert (std.sys.Clock.now() - started) / 1000000 < 5000
+}

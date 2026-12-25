@@ -1,0 +1,521 @@
+/// Lines of text, with atoms and floats in them.
+namespace layout
+
+/// Bands of the floats around a content box at `ox, oy` of the formatting context.
+priv fn bands(e: Eng, bfc: u64, ox: f32, oy: f32, cw: f32) -> Vec<txt.Band> {
+    let out: Vec<txt.Band> = []
+    for f in e.bfcs[bfc] {
+        if f.y + f.h <= oy {
+            continue
+        }
+        // One without a width is beside nothing.
+        if f.w <= 0.0 { continue }
+        let left = if f.left { min(cw, max(0.0, f.x + f.w - ox)) } else { 0.0 }
+        let right = if f.left { 0.0 } else { min(cw, max(0.0, ox + cw - f.x)) }
+        if f.shape != NONE {
+            let edges: Vec<[f32; 4]> = []
+            for p in e.outlines[f.shape.to_u64()] {
+                let a = f.x + p[0] - ox
+                let b = f.x + p[2] - ox
+                edges.push([f.y + p[1] - oy, if f.left { a } else { cw - a }, f.y + p[3] - oy, if f.left { b } else { cw - b }])
+            }
+            out.push(txt.Band { top: f.y - oy, bottom: f.y + f.h - oy, left, right, shaped: true, edges })
+        } else if left > 0.0 || right > 0.0 {
+            out.push(txt.Band { top: f.y - oy, bottom: f.y + f.h - oy, left, right })
+        }
+    }
+    out
+}
+
+priv fn bands_with(e: Eng, bfc: u64, ox: f32, oy: f32, cw: f32, more: Vec<txt.Band>) -> Vec<txt.Band> {
+    let out = bands(e, bfc, ox, oy, cw)
+    for b in more { out.push(b.clone()) }
+    out
+}
+
+/// Lays out the atoms of a paragraph and hands their sizes over. True when one changed.
+priv fn size_atoms(mut e: Eng, s: css.Styles, p: u64, cw: f32, child_h: f32, perform: bool) -> bool {
+    let n = e.held[p].atoms.len()
+    let changed = e.held[p].sizes.len() != n * 3
+    let sizes: Vec<f32> = []
+    for i in 0..n {
+        let c = e.held[p].atoms[i].to_u64()
+        set_margin(mut e, s, c, cw)
+        set_padding(mut e, s, c, cw)
+        let fw = fit_w(mut e, s, c, cw - margins_x(e, c), cw, child_h)
+        let was = e.based
+        e.based = true
+        let o = layout(mut e, s, c, Space { w: cw, h: child_h, fw, perform })
+        e.based = was
+        let w = o.w + margins_x(e, c)
+        let h = o.h + margins_y(e, c) + e.nd[c].cap_top + e.nd[c].cap_bottom
+        let k = e.held[p].owner.to_u64()
+        let base = if e.nd[c].disp == .Replaced && !e.nd[c].base_up.is_nan() && !e.nd[c].shut { control_base(e, c, k, o.h) } else { atom_baseline(e, s, c, o) }
+        let baseline = if !base.is_nan() {
+            e.boxes[c].margin_w[0] + e.nd[c].cap_top + base
+        } else {
+            plain_base(e, k, h)
+        }
+        if e.nd[k].mode == TO_RIGHT {
+            // Lines have their tops at the far side.
+            baseline = h - baseline
+        }
+        if !changed {
+            changed = e.held[p].sizes[i * 3] != w || e.held[p].sizes[i * 3 + 1] != h || e.held[p].sizes[i * 3 + 2] != baseline
+        }
+        sizes.push(w)
+        sizes.push(h)
+        sizes.push(baseline)
+    }
+    if changed {
+        for i in 0..n {
+            e.prep[p].set_atom(e.held[p].atoms[i], sizes[i * 3], sizes[i * 3 + 1], sizes[i * 3 + 2])
+        }
+        e.held[p].sizes = sizes
+    }
+    changed
+}
+
+/// Percentage margins and paddings of inline boxes, now that the block is `cw` wide. True when one changed.
+priv fn size_edges(mut e: Eng, s: css.Styles, p: u64, cw: f32) -> bool {
+    if !e.held[p].shares || e.held[p].edges_for == cw { return false }
+    e.held[p].edges_for = cw
+    for c in e.held[p].spans {
+        let st = e.boxes[c.to_u64()].style
+        if shares_edge(s, st) { e.prep[p].set_edges(c, edge_in(s, st, true, cw), edge_in(s, st, false, cw)) }
+    }
+    true
+}
+
+/// Baseline an atom shares with the line: the last one of a block container, the first of others.
+priv fn atom_baseline(e: Eng, s: css.Styles, c: u64, o: Out) -> f32 {
+    // Buttons go by their content all the same; fields and pictures have no baseline then.
+    if e.nd[c].shut && (e.nd[c].given || e.nd[c].disp == .Replaced) {
+        return std.f32.NAN
+    }
+    if e.nd[c].middle && o.last.is_nan() {
+        return o.h - e.boxes[c].border_w[2] - e.boxes[c].padding_w[2]
+    }
+    if e.nd[c].disp != .Replaced && !e.boxes[c].anonymous && !(s.all[e.boxes[c].style.to_u64()].base_from is .Auto) {
+        let own = if s.all[e.boxes[c].style.to_u64()].base_from is .First { o.first } else { o.last }
+        return if scrolls(e.st[c].over_x) || scrolls(e.st[c].over_y) { std.f32.clamp(own, 0.0, o.h) } else { own }
+    }
+    match e.nd[c].disp {
+        .Block | .Lines => if (scrolls(e.st[c].over_x) || scrolls(e.st[c].over_y)) && !e.nd[c].middle { std.f32.NAN } else { o.last - o.seat }
+        .Replaced => o.h - e.nd[c].base_up
+        _ => o.first
+    }
+}
+
+/// Where control `c` of height `h` meets the baseline of a line of `k`.
+priv fn control_base(e: Eng, c: u64, k: u64, h: f32) -> f32 {
+    if crosses(e.nd[k].mode, e.nd[c].facing) { return std.f32.NAN }
+    if e.nd[k].centred { h / 2.0 } else if e.nd[k].mode == TO_RIGHT { e.nd[c].base_up } else { h - e.nd[c].base_up }
+}
+
+/// Whether nothing but floats and positioned boxes comes before it in its block.
+priv fn comes_first(e: Eng, id: u64) -> bool {
+    let up = e.boxes[id].parent
+    if up == NONE || !(e.nd[up.to_u64()].disp is .Block | .Columns) { return true }
+    for c in e.boxes[up.to_u64()].children {
+        if c.to_u64() == id { return true }
+        if e.boxes[c.to_u64()].kind != .Marker && !(e.st[c.to_u64()].position is .Absolute | .Fixed) && e.st[c.to_u64()].float is .None { return false }
+    }
+    true
+}
+
+/// The padding above the first line of a table cell, whose lines are always in a box of their own.
+priv fn cell_pad(e: Eng, id: u64) -> f32 {
+    let up = e.boxes[id].parent
+    if !e.boxes[id].anonymous || up == NONE || e.nd[up.to_u64()].disp != .Cell || e.boxes[up.to_u64()].children[0].to_u64() != id { 0.0 } else { e.boxes[up.to_u64()].padding_w[0] }
+}
+
+priv fn has_focus(e: Eng, id: u64) -> bool { e.focused != NONE && (e.focused == id.to_u32() || e.focused == e.boxes[id].parent) }
+
+priv fn line_options(e: Eng, s: css.Styles, id: u64) -> txt.LineOptions {
+    let st = e.boxes[id].style.to_u64()
+    if e.boxes[id].anonymous {
+        return txt.LineOptions { no_indent: !comes_first(e, id), trim_start: e.nd[id].trim_start, trim_end: e.nd[id].trim_end, ellipsis: s.all[st].text_overflow_ellipsis && !(s.all[st].overflow_x is .Visible) && !has_focus(e, id) && e.nd[id].origin != NONE && e.nd[e.nd[id].origin.to_u64()].disp == .Block }
+    }
+    txt.LineOptions { trim_start: e.nd[id].trim_start, trim_end: e.nd[id].trim_end, head: if e.nd[id].marker == NONE { 0.0 } else { e.nd[id].mark_up }, clamp: s.all[st].line_clamp, ellipsis: s.all[st].text_overflow_ellipsis && !(e.st[id].over_x is .Visible) && !has_focus(e, id) }
+}
+
+/// For the lines down to where float `i` is, or all when there is none.
+priv fn before_float(e: Eng, p: u64, i: u64, opts: txt.LineOptions) -> txt.LineOptions {
+    let out = opts
+    // Where the text ends is not known before all of it is laid out.
+    if i < e.held[p].floats.len() && !opts.trim_end && !opts.trim_clamped { out.until = e.held[p].floats[i] }
+    out
+}
+
+priv fn layout_lines(mut e: Eng, s: css.Styles, id: u64, sp: Space) -> Out {
+    let outer_floats = e.bfcs[sp.bfc.to_u64()].len()
+    let w = if sp.fw.is_nan() { flow_w(mut e, s, id, sp.w - margins_x(e, id), sp.w, sp.h) } else { sp.fw }
+    let known = known_h(e, s, id, sp, w)
+    let grows = ratio_grows(e, s, id, sp)
+    let cw = max(0.0, w - pads_x(e, id))
+    let definite = !known.is_nan() && (sp.fh.is_nan() || sp.fh_def)
+    e.nd[id].definite_h = definite
+    let child_h = if definite { max(0.0, known - pads_y(e, id)) } else if e.boxes[id].anonymous { sp.h } else if e.quirks && !in_cell(e, id) { quirk_basis(e, id, sp.h) } else { std.f32.NAN }
+    let left = left_of(e, id)
+    let top = top_of(e, id)
+    let bfc = sp.bfc.to_u64()
+    let out = Out { w }
+    let text_h: f32 = 0.0
+    let fallen: f32 = 0.0
+    let end = sp.cell
+    if sp.ctx != NONE && e.strips[sp.ctx.to_u64()].owner != id.to_u32() && !start_edge(mut e, sp, top, sp.movable && !sp.stays, false) { return Out { w, early: true, cell: end } }
+    if sp.ctx == NONE && e.nd[id].falls != NONE { e.falls[e.nd[id].falls.to_u64()].clear() }
+    if e.nd[id].prep != NONE {
+        let p = e.nd[id].prep.to_u64()
+        let changed = size_edges(mut e, s, p, cw)
+        changed = size_atoms(mut e, s, p, cw, child_h, sp.perform) || changed
+        let floats = e.held[p].floats.len() > 0
+        let around = !e.bfcs[bfc].is_empty() && clear_line(e, bfc, .Both) > sp.by + top
+        if e.boxes[id].text == NONE {
+            e.boxes[id].text = e.text.len().to_u32()
+            e.text.push(txt.Paragraph {})
+            changed = true
+        }
+        let at = e.boxes[id].text.to_u64()
+        let opts = line_options(e, s, id)
+        let counted = e.clamp > 0 && !e.nd[id].root && !e.nd[id].empty
+        if counted && e.clamp_cuts && e.lines_seen < e.clamp {
+            opts.clamp = e.clamp - e.lines_seen
+            opts.more = true
+            opts.trim_clamped = e.clamp_trim
+        }
+        if counted || e.notes { changed = true }
+        if e.notes {
+            opts.spare = true
+            // Nothing reaches over the box's own border.
+            let over = if e.apart || e.boxes[id].border_w[0] > 0.0 { 0.0 } else { sp.gap + sp.spare }
+            opts.above = max(0.0, over + e.boxes[id].padding_w[0] + cell_pad(e, id))
+        }
+        if sp.ctx != NONE {
+            let (shift, cell, early) = lines_in_strip(mut e, s, id, p, at, sp, cw, child_h, left, top, opts, floats || around, changed)
+            if early { return Out { w, early, cell } }
+            fallen = shift
+            end = cell
+        } else if floats && letter_in(e, s, p) != NONE {
+            let skip = lines_with_letter(mut e, s, id, p, at, letter_in(e, s, p), sp, cw, child_h, left, top, opts)
+            e.nd[id].para_w = std.f32.NAN
+            // Alone it still makes a line.
+            text_h = skip + e.prep[p].strut().1
+            out.first = top + skip + e.prep[p].strut().0
+            out.last = out.first
+        } else if floats || around {
+            let ox = sp.bx + left
+            let oy = sp.by + top
+            // Those before anything else in the paragraph need no lines to stand at.
+            let led: u64 = 0
+            if opts.head == 0.0 && !opts.trim_start {
+                for j in 0..e.held[p].marks.len() {
+                    let m = e.held[p].marks[j]
+                    if e.nd[m.0.to_u64()].level != .Float { continue }
+                    if !(m.1 is .Start) { break }
+                    float_here(mut e, s, m.0.to_u64(), sp, cw, child_h, left, top)
+                    led += 1
+                }
+            }
+            e.text[at] = e.prep[p].lines(s, cw, bands(e, bfc, ox, oy, cw), before_float(e, p, led, opts))
+            // Room that lines lost to floats which went on to the next line.
+            let lost: Vec<txt.Band> = []
+            for i in led..e.held[p].floats.len() {
+                let c = e.held[p].floats[i]
+                let y = float_line(mut e, s, p, c, at, cw, child_h, sp, top)
+                let was = line_of_float(e, at, c)
+                let count = e.bfcs[bfc].len()
+                float_here(mut e, s, c.to_u64(), sp, cw, child_h, left, top + y)
+                e.text[at] = e.prep[p].lines(s, cw, bands_with(e, bfc, ox, oy, cw, lost), before_float(e, p, i + 1, opts))
+                // With no room for the word it is in, or for the inline box that begins with it, it goes
+                // to the next line with them.
+                let now = line_of_float(e, at, c)
+                if now > was && now != NONE && now.to_u64() < e.text[at].lines.len() && in_word(e, s, p, at, c, now, cw) {
+                    let low = e.text[at].lines[now.to_u64()].y
+                    e.bfcs[bfc].truncate(count)
+                    float_here(mut e, s, c.to_u64(), sp, cw, child_h, left, top + low)
+                    e.text[at] = e.prep[p].lines(s, cw, bands_with(e, bfc, ox, oy, cw, lost), before_float(e, p, i + 1, opts))
+                    if line_of_float(e, at, c) != now {
+                        // The word would fit again without it, but does not come back.
+                        let w = e.boxes[c.to_u64()].border.w + margins_x(e, c.to_u64())
+                        lost.push(if e.st[e.held[p].owner.to_u64()].rtl { txt.Band { top: y, bottom: low, left: w, right: 0.0 } } else { txt.Band { top: y, bottom: low, left: 0.0, right: w } })
+                        e.text[at] = e.prep[p].lines(s, cw, bands_with(e, bfc, ox, oy, cw, lost), before_float(e, p, i + 1, opts))
+                    }
+                }
+            }
+            e.nd[id].para_w = std.f32.NAN
+        } else if changed || e.nd[id].para_w != cw {
+            e.text[at] = e.prep[p].lines(s, cw, [], opts)
+            e.nd[id].para_w = cw
+        }
+        let lines = e.text[at].lines.len()
+        let hidden = counted && e.clamp_cuts && e.lines_seen >= e.clamp
+        if counted {
+            if lines.to_u32() > e.clamp - std.num.min(e.clamp, e.lines_seen) { e.clamp_more = true }
+            e.lines_seen += lines.to_u32()
+            e.nd[id].para_w = std.f32.NAN
+        }
+        if lines > 0 && !e.nd[id].empty && (text_h == 0.0 || e.text[at].lines[0].h > 0.0) {
+            text_h = if hidden { min(e.text[at].height, e.text[at].lines[0].y + e.text[at].lines[0].h) } else { e.text[at].height } + fallen
+            // What ends in a break ends with the line before it.
+            let end = lines - 1
+            while end > 0 && e.text[at].lines[end].h == 0.0 && e.text[at].lines[end].run_count == 0 { end -= 1 }
+            let (a, b) = (e.text[at].lines[0], e.text[at].lines[end])
+            out.first = top + line_y(e.nd[id].mode, a, a.baseline, 0.0) + if sp.ctx == NONE { 0.0 } else { fall_of(e, id, 0).1 }
+            out.last = top + line_y(e.nd[id].mode, b, b.baseline, 0.0) + fallen
+        }
+        if sp.perform {
+            place_inline(mut e, s, id, p, at, sp, left, top, cw)
+        }
+    }
+    if e.nd[id].marker != NONE {
+        place_marker(mut e, s, id, w, out.first, sp, outer_floats)
+    }
+    let spare: f32 = 0.0
+    if e.notes && e.boxes[id].text != NONE && text_h > 0.0 {
+        let t = e.boxes[id].text.to_u64()
+        // Marks below the last line stand in the padding.
+        text_h -= min(e.text[t].under, e.boxes[id].padding_w[2])
+        spare = if e.nd[id].root || e.boxes[id].border_w[2] > 0.0 || e.text[t].spare <= 0.0 { std.f32.NEG_INFINITY } else { e.text[t].spare - text_h - top }
+    }
+    let edge = e.boxes[id].border_w[2] + e.boxes[id].padding_w[2]
+    if sp.ctx != NONE && known.is_nan() && edge > 0.0 && e.strips[sp.ctx.to_u64()].owner != id.to_u32() {
+        let whole = top + max(0.0, text_h) + edge
+        if std.f32.abs(clamp_h(e, s, id, whole, sp.h) - whole) <= HAIR && !s.all[e.boxes[id].style.to_u64()].clone_edges {
+            keep_line(mut e, s, sp, id, end, top, max(0.0, text_h), edge)
+            let (cell, down) = end_edge(mut e, sp.ctx, end, sp.cy + top + max(0.0, text_h), edge)
+            if cell != end { e.nd[id].edge_at = top + max(0.0, text_h); text_h = down - sp.cy - top }
+            end = cell
+        }
+    }
+    let natural = top + max(0.0, text_h) + e.boxes[id].border_w[2] + e.boxes[id].padding_w[2]
+    if e.nd[id].root && e.nd[id].floats {
+        natural = max(natural, clear_line(e, bfc, .Both) + e.boxes[id].border_w[2] + e.boxes[id].padding_w[2])
+    }
+    if e.nd[id].empty && !e.nd[id].root {
+        let (all, through, _) = top_strut(mut e, s, id, sp.w)
+        if through && (known.is_nan() || known == 0.0) {
+            out.through = true
+            out.cell = sp.cell
+            out.end = all
+            return out
+        }
+    }
+    out.h = finish_h(e, s, id, sp, known, grows, natural)
+    if sp.ctx != NONE && !known.is_nan() && !(sp.base <= known + HAIR) { out.h = max(out.h, over_holes(e, sp.ctx, sp.cy, if grows { out.h } else { known })) }
+    out.raw = natural
+    out.spare = max(0.0, spare + out.h)
+    strut_add(mut out.end, e.boxes[id].margin_w[2])
+    if sp.ctx != NONE { out.cell = cell_of_end(mut e, sp.ctx, if (known.is_nan() || grows) && out.h >= natural - HAIR { end } else { sp.cell }, sp.cy + out.h) }
+    out
+}
+
+/// How far the line is filled where the float or positioned box `c` sits in it.
+priv fn filled_to(e: Eng, s: css.Styles, p: u64, at: u64, c: u32, line: u32, cw: f32) -> f32 {
+    let l = line.to_u64()
+    if e.st[e.held[p].owner.to_u64()].rtl {
+        return filled_from(e, p, at, c, line)
+    }
+    let x = if l < e.text[at].lines.len() { e.text[at].lines[l].x } else { 0.0 }
+    for m in e.held[p].marks {
+        if m.0 != c {
+            continue
+        }
+        match m.1 {
+            .Start | .Break => {}
+            .Text => for r in e.text[at].runs {
+                if r.id == m.2 && r.line == line {
+                    x = max(x, r.x + r.width)
+                }
+            }
+            .Atom => for a in e.text[at].atoms {
+                if a.id == m.2 && a.line == line {
+                    x = max(x, a.x + e.boxes[a.id.to_u64()].border.w + margins_x(e, a.id.to_u64()))
+                }
+            }
+            .Open | .Close => for f in e.text[at].fragments {
+                if f.id == m.2 && f.line == line {
+                    x = if m.1 == .Open { f.x + edge_in(s, f.style, !s.all[f.style.to_u64()].text.rtl, cw) } else { f.x + f.w + px0(s, s.all[f.style.to_u64()].margin[1], cw) }
+                }
+            }
+        }
+    }
+    x - justified_by(e, at, line, std.f32.NEG_INFINITY, x)
+}
+
+/// What `justify` added to the text of a line between two places.
+priv fn justified_by(e: Eng, at: u64, line: u32, from: f32, to: f32) -> f32 {
+    if line.to_u64() >= e.text[at].lines.len() || e.text[at].lines[line.to_u64()].spread <= 0.0 { return 0.0 }
+    let gaps: f32 = 0.0
+    for r in e.text[at].runs {
+        if r.line != line || r.x < from - 0.01 || r.x + r.width > to + 0.01 { continue }
+        for i in r.text.to_u64()..r.text_end.to_u64() { if e.text[at].text.byte(i) == 0x20 { gaps += 1.0 } }
+    }
+    gaps * e.text[at].lines[line.to_u64()].spread
+}
+
+/// `filled_to` for right-to-left lines, which fill up leftwards.
+priv fn filled_from(e: Eng, p: u64, at: u64, c: u32, line: u32) -> f32 {
+    let l = line.to_u64()
+    let x = if l < e.text[at].lines.len() { e.text[at].lines[l].x + e.text[at].lines[l].w } else { e.text[at].width }
+    for m in e.held[p].marks {
+        if m.0 != c {
+            continue
+        }
+        match m.1 {
+            .Start | .Break => {}
+            .Text => for r in e.text[at].runs {
+                if r.id == m.2 && r.line == line {
+                    x = min(x, r.x)
+                }
+            }
+            .Atom => for a in e.text[at].atoms {
+                if a.id == m.2 && a.line == line {
+                    x = min(x, a.x)
+                }
+            }
+            .Open | .Close => for f in e.text[at].fragments {
+                if f.id == m.2 && f.line == line {
+                    x = min(x, if m.1 == .Open { f.x + f.w } else { f.x })
+                }
+            }
+        }
+    }
+    x + justified_by(e, at, line, x, std.f32.INFINITY)
+}
+
+/// Top of the line a float goes beside: the one it was found on, or the next when it has no room.
+priv fn float_line(mut e: Eng, s: css.Styles, p: u64, c: u32, at: u64, cw: f32, child_h: f32, sp: Space, top: f32) -> f32 {
+    for f in e.text[at].floats {
+        if f.id != c {
+            continue
+        }
+        let l = f.line.to_u64()
+        if l >= e.text[at].lines.len() {
+            return f.y
+        }
+        let line = e.text[at].lines[l]
+        let rtl = e.st[e.held[p].owner.to_u64()].rtl
+        let x = filled_to(e, s, p, at, c, f.line, cw)
+        if x <= line.x + 0.01 && !rtl || rtl && x >= line.x + line.w - 0.01 {
+            return f.y
+        }
+        let id = c.to_u64()
+        set_margin(mut e, s, id, cw)
+        set_padding(mut e, s, id, cw)
+        let w = fit_w(mut e, s, id, cw - margins_x(e, id), cw, child_h) + margins_x(e, id)
+        // `text-align` moves the line, not the room there is for it.
+        let ox = sp.bx + left_of(e, e.held[p].owner.to_u64())
+        let (l0, r0) = band_at(e, sp.bfc.to_u64(), sp.by + top + f.y, ox, ox + cw)
+        // The line begins after its indent, or before it.
+        let block = e.held[p].owner.to_u64()
+        let t = s.all[e.boxes[block].style.to_u64()].text
+        let indent = if (l == 0 && comes_first(e, block)) != t.indent_hanging { px0(s, t.indent, cw) } else { 0.0 }
+        let filled = indent + if rtl { line.x + line.w - x } else { x - line.x }
+        let fits = filled + w <= r0 - l0 + 0.01
+        // One that has to go lower anyway leaves the line as it is.
+        let here = sp.by + top + f.y + 0.005
+        let bfc = sp.bfc.to_u64()
+        fits = fits && clear_floats(e, bfc, e.st[id].clear, NONE) <= here
+        for g in e.bfcs[bfc] {
+            fits = fits && g.y <= here
+        }
+        return if fits { f.y } else { line.y + line.h }
+    }
+    0.0
+}
+
+priv fn line_of_float(e: Eng, at: u64, c: u32) -> u32 {
+    for f in e.text[at].floats { if f.id == c { return f.line } }
+    NONE
+}
+
+/// Whether something of its line is before the float, if only the start of an inline box.
+priv fn in_word(e: Eng, s: css.Styles, p: u64, at: u64, c: u32, line: u32, cw: f32) -> bool {
+    for m in e.held[p].marks { if m.0 == c && m.1 == .Open { return true } }
+    let x = filled_to(e, s, p, at, c, line, cw)
+    let l = e.text[at].lines[line.to_u64()]
+    if e.st[e.held[p].owner.to_u64()].rtl { x < l.x + l.w - 0.01 } else { x > l.x + 0.01 }
+}
+
+/// Gives the atoms and inline boxes of a paragraph their places, relative to `id`.
+priv fn place_inline(mut e: Eng, s: css.Styles, id: u64, p: u64, at: u64, sp: Space, left: f32, top: f32, cw: f32) {
+    for i in 0..e.text[at].atoms.len() {
+        let a = e.text[at].atoms[i]
+        let c = a.id.to_u64()
+        // What an ellipsis hides keeps its place.
+        e.boxes[c].cut = a.gone
+        let h = e.boxes[c].border.h + margins_y(e, c) + e.nd[c].cap_top + e.nd[c].cap_bottom
+        e.boxes[c].border.x = left + a.x + e.boxes[c].margin_w[3]
+        e.boxes[c].border.y = top + line_y(e.nd[id].mode, e.text[at].lines[a.line.to_u64()], a.y, h) + e.boxes[c].margin_w[0] + e.nd[c].cap_top
+        if sp.ctx != NONE {
+            let (cell, dy) = fall_of(e, id, a.line)
+            e.boxes[c].border.y += dy
+            e.nd[c].cell0 = cell
+            e.nd[c].solid = true
+        }
+    }
+    // Its place does not go down with a first line that has no room beside a float in it. With one that
+    // was there before, it does.
+    let afloat = false
+    for f in e.text[at].floats { if f.line == 0 && e.nd[f.id.to_u64()].level == .Float { afloat = true } }
+    for i in 0..e.held[p].abs.len() {
+        let c = e.held[p].abs[i].to_u64()
+        e.nd[c].static_y = top
+        let tall: f32 = 0.0
+        static_in_line(mut e, s, id, c, sp, left, cw)
+        for f in e.text[at].floats {
+            if f.id == c.to_u32() {
+                e.nd[c].static_y = top + f.y
+                if f.line == 0 && !e.nd[c].led && !afloat && !e.text[at].lines.is_empty() { e.nd[c].static_y = top + max(f.y, e.text[at].lines[0].y) }
+                let x = filled_to(e, s, p, at, c.to_u32(), f.line, cw)
+                let l = f.line.to_u64()
+                if l < e.text[at].lines.len() { tall = e.text[at].lines[l].h }
+                if e.nd[c].inline_static {
+                    if l == 0 && !e.nd[c].led && afloat { e.nd[c].static_y = top }
+                    let known = l < e.text[at].lines.len()
+                    e.nd[c].static_x = left + if known { f.x } else { x }
+                    e.nd[c].static_ax = if if known { f.rtl } else { e.st[id].rtl } { 1 } else { -1 }
+                } else if l < e.text[at].lines.len() && e.nd[c].led && (l == 0 || if e.st[id].rtl { x < e.text[at].lines[l].x + e.text[at].lines[l].w - 0.01 } else { x > e.text[at].lines[l].x + 0.01 }) {
+                    e.nd[c].static_y = top + e.text[at].lines[l].y + e.text[at].lines[l].h
+                } else if l == 0 && !e.nd[c].led && afloat {
+                    e.nd[c].static_y = top
+                }
+                if sp.ctx != NONE && l < e.text[at].lines.len() {
+                    let (cell, dy) = fall_of(e, id, f.line)
+                    e.nd[c].static_y += dy
+                    e.nd[c].cell0 = cell
+                }
+            }
+        }
+        align_static(mut e, id, c, left, cw, false, tall)
+    }
+    if e.held[p].spans.is_empty() {
+        return
+    }
+    for i in 0..e.held[p].spans.len() {
+        let c = e.held[p].spans[i].to_u64()
+        set_padding(mut e, s, c, cw)
+        set_margin(mut e, s, c, cw)
+        e.boxes[c].border = Rect { x: if e.st[id].rtl { left + cw } else { left }, y: top, w: -1.0, h: 0.0 }
+    }
+    for i in 0..e.text[at].fragments.len() {
+        let f = e.text[at].fragments[i]
+        let c = f.id.to_u64()
+        let r = Rect { x: left + f.x, y: top + line_y(e.nd[id].mode, e.text[at].lines[f.line.to_u64()], f.y, f.h), w: f.w, h: f.h }
+        e.boxes[c].border = if e.boxes[c].border.w < 0.0 { r } else { join(e.boxes[c].border, r) }
+    }
+    for i in 0..e.held[p].spans.len() {
+        let c = e.held[p].spans[i].to_u64()
+        if e.boxes[c].border.w < 0.0 {
+            e.boxes[c].border.w = 0.0
+        }
+    }
+}
+
+priv fn join(a: Rect, b: Rect) -> Rect {
+    let x = min(a.x, b.x)
+    let y = min(a.y, b.y)
+    Rect { x, y, w: max(a.x + a.w, b.x + b.w) - x, h: max(a.y + a.h, b.y + b.h) - y }
+}

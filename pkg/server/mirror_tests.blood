@@ -1,0 +1,246 @@
+/// The workspace folder mirrored on its board: exclusions, deck order, restarts.
+namespace server
+
+test "a removed artboard stays excluded over rescans and restarts" {
+    provide { sk.Lib, Machine } {
+        let failure = in_temp { root: str =>
+            let first = play_in(root, ServerConfig {}, .Exclude)
+            // A second server on the same folders.
+            if first == "" { play_again(root, .StillExcluded) } else { first }
+        }
+        assert failure == ""
+    }
+}
+
+fn play_exclude(h: Harness) needs { PlayServices } fails { Trouble } {
+    let next = "${h.workspace}/02-next.html"
+    // Remove B (02-next.html) while keeping its file on disk.
+    let deleted = h.ok("card.delete", "QA", "{'id':'1B'}")?
+    write_file("${h.root}/deleted.json", deleted.at("cards"))?
+    assert is_file(next)
+    let listed = h.ok("artboard.list", "", "{}")?
+    let at = "artboards.${listed.find("artboards", "relPath", "02-next.html") ?? 99}"
+    assert listed.at("$at.onBoard") == "false"
+    assert listed.at("$at.excluded") == "true"
+    assert h.board()?.at("excludedArtboards") == "[\"$next\"]"
+
+    // A new file joins (as 2A); the excluded one does not come back with it.
+    write_file("${h.workspace}/03-new.html", page_html("New", "New", "Third"))?
+    assert eventually(5000, { => try h.shows("New") })?
+    let board = h.board()?
+    assert board.each("cards", "title") == ["Cover", "New"]
+    assert board.each("cards", "order") == ["1", "2"]
+    assert board.at("cards.1.code") == "2A"
+}
+
+fn play_still_excluded(h: Harness) needs { PlayServices } fails { Trouble } {
+    let next = "${h.workspace}/02-next.html"
+    assert h.board()?.each("cards", "title") == ["Cover", "New"]
+    // Explicitly opening B puts it back and clears the exclusion.
+    let reopened = h.ok("artboard.open", "QA", "{'path':'02-next.html'}")?
+    assert reopened.at("existing") == "false"
+    assert !h.board()?.has("excludedArtboards")
+    // Deleting B again and calling board.restore also clears the exclusion.
+    assert h.ok("card.delete", "QA", "{'id':'${reopened.at("id")}'}")?.count("ids") == 1
+    assert h.board()?.at("excludedArtboards") == "[\"$next\"]"
+    h.ok("board.restore", "QA", "{'cards':${read_file("${h.root}/deleted.json")},'edges':[]}")?
+    assert !h.board()?.has("excludedArtboards")
+}
+
+bundle StoreServices = { model.StoreListener, std.sys.Clock, std.sys.Fs, std.sys.Random }
+
+priv struct PageFolder {
+    folder: str
+    store: model.Store
+}
+
+priv fn deck_at(root: str, name: str) -> PageFolder { PageFolder { folder: "$root/$name", store: model.Store.new("$root/$name-data") } }
+
+/// Writes the pages that are not there yet and mirrors the folder.
+priv fn PageFolder.arrive(d: PageFolder, names: Vec<str>) -> Vec<model.Card> needs { StoreServices } fails { Trouble } {
+    for name in names {
+        let stem = file_stem(name)
+        if !is_file("${d.folder}/$name") { write_file("${d.folder}/$name", page_html(stem, stem, stem))? }
+    }
+    d.mirror()?
+}
+
+priv fn PageFolder.mirror(d: PageFolder) -> Vec<model.Card> needs { StoreServices } fails { Trouble } {
+    let found = watcher.discover_artboards(d.folder) catch { why => fail Trouble { what: "$why" } }
+    match move (try sync_workspace(d.store, "deck", found)) {
+        .Ok(cards) => cards
+        .Err(why) => fail Trouble { what: "$why" }
+    }
+}
+
+/// `file.html@order` of every artboard, in deck order.
+priv fn PageFolder.orders(d: PageFolder) -> str needs { StoreServices } fails { Trouble } {
+    let board = d.store.get("deck") catch { why => fail Trouble { what: "$why" } }
+    let cards: Vec<model.Card> = []
+    for card in board.cards { if card.kind is .Artboard { cards.push(card.clone()) } }
+    cards.sort_by { a, b =>
+        let by_order = (a.order ?? std.u32.MAX).cmp(b.order ?? std.u32.MAX)
+        if by_order is .Equal { (a.html_path ?? "").cmp(b.html_path ?? "") } else { by_order }
+    }
+    let out: Vec<str> = []
+    for card in cards { out.push("${file_stem(card.html_path ?? "")}@${card.order ?? 0}") }
+    std.text.join(out, " ")
+}
+
+priv fn PageFolder.reorder(d: PageFolder, id: str, order: u32) needs { StoreServices } fails { Trouble } {
+    let patch = model.CardUpdate.default()
+    patch.id = id.clone()
+    patch.order = .Some(order)
+    if (try d.store.update_card("deck", patch, .None)) is .Err(why) { fail Trouble { what: "$why" } }
+}
+
+priv fn PageFolder.place(d: PageFolder, path: str, order: u32, y: f64) needs { StoreServices } fails { Trouble } {
+    let card = model.CardAddInput.new(.Artboard).at(40.0, y).exact()
+    card.html_path = .Some(path.clone())
+    card.order = .Some(order)
+    if (try d.store.add_card("deck", card, .None)) is .Err(why) { fail Trouble { what: "$why" } }
+}
+
+test "deck order does not depend on how files arrive" {
+    provide { std.sys.Host, model.StoreListener.Silent } { assert in_temp { root: str => said(try confluent(root)) } == "" }
+}
+
+priv fn confluent(root: str) needs { StoreServices } fails { Trouble } {
+    let batches: Vec<Vec<Vec<str>>> = [
+        [["08A.html", "08B.html", "09B.html", "09C.html", "10G.html"]],
+        [["10G.html"], ["09C.html"], ["09B.html"], ["08B.html"], ["08A.html"]],
+        [["09B.html", "10G.html"], ["08A.html"], ["09C.html", "08B.html"]],
+    ]
+    for i in 0..batches.len() {
+        let deck = deck_at(root, "ws$i")
+        let cards = deck.arrive(["01.html", "02.html", "03.html", "04.html", "05.html", "06.html", "07.html", "07A.html", "07G.html", "10.html", "11.html"])?
+        // Exclude 07G.html while keeping its file on disk.
+        let gone: Vec<str> = []
+        for card in cards { if (card.html_path ?? "").ends_with("07G.html") { gone.push(card.id.clone()) } }
+        if (try deck.store.delete_cards("deck", gone, .None)) is .Err(why) { fail Trouble { what: "$why" } }
+        for batch in batches[i] { deck.arrive(batch)? }
+        assert deck.orders()? == "01@1 02@2 03@3 04@4 05@5 06@6 07@7 07A@8 08A@9 08B@10 09B@11 09C@12 10@13 10G@14 11@15"
+    }
+}
+
+test "an order set by hand survives new files" {
+    provide { std.sys.Host, model.StoreListener.Silent } { assert in_temp { root: str => said(try by_hand(root)) } == "" }
+}
+
+priv fn by_hand(root: str) needs { StoreServices } fails { Trouble } {
+    let deck = deck_at(root, "ws")
+    let cards = deck.arrive(["07A.html", "10.html", "11.html"])?
+    deck.reorder(cards[1].id, 3)?
+    deck.reorder(cards[2].id, 2)?
+    deck.arrive(["08A.html", "10G.html"])?
+    assert deck.orders()? == "07A@1 08A@2 11@3 10@4 10G@5"
+}
+
+test "cards from elsewhere and second cards of a page keep their places" {
+    provide { std.sys.Host, model.StoreListener.Silent } { assert in_temp { root: str => said(try from_elsewhere(root)) } == "" }
+}
+
+priv fn from_elsewhere(root: str) needs { StoreServices } fails { Trouble } {
+    let deck = deck_at(root, "ws")
+    write_file("$root/outside.html", page_html("Out", "Out", "Out"))?
+    deck.place("$root/outside.html", 1, 40.0)?
+    let cards = deck.arrive(["01.html"])?
+    // A second card of the same page, at another size, right after it.
+    deck.place(cards[0].html_path ?? "", 3, 600.0)?
+    deck.arrive(["00b.html"])?
+    deck.arrive(["00a.html", "01b.html"])?
+    assert deck.orders()? == "outside@1 00a@2 00b@3 01@4 01@5 01b@6"
+}
+
+test "mirroring again without new files rewrites nothing" {
+    provide { std.sys.Host, model.StoreListener.Silent } { assert in_temp { root: str => said(try unchanged(root)) } == "" }
+}
+
+priv fn unchanged(root: str) needs { StoreServices } fails { Trouble } {
+    let deck = deck_at(root, "ws")
+    let cards = deck.arrive(["01.html", "03.html"])?
+    deck.reorder(cards[1].id, 5)?
+    let file = "$root/ws-data/projects/deck/board.json"
+    let before = read_file(file)
+    deck.mirror()?
+    assert before != ""
+    assert read_file(file) == before
+    assert deck.orders()? == "01@1 03@5"
+}
+
+test "files found while serving get dense orders" {
+    provide { sk.Lib, Machine } {
+        let failure = in_temp { root: str =>
+            let written: Result<(), Trouble> = try {
+                for stem in ["01", "02", "07A", "07G", "10", "11"] { write_file("$root/deck/$stem.html", page_html(stem, stem, stem))? }
+            }
+            if written is .Err(why) { return why.what }
+            play_again(root, .Discover)
+        }
+        assert failure == ""
+    }
+}
+
+fn play_discover(h: Harness) needs { PlayServices } fails { Trouble } {
+    // Delete 07G while keeping its file, then write five pages.
+    let first = h.board()?
+    h.ok("card.delete", "QA", "{'id':'${first.at("cards.${first.find("cards", "title", "07G") ?? 99}.id")}'}")?
+    for stem in ["08A", "08B", "09B", "09C", "10G"] { write_file("${h.workspace}/$stem.html", page_html(stem, stem, stem))? }
+    assert eventually(6000, { => try h.has_cards(10) })?
+    let expected = "01@1 02@2 07A@3 08A@4 08B@5 09B@6 09C@7 10@8 10G@9 11@10"
+    assert deck_order(h.board()?) == expected
+
+    // x/y-only moves do not alter order.
+    let board = h.board()?
+    for title in ["08A", "10"] { h.ok("card.update", "QA", "{'id':'${board.at("cards.${board.find("cards", "title", title) ?? 99}.id")}','x':1200.0,'y':40.0}")? }
+    assert deck_order(h.board()?) == expected
+
+    // A card without an order (from artboard.create) reports null in artboard.list rather than a
+    // colliding disk index, even after the watcher found the file.
+    let created = h.ok("artboard.create", "QA", "{'path':'00-draft.html','title':'Draft'}")?
+    assert !created.has("order") || created.at("order") == "null"
+    assert eventually(6000, { => try h.lists("00-draft.html") })?
+    let listed = h.ok("artboard.list", "", "{}")?
+    let draft = "artboards.${listed.find("artboards", "relPath", "00-draft.html") ?? 99}"
+    assert listed.at("$draft.onBoard") == "true"
+    assert listed.at("$draft.order") == "null"
+}
+
+priv fn Harness.has_cards(h: Harness, count: u64) -> bool needs { std.sys.Net } fails { Trouble } { h.board()?.count("cards") == count }
+
+priv fn Harness.lists(h: Harness, rel_path: str) -> bool needs { std.sys.Net } fails { Trouble } {
+    h.ok("artboard.list", "", "{}")?.find("artboards", "relPath", rel_path).is_some()
+}
+
+/// `title@order` of every card, by order.
+priv fn deck_order(board: Said) -> str {
+    let out: Vec<str> = []
+    for n in 1..board.count("cards") + 1 {
+        let i = board.find("cards", "order", "$n") ?? 999
+        out.push("${board.at("cards.$i.title")}@$n")
+    }
+    std.text.join(out, " ")
+}
+
+test "the workspace is on the board, and said to be, before a taken port ends the start" {
+    provide { sk.Lib, Machine } {
+        let failure = in_temp { root: str =>
+            said(try {
+                write_file("$root/deck/01-cover.html", page_html("Cover", "Cover", "First slide"))?
+                let first = CanvasServer.new(ServerConfig { port: 0, data_dir: "$root/first" }) catch { why => fail Trouble { what: "$why" } }
+                defer first.close()
+                let told: Vec<u64> = []
+                let config = ServerConfig { port: first.port(), data_dir: "$root/second", workspace_dir: .Some("$root/deck") }
+                match move (try CanvasServer.open(config, { n => told.push(n) })) {
+                    .Ok(second) => {
+                        second.close()
+                        fail Trouble { what: "two servers on one port" }
+                    }
+                    .Err(why) => must("$why".contains("os error"), "the port's error, not `$why`")?
+                }
+                must(told == [1], "one artboard told of, not $told")?
+            })
+        }
+        assert failure == ""
+    }
+}

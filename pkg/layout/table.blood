@@ -1,0 +1,911 @@
+/// Table layout: column widths, row heights, and the places of cells.
+namespace layout
+
+@derive(Copy)
+priv struct TCol {
+    min: f32 = 0.0
+    max: f32 = 0.0
+    /// Share of the table's width, or NaN.
+    pct: f32 = std.f32.NAN
+    fixed: bool = false
+    /// `visibility: collapse`
+    gone: bool = false
+    /// No cell starts in it and nothing gives it a width: it takes no room, nor does the space beside it.
+    merged: bool = false
+    width: f32 = 0.0
+    at: f32 = 0.0
+}
+
+/// The width of a cell or column. One that mixes lengths and percentages counts as `auto`.
+priv fn col_len(s: css.Styles, l: css.Len) -> css.Len {
+    if !(l is .Calc(_)) { return l }
+    let at0 = px0(s, l, 0.0)
+    let at1 = px0(s, l, 1.0)
+    if at0 != 0.0 || px0(s, l, 100.0) != at1 * 100.0 { .Auto } else { .Pct(at1) }
+}
+
+priv fn spacing(e: Eng, s: css.Styles, id: u64) -> (f32, f32) {
+    if e.nd[id].collapsed {
+        return (0.0, 0.0)
+    }
+    let v = s.all[e.boxes[id].style.to_u64()].text.border_spacing
+    (v[0], v[1])
+}
+
+/// Border box widths a cell or column asks for: minimum, preferred, percentage, and if it is fixed.
+priv fn cell_claim(mut e: Eng, s: css.Styles, id: u64) -> TCol {
+    let l = col_len(s, e.st[id].width)
+    let (lo, hi) = outer_minmax(mut e, s, id, std.f32.NAN)
+    let least = content_min(mut e, s, id, std.f32.NAN) + pads_x(e, id)
+    let out = TCol { min: least, max: max(least, hi) }
+    if l is .Pct(p) {
+        out.pct = p
+    } else if l is .Px(_) {
+        out.fixed = true
+    }
+    if !is_auto(e.st[id].max_w) {
+        // Even less than the content needs.
+        out.min = min(least, max(lo, pads_x(e, id)))
+        out.max = max(out.min, min(out.max, hi))
+    }
+    if px(s, e.st[id].min_w, std.f32.NAN) > 0.0 {
+        out.min = max(least, lo)
+    }
+    out
+}
+
+/// What a column wants for two of its cells: next to a length, the others only count with what they
+/// cannot do without.
+priv fn both_claims(a: TCol, b: TCol) -> TCol {
+    let out = TCol { min: max(a.min, b.min), fixed: a.fixed || b.fixed, ..a }
+    out.max = if a.fixed == b.fixed { max(a.max, b.max) } else if a.fixed { max(a.max, b.min) } else { max(a.min, b.max) }
+    if !b.pct.is_nan() { out.pct = max(or(a.pct, 0.0), b.pct) }
+    out
+}
+
+/// Without `shares` those of cells that span columns do not count.
+priv fn table_columns(mut e: Eng, s: css.Styles, id: u64, shares: bool) -> Vec<TCol> {
+    let p = e.nd[id].plan.to_u64()
+    let n = e.tables[p].n
+    let cols: Vec<TCol> = Vec.filled(n, TCol {})
+    let bare: Vec<bool> = Vec.filled(n, true)
+    let (sx, _) = spacing(e, s, id)
+    let wide: Vec<u64> = []
+    for i in 0..e.tables[p].cells.len() {
+        let c = e.tables[p].cells[i]
+        bare[c.col] = false
+        if c.cols > 1 { wide.push(i) }
+        if c.cols == 1 { cols[c.col] = both_claims(cols[c.col], cell_claim(mut e, s, c.id)) }
+    }
+    for k in 0..n {
+        let c = e.tables[p].col_boxes[k]
+        if c == NONE {
+            continue
+        }
+        let own = TCol {}
+        // One without a width has that of its group, unless that is a share.
+        let up = e.tables[p].col_groups[k]
+        let wide = if is_auto(e.st[c.to_u64()].width) && up != NONE && e.st[up.to_u64()].width is .Px(_) { e.st[up.to_u64()].width } else { e.st[c.to_u64()].width }
+        match col_len(s, wide) {
+            .Px(v) => {
+                own.fixed = true
+                own.max = v
+            }
+            .Pct(v) => own.pct = v
+            _ => {}
+        }
+        own.min = max(0.0, px0(s, e.st[c.to_u64()].min_w, std.f32.NAN))
+        own.max = max(own.max, own.min)
+        if own.fixed && px0(s, wide, 0.0) > 0.0 || or(own.pct, 0.0) > 0.0 { bare[k] = false }
+        cols[k] = both_claims(own, cols[k])
+    }
+    for k in 0..n {
+        cols[k].merged = bare[k]
+        // A least width alone does not make a column.
+        if bare[k] { cols[k].min = 0.0; cols[k].max = 0.0 }
+    }
+    // The narrow ones first, and from the start.
+    let cells = e.tables[p].cells
+    wide.sort_by { a, b => if cells[a].cols != cells[b].cols { cells[a].cols.cmp(cells[b].cols) } else if cells[a].col != cells[b].col { cells[a].col.cmp(cells[b].col) } else { a.cmp(b) } }
+    for i in wide {
+        let want = cell_claim(mut e, s, cells[i].id)
+        if !shares { want.pct = std.f32.NAN }
+        span_columns(mut cols, cells[i].col, cells[i].col + cells[i].cols, want, sx)
+    }
+    cols
+}
+
+/// Shares what a spanning cell needs beyond its columns' own widths.
+priv fn span_columns(mut cols: Vec<TCol>, a: u64, b: u64, want: TCol, sx: f32) {
+    let pct: f32 = 0.0
+    let without: f32 = 0.0
+    let gaps = 0.0 - sx
+    let one: u64 = 0
+    for i in a..b {
+        if cols[i].merged { continue }
+        gaps += sx
+        one = i
+        if cols[i].pct.is_nan() { without += 1.0 } else { pct += cols[i].pct }
+    }
+    if gaps == 0.0 && sx > 0.0 {
+        // All but one of them are merged.
+        let c = cols[one]
+        cols[one].min = max(c.min, want.min)
+        cols[one].max = max(max(c.max, cols[one].min), if c.fixed && !want.fixed { 0.0 } else { want.max })
+        if c.pct.is_nan() { cols[one].pct = want.pct }
+        return
+    }
+    if !want.pct.is_nan() && want.pct > pct && without > 0.0 {
+        let rest = want.pct - pct
+        let base: f32 = 0.0
+        for i in a..b {
+            base += if cols[i].pct.is_nan() { cols[i].max } else { 0.0 }
+        }
+        for i in a..b {
+            if cols[i].pct.is_nan() && !cols[i].merged {
+                cols[i].pct = if base > 0.0 { rest * cols[i].max / base } else { rest / without }
+                cols[i].fixed = false
+            }
+        }
+    }
+    // First what it cannot do without, then what it would like, each as a table of these columns
+    // would share it.
+    for pass in 0..2 {
+        let part: Vec<TCol> = []
+        for i in a..b { part.push(cols[i]) }
+        spread_columns(mut part, (if pass == 0 { want.min } else { want.max }) - gaps, pass == 0 || want.fixed)
+        for i in a..b {
+            let w = part[i - a].width
+            if pass == 0 { cols[i].min = max(cols[i].min, w) }
+            cols[i].max = max(max(cols[i].max, cols[i].min), w)
+        }
+    }
+}
+
+priv fn is_fixed_table(e: Eng, s: css.Styles, id: u64) -> bool {
+    !e.boxes[id].anonymous && s.all[e.boxes[id].style.to_u64()].table_fixed && !is_auto(e.st[id].width) && !(e.st[id].width is .MaxContent)
+}
+
+/// As wide as Chrome lets a table get.
+priv const FAR_TABLE: f32 = 1000000.0
+
+priv fn measure_table(mut e: Eng, s: css.Styles, id: u64, _: f32) -> (f32, f32) {
+    let p = e.nd[id].plan.to_u64()
+    let (sx, _) = spacing(e, s, id)
+    let gaps = sx
+    let caps: f32 = 0.0
+    for i in 0..e.tables[p].captions.len() {
+        let c = e.tables[p].captions[i]
+        let (lo, _) = contribution(mut e, s, c, std.f32.NAN)
+        caps = max(caps, lo - pads_x(e, id))
+    }
+    let least = std.f32.NAN
+    if is_fixed_table(e, s, id) {
+        // Lengths are kept even in a narrower table.
+        let lo = sx * (e.tables[p].n + 1).to_f32()
+        for c in asked_columns(mut e, s, id, std.f32.NAN, sx) { if c.fixed { lo += or(c.width, 0.0) } }
+        // A share of what is around it takes all it can get.
+        if !is_keyword(e.st[id].width) { return (max(caps, lo), if is_pct(e.st[id].width) { FAR_TABLE } else { max(caps, lo) }) }
+        least = lo
+    }
+    let cols = table_columns(mut e, s, id, true)
+    let none = true
+    for c in cols {
+        gaps += if c.merged { 0.0 } else { sx }
+        none = none && c.merged
+    }
+    e.nd[id].bare = none && caps == 0.0 && is_auto(e.st[id].width)
+    if none { gaps = 2.0 * sx }
+    let lo: f32 = 0.0
+    let hi: f32 = 0.0
+    let by_pct: f32 = 0.0
+    let rest: f32 = 0.0
+    let pct: f32 = 0.0
+    for c in cols {
+        lo += c.min
+        hi += c.max
+        if c.pct.is_nan() {
+            rest += c.max
+        } else {
+            let share = min(c.pct, max(0.0, 1.0 - pct))
+            pct += share
+            // One that nothing is left for has the others as wide as they can be.
+            if c.max > 0.0 { by_pct = max(by_pct, if share > 0.0 { c.max / share } else { 1_000_000.0 }) }
+        }
+    }
+    let plain = hi
+    if pct > 0.0 && cols.len() > 1 {
+        plain = 0.0
+        for c in table_columns(mut e, s, id, false) { plain += c.max }
+    }
+    e.nd[id].plain_max = max(caps, plain + gaps)
+    if pct > 0.0 {
+        hi = max(hi, by_pct)
+        if pct < 1.0 {
+            hi = max(hi, rest / (1.0 - pct))
+        } else if rest > 0.0 {
+            hi = 1_000_000.0
+        }
+    }
+    (max(caps, or(least, lo + gaps)), max(caps, hi + gaps))
+}
+
+/// Shares `room` among the columns of an automatic table. Lengths only give way when it `must` all
+/// be used.
+priv fn spread_columns(mut cols: Vec<TCol>, room: f32, must: bool) {
+    let sums: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let left: f32 = 1.0
+    for c in mut cols {
+        if !c.pct.is_nan() {
+            c.pct = min(c.pct, left)
+            left -= c.pct
+        }
+        let p = if c.pct.is_nan() { c.min } else { max(c.min, c.pct * room) }
+        sums[0] += c.min
+        sums[1] += p
+        sums[2] += if c.pct.is_nan() && c.fixed { c.max } else { p }
+        sums[3] += if c.pct.is_nan() { c.max } else { p }
+    }
+    if room <= sums[0] {
+        for c in mut cols {
+            c.width = c.min
+        }
+    } else if room <= sums[1] {
+        let k = (room - sums[0]) / (sums[1] - sums[0])
+        for c in mut cols {
+            let p = if c.pct.is_nan() { c.min } else { max(c.min, c.pct * room) }
+            c.width = c.min + (p - c.min) * k
+        }
+    } else if room <= sums[2] {
+        let k = (room - sums[1]) / (sums[2] - sums[1])
+        for c in mut cols {
+            c.width = if !c.pct.is_nan() { max(c.min, c.pct * room) } else if c.fixed { c.min + (c.max - c.min) * k } else { c.min }
+        }
+    } else if room <= sums[3] {
+        let k = (room - sums[2]) / (sums[3] - sums[2])
+        for c in mut cols {
+            c.width = if !c.pct.is_nan() { max(c.min, c.pct * room) } else if c.fixed { c.max } else { c.min + (c.max - c.min) * k }
+        }
+    } else {
+        let extra = room - sums[3]
+        let autos: f32 = 0.0
+        let auto_n: f32 = 0.0
+        let fixed: f32 = 0.0
+        let fixed_n: f32 = 0.0
+        let pcts: f32 = 0.0
+        for c in cols {
+            if !c.pct.is_nan() {
+                pcts += c.pct
+            } else if c.fixed {
+                fixed += c.max
+                fixed_n += 1.0
+            } else if !c.merged {
+                autos += c.max
+                auto_n += 1.0
+            }
+        }
+        for c in mut cols {
+            c.width = if c.pct.is_nan() { c.max } else { max(c.min, c.pct * room) }
+            if auto_n > 0.0 {
+                if c.pct.is_nan() && !c.fixed && !c.merged {
+                    c.width += if autos > 0.0 { extra * c.max / autos } else { extra / auto_n }
+                }
+            } else if fixed_n > 0.0 && must {
+                if c.pct.is_nan() {
+                    c.width += if fixed > 0.0 { extra * c.max / fixed } else { extra / fixed_n }
+                }
+            } else if pcts > 0.0 && !c.pct.is_nan() {
+                c.width += extra * c.pct / pcts
+            }
+        }
+    }
+    cut_columns(mut cols)
+}
+
+/// Columns are whole 64ths of a px wide, and the last one has what that leaves.
+priv fn cut_columns(mut cols: Vec<TCol>) {
+    let (all, cut) = (0.0f32, 0.0f32)
+    for c in mut cols {
+        all += c.width
+        c.width = unit(c.width)
+        cut += c.width
+    }
+    let k = cols.len()
+    while k > 0 && cols[k - 1].merged { k -= 1 }
+    if k > 0 && all > cut { cols[k - 1].width += unit(all - cut) }
+}
+
+/// `table-layout: fixed`: the `<col>`s and the first row decide.
+priv fn asked_columns(mut e: Eng, s: css.Styles, id: u64, room: f32, sx: f32) -> Vec<TCol> {
+    let p = e.nd[id].plan.to_u64()
+    let n = e.tables[p].n
+    let cols: Vec<TCol> = Vec.filled(n, TCol { width: std.f32.NAN })
+    for k in 0..n {
+        let c = e.tables[p].col_boxes[k]
+        if c != NONE {
+            cols[k].width = px(s, col_len(s, e.st[c.to_u64()].width), room)
+            cols[k].fixed = !is_pct(e.st[c.to_u64()].width)
+        }
+    }
+    for i in 0..e.tables[p].cells.len() {
+        let c = e.tables[p].cells[i]
+        if c.row != 0 {
+            break
+        }
+        let own = px(s, col_len(s, e.st[c.id].width), room)
+        if own.is_nan() {
+            continue
+        }
+        set_padding(mut e, s, c.id, room)
+        own = outer_w(e, c.id, own)
+        let each = (own - sx * (c.cols - 1).to_f32()) / c.cols.to_f32()
+        // Each has its part of a share, and the space between them comes on top.
+        if c.cols > 1 && is_pct(e.st[c.id].width) { each = px0(s, col_len(s, e.st[c.id].width), room) / c.cols.to_f32() }
+        for k in c.col..c.col + c.cols {
+            if cols[k].width.is_nan() {
+                cols[k].width = each
+                cols[k].fixed = !is_pct(e.st[c.id].width)
+            }
+        }
+    }
+    for k in 0..n {
+        let c = e.tables[p].col_boxes[k]
+        if c != NONE && !cols[k].width.is_nan() { cols[k].width = max(cols[k].width, px0(s, e.st[c.to_u64()].min_w, std.f32.NAN)) }
+    }
+    cols
+}
+
+priv fn fixed_columns(mut e: Eng, s: css.Styles, id: u64, room: f32, sx: f32) -> Vec<TCol> {
+    let cols = asked_columns(mut e, s, id, room, sx)
+    let used: f32 = 0.0
+    let autos: f32 = 0.0
+    let fixed: f32 = 0.0
+    for c in cols {
+        used += or(c.width, 0.0)
+        autos += if c.width.is_nan() { 1.0 } else { 0.0 }
+        fixed += if !c.width.is_nan() && c.fixed { c.width } else { 0.0 }
+    }
+    let extra = max(0.0, room - used)
+    if used > room && used > fixed {
+        // Percentages give way to what is fixed.
+        for c in mut cols {
+            if !c.width.is_nan() && !c.fixed {
+                c.width *= max(0.0, room - fixed) / (used - fixed)
+            }
+        }
+    }
+    for c in mut cols {
+        if c.width.is_nan() {
+            c.width = extra / autos
+        } else if autos == 0.0 && used > 0.0 {
+            if fixed > 0.0 {
+                c.width += if c.fixed { extra * c.width / fixed } else { 0.0 }
+            } else {
+                c.width += extra * c.width / used
+            }
+        }
+    }
+    cut_columns(mut cols)
+    cols
+}
+
+@derive(Copy)
+priv struct TRow {
+    h: f32 = 0.0
+    /// Distance to the shared baseline, and what hangs below it.
+    up: f32 = 0.0
+    down: f32 = 0.0
+    at: f32 = 0.0
+    fixed: bool = false
+    pct: f32 = std.f32.NAN
+    empty: bool = true
+    /// Not in a header or footer: these take a taller table's extra height.
+    body: bool = true
+    /// `visibility: collapse`
+    gone: bool = false
+}
+
+/// Takes out rows and columns that `visibility: collapse` hides: the space beside them goes too.
+priv fn close_up(mut e: Eng, s: css.Styles, id: u64, p: u64, mut rows: Vec<TRow>, mut cols: Vec<TCol>, sx: f32, sy: f32) -> (f32, f32) {
+    let any = false
+    for r in 0..rows.len() {
+        let b = e.tables[p].rows[r]
+        let up = e.boxes[b].parent.to_u64()
+        rows[r].gone = is_gone(e, s, b) || up != id && is_gone(e, s, up)
+        any = any || rows[r].gone
+    }
+    for k in 0..cols.len() {
+        let c = e.tables[p].col_boxes[k]
+        cols[k].gone = c != NONE && is_gone(e, s, c.to_u64())
+        any = any || cols[k].gone
+    }
+    if !any {
+        return (0.0, 0.0)
+    }
+    let y = sy
+    let was = sy
+    let seen = false
+    for r in 0..rows.len() {
+        was += rows[r].h + sy
+        let group = e.boxes[e.tables[p].rows[r]].parent
+        if r > 0 && e.boxes[e.tables[p].rows[r - 1]].parent != group {
+            // Between groups there is always space.
+            seen = false
+            y += sy
+        }
+        if rows[r].gone { rows[r].h = 0.0 } else if seen { y += sy }
+        seen = seen || !rows[r].gone
+        rows[r].at = y
+        y += rows[r].h
+    }
+    let x = sx
+    let wide = sx
+    seen = false
+    for k in 0..cols.len() {
+        if cols[k].merged {
+            cols[k].at = x
+            continue
+        }
+        wide += cols[k].width + sx
+        if cols[k].gone { cols[k].width = 0.0 } else if seen { x += sx }
+        seen = seen || !cols[k].gone
+        cols[k].at = x
+        x += cols[k].width
+    }
+    (if cols.is_empty() { 0.0 } else { wide - x - sx }, if rows.is_empty() { 0.0 } else { was - y - sy })
+}
+
+priv fn is_gone(e: Eng, s: css.Styles, b: u64) -> bool { !e.boxes[b].anonymous && s.all[e.boxes[b].style.to_u64()].text.visibility == .Collapse }
+
+priv fn is_baseline(v: css.VAlign) -> bool { !(v is .Top | .Middle | .Bottom) }
+
+/// The width a table cannot do without. One without columns asks for the space at its sides, but does
+/// not take it by itself.
+priv fn table_least(mut e: Eng, s: css.Styles, id: u64, hb: f32) -> f32 {
+    let least = content_min(mut e, s, id, hb)
+    pads_x(e, id) + if e.nd[id].bare { 0.0 } else { least }
+}
+
+priv fn layout_table(mut e: Eng, s: css.Styles, id: u64, sp: Space) -> Out {
+    let p = e.nd[id].plan.to_u64()
+    let w = max(if sp.fw.is_nan() { fit_w(mut e, s, id, sp.w - margins_x(e, id), sp.w, sp.h) } else { sp.fw }, table_least(mut e, s, id, std.f32.NAN))
+    let known = known_h(e, s, id, sp, w)
+    let definite = !known.is_nan()
+    e.nd[id].definite_h = definite
+    let cw = max(0.0, w - pads_x(e, id))
+    let left = left_of(e, id)
+    let top = top_of(e, id)
+    let rtl = e.st[id].rtl
+    let (sx, sy) = spacing(e, s, id)
+    let n = e.tables[p].n
+    let around = sy * (e.tables[p].rows.len() + 1).to_f32()
+    let own_y = sy
+    let room = max(0.0, cw - sx * (n + 1).to_f32())
+    let cols: Vec<TCol> = []
+    if is_fixed_table(e, s, id) {
+        cols = fixed_columns(mut e, s, id, room, sx)
+    } else {
+        cols = table_columns(mut e, s, id, true)
+        room = cw - sx
+        for c in cols { room -= if c.merged { 0.0 } else { sx } }
+        spread_columns(mut cols, max(0.0, room), true)
+    }
+    let none = n == 0 || !e.tables[p].rows.is_empty()
+    for c in cols { none = none && c.merged }
+    if none {
+        sx = 0.0
+        sy = 0.0
+    }
+    let x = sx
+    for c in mut cols {
+        c.at = if c.merged { max(sx, x - sx) } else { x }
+        x += if c.merged { 0.0 } else { c.width + sx }
+    }
+    let inner = if none { cw } else { max(0.0, x - sx - sx) }
+
+    let rows: Vec<TRow> = Vec.filled(e.tables[p].rows.len(), TRow {})
+    for r in 0..rows.len() {
+        let b = e.tables[p].rows[r]
+        let h = px(s, e.st[b].height, std.f32.NAN)
+        if !h.is_nan() {
+            rows[r].h = h
+            rows[r].fixed = true
+        }
+        if e.st[b].height is .Pct(v) {
+            rows[r].pct = v
+        }
+        let group = e.boxes[b].parent.to_u64()
+        if group != id {
+            rows[r].body = !(s.all[e.boxes[group].style.to_u64()].outside is .TableHeaderGroup | .TableFooterGroup)
+        }
+    }
+    let count = e.tables[p].cells.len()
+    let outs: Vec<Out> = Vec.with_capacity(count)
+    let heights: Vec<f32> = Vec.with_capacity(count)
+    for i in 0..count {
+        let c = e.tables[p].cells[i]
+        let fw = cell_width(cols, c)
+        set_padding(mut e, s, c.id, cw)
+        let was = e.based
+        e.based = true
+        let o = layout(mut e, s, c.id, Space { w: cw, fw, perform: false })
+        e.based = was
+        let own = height_len(e, s, c.id, e.st[c.id].height, std.f32.NAN)
+        let h = max(o.raw, max(or(own, 0.0), or(height_len(e, s, c.id, e.st[c.id].min_h, std.f32.NAN), 0.0)))
+        if o.first.is_nan() {
+            o.first = o.raw - e.boxes[c.id].border_w[2] - e.boxes[c.id].padding_w[2]
+        }
+        outs.push(o)
+        heights.push(h)
+        rows[c.row].empty = false
+        if is_baseline(e.st[c.id].valign) && kids(e, c.id) > 0 {
+            rows[c.row].up = max(rows[c.row].up, o.first)
+        }
+        if c.rows == 1 {
+            if !own.is_nan() {
+                rows[c.row].fixed = true
+            }
+            if e.st[c.id].height is .Pct(v) {
+                rows[c.row].pct = max(or(rows[c.row].pct, 0.0), v)
+            }
+        }
+    }
+    for i in 0..count {
+        let c = e.tables[p].cells[i]
+        if c.rows != 1 {
+            continue
+        }
+        if is_baseline(e.st[c.id].valign) && kids(e, c.id) > 0 {
+            rows[c.row].down = max(rows[c.row].down, outs[i].raw - outs[i].first)
+            rows[c.row].h = max(max(rows[c.row].h, heights[i]), rows[c.row].up + rows[c.row].down)
+        } else {
+            rows[c.row].h = max(rows[c.row].h, heights[i])
+        }
+    }
+    let starts: Vec<bool> = []
+    let tall: Vec<u64> = []
+    for i in 0..count {
+        let c = e.tables[p].cells[i]
+        if c.rows > 1 {
+            if starts.is_empty() { starts = Vec.filled(rows.len(), false) }
+            starts[c.row] = true
+            tall.push(i)
+        }
+    }
+    // Those within others first.
+    let cells = e.tables[p].cells
+    tall.sort_by { a, b => if cells[a].row + cells[a].rows != cells[b].row + cells[b].rows { (cells[a].row + cells[a].rows).cmp(cells[b].row + cells[b].rows) } else if cells[a].row != cells[b].row { cells[b].row.cmp(cells[a].row) } else { a.cmp(b) } }
+    for i in tall { span_rows(mut rows, cells[i], heights[i], sy, starts) }
+    for i in 0..e.tables[p].groups.len() {
+        let g = e.tables[p].groups[i]
+        let want = px(s, e.st[g].height, std.f32.NAN)
+        if !want.is_nan() {
+            grow_group(mut rows, e, p, g, want, sy)
+        }
+    }
+    let gaps = if rows.is_empty() { 0.0 } else { sy * (rows.len() + 1).to_f32() }
+    let total = gaps
+    for r in rows {
+        total += r.h
+    }
+    let natural = total + pads_y(e, id)
+    let h = max(natural, if definite { known } else { clamp_h(e, s, id, natural, sp.h) })
+    if h > natural + 0.001 && !rows.is_empty() {
+        grow_rows(mut rows, if none { max(0.0, h - natural - around) } else { h - natural }, h - pads_y(e, id) - gaps)
+    }
+    let y = sy
+    for r in mut rows {
+        r.at = y
+        y += r.h + sy
+    }
+
+    let (thin, low) = close_up(mut e, s, id, p, mut rows, mut cols, sx, sy)
+    w -= thin
+    h -= low
+    natural -= low
+    inner -= thin
+    cw -= thin
+
+    let out = Out { w, h, raw: natural }
+    if !rows.is_empty() {
+        let first = rows[0].up
+        if first == 0.0 {
+            for i in 0..count {
+                if e.tables[p].cells[i].row == 0 {
+                    first = max(first, rows[0].h - e.boxes[e.tables[p].cells[i].id].border_w[2] - e.boxes[e.tables[p].cells[i].id].padding_w[2])
+                    break
+                }
+            }
+        }
+        out.first = top + rows[0].at + first
+        out.last = out.first
+    }
+    if sp.perform || sp.ctx != NONE {
+        let slots: Vec<Slot> = []
+        place_table(mut e, s, id, p, cols, rows, outs, left + if rtl { cw - inner - 2.0 * sx } else { 0.0 }, top, sx, sy, inner, cw, definite, rtl, h - natural - around - own_y * e.tables[p].groups.len().to_f32(), mut slots)
+        if sp.ctx != NONE {
+            table_captions(mut e, s, id, p, w, h, true)
+            return break_table(mut e, s, id, sp, slots, out, rows, definite)
+        }
+    }
+    table_captions(mut e, s, id, p, w, h, sp.perform)
+    strut_add(mut out.end, e.boxes[id].margin_w[2])
+    out
+}
+
+priv fn cell_width(cols: Vec<TCol>, c: TCell) -> f32 {
+    let last = c.col + c.cols - 1
+    cols[last].at + cols[last].width - cols[c.col].at
+}
+
+/// A cell over several rows makes them taller where it does not fit.
+priv fn span_rows(mut rows: Vec<TRow>, c: TCell, want: f32, sy: f32, starts: Vec<bool>) {
+    let have = sy * (c.rows - 1).to_f32()
+    let sum: f32 = 0.0
+    let auto_sum: f32 = 0.0
+    for r in c.row..c.row + c.rows {
+        have += rows[r].h
+        sum += rows[r].h
+        auto_sum += if rows[r].fixed { 0.0 } else { rows[r].h }
+    }
+    let extra = want - have
+    if extra <= 0.0 {
+        return
+    }
+    // Rows further down where such cells start take it all.
+    let begun: f32 = 0.0
+    for r in c.row + 1..c.row + c.rows { begun += if starts[r] { 1.0 } else { 0.0 } }
+    if begun > 0.0 {
+        for r in c.row + 1..c.row + c.rows { rows[r].h += if starts[r] { extra / begun } else { 0.0 } }
+        return
+    }
+    for r in c.row..c.row + c.rows {
+        if auto_sum > 0.0 {
+            rows[r].h += if rows[r].fixed { 0.0 } else { extra * rows[r].h / auto_sum }
+        } else if sum > 0.0 {
+            rows[r].h += extra * rows[r].h / sum
+        } else if r + 1 == c.row + c.rows {
+            rows[r].h += extra
+        }
+    }
+}
+
+priv fn grow_group(mut rows: Vec<TRow>, e: Eng, p: u64, g: u64, want: f32, sy: f32) {
+    let own: Vec<TRow> = []
+    let have: f32 = 0.0
+    for r in 0..rows.len() {
+        if e.boxes[e.tables[p].rows[r]].parent.to_u64() == g {
+            own.push(TRow { body: true, ..rows[r] })
+            have += rows[r].h
+        }
+    }
+    if own.is_empty() { return }
+    let room = want - sy * (own.len() - 1).to_f32()
+    if room <= have { return }
+    grow_rows(mut own, room - have, room)
+    let k: u64 = 0
+    for r in 0..rows.len() {
+        if e.boxes[e.tables[p].rows[r]].parent.to_u64() == g {
+            rows[r].h = own[k].h
+            k += 1
+        }
+    }
+}
+
+/// Shares a table's extra height: percentages first, then rows without a height, then all.
+priv fn grow_rows(mut rows: Vec<TRow>, extra: f32, room: f32) {
+    let left = extra
+    let bodies = false
+    for r in rows {
+        bodies = bodies || r.body
+    }
+    for r in mut rows {
+        r.body = r.body || !bodies
+        if r.body && !r.pct.is_nan() && left > 0.0 {
+            let more = min(left, max(0.0, r.pct * room - r.h))
+            r.h += more
+            left -= more
+        }
+    }
+    if left <= 0.0 {
+        return
+    }
+    let autos: f32 = 0.0
+    let sum: f32 = 0.0
+    let n: f32 = 0.0
+    // Rows with nothing in them take it all when each of the others has a height of its own; those
+    // of them that have none before the ones of no height.
+    let bare: f32 = 0.0
+    let open: f32 = 0.0
+    for r in rows {
+        if r.body {
+            n += 1.0
+            sum += r.h
+            if r.h <= 0.0 {
+                bare += 1.0
+                if !r.fixed && r.pct.is_nan() { open += 1.0 }
+            }
+            autos += if r.fixed || !r.pct.is_nan() { 0.0 } else { r.h }
+        }
+    }
+    for r in mut rows {
+        if !r.body {
+            continue
+        }
+        if bare > 0.0 && autos <= 0.0 {
+            if r.h <= 0.0 && (open == 0.0 || !r.fixed && r.pct.is_nan()) { r.h = left / if open > 0.0 { open } else { bare } }
+        } else if autos > 0.0 {
+            r.h += if r.fixed || !r.pct.is_nan() { 0.0 } else { left * r.h / autos }
+        } else {
+            r.h += if sum > 0.0 { left * r.h / sum } else { left / n }
+        }
+    }
+}
+
+priv fn place_table(mut e: Eng, s: css.Styles, id: u64, p: u64, cols: Vec<TCol>, rows: Vec<TRow>, outs: Vec<Out>, left: f32, top: f32, sx: f32, sy: f32, inner: f32, cw: f32, definite: bool, rtl: bool, spare: f32, mut slots: Vec<Slot>) {
+    let spans: Vec<(u64, f32, f32)> = []
+    for r in 0..rows.len() {
+        let b = e.tables[p].rows[r]
+        let group = e.boxes[b].parent.to_u64()
+        e.boxes[b].border = Rect { x: left + sx, y: top + rows[r].at, w: inner, h: rows[r].h }
+        e.boxes[b].baseline = rows[r].up
+        e.nd[b].definite_h = definite
+        if group == id {
+            continue
+        }
+        let known = false
+        for g in mut spans {
+            if g.0 == group {
+                g.2 = rows[r].at + rows[r].h
+                known = true
+            }
+        }
+        if !known {
+            spans.push((group, rows[r].at, rows[r].at + rows[r].h))
+        }
+    }
+    // Without rows the first body has the height there is.
+    let room = max(0.0, spare)
+    let after = top + if rows.is_empty() { 0.0 } else { rows[rows.len() - 1].at + rows[rows.len() - 1].h }
+    for i in 0..e.tables[p].groups.len() {
+        let g = e.tables[p].groups[i]
+        e.boxes[g].border = Rect { x: left + sx, y: after, w: inner, h: 0.0 }
+        if rows.is_empty() && room > 0.0 && s.all[e.boxes[g].style.to_u64()].outside is .TableRowGroup {
+            e.boxes[g].border.h = room
+            room = 0.0
+        }
+    }
+    for g in spans {
+        e.boxes[g.0].border = Rect { x: left + sx, y: top + g.1, w: inner, h: g.2 - g.1 }
+    }
+    for r in 0..rows.len() {
+        let b = e.tables[p].rows[r]
+        let group = e.boxes[b].parent.to_u64()
+        if group != id {
+            e.boxes[b].border.x = 0.0
+            e.boxes[b].border.y -= e.boxes[group].border.y
+        }
+    }
+    let done: Vec<Out> = []
+    // Percentages may move the baselines, so they are taken anew.
+    let ups: Vec<f32> = Vec.filled(rows.len(), 0.0)
+    for i in 0..e.tables[p].cells.len() {
+        let c = e.tables[p].cells[i]
+        let last = c.row + c.rows - 1
+        let fh = rows[last].at + rows[last].h - rows[c.row].at
+        // A cell that is as tall as its content says is no basis for percentages, unless it has a length.
+        let sized = is_strict(e, s, c.id) && (!px(s, e.st[c.id].height, std.f32.NAN).is_nan() || !same(fh, outs[i].raw))
+        // Percentages count without the outer spacing here, but with it for the heights above.
+        let o = layout(mut e, s, c.id, Space { w: inner, fw: cell_width(cols, c), fh, fh_def: sized })
+        if is_baseline(e.st[c.id].valign) && has_flow(e, c.id) {
+            ups[c.row] = max(ups[c.row], or(o.first, o.raw - e.boxes[c.id].border_w[2] - e.boxes[c.id].padding_w[2]))
+        }
+        done.push(o)
+    }
+    for i in 0..e.tables[p].cells.len() {
+        let c = e.tables[p].cells[i]
+        let fw = cell_width(cols, c)
+        let last = c.row + c.rows - 1
+        let fh = rows[last].at + rows[last].h - rows[c.row].at
+        let sized = is_strict(e, s, c.id) && (!px(s, e.st[c.id].height, std.f32.NAN).is_nan() || !same(fh, outs[i].raw))
+        let o = done[i]
+        // A cell whose lines cross those of the table has room across them.
+        let turned = crosses(e.nd[c.id].mode, e.nd[id].mode)
+        let free = if turned { fw - o.across } else { fh - o.raw }
+        let ac = e.st[c.id].align_content
+        let dy = if !(ac is .Normal) { free * share_of(ac) } else { match e.st[c.id].valign {
+            .Top => 0.0
+            .Middle => free / 2.0
+            .Bottom => free
+            _ => if turned || !has_flow(e, c.id) { 0.0 } else { ups[c.row] - if o.first.is_nan() { o.raw - e.boxes[c.id].border_w[2] - e.boxes[c.id].padding_w[2] } else { outs[i].first } }
+        } }
+        // Only `unsafe` lets it go out above.
+        if ac is .Normal || e.st[c.id].safe & css.UNSAFE_ALIGN_CONTENT == 0 { dy = max(0.0, dy) }
+        slots.push(Slot { id: c.id, from: c.row, to: last + 1, y: top + rows[c.row].at, h: fh, down: max(0.0, dy), fills: true, sp: Space { w: cw, fw, fh, fh_def: sized, base: o.raw } })
+        if dy != 0.0 {
+            shift_children(mut e, c.id, dy)
+            e.nd[c.id].done = false
+        }
+        let x = cols[c.col].at - sx
+        let empty = !e.nd[id].collapsed && s.all[e.boxes[c.id].style.to_u64()].hides_empty && !e.boxes[c.id].anonymous && kids(e, c.id) == 0 && (e.boxes[c.id].text == NONE || e.nd[c.id].empty)
+        e.boxes[c.id].gone = cols[c.col].gone && fw <= 0.0 || empty
+        e.boxes[c.id].border.x = if rtl { inner - x - fw } else { x }
+        e.boxes[c.id].border.y = 0.0
+    }
+    for k in 0..e.tables[p].n {
+        let c = e.tables[p].col_boxes[k]
+        if c == NONE {
+            continue
+        }
+        let x = if rtl { left + sx + inner - (cols[k].at - sx) - cols[k].width } else { left + cols[k].at }
+        let r = Rect { x, y: if e.tables[p].cells.is_empty() && after - top <= sy { 0.0 } else { top + sy }, w: cols[k].width, h: max(0.0, after - top - sy) }
+        let first = k == 0 || e.tables[p].col_boxes[k - 1] != c
+        e.boxes[c.to_u64()].border = if first { r } else { join(e.boxes[c.to_u64()].border, r) }
+    }
+    for i in 0..kids(e, id) {
+        let g = kid(e, id, i)
+        if e.nd[g].disp == .Column && e.nd[g].colspan == 0 {
+            e.boxes[g].border = e.boxes[kid(e, id, i + 1)].border
+            for j in 1..e.nd[g].rowspan.to_u64() {
+                e.boxes[g].border = join(e.boxes[g].border, e.boxes[kid(e, id, i + 1 + j)].border)
+            }
+        }
+    }
+}
+
+/// Whether percentage heights in a cell are of the height it gets: it or its table asks for one.
+priv fn is_strict(e: Eng, s: css.Styles, c: u64) -> bool {
+    if !px(s, e.st[c].height, std.f32.NAN).is_nan() { return true }
+    let up = e.boxes[c].parent
+    while up != NONE && e.nd[up.to_u64()].disp != .Table { up = e.boxes[up.to_u64()].parent }
+    up != NONE && !is_auto(e.st[up.to_u64()].height)
+}
+
+/// Whether anything in a cell is in the flow.
+priv fn has_flow(e: Eng, id: u64) -> bool {
+    for i in 0..kids(e, id) {
+        let k = kid(e, id, i)
+        if e.nd[k].level != .Abs && !(e.nd[k].disp is .Lines && e.nd[k].empty) { return true }
+    }
+    false
+}
+
+/// Captions sit outside the table's border box, above it or below.
+priv fn table_captions(mut e: Eng, s: css.Styles, id: u64, p: u64, w: f32, h: f32, perform: bool) {
+    let above: f32 = 0.0
+    let below: f32 = 0.0
+    let n = e.tables[p].captions.len()
+    for pass in 0..2 {
+        for i in 0..n {
+            let c = e.tables[p].captions[i]
+            let bottom = !e.boxes[c].anonymous && s.all[e.boxes[c].style.to_u64()].caption_bottom
+            set_margin(mut e, s, c, w)
+            set_padding(mut e, s, c, w)
+            let fw = flow_w(mut e, s, c, w - margins_x(e, c), w, std.f32.NAN)
+            let o = layout(mut e, s, c, Space { w, fw, perform })
+            let outer = o.h + margins_y(e, c)
+            if pass == 0 {
+                if bottom {
+                    below += outer
+                } else {
+                    above += outer
+                }
+                continue
+            }
+            place_x(mut e, s, c, fw, 0.0, w, e.st[id].rtl)
+            if bottom {
+                e.boxes[c].border.y = h + below + e.boxes[c].margin_w[0]
+                below += outer
+            } else {
+                e.boxes[c].border.y = above - e.nd[id].cap_top + e.boxes[c].margin_w[0]
+                above += outer
+            }
+        }
+        if pass == 0 {
+            e.nd[id].cap_top = above
+            e.nd[id].cap_bottom = below
+            above = 0.0
+            below = 0.0
+        }
+    }
+}

@@ -1,0 +1,276 @@
+/// 3D scenes: an element with `transform-style: preserve-3d` and the elements in it as planes in one
+/// space, drawn from back to front. Planes that cross are cut where they do.
+namespace paint
+
+/// Steps `from..to`, drawn with one matrix.
+@derive(Copy)
+priv struct Sheet {
+    /// The stacking context whose effects apply, or `NONE` for a part of the flow.
+    id: u32
+    from: u32
+    to: u32
+    m: [f32; 16]
+}
+
+/// A polygon of a sheet after projection.
+priv struct Facet {
+    sheet: u32
+    points: Vec<[f32; 3]>
+    /// Cut by another plane: only what is inside `points` belongs to it.
+    cut: bool = false
+}
+
+/// Past this many planes they are only sorted by depth.
+priv const MOST_FACETS: u64 = 400
+/// Closer to the eye than this (in w) nothing is drawn.
+priv const EYE: f32 = 0.01
+
+/// The sheets of the scene of `id`, whose steps are `from..to`, in paint order.
+priv fn sheets_of(s: css.Styles, l: layout.Layout, p: Plan, id: u32, m: [f32; 16], from: u64, to: u64, mut out: Vec<Sheet>) {
+    let i = from
+    let begun = from
+    let depth: u32 = 0
+    // Its own face; what is in the scene with it shows its own.
+    let hidden = is_hidden_back(s, l, id, m)
+    while i < to {
+        let step = p.steps[i]
+        if step.op == .ClipIn { depth += 1 }
+        if step.op == .ClipOut { depth -= 1 }
+        if step.op != .GroupIn {
+            i += 1
+            continue
+        }
+        let end = step.more.to_u64()
+        let own = holder_of(l, step.id) == id && depth == 0
+        if own {
+            if begun < i && !hidden { out.push(Sheet { id: layout.NONE, from: begun.to_u32(), to: i.to_u32(), m }) }
+            let next = mul44(m, own_solid(s, l, step.id) ?? SOLID)
+            if keeps_3d(s, l, step.id) {
+                sheets_of(s, l, p, step.id, next, i + 1, end, mut out)
+            } else if !is_hidden_back(s, l, step.id, next) {
+                out.push(Sheet { id: step.id, from: i.to_u32() + 1, to: end.to_u32(), m: next })
+            }
+            begun = end + 1
+        }
+        i = end + 1
+    }
+    if begun < to && !hidden { out.push(Sheet { id: layout.NONE, from: begun.to_u32(), to: to.to_u32(), m }) }
+}
+
+priv fn is_hidden_back(s: css.Styles, l: layout.Layout, id: u32, m: [f32; 16]) -> bool {
+    s.all[l.boxes[id.to_u64()].style.to_u64()].backface_hidden && is_turned(m)
+}
+
+/// Room for all that some steps draw, on the generous side.
+priv fn reach_of(l: layout.Layout, p: Plan, from: u32, to: u32) -> layout.Rect {
+    let r = layout.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    for i in from..to {
+        let step = p.steps[i.to_u64()]
+        if step.op is .ClipOut | .GroupOut | .ClipIn | .MoveIn | .MoveOut { continue }
+        r = unite(r, l.boxes[step.id.to_u64()].border)
+    }
+    if is_empty(r) { r } else { inflate(r, 200.0) }
+}
+
+/// The scene in drawing order.
+priv fn facets_of(l: layout.Layout, p: Plan, sheets: Vec<Sheet>) -> Vec<Facet> {
+    let all: Vec<Facet> = []
+    for i in 0..sheets.len() {
+        let h = sheets[i]
+        let r = reach_of(l, p, h.from, h.to)
+        if is_empty(r) { continue }
+        let points = projected(h.m, r)
+        if points.len() >= 3 { all.push(Facet { sheet: i.to_u32(), points }) }
+    }
+    if all.len() < 2 { return all }
+    if all.len() > MOST_FACETS {
+        all.sort_by { a, b => (middle_z(a) * 64.0).to_i64().cmp((middle_z(b) * 64.0).to_i64()) }
+        return all
+    }
+    let out: Vec<Facet> = []
+    let budget: u32 = 4000
+    in_order(all, 0, mut budget, mut out)
+    out
+}
+
+priv fn middle_z(f: Facet) -> f32 {
+    let z: f32 = 0.0
+    for q in f.points { z += q[2] }
+    z / f.points.len().to_f32()
+}
+
+/// The corners of a rect after projection, without what is behind the eye.
+priv fn projected(m: [f32; 16], r: layout.Rect) -> Vec<[f32; 3]> {
+    let at: Vec<[f32; 4]> = []
+    for k in [(r.x, r.y), (r.x + r.w, r.y), (r.x + r.w, r.y + r.h), (r.x, r.y + r.h)] {
+        let q: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+        for i in 0..4 { q[i] = m[i] * k.0 + m[4 + i] * k.1 + m[12 + i] }
+        at.push(q)
+    }
+    let out: Vec<[f32; 3]> = []
+    for i in 0..4 {
+        let a = at[i]
+        let b = at[(i + 1) % 4]
+        if a[3] >= EYE { out.push([a[0] / a[3], a[1] / a[3], a[2] / a[3]]) }
+        if (a[3] >= EYE) != (b[3] >= EYE) {
+            let t = (EYE - a[3]) / (b[3] - a[3])
+            out.push([(a[0] + (b[0] - a[0]) * t) / EYE, (a[1] + (b[1] - a[1]) * t) / EYE, (a[2] + (b[2] - a[2]) * t) / EYE])
+        }
+    }
+    out
+}
+
+/// Normal and distance of a facet's plane, with the normal toward the viewer.
+priv fn plane_of(f: Facet) -> Option<[f32; 4]> {
+    let n: [f32; 3] = [0.0, 0.0, 0.0]
+    let k = f.points.len()
+    for i in 0..k {
+        let a = f.points[i]
+        let b = f.points[(i + 1) % k]
+        n[0] += (a[1] - b[1]) * (a[2] + b[2])
+        n[1] += (a[2] - b[2]) * (a[0] + b[0])
+        n[2] += (a[0] - b[0]) * (a[1] + b[1])
+    }
+    let len = std.f32.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
+    if !(len > 1.0e-6) || !std.f32.is_finite(len) { return .None }
+    if n[2] < 0.0 { len = - len }
+    let q = f.points[0]
+    let u: [f32; 3] = [n[0] / len, n[1] / len, n[2] / len]
+    .Some([u[0], u[1], u[2], u[0] * q[0] + u[1] * q[1] + u[2] * q[2]])
+}
+
+/// Back to front by binary space partitioning; facets in one plane keep their order.
+priv fn in_order(all: Vec<Facet>, depth: u32, mut budget: u32, mut out: Vec<Facet>) {
+    if all.len() < 2 || depth > 64 || budget == 0 {
+        for f in all { out.push(f.clone()) }
+        return
+    }
+    let at: u64 = 0
+    let found: Option<[f32; 4]> = .None
+    while at < all.len() {
+        found = plane_of(all[at])
+        if found.is_some() { break }
+        at += 1
+    }
+    let .Some(plane) = found else {
+        for f in all { out.push(f.clone()) }
+        return
+    }
+    let back: Vec<Facet> = []
+    let same: Vec<Facet> = []
+    let front: Vec<Facet> = []
+    for i in 0..all.len() {
+        if i == at {
+            same.push(all[i].clone())
+            continue
+        }
+        if budget > 0 { budget -= 1 }
+        split(all[i], plane, mut back, mut same, mut front)
+    }
+    in_order(back, depth + 1, mut budget, mut out)
+    for f in same { out.push(f.clone()) }
+    in_order(front, depth + 1, mut budget, mut out)
+}
+
+priv fn split(f: Facet, p: [f32; 4], mut back: Vec<Facet>, mut same: Vec<Facet>, mut front: Vec<Facet>) {
+    let low = false
+    let high = false
+    let d: Vec<f32> = []
+    for q in f.points {
+        let k = p[0] * q[0] + p[1] * q[1] + p[2] * q[2] - p[3]
+        d.push(k)
+        if k > 0.05 { high = true }
+        if k < -0.05 { low = true }
+    }
+    if !low && !high {
+        same.push(f.clone())
+        return
+    }
+    if !low {
+        front.push(f.clone())
+        return
+    }
+    if !high {
+        back.push(f.clone())
+        return
+    }
+    let a: Vec<[f32; 3]> = []
+    let b: Vec<[f32; 3]> = []
+    let n = d.len()
+    for i in 0..n {
+        let j = (i + 1) % n
+        let u = f.points[i]
+        let v = f.points[j]
+        if d[i] >= 0.0 { a.push(u) }
+        if d[i] <= 0.0 { b.push(u) }
+        if (d[i] > 0.0 && d[j] < 0.0) || (d[i] < 0.0 && d[j] > 0.0) {
+            let t = d[i] / (d[i] - d[j])
+            let q: [f32; 3] = [u[0] + (v[0] - u[0]) * t, u[1] + (v[1] - u[1]) * t, u[2] + (v[2] - u[2]) * t]
+            a.push(q)
+            b.push(q)
+        }
+    }
+    if a.len() >= 3 { front.push(Facet { sheet: f.sheet, points: a, cut: true }) }
+    if b.len() >= 3 { back.push(Facet { sheet: f.sheet, points: b, cut: true }) }
+}
+
+/// Draws the scene whose outermost element is `id`.
+priv fn scene(cx: Cx, mut c: gfx.Canvas, mut fonts: txt.Fonts, id: u32, from: u64, to: u64) needs { sk.Lib } {
+    let m = own_solid(cx.s, cx.l, id) ?? SOLID
+    let sheets: Vec<Sheet> = []
+    sheets_of(cx.s, cx.l, cx.plan, id, m, from, to, mut sheets)
+    for f in facets_of(cx.l, cx.plan, sheets) {
+        let h = sheets[f.sheet.to_u64()]
+        let depth = c.save()
+        if f.cut {
+            let edge = gfx.Path.new()
+            for i in 0..f.points.len() {
+                if i == 0 { edge.move_to(f.points[0][0], f.points[0][1]) } else { edge.line_to(f.points[i][0], f.points[i][1]) }
+            }
+            edge.close()
+            c.clip_path_hard(edge)
+        }
+        if go_to(mut c, h.m) {
+            if h.id == layout.NONE { run(cx, mut c, mut fonts, h.from.to_u64(), h.to.to_u64()) } else { effects(cx, mut c, mut fonts, h.id, h.from.to_u64(), h.to.to_u64()) }
+        }
+        c.restore_to(depth)
+    }
+}
+
+/// False when nothing is left to see: the plane is edge-on.
+priv fn go_to(mut c: gfx.Canvas, m: [f32; 16]) -> bool {
+    let p = flat(m)
+    if p.inverse().is_none() || det4(m) == 0.0 { return false }
+    if p.is_affine() { c.concat(gfx.Matrix.css(p.six())) } else { c.concat_9(p.m) }
+    true
+}
+
+priv fn scene_ink(cx: Cx, id: u32, from: u64, to: u64) -> layout.Rect {
+    let sheets: Vec<Sheet> = []
+    sheets_of(cx.s, cx.l, cx.plan, id, own_solid(cx.s, cx.l, id) ?? SOLID, from, to, mut sheets)
+    let r = layout.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    for h in sheets {
+        let ink = ink_of(cx, h.from.to_u64(), h.to.to_u64())
+        if h.id != layout.NONE { ink = effects_ink(cx, h.id, ink) }
+        r = unite(r, flat(h.m).bounds(ink))
+    }
+    r
+}
+
+priv fn hit_scene(s: css.Styles, l: layout.Layout, p: Plan, id: u32, from: u64, to: u64, x: f32, y: f32, mut out: Vec<u32>) {
+    let m = own_solid(s, l, id) ?? SOLID
+    let sheets: Vec<Sheet> = []
+    sheets_of(s, l, p, id, m, from, to, mut sheets)
+    for f in facets_of(l, p, sheets) {
+        if f.cut {
+            let edge: Vec<vg.Verb> = []
+            for q in f.points { edge.push(if edge.is_empty() { .Move(q[0], q[1]) } else { .Line(q[0], q[1]) }) }
+            if !vg.inside_verbs(edge, false, x, y) { continue }
+        }
+        let h = sheets[f.sheet.to_u64()]
+        let .Some(back) = flat(h.m).inverse() else { continue }
+        let .Some(q) = back.map(x, y) else { continue }
+        if h.id != layout.NONE && !in_clip_path(s, l, h.id, q.0, q.1) { continue }
+        hit_steps(s, l, p, h.from.to_u64(), h.to.to_u64(), q.0, q.1, mut out)
+    }
+}

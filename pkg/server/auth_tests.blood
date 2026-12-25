@@ -1,0 +1,121 @@
+/// Who may talk to the server: tokens, sessions, origins and hosts.
+namespace server
+
+test "a public address needs a token or an explicit yes" {
+    provide { std.sys.Host } { assert in_temp { root: str => said(try public_binds(root)) } == "" }
+}
+
+priv fn public_binds(root: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random } fails { Trouble } {
+    let open = ServerConfig { host: "0.0.0.0", port: 0, data_dir: "$root/data" }
+    let blank = open.clone()
+    blank.token = .Some("   ")
+    for config in [open.clone(), move blank] {
+        match move (try CanvasServer.new(config)) {
+            .Ok(server) => {
+                server.close()
+                fail Trouble { what: "bound without a token" }
+            }
+            .Err(why) => {
+                assert why.status() == 400
+                assert why.message.contains("Refusing to bind to non-loopback host `0.0.0.0` without authentication")
+            }
+        }
+    }
+    let secret = open.clone()
+    secret.token = .Some("super-secret-value")
+    let insecure = open.clone()
+    insecure.allow_insecure_no_auth = true
+    for config in [move secret, move insecure] {
+        let server = CanvasServer.new(config) catch { why => fail Trouble { what: "$why" } }
+        server.close()
+    }
+}
+
+test "tokens, headers and the session cookie" {
+    provide { sk.Lib, Machine } { assert with_config(ServerConfig { token: .Some("canvas-secret-123"), public_url: .Some("https://canvas.example.ts.net") }, .Token) == "" }
+}
+
+/// A request with extra `fields`, each ending in `\r\n`.
+fn Harness.send(h: Harness, method: str, path: str, fields: str, body: str) -> Said needs { std.sys.Net } fails { Trouble } {
+    let text = body.replace("'", "\"")
+    h.raw("$method $path HTTP/1.1\r\nHost: 127.0.0.1:${h.port}\r\n${fields}Content-Type: application/json\r\nContent-Length: ${text.len()}\r\nConnection: close\r\n\r\n$text")?
+}
+
+fn play_token(h: Harness) needs { PlayServices } fails { Trouble } {
+    // Public endpoints work without credentials.
+    let health = h.get("/health")?
+    assert health.status == 200
+    assert health.at("authRequired") == "true"
+    assert health.at("publicUrl") == "https://canvas.example.ts.net"
+    let me = h.get("/api/auth/me")?
+    assert me.status == 200
+    assert me.text() == "{\"authRequired\":true,\"authenticated\":false,\"defaultProject\":\"deck\",\"ok\":true,\"publicUrl\":\"https://canvas.example.ts.net\"}"
+
+    // The rest asks for them.
+    let refused = h.call("board.get", "", "{}")?
+    assert refused.status == 401
+    assert refused.at("authRequired") == "true"
+    for path in ["/render/deck/1A", "/api/events?project=deck"] {
+        let said = h.get(path)?
+        assert said.status == 401
+        assert said.at("authRequired") == "true"
+    }
+    let get_board = "/api/board.get?project=deck"
+    assert h.send("POST", get_board, "Authorization: Bearer wrong\r\n", "{}")?.status == 401
+    let bearer = h.send("POST", get_board, "Authorization: Bearer canvas-secret-123\r\n", "{}")?
+    assert bearer.status == 200
+    assert bearer.at("project") == "deck"
+    assert h.send("POST", get_board, "X-Canvas-Token: canvas-secret-123\r\n", "{}")?.status == 200
+
+    let wrong = h.send("POST", "/api/auth/login", "", "{'token':'nope'}")?
+    assert wrong.status == 401
+    assert wrong.at("authRequired") == "true"
+    // Refusals of the body itself say where in it.
+    assert h.send("POST", "/api/auth/login", "", "{'token':5}")?.at("error") == "Invalid JSON body: invalid type: integer `5`, expected a string at line 1 column 10"
+    assert h.send("POST", "/api/auth/login", "", "null")?.at("error") == "Invalid JSON body: invalid type: null, expected struct LoginInput at line 1 column 4"
+
+    // Plain HTTP on loopback gets a cookie without Secure; a request proxied from HTTPS with it.
+    let login = h.send("POST", "/api/auth/login", "", "{'token':'canvas-secret-123'}")?
+    assert login.status == 200
+    assert login.at("authenticated") == "true"
+    let cookie = login.field("set-cookie")
+    assert cookie.contains("HttpOnly") && cookie.contains("SameSite=Lax") && !cookie.contains("Secure")
+    let https = h.send("POST", "/api/auth/login", "X-Forwarded-Proto: https\r\n", "{'token':'canvas-secret-123'}")?
+    assert https.status == 200
+    assert https.field("set-cookie").contains("Secure")
+
+    let pair = cookie.split(";")[0].trim()
+    assert pair.starts_with("canvas_session=")
+    assert h.send("GET", "/api/auth/me", "Cookie: $pair\r\n", "")?.at("authenticated") == "true"
+    assert h.send("POST", get_board, "Cookie: $pair\r\n", "{}")?.status == 200
+    let logout = h.send("POST", "/api/auth/logout", "Cookie: $pair\r\n", "")?
+    assert logout.status == 200
+    assert logout.at("authenticated") == "false"
+    assert logout.field("set-cookie").contains("Max-Age=0")
+}
+
+test "allowed origins and forwarded hosts" {
+    provide { sk.Lib, Machine } { assert with_config(ServerConfig { allowed_origins: ["https://studio.example.com/"], public_url: .Some("https://canvas.tailnet.ts.net") }, .Origins) == "" }
+}
+
+fn play_origins(h: Harness) needs { PlayServices } fails { Trouble } {
+    let studio = "https://studio.example.com"
+    assert h.send("POST", "/api/board.get", "Origin: https://evil.example\r\n", "{}")?.status == 403
+
+    let preflight = h.send("OPTIONS", "/api/board.get", "Origin: $studio\r\n", "")?
+    assert preflight.status == 204
+    assert preflight.field("access-control-allow-origin") == studio
+    assert preflight.field("access-control-allow-credentials") == "true"
+    assert lower(preflight.field("access-control-allow-headers")) == "content-type, authorization, x-canvas-token, x-canvas-agent"
+    assert preflight.field("access-control-allow-methods") == "GET, POST, OPTIONS"
+
+    let allowed = h.send("POST", "/api/board.get", "Origin: $studio\r\n", "{}")?
+    assert allowed.status == 200
+    assert allowed.field("access-control-allow-origin") == studio
+    assert allowed.field("vary") == "Origin"
+
+    // The host a reverse proxy names counts as our own.
+    assert h.send("POST", "/api/board.get", "X-Forwarded-Host: proxy.internal:8443, edge.internal\r\nOrigin: https://proxy.internal:8443\r\n", "{}")?.status == 200
+    // Behind Tailscale Serve or Caddy the Host is the public one.
+    assert h.raw("GET /health HTTP/1.1\r\nHost: canvas.tailnet.ts.net\r\nOrigin: https://canvas.tailnet.ts.net\r\nConnection: close\r\n\r\n")?.status == 200
+}

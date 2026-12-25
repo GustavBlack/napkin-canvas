@@ -1,0 +1,1226 @@
+namespace css
+
+// Which rules an element matches, sharing of styles, and the walk over the document.
+
+/// Rules by the name their subject must have: heads of linked lists, three per name (id, class,
+/// element), and one list for the rest.
+priv struct Index {
+    heads: Vec<u32>
+    links: Vec<Link>
+    rest: u32 = NONE
+}
+@derive(Copy)
+priv struct Link {
+    sel: u32
+    rule: u32
+    next: u32
+}
+
+priv fn index_rules(d: Db) -> Index {
+    let out = Index { heads: Vec.filled(d.names.len() * 3, NONE), links: Vec.with_capacity(d.sels.len()) }
+    for r in 0..d.rules.len() {
+        let rule = d.rules[r]
+        for i in rule.sels..rule.sels + rule.sel_count {
+            let s = d.sels[i.to_u64()]
+            let slot = NONE
+            let best: u32 = 9
+            for k in s.at..s.at + s.n {
+                match d.simples[k.to_u64()] {
+                    .Then(_) => break
+                    .Id(n) => {
+                        slot = n * 3
+                        best = 0
+                    }
+                    .Class(n) => if best > 1 {
+                        slot = n * 3 + 1
+                        best = 1
+                    }
+                    .Tag(lower) => if best > 2 {
+                        slot = lower * 3 + 2
+                        best = 2
+                    }
+                    _ => {}
+                }
+            }
+            let at = out.links.len().to_u32()
+            if slot == NONE {
+                out.links.push(Link { sel: i, rule: r.to_u32(), next: out.rest })
+                out.rest = at
+            } else {
+                out.links.push(Link { sel: i, rule: r.to_u32(), next: out.heads[slot.to_u64()] })
+                out.heads[slot.to_u64()] = at
+            }
+        }
+    }
+    out
+}
+
+/// A rule that applies: layer, specificity and order packed so that a greater key wins.
+@derive(Copy)
+priv struct Match {
+    key: u64
+    rule: u32
+    only: Only = .All
+    /// Steps up to the root of its `@scope`.
+    hops: u32 = NONE
+    asks: u32 = 0
+}
+
+priv struct Walk {
+    index: Index
+    /// By pseudo-element.
+    hits: [Vec<Match>; 29] = [[], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], []]
+    /// Declarations of the user agent's blocks, parsed when first needed.
+    ua: Vec<(u32, u32)>
+    /// Declarations of `style` attributes and presentational attributes by their text.
+    inline: Map<str, (u32, u32)> = Map.new()
+    /// Styles by what went into them.
+    shared: Map<u64, u32> = Map.new()
+    entries: Vec<Shared> = []
+    keys: Vec<u32> = []
+    unlayered: u32 = 0
+    /// Per element, the nearest query container at or above it; empty when nobody asks.
+    near: Vec<u32> = []
+    /// The container above a container.
+    above: Vec<u32> = []
+    ups: Vec<u32> = []
+    sizes: Map<u32, (f32, f32)> = Map.new()
+    /// Answers by query and container.
+    answers: Map<u64, bool> = Map.new()
+    /// Styles with animations, to what those make of them.
+    moved: Map<u32, u32> = Map.new()
+    /// For `first_parts`: the rules of every element when some rule is for a first line.
+    kept: Map<u64, Kept> = Map.new()
+    any_line: bool = false
+    owners: Vec<Owner> = []
+    /// Whether an element is a root of an `@scope`.
+    roots: Map<u64, bool> = Map.new()
+}
+@derive(Copy)
+priv struct Shared {
+    at: u32
+    n: u32
+    style: u32
+    next: u32
+}
+
+priv fn collect(mut g: Eng, t: dom.Tree, doc: Doc, mut w: Walk, e: u32) {
+    for i in 0..w.hits.len() {
+        w.hits[i].clear()
+    }
+    let el = doc.elems[e.to_u64()]
+    if el.id != NONE {
+        chain(mut g, t, doc, mut w, w.index.heads[(el.id * 3).to_u64()], e)
+    }
+    for k in el.cls..el.cls + el.cls_n {
+        let c = doc.classes[k.to_u64()]
+        let twice = false
+        for j in el.cls..k {
+            twice = twice || doc.classes[j.to_u64()] == c
+        }
+        if !twice {
+            chain(mut g, t, doc, mut w, w.index.heads[(c * 3 + 1).to_u64()], e)
+        }
+    }
+    if el.tag != NONE {
+        chain(mut g, t, doc, mut w, w.index.heads[(el.tag * 3 + 2).to_u64()], e)
+    }
+    chain(mut g, t, doc, mut w, w.index.rest, e)
+    for i in 0..w.hits.len() {
+        sort_matches(mut w.hits[i])
+    }
+}
+priv fn chain(mut g: Eng, t: dom.Tree, doc: Doc, mut w: Walk, head: u32, e: u32) {
+    let at = head
+    while at != NONE {
+        let l = w.index.links[at.to_u64()]
+        let s = g.d.sels[l.sel.to_u64()]
+        let r = g.d.rules[l.rule.to_u64()]
+        let hops = if r.within == NONE { NONE } else { hops_to(g.d, t, doc, mut w, r.within, s, e) }
+        if if r.within == NONE { matches(g.d, t, doc, s, e, NONE) } else { hops != NONE } {
+            // A pseudo-element may ask its own element, which has no style yet: `pseudo_style` does.
+            if r.query != NONE && s.pseudo == .None && !answer(mut g, mut w, r.query, near_above(doc, w, e), doc.elems[e.to_u64()].parent) {
+                at = l.next
+                continue
+            }
+            let rank = g.d.layers[r.layer.to_u64()].rank
+            let key = (rank.to_u64() << 52) | (s.spec.to_u64() << 22) | l.rule.to_u64()
+            let slot = pseudo_slot(s.pseudo, s.of)
+            w.hits[slot].push(Match { key, rule: l.rule, hops, asks: s.asks, only: if g.d.any_visited { only_of(g.d, t, s, e) } else { Only.All } })
+        }
+        at = l.next
+    }
+}
+/// What a selector may set that asks whether a link was visited.
+priv fn only_of(d: Db, t: dom.Tree, s: Sel, e: u32) -> Only {
+    let bits = link_bits(d, s, 0)
+    if bits == 1 && !by_visited(t, e) {
+        // Another part of its list matched.
+        .All
+    } else if bits == 1 {
+        .Colors
+    } else if bits == 2 && by_visited(t, e) {
+        .Others
+    } else {
+        .All
+    }
+}
+/// Whether the element is a visited link or in one.
+priv fn by_visited(t: dom.Tree, e: u32) -> bool {
+    let p = e
+    while p != dom.NONE {
+        if is_visited(t, p) { return true }
+        p = t.nodes[p.to_u64()].parent
+    }
+    false
+}
+/// 1 for `:visited` in a selector, 2 for `:link`.
+priv fn link_bits(d: Db, s: Sel, depth: u32) -> u32 {
+    let bits: u32 = 0
+    for k in s.at..s.at + s.n {
+        match d.simples[k.to_u64()] {
+            .State(.Visited) => { bits |= 1 }
+            .State(.Link) => { bits |= 2 }
+            .Is(l) => if depth < 20 {
+                let list = d.sel_lists[l.to_u64()]
+                for i in list.at..list.at + list.n {
+                    bits |= link_bits(d, d.sels[i.to_u64()], depth + 1)
+                }
+            }
+            _ => {}
+        }
+    }
+    bits
+}
+/// `of` is whose marker it is.
+priv fn pseudo_slot(p: Pseudo, of: Pseudo) -> u64 {
+    match p {
+        .None => 0
+        .Before => 1
+        .After => 2
+        .Marker => match of { .Before => 7, .After => 8, _ => 3 }
+        .Placeholder => 4
+        .FirstLine => 5
+        .FirstLetter => 6
+        .FileButton => 9
+        .SliderTrack => 10
+        .SliderThumb => 11
+        .ProgressBar => 12
+        .ProgressValue => 13
+        .MeterBar => 14
+        .MeterGood => 15
+        .MeterFair => 16
+        .MeterPoor => 17
+        .Picker => 18
+        .Details => 19
+        .ScrollGroup => 20
+        .ScrollMarker => if of == .ScrollGroup { 23 } else { 21 }
+        .BackBlock | .BackInline | .NextInline | .NextBlock => 22
+        .Alt => 0
+        .PickerIcon => 24
+        .Check => 25
+        // Nobody can name it.
+        .Chosen => 26
+        .Spin => 27
+        .Cancel => 28
+    }
+}
+/// What is nearer to the root of its `@scope` wins before what comes later.
+priv fn is_after(a: Match, b: Match) -> bool {
+    if a.hops == b.hops || a.key >> 22 != b.key >> 22 { a.key > b.key } else { a.hops < b.hops }
+}
+/// How far up the nearest root is for which a selector in an `@scope` matches, or `NONE`.
+priv fn hops_to(d: Db, t: dom.Tree, doc: Doc, mut w: Walk, k: u32, s: Sel, e: u32) -> u32 {
+    let hops: u32 = 0
+    let root = e
+    while root != NONE {
+        if is_scope_root(d, t, doc, mut w, k, root, 0) && matches(d, t, doc, s, e, root) && !beyond(d, t, doc, d.scopes[k.to_u64()].to, root, e) { return hops }
+        hops += 1
+        root = doc.elems[root.to_u64()].parent
+    }
+    NONE
+}
+priv fn is_scope_root(d: Db, t: dom.Tree, doc: Doc, mut w: Walk, k: u32, e: u32, depth: u32) -> bool {
+    let key = (k.to_u64() << 32) | e.to_u64()
+    if w.roots.get_cloned(key) is .Some(yes) { return yes }
+    let r = d.scopes[k.to_u64()]
+    let yes = false
+    if r.outer == NONE {
+        yes = starts(d, t, doc, r, e, NONE)
+    } else if depth < 64 {
+        let up = e
+        while up != NONE && !yes {
+            yes = is_scope_root(d, t, doc, mut w, r.outer, up, depth + 1) && starts(d, t, doc, r, e, up) && !beyond(d, t, doc, d.scopes[r.outer.to_u64()].to, up, e)
+            up = doc.elems[up.to_u64()].parent
+        }
+    }
+    w.roots.insert(key, yes)
+    yes
+}
+priv fn starts(d: Db, t: dom.Tree, doc: Doc, r: Reach, e: u32, scope: u32) -> bool {
+    if r.from != NONE { return any_of(d, t, doc, r.from, e, scope) }
+    if r.owner == NONE { doc.elems[e.to_u64()].parent == NONE } else { r.owner == e }
+}
+/// Whether the lower end of a scope is at `e` or between it and the root.
+priv fn beyond(d: Db, t: dom.Tree, doc: Doc, to: u32, root: u32, e: u32) -> bool {
+    if to == NONE { return false }
+    let at = e
+    loop {
+        if any_of(d, t, doc, to, at, root) { return true }
+        if at == root { return false }
+        at = doc.elems[at.to_u64()].parent
+        if at == NONE { return false }
+    }
+}
+/// There are few, and mostly in order already.
+priv fn sort_matches(mut v: Vec<Match>) {
+    for i in 1..v.len() {
+        let x = v[i]
+        let k = i
+        while k > 0 && is_after(v[k - 1], x) {
+            v[k] = v[k - 1]
+            k -= 1
+        }
+        v[k] = x
+    }
+}
+
+priv fn ua_run(mut d: Db, mut w: Walk, block: u32) -> (u32, u32) {
+    let i = block.to_u64()
+    if w.ua[i].0 == NONE {
+        w.ua[i] = read_attribute(mut d, ua_css(i))
+    }
+    w.ua[i]
+}
+priv fn inline_run(mut d: Db, mut w: Walk, text: str) -> (u32, u32) {
+    if w.inline.get_cloned(text) is .Some(r) {
+        return r
+    }
+    let r = read_attribute(mut d, text)
+    w.inline.insert(text.clone(), r)
+    r
+}
+
+/// Declarations of the author's rules in `hits[slot]` and of the `style` attribute, normal ones
+/// first and then the important ones, whose layers count the other way round.
+priv fn author_runs(d: Db, w: Walk, slot: u64, attr: (u32, u32), mut runs: Vec<Run>) {
+    let important = false
+    for m in w.hits[slot] {
+        let r = d.rules[m.rule.to_u64()]
+        runs.push(Run { from: r.decls, to: r.decl_end, level: 2 + d.layers[r.layer.to_u64()].rank, important: false, only: m.only })
+        important = important || r.important
+    }
+    let last = 3 + w.unlayered
+    if attr.1 > attr.0 {
+        runs.push(Run { from: attr.0, to: attr.1, level: last, important: false })
+    }
+    if important {
+        for m in w.hits[slot] {
+            let r = d.rules[m.rule.to_u64()]
+            if r.important {
+                runs.push(Run { from: r.decls, to: r.decl_end, level: 2 + d.layers[r.layer.to_u64()].rank, important: true, only: m.only })
+            }
+        }
+        // Lowest layers win among important ones: turn the blocks of layers around.
+        flip_layers(mut runs)
+    }
+    if attr.1 > attr.0 {
+        if has_important(d, attr) {
+            runs.push(Run { from: attr.0, to: attr.1, level: last, important: true })
+        }
+    }
+}
+priv fn has_important(d: Db, r: (u32, u32)) -> bool {
+    for i in r.0..r.1 {
+        if d.decls[i.to_u64()].important {
+            return true
+        }
+    }
+    false
+}
+/// Sorts the important runs at the end by falling layer, keeping the order within each.
+priv fn flip_layers(mut runs: Vec<Run>) {
+    let first: u64 = 0
+    while first < runs.len() && !runs[first].important {
+        first += 1
+    }
+    for i in first..runs.len() {
+        let x = runs[i]
+        let k = i
+        while k > first && runs[k - 1].level < x.level {
+            runs[k] = runs[k - 1]
+            k -= 1
+        }
+        runs[k] = x
+    }
+}
+
+@overflow(wrap)
+priv fn hash_key(k: Vec<u32>) -> u64 {
+    let h: u64 = 0x9e3779b97f4a7c15
+    for x in k {
+        h = (h ^ x.to_u64()) * 0xff51afd7ed558ccd
+        h = h ^ (h >> 32)
+    }
+    h
+}
+
+/// The style for these declarations, made or found.
+priv fn style_for(mut e: Eng, mut w: Walk, runs: Vec<Run>, t: Target) -> u32 {
+    let key: Vec<u32> = Vec.with_capacity(runs.len() + 3)
+    key.push(t.parent)
+    key.push(t.lang)
+    key.push(if t.kind == .Plain { 0 } else if t.kind == .Button { 1 } else if t.kind == .Control { 2 } else if t.kind == .Area { 4 } else if t.kind == .Checkbox { 5 } else if t.kind == .Radio { 6 } else if t.kind == .Math { 7 } else { 3 })
+    if e.d.any_cq {
+        key.push(std.f32.to_bits(e.cq[0]))
+        key.push(std.f32.to_bits(e.cq[1]))
+    }
+    key.push((if t.svg { 1 } else { 0 }) | (if t.outer { 2 } else { 0 }) | (if t.around != NONE { 4 } else { 0 }) | (pseudo_slot(t.pseudo, .None).to_u32() << 3) | (if t.based { 256 } else { 0 }))
+    if t.around != NONE { key.push(t.around) }
+    for r in runs {
+        key.push((r.from << 3) | (if r.important { 1 } else { 0 }) | (match r.only { .All => 0, .Colors => 2, .Others => 3 << 1 }))
+    }
+    if e.attr_key != 0 {
+        key.push(e.attr_key)
+    }
+    let h = hash_key(key)
+    let first = w.shared.get_cloned(h) ?? NONE
+    let at = first
+    while at != NONE {
+        let s = w.entries[at.to_u64()]
+        if s.n.to_u64() == key.len() && same_key(w.keys, s.at.to_u64(), key) {
+            return s.style
+        }
+        at = s.next
+    }
+    let style = build(mut e, runs, t)
+    w.entries.push(Shared { at: w.keys.len().to_u32(), n: key.len().to_u32(), style, next: first })
+    w.shared.insert(h, w.entries.len().to_u32() - 1)
+    w.keys.append_copy(key)
+    style
+}
+priv fn same_key(all: Vec<u32>, at: u64, key: Vec<u32>) -> bool {
+    for i in 0..key.len() {
+        if all[at + i] != key[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Declarations of an SVG element's attributes, one run for each.
+priv fn svg_runs(mut d: Db, t: dom.Tree, mut w: Walk, e: u32, outer: bool, mut runs: Vec<Run>) {
+    let i = e.to_u64()
+    for k in 0..t.nodes[i].attrs.len() {
+        let p = prop_of(t.nodes[i].attrs[k].name)
+        if p == P_NONE || !(is_svg_attribute(p) || (outer && (p == P_WIDTH || p == P_HEIGHT)) || (is_geometry(p, t.nodes[i].tag) && t.nodes[i].attrs[k].value.contains("("))) {
+            continue
+        }
+        let key: str = "$p ${t.nodes[i].attrs[k].value}"
+        let r: (u32, u32) = (0, 0)
+        if w.inline.get_cloned(key) is .Some(x) {
+            r = x
+        } else {
+            r = svg_attribute(mut d, p, t.nodes[i].attrs[k].value)
+            w.inline.insert(move key, r)
+        }
+        if r.1 > r.0 {
+            runs.push(Run { from: r.0, to: r.1, level: 1, important: false })
+        }
+    }
+}
+
+priv fn tag_kind(tag: str, svg: bool) -> TagKind {
+    match tag {
+        "button" => .Button
+        "textarea" => .Area
+        "input" | "select" | "meter" | "progress" => .Control
+        "img" | "canvas" | "video" | "audio" | "iframe" | "frame" | "embed" | "object" | "br" | "wbr" => .Replaced
+        "body" => .Body
+        "fieldset" => .Fieldset
+        "legend" => .Legend
+        _ => if svg { .Replaced } else { .Plain }
+    }
+}
+
+priv fn lang_of(mut d: Db, t: dom.Tree, e: u32) -> u32 {
+    if dom.Tree.attr(t, e, "lang") is .Some(v) {
+        return intern(mut d, v)
+    }
+    NONE
+}
+
+/// `<meta name="color-scheme">`, which stands for the root's property.
+priv fn page_scheme(mut d: Db, t: dom.Tree, doc: Doc) -> W {
+    for e in doc.order {
+        if t.nodes[e.to_u64()].tag == "body" {
+            break
+        }
+        if t.nodes[e.to_u64()].tag == "meta" && std.text.eq_ignore_ascii_case(dom.Tree.attr(t, e, "name") ?? "", "color-scheme") {
+            let r = tokenize(mut d, dom.Tree.attr(t, e, "content") ?? "")
+            d.at = r.0
+            d.end = r.1
+            let v = longhand(mut d, P_COLOR_SCHEME) catch { Bad {} => { return .Normal } }
+            return kw_of(v)
+        }
+    }
+    .Normal
+}
+
+/// Cascades the user agent sheet, `input.sheets` and `style` attributes over the document.
+pub fn compute(t: dom.Tree, input: Input) -> Styles {
+    let (styles, again) = styles_of(t, input, false)
+    if !again { return styles }
+    styles_of(t, input, true).0
+}
+/// Answers true when a variable or an attribute brought in a number that goes by the font, which the
+/// elements before did not keep theirs for; `font_math` does.
+priv fn styles_of(t: dom.Tree, input: Input, font_math: bool) -> (Styles, bool) {
+    let d = Db { env: input.env, quirks: t.quirks, page_scrolls: input.scrolls, box_scrolls: input.box_scrolls, any_font_math: font_math, bases: [input.base.clone()], layers: [LayerNode { name: "", parent: NONE, rank: 0 }] }
+    if !input.target.is_empty() { d.target = intern(mut d, input.target) }
+    for s in input.sheets {
+        read_sheet(mut d, s, input.imports)
+    }
+    rank_layers(mut d)
+    settle_counters(mut d)
+    let doc = scan(d, t)
+    d.any_cq = d.any_cq || doc.cq
+    let index = index_rules(d)
+    let entry = Entry {}
+    let out = Styles { entries: Vec.filled(t.nodes.len(), entry), all: [], svg: [], calcs: [], matrices: [], urls: [], asks_target: d.asks_target }
+    let nothing: (u32, u32) = (NONE, NONE)
+    let w = Walk { index, ua: Vec.filled(UA_COUNT, nothing), unlayered: d.layers[0].rank }
+    let f = Flow { list_item: intern(mut d, "list-item") }
+    let scheme = page_scheme(mut d, t, doc)
+    let e = Eng { d, out, aux: [], font: blank_text(BLACK), units: input.units.clone(), envs: [EnvNode { parent: NONE, at: 0, n: 0, depth: 0 }], vars: [], page_scheme: scheme, cq: [input.env.width / 100.0, input.env.height / 100.0] }
+    let kept = e.d.any_font_math
+    if e.d.queries.len() > 0 || e.d.any_cq {
+        w.near = Vec.filled(t.nodes.len(), NONE)
+        w.above = Vec.filled(t.nodes.len(), NONE)
+        w.ups = Vec.with_capacity(t.nodes.len())
+        for x in doc.elems {
+            w.ups.push(x.parent)
+        }
+        for c in input.containers {
+            w.sizes.insert(c.node, (c.width, c.height))
+        }
+    }
+    for s in e.d.sels {
+        w.any_line = w.any_line || s.pseudo == .FirstLine
+        e.letters = e.letters || s.pseudo == .FirstLetter
+    }
+    walk(mut e, t, doc, mut w, mut f)
+    if w.owners.len() > 0 {
+        first_parts(mut e, t, mut w)
+    }
+    direct_root(mut e, t)
+    e.out.fonts = std.mem.take(mut e.d.fonts)
+    e.out.counters = std.mem.take(mut e.d.counters)
+    let again = e.d.any_font_math && !kept
+    let Eng { out: styles, .. } = e
+    // Pages are kept, and a list that grew has room for twice as many.
+    // One by one: `append_move` into an empty list takes the old room over.
+    let grown = std.mem.take(mut styles.all)
+    styles.all = Vec.with_capacity(grown.len())
+    loop {
+        let s = std.Vec.pop(mut grown) catch { _ => break }
+        styles.all.push(move s)
+    }
+    styles.all.reverse()
+    (styles, again)
+}
+
+/// The root goes the way `<body>` does; what its children inherited stays as it was.
+priv fn direct_root(mut e: Eng, t: dom.Tree) {
+    let root = t.root()
+    if root == dom.NONE { return }
+    let own = e.out.entries[root.to_u64()].style
+    if own == NONE || e.out.all[own.to_u64()].contain != 0 { return }
+    let c = t.nodes[root.to_u64()].first_child
+    while c != dom.NONE && !t.is_element(c, "body") { c = t.nodes[c.to_u64()].next }
+    if c == dom.NONE || e.out.entries[c.to_u64()].style == NONE { return }
+    let body = e.out.entries[c.to_u64()].style.to_u64()
+    if e.out.all[body].contain != 0 || e.out.all[body].text.rtl == e.out.all[own.to_u64()].text.rtl { return }
+    let s = e.out.all[own.to_u64()].clone()
+    s.text.rtl = e.out.all[body].text.rtl
+    e.out.entries[root.to_u64()].style = e.out.all.len().to_u32()
+    e.out.all.push(s)
+}
+
+/// Goes over the document in order, in and out of every element.
+priv fn walk(mut e: Eng, t: dom.Tree, doc: Doc, mut w: Walk, mut f: Flow) {
+    let at = t.nodes[0].first_child
+    let depth: u32 = 1
+    // The outermost element that is not displayed; nothing counts inside it.
+    let hidden = NONE
+    while at != dom.NONE {
+        let i = at.to_u64()
+        let element = t.nodes[i].kind == .Element
+        if element {
+            open(mut e, t, doc, mut w, at)
+            let style = e.out.entries[i].style
+            if hidden == NONE {
+                if e.out.all[style.to_u64()].outside == .None {
+                    hidden = at
+                } else {
+                    start(mut e, t, mut f, at, depth)
+                }
+            }
+        }
+        if t.nodes[i].first_child != dom.NONE {
+            at = t.nodes[i].first_child
+            if !is_through(e, t, i) {
+                depth += 1
+            }
+            continue
+        }
+        loop {
+            let k = at.to_u64()
+            if t.nodes[k].kind == .Element {
+                if hidden == at {
+                    hidden = NONE
+                } else if hidden == NONE {
+                    finish(mut e, t, mut f, at, depth)
+                }
+            }
+            if t.nodes[k].next != dom.NONE {
+                at = t.nodes[k].next
+                break
+            }
+            at = t.nodes[k].parent
+            if at == dom.NONE || at == 0 {
+                return
+            }
+            if !is_through(e, t, at.to_u64()) {
+                depth -= 1
+            }
+        }
+    }
+}
+
+/// `display: contents`: for counters its children are where it is.
+priv fn is_through(e: Eng, t: dom.Tree, i: u64) -> bool {
+    let s = e.out.entries[i].style
+    t.nodes[i].kind == .Element && s != NONE && e.out.all[s.to_u64()].outside == .Contents
+}
+
+/// The nearest query container above an element.
+priv fn near_above(doc: Doc, w: Walk, e: u32) -> u32 {
+    let up = doc.elems[e.to_u64()].parent
+    if up == NONE || w.near.len() == 0 { NONE } else { w.near[up.to_u64()] }
+}
+
+/// The content box of a container, which is asked for when it is not known.
+priv fn size_of(mut e: Eng, w: Walk, c: u32) -> Option<(f32, f32)> {
+    if !e.out.containers.contains(c) {
+        e.out.containers.push(c)
+    }
+    w.sizes.get_cloned(c)
+}
+
+/// Sets what `cqw` and `cqh` are below the container `near`.
+priv fn enter_container(mut e: Eng, mut w: Walk, near: u32) {
+    if !e.d.any_cq {
+        return
+    }
+    let wide = false
+    let tall = false
+    let at = near
+    e.cq = [e.d.env.width / 100.0, e.d.env.height / 100.0]
+    while at != NONE && !(wide && tall) {
+        let kind = e.out.all[e.out.entries[at.to_u64()].style.to_u64()].container
+        let size = size_of(mut e, w, at)
+        if !wide {
+            wide = true
+            if size is .Some(s) { e.cq[0] = s.0 / 100.0 }
+        }
+        if !tall && kind == .Size {
+            tall = true
+            if size is .Some(s) { e.cq[1] = s.1 / 100.0 }
+        }
+        at = w.above[at.to_u64()]
+    }
+}
+
+/// Whether a `@container` and those around it hold below the container `near`, or below the element
+/// `up` where any element will do.
+priv fn answer(mut e: Eng, mut w: Walk, query: u32, near: u32, up: u32) -> bool {
+    let k = query
+    while k != NONE {
+        let ok = false
+        let one = k
+        while one != NONE && !ok {
+            let q = e.d.queries[one.to_u64()]
+            let at = if q.sized { near } else { up }
+            while at != NONE {
+                let style = e.out.entries[at.to_u64()].style.to_u64()
+                if (!q.tall || e.out.all[style].container == .Size) && (q.name == NONE || has_name(e.d, e.aux[style].names, q.name)) {
+                    break
+                }
+                at = if q.sized { w.above[at.to_u64()] } else { w.ups[at.to_u64()] }
+            }
+            ok = at != NONE && ask(mut e, mut w, one, q, at)
+            one = q.other
+        }
+        if !ok {
+            return false
+        }
+        k = e.d.queries[k.to_u64()].outer
+    }
+    true
+}
+priv fn has_name(d: Db, names: V, name: u32) -> bool {
+    let .List { at, n } = names else { return names is .Ident(i) && i == name }
+    for i in at..at + n {
+        if d.vals[i.to_u64()] is .Ident(x) && x == name {
+            return true
+        }
+    }
+    false
+}
+priv fn ask(mut e: Eng, mut w: Walk, k: u32, q: Query, at: u32) -> bool {
+    let key = (k.to_u64() << 32) | at.to_u64()
+    if w.answers.get_cloned(key) is .Some(b) {
+        return b
+    }
+    let ok = q.from == q.to
+    let size = if q.sized { size_of(mut e, w, at) } else { Option<(f32, f32)>.Some((0.0, 0.0)) }
+    if size is .Some(s) && !ok {
+        let own = e.out.entries[at.to_u64()].style
+        let em = e.out.all[own.to_u64()].text.size
+        let rem = if e.root == NONE { em } else { e.out.all[e.root.to_u64()].text.size }
+        if q.styled {
+            let stack: Vec<u32> = []
+            answer_styles(mut e, e.aux[own.to_u64()].env, own, q.from, q.to, mut stack)
+        }
+        e.d.asked = .Some(Asked { w: s.0, h: s.1, em, rem })
+        e.d.at = q.from
+        e.d.end = q.to
+        ok = condition(mut e.d, false) == .Yes && done(e.d)
+        e.d.asked = .None
+    }
+    w.answers.insert(key, ok)
+    ok
+}
+
+/// Styles of an element and of its pseudo-elements.
+priv fn open(mut e: Eng, t: dom.Tree, doc: Doc, mut w: Walk, at: u32) {
+    let i = at.to_u64()
+    collect(mut e, t, doc, mut w, at)
+    let above = near_above(doc, w, at)
+    enter_container(mut e, mut w, above)
+    let up = doc.elems[i].parent
+    let parent = if up == NONE { NONE } else if e.out.entries[up.to_u64()].details != NONE && !(t.nodes[i].tag == "summary" && is_first_summary(t, at)) { e.out.entries[up.to_u64()].details } else { e.out.entries[up.to_u64()].style }
+    let svg = t.nodes[i].ns == .Svg
+    let math = t.nodes[i].ns == .MathMl
+    let outer = svg && (up == NONE || t.nodes[up.to_u64()].ns != .Svg || (t.nodes[i].tag == "svg" && t.nodes[up.to_u64()].tag == "foreignObject"))
+    let runs: Vec<Run> = Vec.with_capacity(12)
+    let blocks: Vec<u32> = []
+    ua_blocks(e.d, t, at, if parent == NONE { .Start } else { e.out.all[parent.to_u64()].text.align }, parent != NONE && e.out.all[parent.to_u64()].text.align_blocks, mut blocks)
+    let base = in_based(e, t, at)
+    if base != 0 { based_blocks(t, at, base, mut blocks) }
+    for b in blocks {
+        let r = ua_run(mut e.d, mut w, b)
+        if r.1 > r.0 {
+            runs.push(Run { from: r.0, to: r.1, level: 0, important: false })
+        }
+    }
+    let attr: (u32, u32) = (0, 0)
+    let cell = !svg && t.nodes[i].tag is "td" | "th" | "bdi" | "thead" | "tbody" | "tfoot" | "colgroup"
+    if t.nodes[i].attrs.len() > 0 || cell {
+        if svg {
+            svg_runs(mut e.d, t, mut w, at, outer, mut runs)
+        } else {
+            let css = if math { math_hints(t, at) } else { html_hints(t, at) }
+            if !css.is_empty() {
+                let r = inline_run(mut e.d, mut w, css)
+                runs.push(Run { from: r.0, to: r.1, level: 1, important: false })
+            }
+        }
+        if dom.Tree.attr(t, at, "style") is .Some(v) {
+            let text: str = v.to_owned()
+            attr = inline_run(mut e.d, mut w, text)
+        }
+    }
+    author_runs(e.d, w, 0, attr, mut runs)
+    for b in blocks {
+        let r = ua_run(mut e.d, mut w, b)
+        if r.1 > r.0 && has_important(e.d, r) {
+            runs.push(Run { from: r.0, to: r.1, level: 0, important: true })
+        }
+    }
+    see_attrs(mut e, t, at, doc.elems[i].place)
+    if !e.d.inner_queries.is_empty() {
+        e.held.clear()
+        let key = "${e.attr_key}"
+        for q in e.d.inner_queries.clone() {
+            let yes = answer(mut e, mut w, q, above, up)
+            e.held.push(yes)
+            key.push(if yes { "+" } else { "-" })
+        }
+        e.attr_key = intern(mut e.d, key)
+    }
+    let lang = lang_of(mut e.d, t, at)
+    let kind = if math { TagKind.Math } else { tag_kind(t.nodes[i].tag, outer) }
+    if kind == .Control && t.nodes[i].tag == "input" {
+        kind = match word_of(dom.Tree.attr(t, at, "type") ?? "") { .Checkbox => .Checkbox, .Radio => .Radio, _ => kind }
+    }
+    let target = Target { parent, svg, outer, lang, kind }
+    let still = style_for(mut e, mut w, runs, target)
+    if !svg && !math && t.nodes[i].tag == "select" && e.out.all[still.to_u64()].based {
+        // By another style sheet, now that this is known.
+        let old: Vec<Run> = std.mem.take(mut runs)
+        based_blocks(t, at, if is_list(t, at) { UA_BASE_LIST } else { UA_BASE_MENU }, mut blocks)
+        for b in blocks {
+            let r = ua_run(mut e.d, mut w, b)
+            runs.push(Run { from: r.0, to: r.1, level: 0, important: false })
+        }
+        if is_list(t, at) {
+            let rows = html_int(dom.Tree.attr(t, at, "size") ?? "") ?? 0
+            let r = inline_run(mut e.d, mut w, "block-size:calc(max(24px,1lh)*${if rows > 0 { rows } else { 4 }})")
+            runs.push(Run { from: r.0, to: r.1, level: 0, important: false })
+        }
+        for r in old { if r.level != 0 { runs.push(r) } }
+        for b in blocks {
+            let r = ua_run(mut e.d, mut w, b)
+            if has_important(e.d, r) { runs.push(Run { from: r.0, to: r.1, level: 0, important: true }) }
+        }
+        target.based = true
+        target.kind = .Plain
+        still = style_for(mut e, mut w, runs, target)
+    }
+    let style = animated(mut e, mut w, runs, target, still)
+    // Only these can do without themselves.
+    if svg && e.out.all[style.to_u64()].outside == .Contents && !(t.nodes[i].tag is "g" | "use" | "tspan" || t.nodes[i].tag == "svg" && !outer) {
+        let gone = e.out.all[style.to_u64()].clone()
+        gone.outside = .None
+        style = e.out.all.len().to_u32()
+        e.out.all.push(move gone)
+        e.aux.push(e.aux[still.to_u64()])
+    }
+    find_tries(mut e, mut w, runs, target, style)
+    if e.aux[style.to_u64()].toc {
+        e.out.asks_scroll = true
+        find_current(mut e.d, t, at)
+    }
+    if up == NONE {
+        e.root = style
+    }
+    if math && t.nodes[i].attrs.len() > 0 { math_lens(mut e, t, at, style) }
+    if w.any_line && e.out.all[style.to_u64()].outside is .Inline | .Contents {
+        w.kept.insert(kept_key(at, .None), Kept { runs: move runs, target })
+    }
+    let entry = Entry { style, svg: if svg { e.aux[style.to_u64()].svg } else { NONE }, own: if svg { e.aux[style.to_u64()].own } else { 0 } }
+    e.out.entries[i] = entry
+    if w.near.len() > 0 {
+        w.above[i] = above
+        w.near[i] = if e.out.all[style.to_u64()].container == .None { above } else { at }
+        enter_container(mut e, mut w, w.near[i])
+    }
+    let block: u64 = if t.nodes[i].tag == "q" { UA_OPEN_QUOTE } else if t.nodes[i].tag == "optgroup" && is_list(t, select_of(t, at).0) { UA_GROUP_LABEL } else { 0 }
+    if base == UA_BASE_GROUP { block = if dom.Tree.is_element(t, first_element(t, at), "legend") { 0 } else { UA_BASE_LABEL } }
+    if w.hits[1].len() > 0 || block > 0 {
+        entry.before = pseudo_style(mut e, mut w, at, style, .Before, .None, block)
+    }
+    if w.hits[2].len() > 0 || t.nodes[i].tag == "q" {
+        entry.after = pseudo_style(mut e, mut w, at, style, .After, .None, if t.nodes[i].tag == "q" { UA_CLOSE_QUOTE } else { 0 })
+    }
+    nested_marker(mut e, mut w, at, entry.before, .Before)
+    nested_marker(mut e, mut w, at, entry.after, .After)
+    if e.out.all[style.to_u64()].is_item() {
+        entry.marker = pseudo_style(mut e, mut w, at, style, .Marker, .None, UA_MARKER)
+    }
+    if (t.nodes[i].tag == "input" || t.nodes[i].tag == "textarea") && has_attr(t, at, "placeholder") {
+        entry.placeholder = pseudo_style(mut e, mut w, at, style, .Placeholder, .None, UA_PLACEHOLDER)
+    }
+    if t.nodes[i].tag == "details" {
+        entry.details = pseudo_style(mut e, mut w, at, style, .Details, .None, if has_attr(t, at, "open") { UA_DETAILS } else { UA_DETAILS_SHUT })
+    }
+    let (bar, value) = parts(mut e, mut w, t, at, style)
+    entry.bar = bar
+    entry.value = value
+    if target.based && !is_list(t, at) {
+        let shown = dom.Tree.chosen_option(t, at)
+        entry.bar = label_style(mut e, mut w, at, style, if shown == NONE { "" } else { label_of(t, shown) })
+        entry.value = pseudo_style(mut e, mut w, at, style, .PickerIcon, .None, UA_BASE_ICON)
+    }
+    if base == UA_BASE_OPTION {
+        entry.value = pseudo_style(mut e, mut w, at, style, .Check, .None, if is_last_selected(t, select_of(t, at).0, at) { UA_BASE_TICK } else { UA_BASE_NO_TICK })
+        if !(dom.Tree.attr(t, at, "label") ?? "").is_empty() { entry.bar = label_style(mut e, mut w, at, style, label_of(t, at)) }
+    }
+    if t.nodes[i].tag == "input" && std.text.eq_ignore_ascii_case(dom.Tree.attr(t, at, "type") ?? "", "file") {
+        entry.file_button = pseudo_style(mut e, mut w, at, style, .FileButton, .None, if is_disabled(t, at) { UA_FILE_BUTTON_OFF } else { UA_FILE_BUTTON })
+    }
+    e.out.entries[i] = entry
+    e.mark = .None
+    if w.hits[20].len() + w.hits[21].len() + w.hits[22].len() > 0 || e.out.all[style.to_u64()].marker_group != .None { scroll_parts(mut e, mut w, at, doc, style) }
+    if w.hits[5].len() > 0 || w.hits[6].len() > 0 {
+        let o = Owner { node: at, line: [], letter: [] }
+        o.line = pseudo_runs(mut e, mut w, at, 5, 0)
+        o.letter = pseudo_runs(mut e, mut w, at, 6, 0)
+        if o.line.len() > 0 || o.letter.len() > 0 {
+            w.owners.push(o)
+        }
+    }
+}
+/// Markers of columns that can have a counter of their own.
+priv const MOST_NUMBERED: i32 = 60
+
+/// `::scroll-marker-group`, `::scroll-button()` and `::scroll-marker`.
+priv fn scroll_parts(mut e: Eng, mut w: Walk, at: u32, doc: Doc, style: u32) {
+    let up = doc.elems[at.to_u64()].parent
+    let outside = up
+    while outside != NONE && e.out.all[e.out.entries[outside.to_u64()].style.to_u64()].outside == .Contents { outside = doc.elems[outside.to_u64()].parent }
+    let around = if outside == NONE { style } else { e.out.entries[outside.to_u64()].style }
+    let own = Scroller { node: at }
+    let k = style.to_u64()
+    let can = up == NONE || is_scroller(e.out.all[k])
+    if can && e.out.all[k].marker_group != .None {
+        own.before = e.out.all[k].marker_group == .Before
+        own.group = part_style(mut e, mut w, at, style, .ScrollGroup, UA_SCROLL_GROUP, around)
+        if own.group != NONE && e.out.all[own.group.to_u64()].outside == .None { own.group = NONE }
+    }
+    if own.group != NONE && w.hits[23].len() > 0 && (e.out.all[k].column_count > 0 || e.out.all[k].column_width.is_some()) {
+        let inside = own.group
+        let rest = asked(w.hits[23], 0, 0)
+        for state in [ASKS_CURRENT, 0] {
+            w.hits[23] = asked(if state == 0 { rest } else { w.hits[23] }, 0, state)
+            let m = part_style(mut e, mut w, at, style, .ScrollMarker, UA_SCROLL_MARKER, inside, .ScrollGroup)
+            own.column_markers.push(m)
+        }
+        if own.column_markers[0] == NONE || own.column_markers[1] == NONE { own.column_markers.clear() }
+    }
+    let any = false
+    if w.hits[22].len() > 0 {
+        let all = std.mem.take(mut w.hits[22])
+        let names: [Pseudo; 4] = [.BackBlock, .BackInline, .NextInline, .NextBlock]
+        let mode = e.out.all[k].text.mode
+        let rtl = e.out.all[k].text.rtl
+        for i in 0..4 {
+            let bits: [u32; 4] = [1, 2, 4, 8]
+            let side = bits[i] | button_side(mode, rtl, i)
+            own.live[i] = can && i > 1
+            w.hits[22] = asked(all, side, ASKS_DEAD)
+            own.buttons[i] = part_style(mut e, mut w, at, style, names[i], UA_SCROLL_BUTTON_OFF, around)
+            w.hits[22] = asked(all, side, ASKS_LIVE)
+            own.live_buttons[i] = part_style(mut e, mut w, at, style, names[i], UA_SCROLL_BUTTON, around)
+            any = any || own.buttons[i] != NONE || own.live_buttons[i] != NONE
+        }
+    }
+    if own.group != NONE || any {
+        e.out.scrolls.insert(at, e.out.scrollers.len())
+        e.out.scrollers.push(move own)
+    }
+    if w.hits[21].len() == 0 || up == NONE { return }
+    let g = group_for(e, doc, at)
+    if g == NONE { return }
+    let g = g.to_u64()
+    let around = e.out.scrollers[g].group
+    let all = std.mem.take(mut w.hits[21])
+    // Nothing is scrolled, so it is the first one that shows where the page is.
+    w.hits[21] = asked(all, 0, if e.out.scrollers[g].markers.is_empty() { ASKS_CURRENT } else { 0 })
+    let m = part_style(mut e, mut w, at, style, .ScrollMarker, UA_SCROLL_MARKER, around)
+    if m == NONE { return }
+    e.mark = .Some((g, e.out.scrollers[g].markers.len()))
+    e.out.scrollers[g].markers.push((at, m))
+}
+/// The matches for a part in this state.
+priv fn asked(all: Vec<Match>, side: u32, state: u32) -> Vec<Match> {
+    let out: Vec<Match> = []
+    for m in all {
+        let states = m.asks >> 8 << 8
+        if (m.asks & 255 == 0 || m.asks & side != 0) && states & ~state == 0 { out.push(m) }
+    }
+    out
+}
+/// The bit for up, left, right or down of the logical direction `i`.
+priv fn button_side(mode: WritingMode, rtl: bool, i: u64) -> u32 {
+    let block = i == 0 || i == 3
+    let forth = i > 1
+    if mode == .Horizontal {
+        return if block { if forth { 128 } else { 16 } } else if forth != rtl { 64 } else { 32 }
+    }
+    if block { return if forth == (mode is .VerticalLr | .SidewaysLr) { 64 } else { 32 } }
+    if forth != (rtl != (mode is .SidewaysLr)) { 128 } else { 16 }
+}
+priv fn is_scroller(s: Style) -> bool { !(s.overflow_x is .Visible | .Clip) || !(s.overflow_y is .Visible | .Clip) }
+/// The nearest scroll container with a group that the box of `at` moves with, in `Styles.scrollers`.
+priv fn group_for(e: Eng, doc: Doc, at: u32) -> u32 {
+    if e.out.scrollers.is_empty() { return NONE }
+    let own = e.out.entries[at.to_u64()].style.to_u64()
+    if e.out.all[own].outside is .None | .Contents { return NONE }
+    let how = e.out.all[own].position
+    let found = NONE
+    let p = doc.elems[at.to_u64()].parent
+    while p != NONE {
+        let k = e.out.entries[p.to_u64()].style.to_u64()
+        if e.out.all[k].outside == .None { return NONE }
+        if e.out.all[k].outside != .Contents && found == NONE {
+            let fixes = !e.out.all[k].transforms.is_empty() || !e.out.all[k].filters.is_empty() || !e.out.all[k].backdrop.is_empty() || e.out.all[k].perspective.is_some() || e.out.all[k].preserve_3d || e.out.all[k].holds_all || e.out.all[k].contain & (CONTAIN_LAYOUT | CONTAIN_PAINT) != 0
+            let root = doc.elems[p.to_u64()].parent == NONE
+            if fixes || !(how is .Absolute | .Fixed) || how is .Absolute && (root || !(e.out.all[k].position is .Static)) {
+                how = e.out.all[k].position
+                if e.out.scroller_of(p) is .Some(i) && e.out.scrollers[i].group != NONE { found = i.to_u32() }
+            }
+        }
+        p = doc.elems[p.to_u64()].parent
+    }
+    found
+}
+priv fn part_style(mut e: Eng, mut w: Walk, at: u32, parent: u32, which: Pseudo, block: u64, around: u32, of: Pseudo = .None) -> u32 {
+    let runs = pseudo_runs(mut e, mut w, at, pseudo_slot(which, of), block)
+    let last = ua_run(mut e.d, mut w, block.to_u32())
+    if has_important(e.d, last) { runs.push(Run { from: last.0, to: last.1, level: 0, important: true }) }
+    let target = Target { parent, pseudo: which, around, kind: if which is .ScrollGroup | .ScrollMarker { .Plain } else { .Button } }
+    let still = style_for(mut e, mut w, runs, target)
+    let s = animated(mut e, mut w, runs, target, still)
+    if which != .ScrollGroup && (e.aux[s.to_u64()].content is .Nil | .Kw(_)) || e.out.all[s.to_u64()].outside is .None | .Contents { return NONE }
+    s
+}
+/// What the style sheet for a `<select>` with `appearance: base-select` says of an element in one: its block, or 0.
+priv fn in_based(e: Eng, t: dom.Tree, at: u32) -> u64 {
+    let i = at.to_u64()
+    if t.nodes[i].ns != .Html || !(t.nodes[i].tag is "option" | "optgroup" | "legend" | "button") { return 0 }
+    let up = t.nodes[i].parent
+    let list = select_of(t, at).0
+    if list == NONE || e.out.entries[list.to_u64()].style == NONE || !e.out.all[e.out.entries[list.to_u64()].style.to_u64()].based { return 0 }
+    match t.nodes[i].tag {
+        "button" => if up == list && !is_list(t, list) && first_element(t, list) == at { UA_BASE_BUTTON } else { 0 }
+        "option" => if is_list(t, list) { UA_BASE_OPTION } else { 0 }
+        "optgroup" => if is_list(t, list) { UA_BASE_GROUP } else { 0 }
+        _ => if is_list(t, list) && dom.Tree.is_element(t, up, "optgroup") && first_element(t, up) == at { UA_BASE_LEGEND } else { 0 }
+    }
+}
+/// The blocks of such an element, or of the `<select>`, instead of those for a native one.
+priv fn based_blocks(t: dom.Tree, at: u32, base: u64, mut blocks: Vec<u32>) {
+    blocks.clear()
+    blocks.push(base.to_u32())
+    if base == UA_BASE_OPTION && select_of(t, at).1 { blocks.push(UA_BASE_GROUPED.to_u32()) }
+    if base is UA_BASE_OPTION | UA_BASE_MENU | UA_BASE_LIST && is_disabled(t, at) { blocks.push(UA_BASE_OFF.to_u32()) }
+    if has_attr(t, at, "hidden") { blocks.push(UA_HIDDEN.to_u32()) }
+}
+priv fn label_of(t: dom.Tree, option: u32) -> str {
+    let own = (dom.Tree.attr(t, option, "label") ?? "").to_owned()
+    if own.is_empty() { t.text_content(option) } else { own }
+}
+/// A box with a text that is nobody's child.
+priv fn label_style(mut e: Eng, mut w: Walk, at: u32, parent: u32, text: str) -> u32 {
+    let k = pseudo_style(mut e, mut w, at, parent, .Chosen, .None, UA_BASE_TEXT).to_u64()
+    let own = e.out.all[k].clone()
+    own.content = .Some([.Text(text.clone())])
+    e.out.all.push(move own)
+    e.aux.push(e.aux[k])
+    e.out.all.len().to_u32() - 1
+}
+/// The styles of a control's parts, see `Entry.bar`.
+priv fn parts(mut e: Eng, mut w: Walk, t: dom.Tree, at: u32, style: u32) -> (u32, u32) {
+    let native = e.out.all[style.to_u64()].native
+    match t.nodes[at.to_u64()].tag {
+        "input" => match input_kind(t, at) {
+            .Range => (pseudo_style(mut e, mut w, at, style, .SliderTrack, .None, UA_TRACK), pseudo_style(mut e, mut w, at, style, .SliderThumb, .None, UA_THUMB))
+            .Date | .Month | .Week | .DatetimeLocal => (NONE, pseudo_style(mut e, mut w, at, style, .Picker, .None, UA_PICKER))
+            .Time => (NONE, pseudo_style(mut e, mut w, at, style, .Picker, .None, UA_CLOCK))
+            .Number => (NONE, pseudo_style(mut e, mut w, at, style, .Spin, .None, UA_SPIN))
+            .Search => (NONE, pseudo_style(mut e, mut w, at, style, .Cancel, .None, UA_CANCEL))
+            _ => (NONE, NONE)
+        }
+        "progress" => (pseudo_style(mut e, mut w, at, style, .ProgressBar, .None, UA_BAR), pseudo_style(mut e, mut w, at, style, .ProgressValue, .None, UA_BAR_VALUE))
+        "meter" => {
+            let bar = pseudo_style(mut e, mut w, at, style, .MeterBar, .None, if native { UA_METER } else { UA_METER_OLD })
+            let grade = meter_grade(t, at)
+            let which = if grade == 0 { Pseudo.MeterGood } else if grade == 1 { Pseudo.MeterFair } else { Pseudo.MeterPoor }
+            (bar, pseudo_style(mut e, mut w, at, style, which, .None, (if native { UA_METER_GOOD } else { UA_METER_OLD_GOOD }) + grade))
+        }
+        _ => (NONE, NONE)
+    }
+}
+
+/// The marker of a `::before` or `::after` that is a list item.
+priv fn nested_marker(mut e: Eng, mut w: Walk, at: u32, style: u32, of: Pseudo) {
+    if style != NONE && e.out.all[style.to_u64()].is_item() {
+        let m = pseudo_style(mut e, mut w, at, style, .Marker, of, UA_MARKER)
+        e.out.markers.insert(item_key(at, of), m)
+    }
+}
+priv fn pseudo_style(mut e: Eng, mut w: Walk, el: u32, parent: u32, which: Pseudo, of: Pseudo, block: u64) -> u32 {
+    let runs = pseudo_runs(mut e, mut w, el, pseudo_slot(which, of), block)
+    let target = Target { parent, pseudo: which, kind: if which == .FileButton { .Button } else { .Plain } }
+    let still = style_for(mut e, mut w, runs, target)
+    let s = animated(mut e, mut w, runs, target, still)
+    find_tries(mut e, mut w, runs, target, s)
+    if which is .Before | .After | .PickerIcon | .Check && ((e.aux[s.to_u64()].content is .Nil | .Kw(_)) || e.out.all[s.to_u64()].outside == .None) {
+        return NONE
+    }
+    if w.any_line && which is .Before | .After {
+        w.kept.insert(kept_key(el, which), Kept { runs, target })
+    }
+    s
+}
+priv fn pseudo_runs(mut e: Eng, mut w: Walk, el: u32, slot: u64, block: u64) -> Vec<Run> {
+    if e.d.queries.len() > 0 {
+        let kept: Vec<Match> = []
+        for i in 0..w.hits[slot].len() {
+            let m = w.hits[slot][i]
+            let q = e.d.rules[m.rule.to_u64()].query
+            if q == NONE || answer(mut e, mut w, q, w.near[el.to_u64()], el) {
+                kept.push(m)
+            }
+        }
+        w.hits[slot] = kept
+    }
+    let runs: Vec<Run> = []
+    if block > 0 {
+        let r = ua_run(mut e.d, mut w, block.to_u32())
+        runs.push(Run { from: r.0, to: r.1, level: 0, important: false })
+    }
+    author_runs(e.d, w, slot, (0, 0), mut runs)
+    runs
+}
+
+/// Counters and generated content on the way in, `finish` on the way out.
+priv fn start(mut e: Eng, t: dom.Tree, mut f: Flow, at: u32, depth: u32) {
+    let i = at.to_u64()
+    let en = e.out.entries[i]
+    let s = en.style.to_u64()
+    // Without a box there is nothing to count.
+    if e.out.all[s].outside != .Contents {
+        let item = enter_counters(e.d, t, mut f, at, e.out.all[s], e.aux[s], depth)
+        e.out.entries[i].item = item
+    }
+    if e.out.all[s].contain & CONTAIN_STYLE != 0 {
+        f.walls.push((f.wall, f.quotes))
+        f.wall = f.counters.len()
+    }
+    // An image as all of `content` takes the element's place.
+    if count(e.aux[s].content) == 1 && is_picture(e.d, e.aux[s].content) && e.out.all[s].content is .None {
+        let tx = e.out.all[s].text.clone()
+        let x = e.aux[s]
+        let c = content_of(mut e, t, mut f, x.content, x, at, tx)
+        e.out.all[s].content = move c
+        e.out.all[s].content_density = std.mem.take(mut e.dense)
+    }
+    if en.marker != NONE {
+        e.out.entries[i].marker = fill_marker(mut e, t, mut f, en.marker, at)
+    }
+    if e.mark is .Some(m) {
+        e.mark = .None
+        let own = e.out.scrollers[m.0].markers[m.1].1
+        e.out.scrollers[m.0].markers[m.1].1 = generate(mut e, t, mut f, own, at, .ScrollMarker, depth + 1)
+    }
+    if !e.out.scrollers.is_empty() && e.out.scroller_of(at) is .Some(k) && e.out.scrollers[k].column_markers.len() == 2 {
+        let first = e.out.scrollers[k].column_markers[0]
+        let rest = e.out.scrollers[k].column_markers[1]
+        let all: Vec<u32> = []
+        // Nobody knows yet how many columns there will be.
+        for n in 0..if is_static(e.d, e.aux[rest.to_u64()].content) { 2 } else { MOST_NUMBERED } {
+            all.push(generate(mut e, t, mut f, if n == 0 { first } else { rest }, at, .ScrollMarker, depth + 1))
+        }
+        e.out.scrollers[k].column_markers = all
+    }
+    if en.value != NONE && t.nodes[i].tag == "option" {
+        e.out.entries[i].value = generate(mut e, t, mut f, en.value, at, .Check, depth + 1)
+    }
+    if en.before != NONE {
+        e.out.entries[i].before = generate(mut e, t, mut f, en.before, at, .Before, depth + 1)
+    }
+}
+priv fn finish(mut e: Eng, t: dom.Tree, mut f: Flow, at: u32, depth: u32) {
+    let en = e.out.entries[at.to_u64()]
+    if en.after != NONE {
+        e.out.entries[at.to_u64()].after = generate(mut e, t, mut f, en.after, at, .After, depth + 1)
+    }
+    if en.value != NONE && t.nodes[at.to_u64()].tag == "select" {
+        e.out.entries[at.to_u64()].value = generate(mut e, t, mut f, en.value, at, .PickerIcon, depth + 1)
+    }
+    if e.out.all[en.style.to_u64()].contain & CONTAIN_STYLE != 0 && f.walls.len() > 0 {
+        let old = f.walls[f.walls.len() - 1]
+        f.walls.truncate(f.walls.len() - 1)
+        f.wall = old.0
+        f.quotes = old.1
+    }
+    if !e.out.scrollers.is_empty() && e.out.scroller_of(at) is .Some(k) {
+        for i in 0..4 {
+            // Only one of the two will be there.
+            let counters = f.counters.clone()
+            let off = e.out.scrollers[k].buttons[i]
+            if off != NONE { e.out.scrollers[k].buttons[i] = generate(mut e, t, mut f, off, at, .NextBlock, depth) }
+            let on = e.out.scrollers[k].live_buttons[i]
+            if off != NONE && on != NONE { f.counters = move counters }
+            if on != NONE { e.out.scrollers[k].live_buttons[i] = generate(mut e, t, mut f, on, at, .NextBlock, depth) }
+        }
+    }
+    close_counters(mut f, depth)
+}
+/// Runs the counters of a pseudo-element and gives it its content; a style of its own when that
+/// depends on the place.
+priv fn generate(mut e: Eng, t: dom.Tree, mut f: Flow, style: u32, el: u32, which: Pseudo, depth: u32) -> u32 {
+    let s = style.to_u64()
+    let x = e.aux[s]
+    let is_item = e.out.all[s].is_item() && which is .Before | .After
+    for how in 0..3 {
+        if how == 1 && is_item && !names_counter(e.d, x.increment, f.list_item) {
+            let k = counter_at(mut f, f.list_item, depth)
+            f.counters[k].value = stepped_by(f.counters[k].value, 1)
+        }
+        counter_ops(e.d, mut f, x, depth, how.to_u32())
+    }
+    if is_item {
+        let k = counter_at(mut f, f.list_item, depth)
+        e.out.items.insert(item_key(el, which), f.counters[k].value)
+        if e.out.markers.get_cloned(item_key(el, which)) is .Some(m) {
+            let filled = fill_marker(mut e, t, mut f, m, el)
+            e.out.markers.insert(item_key(el, which), filled)
+        }
+    }
+    if is_static(e.d, x.content) && e.out.all[s].content is .Some(_) {
+        return style
+    }
+    let tx = e.out.all[s].text.clone()
+    let c = content_of(mut e, t, mut f, x.content, x, el, tx)
+    if is_static(e.d, x.content) {
+        e.out.all[s].content = move c
+        e.out.all[s].content_density = std.mem.take(mut e.dense)
+        if e.counting != 0 { e.counted.insert(style, e.counting) }
+        return style
+    }
+    let own = e.out.all[s].clone()
+    own.content = move c
+    own.content_density = std.mem.take(mut e.dense)
+    if e.counting != 0 { e.counted.insert(e.out.all.len().to_u32(), e.counting) }
+    e.out.all.push(move own)
+    e.aux.push(x)
+    e.out.all.len().to_u32() - 1
+}
+/// `::marker { content }` becomes the marker's list type.
+priv fn fill_marker(mut e: Eng, t: dom.Tree, mut f: Flow, style: u32, el: u32) -> u32 {
+    let s = style.to_u64()
+    let x = e.aux[s]
+    if x.content is .Nil | .Kw(.Normal) {
+        return style
+    }
+    let own = e.out.all[s].clone()
+    own.text.list_image = .None
+    own.text.list_type = .None
+    if !(x.content is .Kw(_)) {
+        let tx = own.text.clone()
+        let text = ""
+        if content_of(mut e, t, mut f, x.content, x, el, tx) is .Some(parts) {
+            for i in 0..parts.len() {
+                match parts[i] {
+                    .Text(v) => text.push(v)
+                    .Image(v) => {
+                        own.text.list_image = v.clone()
+                        own.text.list_density = if i < e.dense.len() { e.dense[i] } else { 1.0 }
+                    }
+                    .Triangle(a) => text.push(if a == .Open { "▾" } else { "▸" })
+                    .Letter(_) => {}
+                }
+            }
+        }
+        own.text.list_type = .Text(move text)
+        e.dense.clear()
+    }
+    e.out.all.push(move own)
+    e.aux.push(x)
+    e.out.all.len().to_u32() - 1
+}

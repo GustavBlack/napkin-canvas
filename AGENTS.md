@@ -64,8 +64,10 @@ Install the Blood toolchain named in `workspace.blood` (see [CONTRIBUTING.md](CO
 Also: `examples/` (two sets that the README, the tests and CI all use), `skills/napkin-canvas/`
 (the skill agents load to use the product), `recipes/` (optional starter CSS and SVG),
 `packaging/macos/` (the app bundle's `Info.plist` and icon), `deploy/` (Docker, Caddy, systemd),
-`docs/` (the pictures and the film in the README, and [DIFFERENCES.md](docs/DIFFERENCES.md), what still looks different
-from Chrome).
+`docs/` (the pictures and the film in the README, and the pages it links to: [BOARD.md](docs/BOARD.md) on tools, shortcuts
+and editing, [CLI.md](docs/CLI.md) on commands and PDF export, [MCP.md](docs/MCP.md) on settings, tools and the HTTP API,
+[BENCHMARKS.md](docs/BENCHMARKS.md), and [DIFFERENCES.md](docs/DIFFERENCES.md), what still looks different from Chrome).
+The README is for people who do not know the project: keep it short and put reference material into these pages.
 
 ## Rules
 
@@ -115,8 +117,8 @@ An operation such as `artboard.shot` appears in five places. Change them togethe
    `idempotent`). `napkin api OP --fields` prints from this same catalog.
 3. Tests: `pkg/server/*_tests.blood` for behaviour, `pkg/mcp/*_tests.blood` for the bridge.
 4. The `initialize` instructions in `pkg/mcp/server.blood`, if an agent should know to use it.
-5. Docs: the tool tables in `README.md`, `skills/napkin-canvas/SKILL.md`, and the operation list in
-   `ARCHITECTURE.md`.
+5. Docs: the tool tables in `docs/MCP.md`, `skills/napkin-canvas/SKILL.md`, and the operation list in
+   `ARCHITECTURE.md`. The README's [For agents](README.md#for-agents) says how many tools there are.
 
 Write descriptions and error messages for an agent that sees nothing else: say what the call
 returns, name the field that was wrong, and say what to do next ("Inspect it again and retry").
@@ -166,12 +168,12 @@ socket are not a real mouse: say so when you report what you tested.
 - **A canvas of `ras` is freed with `shot.end_canvas`.** Dropped any other way, its pixels stay with the process on macOS.
 - **The logo is drawn twice.** `draw_logo` in `pkg/render/hud.blood` and
   `packaging/macos/icon.svg` are the same drawing. Change both.
-- **The examples are fixtures.** `napkin patch` and the app edit files in place, so running the
-  README's commands on `examples/` changes them. Work on a copy, or `git checkout examples/` after.
+- **The examples are fixtures.** `napkin patch` and the app edit files in place, so running
+  `napkin patch` on `examples/` changes them. Work on a copy, or `git checkout examples/` after.
 - **The pictures in `docs/` are real screenshots.** If you change what the app looks like, retake them.
-- **Benchmark claims need a release build and the script.** The table in the README comes from
-  `scripts/bench_vs_chromium.py`. If you change performance, rerun it and update the table; do not
-  edit a number by hand.
+- **Benchmark claims need a release build and the script.** The tables in `docs/BENCHMARKS.md` and the shorter
+  ones in the README come from `scripts/bench_vs_chromium.py`. If you change performance, rerun it and update both;
+  do not edit a number by hand.
 - **Non-Latin text.** Text on the board and in the interface goes through `pkg/render/text_block.blood`,
   which finds fonts for every script and orders lines that run right to left. Draw and measure new
   labels with it, and test one with a Hebrew or Chinese name.

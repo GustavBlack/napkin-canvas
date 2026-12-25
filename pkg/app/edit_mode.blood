@@ -4,9 +4,8 @@
 /// images of image cards, and the inline text editor of Artboard Edit mode.
 ///
 /// Every source edit goes through the byte-span mutators of `src`, so only the bytes the edit owns
-/// change on disk. Each write first keeps the file's previous text for undo, marks the watcher's
-/// guard so the change is not reported back, replaces the file in one step, and then reloads every
-/// document backed by it.
+/// change on disk. Each write marks the watcher's guard so the change is not reported back, replaces
+/// the file in one step, reloads every document backed by it, and then keeps the change for undo.
 namespace app
 
 /// Undo steps kept per source file.
@@ -52,7 +51,7 @@ priv struct LiveDoc {
 
 priv struct SourceHistory {
     path: str
-    steps: model.History<str>
+    steps: model.History<src.SourceChange>
 }
 
 priv struct SelfWrite {
@@ -815,7 +814,9 @@ pub fn ArtboardManager.apply_patch(mut m: ArtboardManager, card_id: str, patch: 
     .Some(Patched { revision, element: move found })
 }
 
-/// Undoes the last source edit of a card's file; false with nothing to undo.
+/// Undoes the last source edit of a card's file, and only that: what others wrote to the file since
+/// stays. False with nothing to undo; `EditGone` when they wrote over the edit, which is then left
+/// as they have it.
 pub fn ArtboardManager.undo_html(mut m: ArtboardManager, card_id: str) -> bool
     needs { sk.Lib, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { AppError }
 { m.step_history(card_id, true)? }
@@ -829,25 +830,38 @@ fn ArtboardManager.step_history(mut m: ArtboardManager, card_id: str, undo: bool
     needs { sk.Lib, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { AppError }
 {
     if m.is_editing(card_id) { m.cancel_inline_edit() }
-    if !m.ensure_doc(card_id) { return false }
-    let .Some(i) = m.live_at(card_id) else { return false }
     let .Some(path) = m.doc_path(card_id) else { return false }
-    let current = read_source(path) catch { _ => m.docs[i].page.html.clone() }
     let .Some(at) = m.history_at(path) else { return false }
-    let step = if undo { m.history[at].steps.undo(current) } else { m.history[at].steps.redo(current) }
-    let .Some(target) = step else { return false }
+    let .Some(step) = m.history[at].steps.next(undo) else { return false }
+    let current = ""
+    let restored: Option<str> = .None
+    match try { read_source(path)? } {
+        .Ok(now) => {
+            restored = step.take_back(now)
+            current = now.clone()
+        }
+        .Err(why) => if !(why is .Io { source, .. } && source.kind is .NotFound) { fail why }
+    }
+    let .Some(target) = restored else {
+        m.history[at].steps.skip(undo)
+        fail AppError.EditGone(path)
+    }
+    let _ = m.ensure_doc(card_id)
     let _ = m.write_file(path, target)?
+    let done = src.SourceChange.between(current, target)
+    let _ = if undo { m.history[at].steps.undo(done) } else { m.history[at].steps.redo(done) }
     true
 }
 
-/// Keeps `before` for undo, then writes `after` over `path`.
+/// Writes `after` over `path` and keeps the change from `before` for undo.
 fn ArtboardManager.write_source(mut m: ArtboardManager, path: str, before: str, after: str) -> str
     needs { sk.Lib, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { AppError }
 {
+    let revision = m.write_file(path, after)?
     let at = match m.history_at(path) {
         .Some(i) => i
         .None => {
-            m.history.push(SourceHistory { path: path.clone(), steps: model.History.new<str>(HTML_HISTORY_CAPACITY) })
+            m.history.push(SourceHistory { path: path.clone(), steps: model.History.new<src.SourceChange>(HTML_HISTORY_CAPACITY) })
             m.history.len() - 1
         }
     }
@@ -858,8 +872,9 @@ fn ArtboardManager.write_source(mut m: ArtboardManager, path: str, before: str, 
         kept = group.before.clone()
         m.undo_group = .Some(UndoGroup { path: path.clone(), before: kept.clone(), pushed: true })
     }
-    if !grouped { m.history[at].steps.push(kept) }
-    m.write_file(path, after)?
+    if grouped { m.history[at].steps.skip(true) }
+    m.history[at].steps.push(src.SourceChange.between(kept, after))
+    revision
 }
 
 /// Writes `content` and reloads every document backed by `path`.

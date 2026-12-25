@@ -44,6 +44,8 @@ priv struct CardEditor {
     size_before: (f64, f64)
     /// For a text card, the type size its height stood for when typing began.
     type_size: Option<f32>
+    /// The card's text when typing began: closed with the same, the editor changed nothing.
+    text_before: Option<str>
 }
 
 /// A press in text, to tell double and triple clicks.
@@ -72,14 +74,10 @@ pub struct BoardView {
     save_error: Option<str> = .None
 
     board: model.Board
-    /// The board as the server last published it: what remote changes are told from.
-    server_board: model.Board
-    /// What the next save is a change to. It moves on with every save and every remote change, so
-    /// edits in quick succession do not undo one another before the first comes back.
-    save_base: model.Board
-    /// A remote board waiting for the current drag to end.
-    pending: Option<model.Board> = .None
-    history: model.History<model.Board>
+    sync: BoardSync
+    /// A remote board, and the number of its event, waiting for the current drag to end.
+    pending: Option<(u64, model.Board)> = .None
+    history: model.History<model.BoardStep>
     /// The order of board and source edits, so that Cmd+Z takes back whichever was last.
     undo_origin: Vec<UndoOrigin> = []
     redo_origin: Vec<UndoOrigin> = []
@@ -131,21 +129,23 @@ pub struct BoardView {
 pub fn BoardView.new(running: server.CanvasServer, config: AppConfig, move links: Links) -> BoardView
     needs { mac.Metal, sk.Lib, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { AppError }
 {
+    let hub = running.state.collab.hub(config.project)
+    let seq = hub.seq()
     let board = match try { running.state.store.get(config.project)? } {
         .Ok(found) => found
         .Err(why) => {
+            hub.release()
             links.release()
             fail AppError.Model(why)
         }
     }
     let folder = running.state.workspace.clone() ?? config.workspace_dir.clone()
-    let hub = running.state.collab.hub(config.project)
     let (agents, claims) = hub.agents_and_claims()
     let home = model.home_dir() ?? ""
     BoardView {
         name: board_name(folder, config.project), folder, data_dir: config.data_dir.clone(), project: config.project.clone(),
-        server_url: running.url(), home, links: move links, server_board: board.clone(), save_base: board.clone(), board,
-        history: model.History.new<model.Board>(BOARD_HISTORY), it: CanvasInteraction.new(),
+        server_url: running.url(), home, links: move links, sync: BoardSync.new(board, seq), board,
+        history: model.History.new<model.BoardStep>(BOARD_HISTORY), it: CanvasInteraction.new(),
         manager: ArtboardManager.new(running.state.guard.share(), home), textures: render.ArtboardTextures.with_budget(render.DEFAULT_TEXTURE_BYTES), details: render.ArtboardDetails.new(),
         theme: config.theme, agents, claims, broadcasts: hub.recent_messages(MAX_BROADCASTS), hub: move hub,
         modifiers: mac.ModifiersState.from_bits(0), stats: FrameStats {},
@@ -272,10 +272,10 @@ fn BoardView.sync_save_health(mut v: BoardView) needs { mac.Sys, mac.Waker } {
 fn BoardView.drain_events(mut v: BoardView, mut ui: render.Ui) needs { AppServices } {
     let reload: Vec<str> = []
     let changed = false
-    while std.sync.Shared.with(v.links.heard, { c => c.try_recv().ok() }) is .Some(event) {
+    while std.sync.Shared.with(v.links.heard, { c => c.try_recv().ok() }) is .Some(heard) {
         changed = true
-        match event {
-            .Board { board, .. } => v.pending = .Some(board.clone())
+        match heard.event {
+            .Board { board, .. } => v.pending = .Some((heard.seq, board.clone()))
             .ArtboardReloaded { html_path, .. } => if !reload.contains(html_path) { reload.push(html_path.clone()) }
             .Presence { agents, claims, .. } => {
                 v.agents = agents.clone()
@@ -301,18 +301,22 @@ fn BoardView.drain_events(mut v: BoardView, mut ui: render.Ui) needs { AppServic
 /// Merges the server's latest board into the one here, once no drag is under way.
 fn BoardView.apply_remote_board(mut v: BoardView, mut ui: render.Ui) needs { AppServices } {
     if v.it.drag.is_some() { return }
-    let .Some(incoming) = v.pending.take() else { return }
-    if incoming == v.server_board { return }
-    let merged = merge_board(v.server_board, v.board, incoming)
-    v.save_base = merge_board(v.server_board, v.save_base, incoming)
-    v.server_board = incoming
-    if merged == v.board { return }
+    let landed = std.sync.Shared.with(v.links.saver, { s => s.landed() })
+    if v.pending.is_none() && !v.sync.caught_up(landed) { return }
+    // The room made for the text being typed is not the person's edit.
+    let local = v.board.clone()
+    if v.card_editor is .Some(open) { resize_card(mut local, open.editor.artboard_id, open.size_before) }
+    let merged = v.sync.merge(local, v.pending.take(), landed)
+    if merged == local { return }
     v.board = merged
     v.dirty = true
-    let editing_gone = if v.card_editor is .Some(open) { v.board.card_index(open.editor.artboard_id).is_none() } else { false }
-    if editing_gone {
-        v.card_editor = .None
-        v.it.editing_card = .None
+    if v.card_editor.take() is .Some(open) {
+        if v.board.card(open.editor.artboard_id) is .Some(card) {
+            open.size_before = (card.w, card.h)
+            v.card_editor = .Some(open)
+        } else {
+            v.it.editing_card = .None
+        }
     }
     v.fit_card_to_text(mut ui)
 
@@ -334,7 +338,7 @@ fn BoardView.apply_remote_board(mut v: BoardView, mut ui: render.Ui) needs { App
 
 fn BoardView.save_board(mut v: BoardView) needs { std.sys.Stdio } {
     v.dirty = true
-    let base = std.mem.replace(mut v.save_base, v.board.clone())
+    let base = v.sync.save(v.board)
     if !std.sync.Shared.with(v.links.saver, { s => s.save(base, v.board) }) { warn("the board saver stopped; edits are not being saved") }
 }
 

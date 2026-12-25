@@ -45,3 +45,105 @@ test "a taken port is noticed before a board is opened" {
 test "file sizes read as a person writes them" {
     assert byte_size(900) == "900 B" && byte_size(2048) == "2.0 KB" && byte_size(20_480) == "20 KB" && byte_size(3_145_728) == "3.00 MB"
 }
+
+/// Has the window hear that the board is now `board`, as after an agent's change.
+priv fn hear(mut v: BoardView, mut ui: render.Ui, seq: u64, board: model.Board) needs { AppServices } {
+    let news: model.BoardEvent = .Board { project: "typing", board: board.clone(), areas: [] }
+    let _ = std.sync.Shared.with(v.links.heard, { c => c.send(server.SequencedEvent { seq, event: news.clone() }) })
+    v.drain_events(mut ui)
+}
+
+test "what agents do to a note while it is open for typing is kept" {
+    provide { std.sys.Host, gpu.Metal, mac.Sys, mac.Waker, sk.Lib } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = canonical(temp.path())
+        let running = server_in(dir, "typing", false)?
+        defer running.close()
+        let start = noted(model.Board {}, "first")?
+        let id = start.cards[0].id.clone()
+        provide { model.StoreListener = model.StoreListener.Silent } { running.state.store.save("typing", start)? }
+        let config = AppConfig { workspace_dir: dir, data_dir: "$dir/.canvas-data", project: "typing", host: "127.0.0.1", port: 0, theme: .Dark }
+        let v = BoardView.new(running, config, Links.new())?
+        defer BoardView.free(move v)
+        let ui = render.Ui.new()
+        defer render.Ui.free(move ui)
+
+        // The note grows with the text, and an agent changes it twice in the meantime.
+        v.begin_card_text(mut ui, id)
+        v.edit(mut ui, { mut e => e.insert_text("\n\n\n\n\n\n\n\n\n\n\n\n") })
+        let grown = v.board.cards[0].h
+        assert grown > start.cards[0].h
+        let changed = start.clone()
+        for n in 1..3u64 {
+            changed.cards[0].x += 100.0
+            hear(mut v, mut ui, n, changed)
+            assert v.board.cards[0].x == changed.cards[0].x && v.board.cards[0].h == grown
+        }
+        // Closed with the text it had, the note is as the agent left it.
+        changed.cards[0].text = .Some("second")
+        hear(mut v, mut ui, 3, changed)
+        v.commit_text(mut ui)
+        assert v.card_editor.is_none() && v.board == changed && v.sync.saves == 0
+
+        // Deleted while it is open and has grown, it is gone, and the editor with it.
+        v.begin_card_text(mut ui, id)
+        v.edit(mut ui, { mut e => e.insert_text("\n\n\n\n\n\n\n\n\n\n\n\n") })
+        hear(mut v, mut ui, 4, model.Board {})
+        assert v.card_editor.is_none() && v.board == model.Board {} && v.sync.saves == 0
+    }
+}
+
+test "undo goes through board and file steps in order, past those that agents have overtaken" {
+    provide { std.sys.Host, gpu.Metal, mac.Sys, mac.Waker, sk.Lib } {
+        let temp = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = copy_deck(temp.path())?
+        let running = server_in(dir, "undo", false)?
+        defer running.close()
+        let start = noted(deck_board(dir), "first")?
+        let note = start.cards[start.cards.len() - 1].id.clone()
+        provide { model.StoreListener = model.StoreListener.Silent } { running.state.store.save("undo", start)? }
+        let config = AppConfig { workspace_dir: dir.clone(), data_dir: "$dir/.canvas-data", project: "undo", host: "127.0.0.1", port: 0, theme: .Dark }
+        let v = BoardView.new(running, config, Links.new())?
+        defer BoardView.free(move v)
+        let ui = render.Ui.new()
+        defer render.Ui.free(move ui)
+        v.sync_manager()
+        let path = "$dir/01-cover.html"
+
+        // A title is typed over, a slide moved, the title typed over again and the note moved.
+        for (title, id) in [("Mine", "slide-2"), ("Mine again", note.clone())] {
+            retitle(mut v.manager, mut ui, title)?
+            v.record_undo(.Html("slide-1"))
+            v.it.selected_cards = [id.clone()]
+            v.on_shortcut(mut ui, "ArrowRight", false, true, false)
+        }
+        let moved = v.board.clone()
+        // The saves come back from the server.
+        hear(mut v, mut ui, v.hub.seq() + 1, moved)
+
+        // Agents delete the note, add one and write over the title.
+        let theirs = noted(moved, "from an agent")?
+        let _ = theirs.delete_cards([note.clone()], .None)
+        hear(mut v, mut ui, v.hub.seq() + 2, theirs)
+        let over = text_of(path)?.replace(">Mine again<", ">Theirs<")
+        let _ = src.write_atomic(path, over)?
+
+        let refused = "Undo failed: that edit is no longer in 01-cover.html"
+        // The note's step is passed over. The last of the title is refused, and says so.
+        v.on_shortcut(mut ui, "z", true, false, false)
+        assert text_of(path)? == over && v.board == theirs
+        assert v.toast.take() is .Some(t) && t.text == refused
+        // The slide goes back, and nothing else.
+        v.on_shortcut(mut ui, "z", true, false, false)
+        theirs.cards[1].x = start.cards[1].x
+        assert v.board == theirs && text_of(path)? == over && v.toast.is_none()
+        // The first title is not in the file either.
+        v.on_shortcut(mut ui, "z", true, false, false)
+        assert v.board == theirs && text_of(path)? == over && v.toast.take() is .Some(t) && t.text == refused
+        let saves = v.sync.saves
+        v.on_shortcut(mut ui, "z", true, false, false)
+        assert v.board == theirs && v.sync.saves == saves && v.toast.is_none()
+    }
+}

@@ -155,7 +155,7 @@ Do step 4 after every visual change, before you say you are done. Step 3 returns
 
 ## How fast it is
 
-An agent makes many artboards and looks at its work after every change, so the board has to stay quick when it is full. Many design tools draw with a browser engine. We measured Napkin Canvas against Chromium on the same slides:
+An agent makes many artboards and looks at its work after every change, so the board has to stay quick when it is full. Some design tools draw with a browser engine. [Paper](https://paper.design) is one: Paper Desktop 0.5.20 is an Electron app with Chromium 152 inside. So we measured Napkin Canvas against Chromium itself, on the same slides. Paper was not measured:
 
 | | Napkin Canvas | Chromium 159 |
 |---|---:|---:|
@@ -173,7 +173,7 @@ Read these numbers with care:
 - Frames are measured in different ways. For Chromium it is the time between two animation frames, which does not show parts that are still blurry. Napkin Canvas waits until the graphics card has finished each frame.
 - The memory is that of `napkin bench`, which has no window, beside the sum of all processes of Chromium, which counts shared memory more than once. The app with an open window takes about 270 MB.
 - After a save the app first waits until nothing has been written for 35 ms. This wait is not in the 0.5 ms.
-- Only Chromium was measured, not a design tool that is built on it.
+- The right column is Chromium 159 alone, not Paper. Paper has an older Chromium (152) and code of its own on top, so these numbers do not say how fast Paper is.
 
 [Benchmarks](docs/BENCHMARKS.md) has all rows, the method, and how to run it yourself.
 

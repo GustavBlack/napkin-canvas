@@ -39,7 +39,7 @@ The ratio in the last column is that of the means or medians. Two more numbers h
 - **The screenshot with program start** begins with files that the system has read before: one run before the five is thrown away. Chromium's time also contains the start of Playwright. Starting the browser alone took 241 ms, and loading and drawing the page another 241 ms.
 - **"After a file changed"** means that the whole file is read, laid out and recorded again. For Chromium it is a reload of the frame with the page. The time the app waits for a file to settle after a save (35 ms) is not in it. When only a text changes in a page that is open, Chromium needs 0.2 ms.
 - **The PDFs are not quite the same thing.** Napkin Canvas writes one file with 20 pages. Chromium writes 20 files with one page each, and their sizes are added.
-- **Only Chromium was measured.** Many design tools, such as Paper Desktop, are built on it, but no such tool was measured.
+- **Only Chromium was measured, not Paper.** [Paper](https://paper.design) is a design tool that runs on Chromium: Paper Desktop 0.5.20 is an Electron app (Electron 44.9.3) with Chromium 152 inside. That is why Chromium is the comparison here. But we measured Chromium 159, without Paper's own code, so no number on this page says how fast Paper is.
 
 ## Compared with the Rust version
 

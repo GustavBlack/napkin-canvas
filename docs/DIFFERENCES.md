@@ -2,8 +2,8 @@
 
 Napkin Canvas draws pages with an engine of its own. Chrome is what it is measured against: of the 18,184 static tests
 for CSS, SVG and HTML in [Web Platform Tests](https://web-platform-tests.org) that we count, it passes 17,880. (They were chosen because Chrome passes them;
-on the Linux machine that judges, Chrome 159 fails some of the remaining ones too.) Of 60 whole designs that were made without a look at the engine, all 60 came out right
-at the first try on a Mac and 59 on Linux, where the last one is right now too: every box within half a pixel, every line of text in its place. This page lists what a person can still notice, the likeliest first.
+on the Linux machine that judges, Chrome 159 fails some of the remaining ones too.) Of 60 whole designs that were made without a look at the engine, 59 came out right
+at the first try and the last one after a repair, so that all 60 are right now, on Linux and on a Mac: every box within half a pixel, every line of text in its place. This page lists what a person can still notice, the likeliest first.
 
 ## Compared with Chrome
 

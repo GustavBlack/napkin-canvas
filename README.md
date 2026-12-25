@@ -60,28 +60,51 @@ The files are the design. There is no document format of our own and no cloud: a
 
 ## Get it running
 
-You need a Mac with Apple Silicon, the Xcode command line tools, and [Blood](https://blood-lang.org) 0.0.19, the language the program is written in. There is no download of the app yet, so you build it yourself.
+You need a Mac with Apple Silicon and macOS 15 or later. Paste this line into the Terminal:
 
 ```bash
-# Blood, once
-curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-sh install.sh --version 0.0.19
-
-# The app, in this repository
-scripts/build-app.sh                                   # writes target/Napkin Canvas.app
-cp -R "target/Napkin Canvas.app" /Applications/        # if you want to keep it
-open "/Applications/Napkin Canvas.app"
+curl -fsSL https://raw.githubusercontent.com/rassul-red/napkin-canvas/main/install.sh | sh
 ```
+
+[The script](install.sh) downloads the newest release, checks that it arrived whole, puts the app into `/Applications` (or `~/Applications`, if you may not write there) and links the command `napkin` into `~/.local/bin`. Run the same line again to update.
 
 The app starts on the home screen, which shows your boards. On the first start you can open an example deck there.
 
 ![The home screen: every board is a card with a picture of its artboards](docs/home-screen.png)
 
-The app is one program, `napkin`, with an icon. The same program works in a terminal:
+To remove it: `rm -rf "/Applications/Napkin Canvas.app" ~/.local/bin/napkin ~/.napkin`. The last one is the list of your boards; the boards themselves stay in their folders.
+
+### With the zip
+
+You can also download the zip from the [releases page](https://github.com/rassul-red/napkin-canvas/releases/latest), unpack it and drag the app into Applications. macOS then refuses to open it the first time and says that Apple could not verify it. The reason: this project has no Apple developer account, so Apple has not checked the app. If you want to open it anyway:
+
+1. Open the app once and click **Done** in the warning.
+2. In System Settings, under **Privacy & Security**, scroll down to the line about Napkin Canvas and click **Open Anyway**.
+
+The line for the Terminal does not lead to this warning, because macOS checks only what a browser or a similar app has downloaded. It is the same app, and Apple has not checked it there either.
+
+### Building it yourself
+
+You need the Xcode command line tools and [Blood](https://blood-lang.org) 0.0.19, the language the program is written in.
 
 ```bash
-scripts/build.sh                                       # writes target/release/napkin
-export PATH="$PWD/target/release:$PATH"
+git clone https://github.com/rassul-red/napkin-canvas && cd napkin-canvas
+
+# Blood, once
+curl -fsSL -o blood-install.sh https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+sh blood-install.sh --version 0.0.19
+
+scripts/build-app.sh                                   # writes target/Napkin Canvas.app
+cp -R "target/Napkin Canvas.app" /Applications/        # if you want to keep it
+```
+
+`scripts/build.sh` builds only the program, `target/release/napkin`, on a Mac or on Linux.
+
+### In a terminal
+
+The app is one program, `napkin`, with an icon. The same program works in a terminal. The examples are in this repository:
+
+```bash
 cp -R examples my-examples                             # a copy, because the app and `patch` change files
 
 napkin open my-examples/tideline                       # a folder as a board, in the app
@@ -234,9 +257,9 @@ The Rust version is a little faster at changing a text in an open page. It also 
 
 - **No JavaScript in artboards.** What a script would draw is missing. Animations do not run: a page shows the state they end in.
 - **It is not Chrome.** The engine is our own and young. It passes 17,880 of the 18,184 tests (98%) that we count from [Web Platform Tests](https://web-platform-tests.org). [What looks different](docs/DIFFERENCES.md) lists what you can still notice. If a design has to match Chrome exactly, check it in Chrome.
-- **The app is for Macs with Apple Silicon only.** Linux has the commands and the server. Other systems can use the board in a browser.
-- **You build it yourself.** The app is signed only for the Mac that built it and is not notarized by Apple. macOS will refuse a copy that someone else downloads.
-- **It is young.** This is version 0.1. The HTTP API, the tool names and `board.json` can still change. The green window button (full screen) and sleep and wake have not been tried by hand since the rewrite in Blood.
+- **The app is for Macs with Apple Silicon and macOS 15 or later only.** Linux has the commands and the server. Other systems can use the board in a browser.
+- **Apple has not checked the app.** There is no Apple developer account behind it, so it is not notarized. macOS refuses a copy from a browser until you [allow it](#with-the-zip).
+- **It is young.** This is version 0.2. The HTTP API, the tool names and `board.json` can still change. The green window button (full screen) and sleep and wake have not been tried by hand since the rewrite in Blood.
 - **You need your own coding agent.** The app does not contain one.
 
 ## More to read

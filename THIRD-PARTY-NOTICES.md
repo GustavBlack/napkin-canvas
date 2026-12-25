@@ -2,6 +2,7 @@
 
 Napkin Canvas is under the [MIT licence](LICENSE). Parts of it are translated from other projects or hold their data. The full
 licence texts are in the files named here. Whoever passes on a built `napkin` has to pass these texts on with it.
+The Mac app has them in `Contents/Resources/licences`, with the texts of Blood in `blood`.
 
 | From | What of it | Licence | Text |
 |---|---|---|---|

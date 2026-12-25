@@ -74,7 +74,7 @@ env = { NAPKIN_URL = "http://127.0.0.1:4318" }
 
 Good to know:
 
-- If the client does not find `napkin` on its `PATH`, write the full path to the program.
+- If the client does not find `napkin` on its `PATH`, write the full path to the program: `/Applications/Napkin Canvas.app/Contents/MacOS/napkin`, or what `which napkin` prints.
 - Without `--agent` the name on the board comes from the client (`claude-code` becomes `Claude`, `opencode` becomes `Opencode`). Give a name when two sessions of the same agent share a board. A name has 1 to 24 characters from `A–Z a–z 0–9 _ . -` and starts with a letter or digit.
 - `NAPKIN_PROJECT` sets the board that is used when a call names none.
 - `mention_wait` and `events_wait` send a sign of life while they wait, so clients that stop a tool after 60 seconds of silence stay connected.

@@ -9,8 +9,8 @@ You need [Blood](https://blood-lang.org), in the version `workspace.blood` names
 native app builds on macOS (Apple Silicon); every headless command also builds on Linux.
 
 ```bash
-curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-sh install.sh --version 0.0.19
+curl -fsSL -o blood-install.sh https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+sh blood-install.sh --version 0.0.19
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood pkg fetch                 # the packages of the standard distribution
@@ -58,5 +58,16 @@ reference tests of Web Platform Tests, and a change should not lower its totals.
 - When you translate code or take data from another project, say so in the package's `LICENSE-THIRD-PARTY` and in
   [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 - Report security problems privately: see [SECURITY.md](SECURITY.md).
+
+## Releases
+
+1. Set the version in `pkg/napkin/main.blood`, `pkg/server/routes.blood` and `pkg/mcp/server.blood`; a test compares them.
+2. Try it: `scripts/release.sh`, then `NAPKIN_DOWNLOAD="$PWD/target/release-files" NAPKIN_APP_DIR=/tmp/apps NAPKIN_BIN_DIR=/tmp/bin sh install.sh`
+   with an empty folder `/tmp/apps`.
+3. Push a tag, `v` and the version. [`release.yml`](.github/workflows/release.yml) builds the files on GitHub and makes a draft release.
+   If the message of the commit has `[skip ci]` in it, GitHub ignores the tag: start it with `gh workflow run release.yml --ref v1.2.3`.
+4. Write the notes and publish the draft as the latest release, not as a pre-release: `install.sh` takes the latest one.
+
+Without GitHub's Mac: `gh release create v1.2.3 --draft --verify-tag target/release-files/* install.sh`.
 
 By contributing you agree that your work is released under the [MIT licence](LICENSE).

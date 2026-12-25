@@ -244,8 +244,10 @@ o += table("Characters that are pictures unless asked otherwise: first and last 
 for k in range(10):
     for a, b in ((f".HiraKakuInterface-W{k}", f"HiraginoSans-W{k}"), (f".HiraginoSansGBInterface-W{k}", f"HiraginoSansGB-W{k}")):
         if a in FILE_STYLE and b in FILE_STYLE: styles[a] = styles.get(b, FILE_STYLE[b])
-# In fallback this one is heavier than ExtraBold, whatever CoreText says of it.
-styles.pop(".AppleSDGothicNeoI-Heavy", None)
+# The system font does not go by that: it takes W4 for regular text and W5 for medium, W2 already for thin. And in Korean its
+# ExtraBold is for the weight after Heavy. Chrome 159's pictures of every weight say so.
+for k, w in enumerate((1, 150, 240, 350, 400, 600)): styles[f".HiraKakuInterface-W{k}"] = (w, 5, 0)
+styles[".AppleSDGothicNeoI-Heavy"], styles[".AppleSDGothicNeoI-ExtraBold"] = (800, 5, 0), (900, 5, 0)
 marks = "|".join(f"{n}={w}/{d}/{i}" for n, (w, d, i) in sorted(styles.items()))
 o += f"/// Fonts whose style the system takes to be another than the file says: PostScript name, weight, width, italic.\npriv const STYLES: str = \"{marks}\"\n"
 o += f"/// Families that macOS finds by name but did not list when this was made: they come last in a fallback.\npriv const UNLISTED: str = \"{'|'.join(hidden)}\"\n"

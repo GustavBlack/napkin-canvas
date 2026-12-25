@@ -28,6 +28,7 @@ Install the Blood toolchain named in `workspace.blood` (see [CONTRIBUTING.md](CO
 | Build the binary | `scripts/build.sh`, which writes `target/release/napkin` |
 | Headless smoke test | `target/release/napkin shot examples/demo-deck/01-cover.html -o /tmp/cover.png` (also `pdf examples/demo-deck -o /tmp/deck.pdf` and `inspect examples/demo-deck/02-overview.html`) |
 | The Mac app bundle | `scripts/build-app.sh`, which writes `target/Napkin Canvas.app` |
+| The files of a release | `scripts/release.sh`, which writes the zip and `SHA256SUMS` into `target/release-files` ([how to release](CONTRIBUTING.md#releases)) |
 | Benchmarks | `target/release/napkin bench` |
 | The engine against Chrome | `tools/pages.py` for a folder of pages, `tools/wpt.py` for Web Platform Tests (see [Tools](#tools)) |
 
@@ -64,6 +65,7 @@ Install the Blood toolchain named in `workspace.blood` (see [CONTRIBUTING.md](CO
 Also: `examples/` (two sets that the README, the tests and CI all use), `skills/napkin-canvas/`
 (the skill agents load to use the product), `recipes/` (optional starter CSS and SVG),
 `packaging/macos/` (the app bundle's `Info.plist` and icon), `deploy/` (Docker, Caddy, systemd),
+`install.sh` (what the README's one line runs: it installs the newest release),
 `docs/` (the pictures and the film in the README, and the pages it links to: [BOARD.md](docs/BOARD.md) on tools, shortcuts
 and editing, [CLI.md](docs/CLI.md) on commands and PDF export, [MCP.md](docs/MCP.md) on settings, tools and the HTTP API,
 [BENCHMARKS.md](docs/BENCHMARKS.md), and [DIFFERENCES.md](docs/DIFFERENCES.md), what still looks different from Chrome).

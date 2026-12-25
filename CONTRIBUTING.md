@@ -26,6 +26,9 @@ target/release/napkin pdf examples/demo-deck -o /tmp/demo-deck.pdf
 target/release/napkin inspect examples/demo-deck/02-overview.html
 ```
 
+`scripts/test.sh NAME` runs the tests of one package. [AGENTS.md](AGENTS.md) says where things live, how to try the app without
+touching your own boards, and what is easy to get wrong. It is written for coding agents and is just as useful for people.
+
 ## Two rules that reviews enforce
 
 1. **Package boundaries stay strict.** `model` has no drawing, engine or foreign code in it.

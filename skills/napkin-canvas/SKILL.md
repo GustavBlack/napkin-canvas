@@ -14,7 +14,7 @@ Use it for **any** visual artifact: UI screens, landing pages, slides and decks,
 `napkin-canvas` is an **additive surface**, never a walled garden. Keep using whatever tools best fit the job:
 
 - Your normal file editor, shell commands, Python/Node scripts, SVG/chart generators, image generators, icon libraries, web search, browsers, or `curl`.
-- `napkin-canvas` simply watches plain files on disk and gives you native PNG screenshots in about 11 ms, layout/overflow diagnostics, local font caching, live human selection context, multi-agent coordination, and vector PDF export.
+- `napkin-canvas` simply watches plain files on disk and gives you native PNG screenshots in about 10 ms, layout/overflow diagnostics, local font caching, live human selection context, multi-agent coordination, and vector PDF export.
 - No proprietary project format is required, and starter CSS/SVG templates (such as `recipes/`) are strictly optional.
 
 ---
@@ -61,7 +61,7 @@ Artboards are standard `.html` files. Saving any linked `.html`, `.css`, `.svg`,
 
 Always inspect what actually rendered rather than guessing from HTML alone.
 
-- `artboard_shot` — native headless PNG in about 11 ms. Pass `selector` to crop to a specific element and `scale` (`0.1`–`4`, e.g. `0.5` for fast previews, `2` for crisp detail).
+- `artboard_shot` — native headless PNG in about 10 ms. Pass `selector` to crop to a specific element and `scale` (`0.1`–`4`, e.g. `0.5` for fast previews, `2` for crisp detail).
 - `artboard_inspect` — returns laid-out boxes, selectors, computed styles, text, `file:line`, and byte spans (filter with `selector` or hit-test with `x`/`y`), plus two diagnostic arrays:
   - `overflows` — elements overflowing or clipping their container.
   - `netFailures` — blocked remote URLs or missing local assets.
